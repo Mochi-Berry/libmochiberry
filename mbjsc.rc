@@ -1,0 +1,9 @@
+/*
+ * mbjsc.rc — embed the C99 mascot as the Windows icon of mbjsc.exe.
+ *
+ * Consumed by MinGW windres (the Makefile's 'mbjsc' target):
+ *   windres -i mbjsc.rc -o build/icon.o
+ * then mbjsc.exe is linked with build/icon.o.
+ */
+#include <winres.h>
+IDI_ICON1 ICON "mbjsc.ico"

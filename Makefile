@@ -24,6 +24,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
+# make mbjsc / mbjs-libc do not go through CMake, so give CC a default here;
+# 'make CC=clang mbjsc' still overrides it.
+CC ?= gcc
+
 BUILD_DIR=build
 BUILD_TYPE?=Release
 INSTALL_PREFIX?=/usr/local
@@ -110,6 +114,28 @@ jscheck:
 	$(CC) $(CFLAGS) mbjsc.c
 	$(CC) $(CFLAGS) mbjs-libc.c
 	$(CC) $(CFLAGS) run-test262.c
+
+# The bytecode compiler (mbjsc), with the C99 mascot embedded as its
+# Windows icon.  The icon is a Windows-only concern, so when windres is not on
+# PATH we still build mbjsc.exe without it rather than refusing the build.
+# (not $(BUILD_DIR): that target runs the CMake configure, which fails on this
+# tree; 'mkdir -p $(BUILD_DIR)' below creates the directory we actually need.)
+# The engine sources are the same list CMakeLists.txt passes to add_library
+# (mbjs_sources); adding them here makes 'make mbjsc' build the real binary
+# instead of only syntax-checking mbjsc.c.
+MBJS_ENGINE_SRC = dtoa.c libregexp.c libunicode.c mbjs.c mbjs-mem.c \
+                  mbjs-jit.c mbjs-llvm.c mbjs-mulch.c mbjs-superset.c
+
+mbjsc: mbjsc.c $(MBJS_ENGINE_SRC) mbjsc.ico mbjsc.rc
+	@if command -v windres >/dev/null 2>&1; then \
+	  mkdir -p $(BUILD_DIR) && \
+	  echo "  windres mbjsc.rc -> $(BUILD_DIR)/icon.o"; \
+	  windres -i mbjsc.rc -o $(BUILD_DIR)/icon.o && \
+	  $(CC) $(CFLAGS) -o mbjsc.exe mbjsc.c $(MBJS_ENGINE_SRC) $(BUILD_DIR)/icon.o -lm; \
+	else \
+	  echo "  (no windres: mbjsc.exe built without the embedded icon)"; \
+	  $(CC) $(CFLAGS) -o mbjsc.exe mbjsc.c $(MBJS_ENGINE_SRC) -lm; \
+	fi
 
 # effectively .PHONY because it doesn't generate output
 ctest: CFLAGS=-std=c11 -fsyntax-only -Wall -Wextra -Werror -pedantic
