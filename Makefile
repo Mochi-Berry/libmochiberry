@@ -137,6 +137,21 @@ mbjsc: mbjsc.c $(MBJS_ENGINE_SRC) mbjsc.ico mbjsc.rc
 	  $(CC) $(CFLAGS) -o mbjsc.exe mbjsc.c $(MBJS_ENGINE_SRC) -lm; \
 	fi
 
+# The engine CLI ('mbjs' executable, i.e. mbjs.exe) gets the same icon.
+# Sources are CMake's mbjs_exe target (OUTPUT_NAME "mbjs").
+MBJS_CLI_SRC = mbjs-repl.c gen/standalone.c mbjs-cli.c
+
+mbjs: $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) mbjsc.ico mbjsc.rc
+	@if command -v windres >/dev/null 2>&1; then \
+	  mkdir -p $(BUILD_DIR) && \
+	  echo "  windres mbjsc.rc -> $(BUILD_DIR)/icon.o"; \
+	  windres -i mbjsc.rc -o $(BUILD_DIR)/icon.o && \
+	  $(CC) $(CFLAGS) -o mbjs.exe $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) $(BUILD_DIR)/icon.o -lm; \
+	else \
+	  echo "  (no windres: mbjs.exe built without the embedded icon)"; \
+	  $(CC) $(CFLAGS) -o mbjs.exe $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) -lm; \
+	fi
+
 # effectively .PHONY because it doesn't generate output
 ctest: CFLAGS=-std=c11 -fsyntax-only -Wall -Wextra -Werror -pedantic
 ctest: ctest.c mbjs.h
