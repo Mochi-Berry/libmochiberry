@@ -47,11 +47,16 @@ done
 "$WLDIR/gcc.exe" $CFLAGS -c gen/standalone.c -o "$OUT/standalone.o" &
 wait
 
+# rm first: "ar rcs" keeps stale members from earlier builds.
+rm -f "$OUT/libmbjs.a"
 "$WLDIR/ar.exe" rcs "$OUT/libmbjs.a" $(for f in $SPLIT $OTHER; do echo "$OUT/$f.o"; done)
 # NOTE: --export-all-symbols is REQUIRED: native plugin DLLs (mochiwasmy.dll,
 # mochifs.dll, ...) resolve MBJS_* engine symbols from the host exe at runtime.
-"$WLDIR/gcc.exe" -Wl,--export-all-symbols -o "$OUT/mbjs.exe" "$OUT/mbjs-cli.o" "$OUT/mbjs-repl.o" \
-    "$OUT/standalone.o" "$OUT/libmbjs.a" -lm -lpthread
+# --whole-archive keeps the linker from dropping engine TUs (JIT included) that
+# nothing in the host references but plugins do.
+"$WLDIR/gcc.exe" -Wl,--export-all-symbols -Wl,--whole-archive "$OUT/libmbjs.a" -Wl,--no-whole-archive \
+    -o "$OUT/mbjs.exe" "$OUT/mbjs-cli.o" "$OUT/mbjs-repl.o" \
+    "$OUT/standalone.o" -lm -lpthread
 "$WLDIR/gcc.exe" $CFLAGS -o "$OUT/run-test262.exe" run-test262.c \
     "$OUT/libmbjs.a" -lm -lpthread
 

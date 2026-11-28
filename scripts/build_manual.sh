@@ -17,12 +17,22 @@ done
 echo "== compile gen/standalone.c"
 gcc $CFLAGS -c gen/standalone.c -o build_manual/standalone.o
 echo "== archive"
+# rm first: "ar rcs" ADDS members and keeps stale ones. An old mbvm.o/mbjsc.o
+# carries its own main() and breaks the link once --whole-archive pulls it in.
+rm -f build_manual/libmbjs.a
 ar rcs build_manual/libmbjs.a build_manual/dtoa.o build_manual/libregexp.o build_manual/libunicode.o \
   build_manual/mbjs.o build_manual/mbjs-superset.o build_manual/mbjs-libc.o build_manual/mbjs-mem.o build_manual/mbts.o \
   build_manual/mbjs-mulch.o build_manual/mbjs-jit.o build_manual/mbjs-llvm.o
 echo "== link mbjs.exe"
+# --export-all-symbols is REQUIRED: native plugin DLLs (mochijsnative.dll,
+# mochiwasmy.dll, ...) resolve the MBJS_* engine ABI from the host image at
+# load time; without it every native module dies with
+# "mbjs_call_module ... initialization error".
+# --whole-archive pulls every engine TU (JIT included) into the image so the
+# symbols really exist, instead of letting the linker drop unreferenced ones.
 gcc -o build_manual/mbjs.exe build_manual/mbjs-cli.o build_manual/mbjs-repl.o build_manual/standalone.o \
-  build_manual/libmbjs.a -lm -lpthread
+  -Wl,--whole-archive build_manual/libmbjs.a -Wl,--no-whole-archive \
+  -Wl,--export-all-symbols -lm -lpthread
 echo "== link run-test262.exe"
 gcc $CFLAGS -o build_manual/run-test262.exe run-test262.c build_manual/libmbjs.a -lm -lpthread
 echo "== link mbjsc.exe (MochiBerry compiler)"
