@@ -1,9 +1,30 @@
-/*
- * mbjsc.rc — embed the C99 mascot as the Windows icon of mbjsc.exe.
- *
- * Consumed by MinGW windres (the Makefile's 'mbjsc' target):
- *   windres -i mbjsc.rc -o build/icon.o
- * then mbjsc.exe is linked with build/icon.o.
- */
 #include <winres.h>
+
+1 VERSIONINFO
+FILEVERSION 0,0,3,0
+PRODUCTVERSION 0,0,3,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName",      "Berry Lab Foundation\0"
+      VALUE "FileDescription", "mbjsc - MochiBerry bytecode compiler\0"
+      VALUE "FileVersion",      "0.0.3.0\0"
+      VALUE "InternalName",     "mbjsc\0"
+      VALUE "LegalCopyright",   "Copyright (c) 2026 Berry Lab Foundation\0"
+      VALUE "LegalTrademarks",  "MochiBerry is a trademark of Berry Lab Foundation.\0"
+      VALUE "OriginalFilename", "mbjsc.exe\0"
+      VALUE "PrivateBuild",     "built by Berry Lab Foundation\0"
+      VALUE "ProductName",      "MochiBerry\0"
+      VALUE "ProductVersion",   "0.0.3.0\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END
+
+/* the C99 mascot as the Windows exe icon */
 IDI_ICON1 ICON "mbjsc.ico"
