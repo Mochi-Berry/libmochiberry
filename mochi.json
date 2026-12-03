@@ -1,0 +1,21 @@
+{
+  "name": "libmochiberry",
+  "version": "0.1.0",
+  "kind": "source-repo",
+  "runtime": "mochiberry",
+  "description": "MochiBerry engine - embeddable C runtime with the JS engine, module loader and builtin library",
+  "license": "MIT",
+  "private": true,
+  "build": {
+    "system": "cmake",
+    "command": "cmake -S . -B build && cmake --build build",
+    "engine_include": "./",
+    "artifacts": [
+      "build/mbjs (the engine executable)",
+      "build/libmochiberry.* (embeddable library)"
+    ]
+  },
+  "consumers": "every native module under the Mochi-Berry org builds against these headers",
+  "entry": null,
+  "note": "Engine source. Ships no prebuilt binary and no JS package; the two layer directories keep the org repo shape uniform and the loader's resolution identical."
+}

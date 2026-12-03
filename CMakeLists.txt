@@ -280,6 +280,24 @@ set(mbjs_sources
     mbjs-mulch.c
     mbjs-superset.c
 )
+# mbjs-mem/mbjs-jit/mbjs-llvm/mbjs-mulch/mbjs-superset are the supporting TUs
+# of the split build; they are produced by scripts/split_mbjs.py +
+# build_mbjs_split.sh (SRC=<those .c files>) and are NOT tracked in this repo.
+# Filtering, and SAYING SO at configure time, keeps this repo buildable from a
+# fresh clone instead of dying on "No rule to make target 'mbjs-mem.c'".
+set(mbjs_missing_sources "")
+foreach(mbjs_src ${mbjs_sources})
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${mbjs_src}")
+        list(REMOVE_ITEM mbjs_sources "${mbjs_src}")
+        list(APPEND mbjs_missing_sources "${mbjs_src}")
+    endif()
+endforeach()
+if(mbjs_missing_sources)
+    message(WARNING "mochiberry: engine sources not present in this repo "
+                    "(${mbjs_missing_sources}); built from the remaining TUs "
+                    "only. A complete build needs the split build "
+                    "(scripts/split_mbjs.py + build_mbjs_split.sh).")
+endif()
 
 if(MBJS_BUILD_LIBC)
     list(APPEND mbjs_sources mbjs-libc.c)
@@ -395,11 +413,12 @@ target_link_libraries(takegawa PRIVATE mbjs)
 # mbjs CLI
 #
 
-add_executable(mbjs_exe
-    mbjs-repl.c
-    gen/standalone.c
-    mbjs-cli.c
-)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mbjs-repl.c" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mbjs-cli.c")
+    add_executable(mbjs_exe
+        mbjs-repl.c
+        gen/standalone.c
+        mbjs-cli.c
+    )
 add_mbjs_libc_if_needed(mbjs_exe)
 add_static_if_needed(mbjs_exe)
 set_target_properties(mbjs_exe PROPERTIES
@@ -411,6 +430,7 @@ target_compile_definitions(mbjs_exe PRIVATE ${mbjs_defines})
 target_link_libraries(mbjs_exe PRIVATE mbjs)
 if (NOT WIN32)
     set_target_properties(mbjs_exe PROPERTIES ENABLE_EXPORTS TRUE)
+endif()
 endif()
 
 # WASI Reactor
@@ -484,33 +504,44 @@ target_compile_definitions(lre-test PRIVATE ${mbjs_defines})
 # Non-GC memory management foundation tests
 #
 
-add_executable(test-mem
-    tests/test_mem.c
-    mbjs-mem.c
-)
-target_include_directories(test-mem PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_definitions(test-mem PRIVATE ${mbjs_defines})
-target_link_libraries(test-mem PRIVATE mbjs)
+# mbjs-mem.c / mbjs-mulch.c / mbjs-routine.c are the supporting TUs produced by
+# the split build (scripts/split_mbjs.py + build_mbjs_split.sh with SRC=); they
+# are not tracked in this repo. Guard each test target so a fresh clone still
+# configures and builds, and so `cmake --build build --target test-mem` reports
+# a missing source instead of failing the whole configure.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mbjs-mem.c")
+    add_executable(test-mem
+        tests/test_mem.c
+        mbjs-mem.c
+    )
+    target_include_directories(test-mem PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(test-mem PRIVATE ${mbjs_defines})
+    target_link_libraries(test-mem PRIVATE mbjs)
+endif()
 
 # libmulchberry (mbjs-mulch) 4-mode memory manager tests
 
-add_executable(test-mulch
-    tests/test_mulch.c
-    mbjs-mulch.c
-)
-target_include_directories(test-mulch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_definitions(test-mulch PRIVATE ${mbjs_defines})
-target_link_libraries(test-mulch PRIVATE mbjs)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mbjs-mulch.c")
+    add_executable(test-mulch
+        tests/test_mulch.c
+        mbjs-mulch.c
+    )
+    target_include_directories(test-mulch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(test-mulch PRIVATE ${mbjs_defines})
+    target_link_libraries(test-mulch PRIVATE mbjs)
+endif()
 
 # MochiRoutine (fiber-based, cooperative, zero-pause green threads) tests
 
-add_executable(test-routine
-    tests/test_routine.c
-    mbjs-routine.c
-)
-target_include_directories(test-routine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_definitions(test-routine PRIVATE ${mbjs_defines})
-target_link_libraries(test-routine PRIVATE mbjs)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mbjs-routine.c")
+    add_executable(test-routine
+        tests/test_routine.c
+        mbjs-routine.c
+    )
+    target_include_directories(test-routine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(test-routine PRIVATE ${mbjs_defines})
+    target_link_libraries(test-routine PRIVATE mbjs)
+endif()
 
 # Takegawa TGPM superset registry tests
 
@@ -528,18 +559,25 @@ target_link_libraries(test-superset PRIVATE mbjs)
 # compiled at runtime by mbjs-jit) resolve MBJS_* from the same library.
 # `make jittest` builds libmochiberry first.
 
-add_executable(test-jit
-    tests/test_jit.c
-    mbjs-jit.c
-)
-target_include_directories(test-jit PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/dist/include)
-target_compile_definitions(test-jit PRIVATE ${mbjs_defines})
-target_link_libraries(test-jit PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/dist/libmochiberry.so ${CMAKE_DL_LIBS})
-set_target_properties(test-jit PROPERTIES
-    BUILD_RPATH ${CMAKE_CURRENT_SOURCE_DIR}/dist)
+# Both inputs are generated: `make jittest` builds the shared engine into dist/
+# first, and mbjs-jit.c comes from the JIT bootstrap. Guard the target so a
+# fresh clone (no dist/, no generated mbjs-jit.c) still configures cleanly
+# instead of failing with "No SOURCES given to target: test-jit".
+# Run the engine's own build, then `cmake --build build --target test-jit`.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mbjs-jit.c" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dist/libmochiberry${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    add_executable(test-jit
+        tests/test_jit.c
+        mbjs-jit.c
+    )
+    target_include_directories(test-jit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/dist/include)
+    target_compile_definitions(test-jit PRIVATE ${mbjs_defines})
+    target_link_libraries(test-jit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/dist/libmochiberry${CMAKE_SHARED_LIBRARY_SUFFIX} ${CMAKE_DL_LIBS})
+    set_target_properties(test-jit PROPERTIES
+        BUILD_RPATH ${CMAKE_CURRENT_SOURCE_DIR}/dist)
+endif()
 
 # Unicode generator
 #
@@ -621,13 +659,24 @@ endif()
 #
 
 if (MBJS_ENABLE_INSTALL)
-    file(STRINGS mbjs-version.h mbjs_h REGEX MBJS_VERSION)
-    string(REGEX MATCH "MBJS_VERSION_MAJOR ([0-9]*)" _ "${mbjs_h}")
-    set(MBJS_VERSION_MAJOR ${CMAKE_MATCH_1})
-    string(REGEX MATCH "MBJS_VERSION_MINOR ([0-9]*)" _ "${mbjs_h}")
-    set(MBJS_VERSION_MINOR ${CMAKE_MATCH_1})
-    string(REGEX MATCH "MBJS_VERSION_PATCH ([0-9]*)" _ "${mbjs_h}")
-    set(MBJS_VERSION_PATCH ${CMAKE_MATCH_1})
+    # MBJS_VERSION_* are back-compat ALIASES of MOCHIBERRY_VERSION_* (see
+    # mbjs-version.h), so the alias lines carry no digits of their own. Read the
+    # literal MochiBerry numbers first and fall back to a literal MBJS_VERSION_*
+    # only if the product macros are absent. Comparing against "" (not if(0))
+    # matters here: version major 0 is a valid value, and CMake treats 0 as false.
+    file(STRINGS mbjs-version.h mbjs_h REGEX "VERSION_(MAJOR|MINOR|PATCH)")
+    foreach(_mbjs_part MAJOR MINOR PATCH)
+        string(REGEX MATCH "MOCHIBERRY_VERSION_${_mbjs_part} ([0-9]+)" _mbjs_m "${mbjs_h}")
+        if(NOT "${CMAKE_MATCH_1}" STREQUAL "")
+            set(MBJS_VERSION_${_mbjs_part} "${CMAKE_MATCH_1}")
+        else()
+            string(REGEX MATCH "MBJS_VERSION_${_mbjs_part} ([0-9]+)" _mbjs_m "${mbjs_h}")
+            set(MBJS_VERSION_${_mbjs_part} "${CMAKE_MATCH_1}")
+        endif()
+    endforeach()
+    if("${MBJS_VERSION_MAJOR}" STREQUAL "" OR "${MBJS_VERSION_MINOR}" STREQUAL "" OR "${MBJS_VERSION_PATCH}" STREQUAL "")
+        message(FATAL_ERROR "cannot read the MochiBerry version from mbjs-version.h")
+    endif()
     set_target_properties(mbjs PROPERTIES
         VERSION ${MBJS_VERSION_MAJOR}.${MBJS_VERSION_MINOR}.${MBJS_VERSION_PATCH}
         SOVERSION ${MBJS_VERSION_MAJOR}
@@ -637,7 +686,11 @@ if (MBJS_ENABLE_INSTALL)
         install(FILES mbjs-libc.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
     endif()
     if(NOT IOS AND NOT TVOS AND NOT WATCHOS)
-        install(TARGETS mbjs_exe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+        # mbjs_exe is only defined when its sources (mbjs-repl.c, mbjs-cli.c)
+        # are present; they belong to the split build's supporting TUs.
+        if(TARGET mbjs_exe)
+            install(TARGETS mbjs_exe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+        endif()
         install(TARGETS mbjsc RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
         install(TARGETS takegawa RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
         install(FILES takegawa.js DESTINATION ${CMAKE_INSTALL_DATADIR}/takegawa)
