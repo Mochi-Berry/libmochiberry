@@ -89,24 +89,24 @@ typedef struct MBJSJit MBJSJit;
 /* Create a JIT with the requested backend. AUTO resolves to CC only when a C
  * compiler and dlopen are actually available (never on bare-metal builds).
  * `opts` may be NULL for defaults. Returns NULL only on allocation failure. */
-MBJSJit *mbjs_jit_new(MBJSJitBackend backend, const MBJSJitOptions *opts);
+MBJS_EXTERN MBJSJit *mbjs_jit_new(MBJSJitBackend backend, const MBJSJitOptions *opts);
 
-void mbjs_jit_free(MBJSJit *jit);
+MBJS_EXTERN void mbjs_jit_free(MBJSJit *jit);
 
 /* Resolved backend name: "cc", "none". */
-const char *mbjs_jit_backend_name(const MBJSJit *jit);
+MBJS_EXTERN const char *mbjs_jit_backend_name(const MBJSJit *jit);
 
 /* Last error message from a failed compile (empty string if none). The
  * returned pointer is owned by the JIT. */
-const char *mbjs_jit_last_error(const MBJSJit *jit);
+MBJS_EXTERN const char *mbjs_jit_last_error(const MBJSJit *jit);
 
 /* Compile `source` now. `source` is a JS expression or script that evaluates
  * to a callable (e.g. "(function (n) { return n * 2; })"). Returns the
  * native function, or NULL on failure (backend "none", no toolchain, compile
  * error — check mbjs_jit_last_error()). The pointer is owned by the JIT and
  * stays valid until mbjs_jit_free(). */
-MBJSJitFn mbjs_jit_compile(MBJSJit *jit, MBJSContext *ctx, const char *source,
-                           const char *name);
+MBJS_EXTERN MBJSJitFn mbjs_jit_compile(MBJSJit *jit, MBJSContext *ctx, const char *source,
+                            const char *name);
 
 /* Compile-or-fallback call: dispatch to native code when a compilation
  * succeeds, otherwise evaluate + call through the interpreter. Always
@@ -117,26 +117,26 @@ MBJSJitFn mbjs_jit_compile(MBJSJit *jit, MBJSContext *ctx, const char *source,
  * every later call dispatches straight to native code (stats.cache_hits
  * counts them). The cache is bounded (MBJS_JIT_CALL_CACHE_MAX entries) so
  * hot loops stay native without unbounded memory growth on devices. */
-MBJSValue mbjs_jit_call(MBJSJit *jit, MBJSContext *ctx, const char *source,
-                        const char *name, MBJSValue this_val, int argc,
-                        MBJSValue *argv);
+MBJS_EXTERN MBJSValue mbjs_jit_call(MBJSJit *jit, MBJSContext *ctx, const char *source,
+                         const char *name, MBJSValue this_val, int argc,
+                         MBJSValue *argv);
 
 /* Hot-function tracker: each call bumps the counter for `name` (creating an
  * entry for `source` the first time). Once the count crosses the threshold
  * the function is compiled once and cached; subsequent observe() calls
  * return the native pointer (NULL before the threshold or if compilation
  * failed). */
-MBJSJitFn mbjs_jit_observe(MBJSJit *jit, MBJSContext *ctx, const char *source,
-                           const char *name);
+MBJS_EXTERN MBJSJitFn mbjs_jit_observe(MBJSJit *jit, MBJSContext *ctx, const char *source,
+                            const char *name);
 
 /* Release every cached JS value held by compiled functions on `ctx` (the
  * shims keep the compiled function alive across calls). Call this before
  * MBJS_FreeContext()/MBJS_FreeRuntime() so the engine's leak checks stay
  * happy. Safe to call more than once and with "none" backends. */
-void mbjs_jit_cleanup_all(MBJSJit *jit, MBJSContext *ctx);
+MBJS_EXTERN void mbjs_jit_cleanup_all(MBJSJit *jit, MBJSContext *ctx);
 
 /* Runtime statistics since creation. */
-MBJSJitStats mbjs_jit_stats(const MBJSJit *jit);
+MBJS_EXTERN MBJSJitStats mbjs_jit_stats(const MBJSJit *jit);
 
 #ifdef __cplusplus
 }

@@ -409,9 +409,10 @@ set_target_properties(mbjs_exe PROPERTIES
 )
 target_compile_definitions(mbjs_exe PRIVATE ${mbjs_defines})
 target_link_libraries(mbjs_exe PRIVATE mbjs)
-if (NOT WIN32)
-    set_target_properties(mbjs_exe PROPERTIES ENABLE_EXPORTS TRUE)
-endif()
+set_target_properties(mbjs_exe PROPERTIES
+    ENABLE_EXPORTS TRUE
+    WINDOWS_EXPORT_ALL_SYMBOLS TRUE
+)
 
 # WASI Reactor
 #

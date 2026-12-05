@@ -39,7 +39,16 @@ if (js_files.length === 0) {
 let js_loaded = 0;
 let js_errors = 0;
 
+const js_ecma = globalThis.__mbjsECMA || 2027;
+const js_patch_ecma = { "patch_awaitdict.js": 2027, "patch_temporal_full.js": 2027 };
+
 for (const file of js_files) {
+    const js_year_match = file.match(/^patch_ecma(\d{4})\.js$/);
+    const js_min_ecma = js_year_match ? Number(js_year_match[1]) : (js_patch_ecma[file] || 0);
+    if (js_min_ecma > js_ecma) {
+        console.log("patch_loader: SKIP " + file + " (needs ECMA " + js_min_ecma + ")");
+        continue;
+    }
     const path = js_patch_dir + "/" + file;
     let code;
     try {
@@ -83,11 +92,12 @@ console.log("\npatch_loader: feature report (" + js_entries_report.length + " tr
 for (const name of js_entries_report) {
     const how = js_report[name];
     const kind = how === "native" ? "native" : "patched";
+    const kind_pad = kind + "        ".slice(0, 8 - kind.length);
     if (how === "native")
         js_native++;
     else
         js_patched++;
-    console.log("  " + kind.padEnd(8) + " " + name + "  [" + how + "]");
+    console.log("  " + kind_pad + " " + name + "  [" + how + "]");
 }
 
 console.log("\npatch_loader: " + js_loaded + " patch file(s) loaded, " +

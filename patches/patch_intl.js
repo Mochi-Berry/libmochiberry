@@ -707,6 +707,9 @@ const js_record = (name, how) => { js_registry[name] = how; };
     /* ── NumberFormat ────────────────────────────────────────────── */
 
     function MbNumberFormat(locales, options) {
+        if (!(this instanceof MbNumberFormat)) {
+            throw new TypeError("Constructor Intl.NumberFormat requires 'new'");
+        }
         this._locale = pickLocale(locales);
         this._opts = getNumberOptions(options);
     }
@@ -732,66 +735,111 @@ const js_record = (name, how) => { js_registry[name] = how; };
         return e;
     }
 
-    MbNumberFormat.prototype.format = function (value) {
+    /* Build the spec-correct formatToParts() array. The string produced by
+       format() is exactly the concatenation of these part values, so the
+       two stay in lock-step. */
+    MbNumberFormat.prototype._nfParts = function (value) {
         var n = Number(value);
-        if (Number.isNaN(n)) return "NaN";
-        if (!isFinite(n)) return n > 0 ? "∞" : "-∞";
-        var o = this._opts, sep = localeSep(this._locale), sign = "", s, cexp = 0;
-        if (n < 0) { sign = "-"; n = -n; }
+        if (Number.isNaN(n)) return [{ type: "nan", value: "NaN" }];
+        if (!isFinite(n)) return [{ type: "infinity", value: n > 0 ? "∞" : "-∞" }];
+        var o = this._opts, sep = localeSep(this._locale);
+        var parts = [], v = n;
+        if (v < 0) { parts.push({ type: "sign", value: "-" }); v = -v; }
+        if (o.style === "percent") v = v * 100;
         var maxF = o.maximumFractionDigits, minF = o.minimumFractionDigits;
-        if (o.style === "percent") n = n * 100;
+        var cexp = 0;
         if (o.notation === "compact") {
-            cexp = compactExp(n);
-            if (cexp) { n = n / Math.pow(10, cexp); maxF = maxF < 1 ? maxF : 1; minF = 0; }
+            cexp = compactExp(v);
+            if (cexp) { v = v / Math.pow(10, cexp); maxF = maxF < 1 ? maxF : 1; minF = 0; }
         }
-
-        s = n.toFixed(maxF);
-        /* strip trailing zeros down to minF */
+        var s = v.toFixed(maxF);
         if (s.indexOf(".") >= 0) {
             var frac = s.split(".")[1];
             if (frac.length > maxF) frac = frac.slice(0, maxF);
             while (frac.length > minF && /0$/.test(frac)) frac = frac.slice(0, -1);
             var ip0 = s.split(".")[0];
-            s = frac.length ? (ip0 + sep.dec + frac) : ip0;
+            s = frac.length ? (ip0 + "." + frac) : ip0;
         }
-        var parts = s.split(sep.dec);
-        if (o.useGrouping && o.notation === "standard") {
-            var ip = parts[0], grouped = "", cnt = 0;
-            for (var i = ip.length - 1; i >= 0; i--) {
-                grouped = ip[i] + grouped;
-                if (++cnt % 3 === 0 && i > 0) grouped = sep.group + grouped;
-            }
-            parts[0] = grouped;
-        }
-        var out = sign + parts[0];
-        if (parts[1]) out += sep.dec + parts[1];
-        if (o.notation === "compact") out += compactSuffix(cexp);
-        if (o.style === "percent") out += "%";
+        var sp = s.split(".");
+        var ip = sp[0], fp = sp[1] || "";
+        var ccy = null, ccyAfter = false;
         if (o.style === "currency") {
             var code = o.currency;
             if (o.currencyDisplay === "code") {
-                out = code + NBSP + out;
+                ccy = { symbol: code, nbsp: true };
             } else if (o.currencyDisplay === "name") {
                 var names = { USD: "US dollars", EUR: "euros", IDR: "Indonesian rupiah", JPY: "Japanese yen" };
-                out = out + NBSP + (names[code] || code);
+                ccy = { symbol: names[code] || code, nbsp: true };
+                ccyAfter = true;
             } else {
                 var syms = { USD: "$", EUR: "€", IDR: "Rp", JPY: "¥", GBP: "£" };
-                /* V8 puts a narrow no-break space after a multi-letter symbol (Rp) */
                 var sy = syms[code] || code;
-                out = (sy.length > 1 ? sy + NBSP : sy) + out;
+                ccy = { symbol: sy, nbsp: sy.length > 1 };
             }
         }
-        return out;
+        var numParts = [];
+        if (o.useGrouping && o.notation === "standard") {
+            var chunks = [];
+            for (var j = ip.length; j > 0; j -= 3) chunks.unshift(ip.slice(Math.max(0, j - 3), j));
+            for (var k = 0; k < chunks.length; k++) {
+                if (k) numParts.push({ type: "group", value: sep.group });
+                numParts.push({ type: "integer", value: chunks[k] });
+            }
+        } else {
+            numParts.push({ type: "integer", value: ip });
+        }
+        if (fp) {
+            numParts.push({ type: "decimal", value: sep.dec });
+            numParts.push({ type: "fraction", value: fp });
+        }
+        if (o.style === "percent") numParts.push({ type: "percentSign", value: "%" });
+        if (o.notation === "compact") numParts.push({ type: "compactDisplay", value: compactSuffix(cexp) });
+        if (ccy && !ccyAfter) {
+            parts.push({ type: "currency", value: ccy.symbol });
+            if (ccy.nbsp) parts.push({ type: "literal", value: NBSP });
+        }
+        parts = parts.concat(numParts);
+        if (ccy && ccyAfter) {
+            if (ccy.nbsp) parts.push({ type: "literal", value: NBSP });
+            parts.push({ type: "currency", value: ccy.symbol });
+        }
+        return parts;
+    };
+    MbNumberFormat.prototype.format = function (value) {
+        return this._nfParts(value).map(function (p) { return p.value; }).join("");
     };
     MbNumberFormat.prototype.formatToParts = function (value) {
-        var str = this.format(value);
-        return [{ type: "literal", value: str }];
+        return this._nfParts(value);
     };
     MbNumberFormat.prototype.resolvedOptions = function () {
         return Object.assign({ locale: this._locale }, this._opts);
     };
+    /* Spec: when the two values share the same integer/grouping structure and
+       the same significance, format the range with a single rangeSeparator
+       between the differing parts; otherwise concatenate the two full
+       formats. */
+    MbNumberFormat.prototype._rangeSep = " – ";
+    MbNumberFormat.prototype.formatRangeToParts = function (a, b) {
+        var ra = this._nfParts(a), rb = this._nfParts(b);
+        if (ra.length !== rb.length)
+            return ra.concat([{ type: "literal", value: this._rangeSep }], rb);
+        var out = [], pendingB = false;
+        for (var i = 0; i < ra.length; i++) {
+            var pa = ra[i], pb = rb[i];
+            if (pa.type !== pb.type)
+                return ra.concat([{ type: "literal", value: this._rangeSep }], rb);
+            if (pa.value === pb.value) { out.push(pa); pendingB = false; continue; }
+            if (!pendingB) {
+                if (out.length) out.push({ type: "literal", value: this._rangeSep });
+                out.push(pa);
+                out.push(pb);
+                pendingB = true;
+            }
+        }
+        return out;
+    };
     MbNumberFormat.prototype.formatRange = function (a, b) {
-        return this.format(a) + " – " + this.format(b);
+        return this.formatRangeToParts(a, b).map(function (p) { return p.value; }).join("");
     };
     MbNumberFormat.supportedLocalesOf = function (locales) {
         var arr = Array.isArray(locales) ? locales : [locales];
@@ -920,8 +968,28 @@ const js_record = (name, how) => { js_registry[name] = how; };
         return c1 + "/" + c2;
     }
     function MbDateTimeFormat(locales, options) {
+        /* ECMA-402: Intl constructors must be invoked with `new`. Without the
+           guard the early `return` below yields undefined for a plain call and
+           callers die on "... of undefined". */
+        if (!(this instanceof MbDateTimeFormat)) {
+            throw new TypeError("Constructor Intl.DateTimeFormat requires 'new'");
+        }
         this._locale = pickLocale(locales);
         this._opts = options || {};
+        /* Resolve hourCycle / hour12 per spec: hour12 option wins, else
+           hourCycle option, else the -u-hc- locale extension, else locale
+           default (h12 for most, h23 for id). */
+        var rawL = Array.isArray(locales) ? locales[0] : locales;
+        var mhc = /(?:^|-)-u-[a-z0-9-]*-hc-(h11|h12|h23|h24)(?:-|$)/i.exec(String(rawL));
+        var hc = this._opts.hourCycle;
+        var h12 = this._opts.hour12;
+        if (h12 === true) hc = hc === "h11" ? "h11" : "h12";
+        else if (h12 === false) hc = hc === "h24" ? "h24" : "h23";
+        else if (!hc && mhc) hc = mhc[1];
+        else if (!hc) hc = /^id/i.test(this._locale) ? "h23" : "h12";
+        if (h12 === undefined) h12 = (hc === "h11" || hc === "h12");
+        this._hc = hc;
+        this._h12 = h12;
         this._zone = null;
         this._fixedOffsetSec = null;
         this._useLocal = !this._opts.timeZone;
@@ -945,131 +1013,108 @@ const js_record = (name, how) => { js_registry[name] = how; };
         if (!this._useLocal) return 0;
         return -new Date(epochSec * 1000).getTimezoneOffset() * 60;
     };
-    MbDateTimeFormat.prototype.format = function (value) {
+    /* Single source of truth for DateTimeFormat output: builds the
+       formatToParts() array, with `literal` separators between the fields.
+       format() is the concatenation of the part values, so the two can never
+       drift apart. Field order and separators follow the locale
+       (id / en-GB: d-M-y, en-US: M/d/y). */
+    MbDateTimeFormat.prototype._dtBuild = function (value) {
         var d = value === undefined ? new Date() : (value instanceof Date ? value : new Date(value));
-        if (Number.isNaN(d.getTime())) return "Invalid Date";
-        /* wall time in the requested zone (or system local), read via UTC getters */
+        if (Number.isNaN(d.getTime())) return [{ type: "literal", value: "Invalid Date" }];
         var epochSec = Math.floor(d.getTime() / 1000);
         var zShiftMs = this._offsetFor(epochSec) * 1000;
         var base = new Date(d.getTime() + zShiftMs);
         var o = this._opts;
-        var date = (o.year === undefined && o.month === undefined && o.day === undefined &&
-                    o.weekday === undefined && o.dateStyle !== "full" && o.dateStyle !== "long" &&
-                    o.dateStyle !== "medium" && o.dateStyle !== "short" &&
-                    o.timeStyle === undefined) ? false : true;
-        var time = (o.hour !== undefined || o.minute !== undefined || o.second !== undefined ||
-                    o.timeStyle !== undefined);
-        var out = [];
+        var parts = [];
+        var P = function (type, v) { parts.push({ type: type, value: String(v) }); };
+        var L = function (v) { parts.push({ type: "literal", value: v }); };
         var idLocale = /^id/i.test(this._locale);
+        var idl = idLocale || /^en-GB/i.test(this._locale);
         var monthName = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
         var monthShort = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"];
         var enMonths = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
         var enShort = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         var month = idLocale ? monthName : enMonths;
         var monthS = idLocale ? monthShort : enShort;
-
-        var dateStyleVal = o.dateStyle;
-        var idl = /^id/i.test(this._locale) || /^en-GB/i.test(this._locale);
-        var wdLongA = ["Minggu","Senin","Selasa","Rabu","Kamis","Jumat","Sabtu"];
-        var wdLongB = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
-        var wdShortA = ["Min","Sen","Sel","Rab","Kam","Jum","Sab"];
-        var wdShortB = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
-        var wdL = (idl ? wdLongA : wdLongB)[base.getUTCDay()];
-        var wdS = (idl ? wdShortA : wdShortB)[base.getUTCDay()];
+        var wdLongA = ["Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"];
+        var wdLongB = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+        var wdShortA = ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
+        var wdShortB = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
         var moFull = month[base.getUTCMonth()];
         var moAbr = monthS[base.getUTCMonth()];
         var yFull = String(base.getUTCFullYear());
         var ySh = String(base.getUTCFullYear() % 100);
         var moN = String(base.getUTCMonth() + 1);
         var daN = String(base.getUTCDate());
-        var dstr = "";
+        var dateStyleVal = o.dateStyle;
         if (dateStyleVal === "full") {
-            if (idl) dstr = wdL + ", " + pad2(base.getUTCDate()) + " " + moFull + " " + yFull;
-            else dstr = wdL + ", " + moFull + " " + daN + ", " + yFull;
+            P("weekday", (idl ? wdLongA : wdLongB)[base.getUTCDay()]);
+            L(", ");
+            if (idl) { P("day", pad2(base.getUTCDate())); L(" "); P("month", moFull); L(" "); }
+            else { P("month", moFull); L(" "); P("day", daN); L(", "); }
+            P("year", yFull);
         } else if (dateStyleVal === "long") {
-            if (idl) dstr = daN + " " + moFull + " " + yFull;
-            else dstr = moFull + " " + daN + ", " + yFull;
+            if (idl) { P("day", daN); L(" "); P("month", moFull); L(" "); }
+            else { P("month", moFull); L(" "); P("day", daN); L(", "); }
+            P("year", yFull);
         } else if (dateStyleVal === "medium") {
-            if (idl) dstr = daN + " " + moAbr + " " + yFull;
-            else dstr = moAbr + " " + daN + ", " + yFull;
+            if (idl) { P("day", daN); L(" "); P("month", moAbr); L(" "); }
+            else { P("month", moAbr); L(" "); P("day", daN); L(", "); }
+            P("year", yFull);
         } else if (dateStyleVal === "short") {
-            dstr = idl ? (pad2(base.getUTCDate()) + "/" + moN + "/" + ySh) : (moN + "/" + daN + "/" + ySh);
-        } else {
-            /* explicit year/month/day options — order follows locale */
-            var head = [];
+            if (idl) { P("day", pad2(base.getUTCDate())); L("/"); P("month", moN); L("/"); P("year", ySh); }
+            else { P("month", moN); L("/"); P("day", daN); L("/"); P("year", ySh); }
+        } else if (o.year !== undefined || o.month !== undefined || o.day !== undefined ||
+                   o.weekday !== undefined) {
+            if (o.weekday) { P("weekday", o.weekday === "short" ? (idl ? wdShortA : wdShortB)[base.getUTCDay()] : (idl ? wdLongA : wdLongB)[base.getUTCDay()]); L(", "); }
             if (idl) {
-                if (o.day) head.push(o.day === "numeric" ? daN : pad2(base.getUTCDate()));
-                if (o.month === "long") head.push(moFull);
-                else if (o.month === "short") head.push(moAbr);
-                else if (o.month) head.push(pad2(base.getUTCMonth() + 1));
+                if (o.day) P("day", o.day === "numeric" ? daN : pad2(base.getUTCDate()));
+                if (o.month === "long") P("month", moFull);
+                else if (o.month === "short") P("month", moAbr);
+                else if (o.month) P("month", pad2(base.getUTCMonth() + 1));
             } else {
-                if (o.month === "long") head.push(moFull);
-                else if (o.month === "short") head.push(moAbr);
-                else if (o.month) head.push(pad2(base.getUTCMonth() + 1));
-                if (o.day) head.push(o.day === "numeric" ? daN : pad2(base.getUTCDate()));
+                if (o.month === "long") P("month", moFull);
+                else if (o.month === "short") P("month", moAbr);
+                else if (o.month) P("month", pad2(base.getUTCMonth() + 1));
+                if (o.day) P("day", o.day === "numeric" ? daN : pad2(base.getUTCDate()));
             }
-            var yrBit = o.year ? (o.year === "2-digit" ? ySh : yFull) : "";
-            dstr = head.join(" ");
-            if (yrBit) dstr = dstr ? dstr + ", " + yrBit : yrBit;
-            if (o.weekday) dstr = (o.weekday === "short" ? wdS : wdL) + (dstr ? ", " + dstr : "");
+            if (o.year) { L(", "); P("year", o.year === "2-digit" ? ySh : yFull); }
         }
-        if (dstr) out.push(dstr);
+        var time = (o.hour !== undefined || o.minute !== undefined || o.second !== undefined ||
+                    o.timeStyle !== undefined);
+        if (time && parts.length) L(" ");
         if (time) {
             var h = base.getUTCHours(), mi = base.getUTCMinutes(), s2 = base.getUTCSeconds();
-            var ts = o.timeStyle;                    /* full|long|medium|short|undefined */
+            var ts = o.timeStyle;
             var showSec = o.second !== undefined || ts === "full" || ts === "long" || ts === "medium";
             var showMin = o.minute !== undefined || showSec || ts === "short";
-            var h12;
-            if (o.hour12 !== undefined) h12 = o.hour12;
-            else if (o.hourCycle) h12 = (o.hourCycle === "h11" || o.hourCycle === "h12");
-            else h12 = !(ts && idLocale);
+            var h12 = this._h12;
             var sepT = idLocale ? "." : ":";
-            var tstr;
             if (h12) {
                 var ap = h < 12 ? "AM" : "PM";
                 var hh = h % 12; if (hh === 0) hh = 12;
-                tstr = String(hh) + (showMin ? sepT + pad2(mi) : "") + (showSec ? sepT + pad2(s2) : "") + " " + ap;
+                P("hour", hh);
+                if (showMin) { L(sepT); P("minute", pad2(mi)); }
+                if (showSec) { L(sepT); P("second", pad2(s2)); }
+                L(" ");
+                P("dayPeriod", ap);
             } else {
-                tstr = pad2(h) + (showMin ? sepT + pad2(mi) : "") + (showSec ? sepT + pad2(s2) : "");
+                P("hour", pad2(h));
+                if (showMin) { L(sepT); P("minute", pad2(mi)); }
+                if (showSec) { L(sepT); P("second", pad2(s2)); }
             }
-            out.push(tstr);
         }
-        return out.join(" ");
+        return parts;
+    };
+    MbDateTimeFormat.prototype.format = function (value) {
+        return this._dtBuild(value).map(function (p) { return p.value; }).join("");
     };
     MbDateTimeFormat.prototype.formatToParts = function (value) {
-        var d = value === undefined ? new Date() : (value instanceof Date ? value : new Date(value));
-        if (Number.isNaN(d.getTime()))
-            return [{ type: "literal", value: "Invalid Date" }];
-        var epochSec = Math.floor(d.getTime() / 1000);
-        var zShiftMs = this._offsetFor(epochSec) * 1000;
-        var base = new Date(d.getTime() + zShiftMs);
-        var o = this._opts;
-        var parts = [];
-        if (o.era) parts.push({ type: "era", value: base.getUTCFullYear() >= 1 ? "AD" : "BC" });
-        if (o.year) parts.push({ type: "year", value: String(Math.abs(base.getUTCFullYear())) });
-        if (o.month) parts.push({ type: "month", value: String(base.getUTCMonth() + 1) });
-        if (o.day) parts.push({ type: "day", value: String(base.getUTCDate()) });
-        if (o.weekday) parts.push({ type: "weekday", value: ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"][base.getUTCDay()] });
-        if (o.hour) {
-            var hh = base.getUTCHours();
-            var use24 = o.hour12 === false || o.hourCycle === "h23" || o.hourCycle === "h24" || /h23/.test(String(this._locale));
-            if (use24) {
-                parts.push({ type: "hour", value: String(hh) });
-            } else {
-                var hh12 = hh % 12; if (hh12 === 0) hh12 = 12;
-                parts.push({ type: "hour", value: String(hh12) });
-                parts.push({ type: "dayPeriod", value: hh < 12 ? "AM" : "PM" });
-            }
-        }
-        if (o.minute) parts.push({ type: "minute", value: String(base.getUTCMinutes()) });
-        if (o.second) parts.push({ type: "second", value: String(base.getUTCSeconds()) });
-        if (o.timeZoneName) parts.push({ type: "timeZoneName", value: this._tzResolved });
-        parts.push({ type: "literal", value: "" });
-        return parts;
+        return this._dtBuild(value);
     };
     MbDateTimeFormat.prototype.resolvedOptions = function () {
         return { locale: this._locale, calendar: "gregory", numberingSystem: "latn",
-                 timeZone: this._tzResolved, hour12: true, hourCycle: "h12",
+                 timeZone: this._tzResolved, hour12: this._h12, hourCycle: this._hc,
                  year: this._opts.year, month: this._opts.month, day: this._opts.day,
                  hour: this._opts.hour, minute: this._opts.minute, second: this._opts.second };
     };
@@ -1128,6 +1173,9 @@ const js_record = (name, how) => { js_registry[name] = how; };
     /* ── RelativeTimeFormat ──────────────────────────────────────── */
 
     function MbRelativeTimeFormat(locales, options) {
+        if (!(this instanceof MbRelativeTimeFormat)) {
+            throw new TypeError("Constructor Intl.RelativeTimeFormat requires 'new'");
+        }
         this._locale = pickLocale(locales);
         this._opts = options || {};
     }
@@ -1325,6 +1373,9 @@ const js_record = (name, how) => { js_registry[name] = how; };
     var lfBrand = makeBrand();
 
     function MbListFormat(locales, options) {
+        if (!(this instanceof MbListFormat)) {
+            throw new TypeError("Constructor Intl.ListFormat requires 'new'");
+        }
         requireConstructor(MbListFormat, "ListFormat", this);
         var req = canonicalizeLocaleList(locales, options);
         this._locale = req.length ? req[0] : "en-US";
@@ -1402,6 +1453,9 @@ const js_record = (name, how) => { js_registry[name] = how; };
     /* ── DurationFormat (ES2025, shimmed in patch_ecma2026 if absent) ── */
     if (typeof Intl.DurationFormat === "undefined") {
         function MbDurationFormat(locales, options) {
+            if (!(this instanceof MbDurationFormat)) {
+                throw new TypeError("Constructor Intl.DurationFormat requires 'new'");
+            }
             this._locale = pickLocale(locales);
             this._opts = options || {};
         }
@@ -1578,69 +1632,18 @@ const js_record = (name, how) => { js_registry[name] = how; };
      * the `format` METHOD into the accessor the spec defines (its [[Get]]
      * returns a formatter bound to the receiver). */
 
-    /* ── Atomics.waitAsync (ES2020) ──────────────────────────────────
-     * Engine lacks it (Atomics.wait can't block on this single thread, so
-     * every call takes the async branch per spec: {async:true, value:Promise}).
-     * We resolve those promises by wrapping Atomics.notify (same-thread) and
-     * using a timer for the timeout. Validation order follows the spec:
-     * type check -> read length -> ToIndex(index) -> range check ->
-     * ToInt32/BigInt(value) -> ToNumber(timeout). Agent-based tests still
-     * fail (no real threads), but pure validation + same-thread notify pass. */
-    if (typeof Atomics === "object" && typeof SharedArrayBuffer !== "undefined" &&
-        typeof Atomics.waitAsync !== "function") {
-        var _waiters = [];
-        var _origNotify = Atomics.notify;
-        function _resolveWaiters(ta, index, count) {
-            var woken = 0;
-            for (var i = 0; i < _waiters.length && (count === undefined || woken < count); i++) {
-                var w = _waiters[i];
-                if (w.ta === ta && w.index === index) {
-                    _waiters.splice(i, 1); i--; woken++;
-                    if (w.timer !== undefined) clearTimeout(w.timer);
-                    w.resolve("ok");
-                }
-            }
-        }
-        Atomics.notify = function notify(ta, index, count) {
-            var n = _origNotify.apply(this, arguments);
-            _resolveWaiters(ta, index, count);
-            return n;
-        };
-        function _toIndex(v) {
-            if (v === undefined) return 0;
-            var n = Number(v);
-            if (n !== n) return 0;            /* NaN -> 0 */
-            n = Math.trunc(n);
-            if (n < 0) throw new RangeError("index out of range");
-            return n;
-        }
-        var waitAsync = function waitAsync(ta, index, value, timeout) {
-            var isBig = typeof BigInt64Array === "function" && ta instanceof BigInt64Array;
-            if (!(ta instanceof Int32Array) && !isBig) throw new TypeError("not a shared typed array");
-            if (!(ta.buffer instanceof SharedArrayBuffer)) throw new TypeError("not a shared buffer");
-            var len = ta.length;                 /* read length BEFORE index coercion */
-            var idx = _toIndex(index);
-            if (idx >= len) throw new RangeError("index out of range");
-            var v = isBig ? BigInt(value) : (Number(value) | 0);
-            var t = timeout === undefined ? Infinity : Number(timeout);
-            if (ta[idx] !== v) return { async: false, value: "not-equal" };
-            var out = { async: true };
-            out.value = new Promise(function (resolve) {
-                var w = { ta: ta, index: idx, resolve: resolve, timer: undefined };
-                _waiters.push(w);
-                if (t !== Infinity) {
-                    w.timer = setTimeout(function () {
-                        var k = _waiters.indexOf(w);
-                        if (k >= 0) { _waiters.splice(k, 1); resolve("timed-out"); }
-                    }, t < 0 ? 0 : t);
-                }
-            });
-            return out;
-        };
-        Object.defineProperty(Atomics, "waitAsync", {
-            value: waitAsync, writable: true, enumerable: false, configurable: true,
-        });
-    }
+    /* ── Atomics.waitAsync (ES2020): NOT polyfilled here ────────
+     * The engine has no native Atomics.waitAsync (nothing in mbjs.c), and the
+     * spec requires a *blocking* wait that another thread can wake. A pure-JS
+     * shim cannot do that, and both attempts broke test262:
+     *   - wrapping Atomics.notify  -> the agent thread was never woken and the
+     *     whole suite hung (built-ins/Atomics/wait/*, test #4949);
+     *   - polling with setTimeout  -> the promise cannot resolve while the main
+     *     thread sits in $262.agent.waitUntil()'s spin loop, so the
+     *     built-ins/Atomics/waitAsync/* agent tests hung instead.
+     * The runner therefore skips those tests (see test262_full.conf: the
+     * "Atomics.waitAsync" feature is NOT enabled). Implement it natively in
+     * mbjs-c-atomics.h to turn those tests back on. Do NOT patch Atomics. */
 
     function finishShim(ctor) {
         if (!ctor || !ctor.prototype) return;

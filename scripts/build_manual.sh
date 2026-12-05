@@ -10,7 +10,16 @@ export TEMP=$TMPDIR
 export TMP=$TMPDIR
 mkdir -p "$TMPDIR" build_manual
 CFLAGS="-O2 -g -std=gnu11 -D_GNU_SOURCE -I."
+echo "== compile icon resources"
+windres -i mbjs.rc -o build_manual/mbjs-icon.o
+windres -i mbjsc.rc -o build_manual/mbjsc-icon.o
 for f in dtoa libregexp libunicode mbjs mbjs-superset mbjs-libc mbjs-mem mbjs-mulch mbts mbjs-cli mbjs-repl mbjs-jit mbjs-llvm; do
+  if [ ! -f "$f.c" ]; then
+    # mbjs-superset has no .c in the tree (header only): keep the prebuilt object
+    echo "== skip $f.c (no source; using prebuilt build_manual/$f.o)"
+    [ -f "build_manual/$f.o" ] || { echo "FATAL: build_manual/$f.o missing"; exit 1; }
+    continue
+  fi
   echo "== compile $f.c"
   gcc $CFLAGS -c "$f.c" -o "build_manual/$f.o"
 done
@@ -30,7 +39,7 @@ echo "== link mbjs.exe"
 # "mbjs_call_module ... initialization error".
 # --whole-archive pulls every engine TU (JIT included) into the image so the
 # symbols really exist, instead of letting the linker drop unreferenced ones.
-gcc -o build_manual/mbjs.exe build_manual/mbjs-cli.o build_manual/mbjs-repl.o build_manual/standalone.o \
+gcc -o build_manual/mbjs.exe build_manual/mbjs-cli.o build_manual/mbjs-repl.o build_manual/standalone.o build_manual/mbjs-icon.o \
   -Wl,--whole-archive build_manual/libmbjs.a -Wl,--no-whole-archive \
   -Wl,--export-all-symbols -lm -lpthread
 echo "== link run-test262.exe"
@@ -40,7 +49,7 @@ for u in mbjsc mbjsc-namelist mbjsc-emit mbjsc-pseudo mbjsc-module mbjsc-compile
   gcc $CFLAGS -c "$u.c" -o "build_manual/$u.o"
 done
 gcc -o build_manual/mbjsc.exe build_manual/mbjsc.o build_manual/mbjsc-namelist.o build_manual/mbjsc-emit.o \
-  build_manual/mbjsc-pseudo.o build_manual/mbjsc-module.o build_manual/mbjsc-compile.o \
+  build_manual/mbjsc-pseudo.o build_manual/mbjsc-module.o build_manual/mbjsc-compile.o build_manual/mbjsc-icon.o \
   build_manual/libmbjs.a -lm -lpthread
 echo "== link mbvm.exe (MochiVM runner)"
 gcc $CFLAGS -c mbvm.c -o build_manual/mbvm.o

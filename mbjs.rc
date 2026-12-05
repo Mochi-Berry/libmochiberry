@@ -1,0 +1,29 @@
+#include <winres.h>
+
+1 VERSIONINFO
+FILEVERSION 0,0,3,0
+PRODUCTVERSION 0,0,3,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName",      "Berry Lab Foundation\0"
+      VALUE "FileDescription", "MochiBerry interpreter/REPL\0"
+      VALUE "FileVersion",      "0.0.3.0\0"
+      VALUE "InternalName",     "mbjs\0"
+      VALUE "LegalCopyright",   "Copyright (c) 2026 Berry Lab Foundation\0"
+      VALUE "LegalTrademarks",  "MochiBerry is a trademark of Berry Lab Foundation.\0"
+      VALUE "OriginalFilename", "mbjs.exe\0"
+      VALUE "PrivateBuild",     "built by Berry Lab Foundation\0"
+      VALUE "ProductName",      "MochiBerry\0"
+      VALUE "ProductVersion",   "0.0.3.0\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END
+
+1 ICON "mochiberry.ico"

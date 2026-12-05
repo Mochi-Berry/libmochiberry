@@ -30,6 +30,8 @@ typedef struct mbtsc_Frame {
     char kind;        /* 'p' paren, 'b' bracket, 'c' brace, 'T' template,
                          'S' template substitution */
     int  is_params;   /* paren is a parameter list                  */
+    int  is_params_def; /* paren is *definitely* a parameter list
+                           (function keyword, `=>`, or `{` body)   */
     int  is_control;  /* paren belongs to if/for/while/switch/...   */
     int  is_class;    /* brace is a class body                      */
     int  is_object;   /* brace is an object literal                 */
@@ -51,11 +53,24 @@ typedef struct mbtsc_Ctx {
     int         at_stmt;    /* at a statement start                   */
     int         pending_class;   /* saw 'class', next '{' is a body   */
     int         class_hdr;       /* in a class header (extends/implements) */
+    int         class_heritage;  /* extends/implements already seen in header */
+    int         class_extends;   /* current class has an extends clause */
+    size_t      dec_s[8], dec_e[8];       /* pending decorator expressions */
+    int         ndec;
+    size_t      clsdec_s[8], clsdec_e[8]; /* class decorators */
+    int         nclsdec;
+    size_t      dec_cls_s, dec_cls_e;     /* name of the decorated class */
+    int         dec_has_cls;
+    size_t      memdec_s[16][4], memdec_e[16][4];
+    int         ndec_for_mem[16];
+    size_t      memname_s[16], memname_e[16];
+    int         nmemdec;
     int         ctor_pending;    /* saw 'constructor' in class body   */
     int         rettype;         /* just closed params ')': next ':'  */
     int         ns_depth;        /* >0 inside a namespace body        */
     int         pending_ns;      /* next '{' is a namespace body      */
     size_t      ns_name_s, ns_name_e;   /* current namespace name span */
+    int         is_module;       /* file has a top-level import/export */
     /* ctor parameter-property names: source spans [s,e), in order */
     size_t      cprop_s[32], cprop_e[32];
     int         ncprop;
@@ -334,6 +349,10 @@ static size_t mbtsc_match_angle(const char *src, size_t len, size_t i, int *ok)
             i = mbtsc_skip_comment(src, len, i);
             continue;
         }
+        if (ch == '=' && i + 1 < len && src[i + 1] == '>') {
+            i += 2;
+            continue;
+        }
         if (ch == '<') {
             angle++;
         } else if (ch == '>') {
@@ -345,7 +364,8 @@ static size_t mbtsc_match_angle(const char *src, size_t len, size_t i, int *ok)
             if (angle < 0)
                 return i;
         } else if (ch == ';') {
-            return i;
+            if (brc == 0)
+                return i;
         } else if (ch == '(') {
             par++;
         } else if (ch == ')') {
@@ -385,6 +405,8 @@ static size_t mbtsc_scan_type(const char *src, size_t len, size_t pos, int stop_
 {
     size_t i = pos;
     int angle = 0, par = 0, brk = 0, brc = 0;
+    int par_root = 0, type_arrow = 0, par_root_type = 0;
+    int par_root_inner_arrow = 0, saw_type_arrow = 0;
     if (pos >= len)
         return 0;
     while (i < len) {
@@ -407,9 +429,25 @@ static size_t mbtsc_scan_type(const char *src, size_t len, size_t pos, int stop_
             if (angle > 0) { angle--; i++; continue; }
             break;
         }
-        if (ch == '(') { par++; i++; continue; }
+        if (ch == '(') {
+            if (par == 0) {
+                par_root = 1;
+                par_root_type = 0;
+                par_root_inner_arrow = 0;
+            }
+            par++; i++; continue;
+        }
         if (ch == ')') {
-            if (par > 0) { par--; i++; continue; }
+            if (par > 0) {
+                par--;
+                if (par == 0 && par_root) {
+                    type_arrow = par_root_type && !par_root_inner_arrow;
+                    par_root = 0;
+                    par_root_type = 0;
+                    par_root_inner_arrow = 0;
+                }
+                i++; continue;
+            }
             break;
         }
         if (ch == '[') { brk++; i++; continue; }
@@ -441,7 +479,32 @@ static size_t mbtsc_scan_type(const char *src, size_t len, size_t pos, int stop_
             if (brc > 0) { brc--; i++; continue; }
             break;
         }
-        if (ch == ';' || ch == ',' || ch == '=') {
+        if (ch == ';' || ch == ',') {
+            if (angle == 0 && par == 0 && brk == 0 && brc == 0)
+                break;
+            i++; continue;
+        }
+        if (ch == '=') {
+            if (i + 1 < len && src[i + 1] == '>') {
+                if (stop_at_arrow && saw_type_arrow && par == 0 && angle == 0 &&
+                    brk == 0 && brc == 0)
+                    break;
+                if (type_arrow || par > 0 || angle > 0 || brk > 0 || brc > 0) {
+                    if (par > 0 && brc == 0)
+                        par_root_type = 1;
+                    if (par > 0)
+                        par_root_inner_arrow = 1;
+                    if (par == 0 && angle == 0 && brk == 0 && brc == 0)
+                        saw_type_arrow = 1;
+                    type_arrow = 0;
+                    i += 2;
+                    continue;
+                }
+                if (stop_at_arrow)
+                    break;
+                i += 2;
+                continue;
+            }
             if (angle == 0 && par == 0 && brk == 0 && brc == 0)
                 break;
             i++; continue;
@@ -451,6 +514,8 @@ static size_t mbtsc_scan_type(const char *src, size_t len, size_t pos, int stop_
                 break;
             i += 2; continue;
         }
+        if (ch == ':' && par > 0 && brc == 0)
+            par_root_type = 1;
         if (ch == '|' || ch == '&' || ch == '?' || ch == ':' || ch == '.' ||
             ch == '!' || ch == '~' || ch == '*' || ch == '+' || ch == '@') {
             i++; continue;
@@ -527,6 +592,59 @@ static size_t mbtsc_stmt_end(const char *src, size_t len, size_t pos)
     return len;
 }
 
+/* End of a `type` alias statement.  Unlike mbtsc_stmt_end this ignores ASI:
+   a multi-line union may continue after a `}` on the previous line. */
+static size_t mbtsc_type_alias_end(const char *src, size_t len, size_t pos)
+{
+    size_t i = pos;
+    int angle = 0, par = 0, brk = 0, brc = 0;
+    while (i < len) {
+        char ch = src[i];
+        if (ch == '"' || ch == '\'') { i = mbtsc_skip_quoted(src, len, i, ch); continue; }
+        if (ch == '`') { i = mbtsc_skip_template(src, len, i); continue; }
+        if (ch == '/' && i + 1 < len && (src[i + 1] == '/' || src[i + 1] == '*')) {
+            i = mbtsc_skip_comment(src, len, i);
+            continue;
+        }
+        if (ch == '=' && i + 1 < len && src[i + 1] == '>') { i += 2; continue; }
+        if (ch == '\n' && !angle && !par && !brk && !brc) {
+            size_t j = i, k;
+            while (j > pos && mbtsc_is_ws((unsigned char)src[j - 1])) j--;
+            if (j > pos) {
+                char pc = src[j - 1];
+                if (pc == ',' || pc == ';' || pc == '=' || pc == ':' ||
+                    pc == '+' || pc == '-' || pc == '*' || pc == '%' ||
+                    pc == '&' || pc == '|' || pc == '!' || pc == '?' ||
+                    pc == '<' || pc == '>' || pc == '(' || pc == '[' ||
+                    pc == '{' || pc == '/' || pc == '.' || pc == '~' ||
+                    pc == '^' || pc == '@') {
+                    i++;
+                    continue;
+                }
+            }
+            k = i + 1;
+            while (k < len && mbtsc_is_ws((unsigned char)src[k])) k++;
+            if (k < len && (src[k] == '|' || src[k] == '&')) {
+                i++;
+                continue;
+            }
+            return i;
+        }
+        if (ch == '<') { angle++; i++; continue; }
+        if (ch == '>') { if (angle > 0) angle--; i++; continue; }
+        if (ch == '(') { par++; i++; continue; }
+        if (ch == ')') { if (par > 0) par--; i++; continue; }
+        if (ch == '[') { brk++; i++; continue; }
+        if (ch == ']') { if (brk > 0) brk--; i++; continue; }
+        if (ch == '{') { brc++; i++; continue; }
+        if (ch == '}') { if (brc > 0) brc--; i++; continue; }
+        if (ch == ';' && !angle && !par && !brk && !brc)
+            return i + 1;
+        i++;
+    }
+    return len;
+}
+
 /* Erase [a,b): every byte becomes a space except newlines stay. */
 static void mbtsc_erase(mbtsc_Ctx *c, size_t a, size_t b)
 {
@@ -596,13 +714,81 @@ static size_t mbtsc_match_paren(const char *src, size_t len, size_t i, int *ok)
     return len;
 }
 
-/* Erase the type list of a class header starting at an 'extends'/'implements'
-   keyword, up to (not including) the class body '{'.  Returns the brace pos. */
-static size_t mbtsc_erase_class_types(mbtsc_Ctx *c, size_t start)
+/* Is this `function` a declaration signature (overload/ambient, no body)? */
+static int mbtsc_is_fn_signature(const char *src, size_t len, size_t pos)
+{
+    size_t i = pos;
+    while (i < len) {
+        char ch = src[i];
+        if (ch == '"' || ch == '\'') { i = mbtsc_skip_quoted(src, len, i, ch); continue; }
+        if (ch == '`') { i = mbtsc_skip_template(src, len, i); continue; }
+        if (ch == '/' && i + 1 < len && (src[i + 1] == '/' || src[i + 1] == '*')) {
+            i = mbtsc_skip_comment(src, len, i);
+            continue;
+        }
+        if (ch == '(') {
+            int ok = 0;
+            size_t e = mbtsc_match_paren(src, len, i, &ok);
+            if (!ok) return 0;
+            i = e;
+            continue;
+        }
+        if (ch == '{') {
+            int ok = 0;
+            size_t e = mbtsc_match_brace(src, len, i, &ok);
+            size_t j;
+            if (!ok) return 0;
+            j = mbtsc_skip_ws(src, len, e);
+            return j < len && src[j] == ';';
+        }
+        if (ch == ';')
+            return 1;
+        i++;
+    }
+    return 0;
+}
+
+/* Find the end (just past '>') of a balanced <...> group starting at open. */
+static size_t mbtsc_angle_end(const char *s, size_t len, size_t open, int *ok)
+{
+    size_t k = open + 1;
+    int depth = 1;
+    *ok = 0;
+    while (k < len && depth > 0) {
+        char d = s[k];
+        if (d == '"' || d == '\'') { k = mbtsc_skip_quoted(s, len, k, d); continue; }
+        if (d == '`') { k = mbtsc_skip_template(s, len, k); continue; }
+        if (d == '/' && k + 1 < len && (s[k + 1] == '/' || s[k + 1] == '*')) {
+            k = mbtsc_skip_comment(s, len, k);
+            continue;
+        }
+        if (d == '<') depth++;
+        else if (d == '>') depth--;
+        k++;
+    }
+    if (depth == 0) *ok = 1;
+    return k;
+}
+
+/* Erase a balanced <...> type argument group starting at open. */
+static size_t mbtsc_erase_angle(mbtsc_Ctx *c, size_t open)
+{
+    int ok = 0;
+    size_t e = mbtsc_angle_end(c->src, c->len, open, &ok);
+    mbtsc_erase(c, open, e);
+    return e;
+}
+
+/* Process a class heritage clause starting at an 'extends'/'implements'
+   keyword, up to (not including) the class body '{'.  `implements` is pure
+   type syntax and is erased entirely; `extends` carries the runtime base
+   expression, so only its optional generic type arguments are erased.
+   Returns the brace pos. */
+static size_t mbtsc_erase_class_types(mbtsc_Ctx *c, size_t start, int is_extends)
 {
     const char *s = c->src;
     size_t len = c->len, i = start;
-    int angle = 0, par = 0, brk = 0;
+    int par = 0, brk = 0;
     while (i < len) {
         char ch = s[i];
         if (ch == '"' || ch == '\'') { i = mbtsc_skip_quoted(s, len, i, ch); continue; }
@@ -611,15 +797,18 @@ static size_t mbtsc_erase_class_types(mbtsc_Ctx *c, size_t start)
             i = mbtsc_skip_comment(s, len, i);
             continue;
         }
-        if (ch == '<') { angle++; i++; continue; }
-        if (ch == '>') { if (angle > 0) angle--; i++; continue; }
         if (ch == '(') { par++; i++; continue; }
         if (ch == ')') { if (par > 0) par--; i++; continue; }
         if (ch == '[') { brk++; i++; continue; }
         if (ch == ']') { if (brk > 0) brk--; i++; continue; }
-        if (ch == '{' && angle == 0 && par == 0 && brk == 0) {
-            mbtsc_erase(c, start, i);
+        if (ch == '{' && par == 0 && brk == 0) {
+            if (!is_extends)
+                mbtsc_erase(c, start, i);
             return i;
+        }
+        if (is_extends && ch == '<' && par == 0 && brk == 0) {
+            i = mbtsc_erase_angle(c, i);
+            continue;
         }
         i++;
     }
@@ -641,41 +830,137 @@ static int mbtsc_is_modifier(const char *src, size_t a, size_t b)
     return 0;
 }
 
+/* Was the paren at `open` preceded (after ws + optional identifier + optional
+   generic `<...>`) by the `function` keyword?  `function f(...)` /
+   `function f<T>(...)`.  Used to tell a genuine function parameter list from
+   a call inside a ternary. */
+static int mbtsc_paren_prev_function(const char *src, size_t len, size_t open)
+{
+    size_t i = open;
+    while (i > 0 && mbtsc_is_ws((unsigned char)src[i - 1])) i--;
+    while (i > 0 && mbtsc_is_ident_char((unsigned char)src[i - 1])) i--;
+    while (i > 0 && mbtsc_is_ws((unsigned char)src[i - 1])) i--;
+    /* skip a generic argument group `<...>` (may be nested) so
+       `function f<T>(...)` still sees `function` */
+    if (i > 0 && src[i - 1] == '>') {
+        int depth = 0;
+        size_t k = i - 1;
+        while (k > 0) {
+            char ch = src[k - 1];
+            if (ch == '>') depth++;
+            else if (ch == '<') { if (--depth == 0) break; }
+            k--;
+        }
+        if (depth == 0) {
+            i = (k > 0) ? k - 1 : 0;
+            while (i > 0 && mbtsc_is_ws((unsigned char)src[i - 1])) i--;
+            while (i > 0 && mbtsc_is_ident_char((unsigned char)src[i - 1])) i--;
+            while (i > 0 && mbtsc_is_ws((unsigned char)src[i - 1])) i--;
+        }
+    }
+    if (i >= 8 && memcmp(src + i - 8, "function", 8) == 0)
+        return 1;
+    return 0;
+}
+
 /* Decide whether the '(' at open is a parameter list (function/method/arrow)
-   rather than a call or grouping. */
+   rather than a call or grouping.  When def_out is non-NULL it receives 1
+   only for a *definite* parameter list: preceded by `function`, followed by
+   `=>`, or followed by `{` in a non-control position.  The `:`-only case is
+   ambiguous (a call in a ternary is also followed by ':'), so it is reported
+   as a parameter list but NOT a definite one. */
 static int mbtsc_paren_is_params(const char *src, size_t len, size_t open,
-                                 int prev_ctrl, int prev_was_function, char prev_sig)
+                                 int prev_ctrl, int prev_was_function, char prev_sig,
+                                 int *def_out)
 {
     int ok = 0;
     size_t close = mbtsc_match_paren(src, len, open, &ok);
     size_t j;
     char n;
+    int def = 0;
     if (!ok)
         return 0;
     j = mbtsc_skip_ws(src, len, close);
     if (j >= len)
         return 0;
     n = src[j];
-    if (n == ':')
+    if (n == ':' && !def_out)
+        return 1;                 /* ambiguous: see below */
+    if (n == '-' && j + 1 < len && src[j + 1] == '>') {
+        def = 1;
+        if (def_out) *def_out = 1;
         return 1;
-    if (n == '-' && j + 1 < len && src[j + 1] == '>')
+    }
+    /* arrow function body: `(params) => body`.  A paren directly followed by
+       `=>` is always an arrow parameter list (body is a block or an
+       expression), regardless of what preceded the paren — `cond ? (x: T) =>
+       x : y` has prev_sig '?'. */
+    if (n == '=' && j + 1 < len && src[j + 1] == '>') {
+        def = 1;
+        if (def_out) *def_out = 1;
         return 1;
-    /* arrow function body: `(params) => body`.  prev_sig '=' means we are in a
-       const/let/var or assignment init; a paren directly followed by `=>` is
-       always an arrow parameter list (body is a block or an expression). */
-    if (n == '=' && j + 1 < len && src[j + 1] == '>' &&
-        (prev_sig == '=' || prev_sig == '(' || prev_sig == ',' ||
-         prev_sig == '>' || mbtsc_is_ident_char((unsigned char)prev_sig)))
-        return 1;
+    }
     if (n == '{') {
         if (prev_ctrl)
             return 0;
-        if (prev_was_function)
+        if (prev_was_function || mbtsc_paren_prev_function(src, len, open)) {
+            if (def_out) *def_out = 1;
             return 1;
+        }
         if (prev_sig == ')' || mbtsc_is_ident_char((unsigned char)prev_sig) ||
-            prev_sig == '>')
+            prev_sig == '>') {
+            if (def_out) *def_out = 1;
             return 1;
+        }
         return 0;
+    }
+    if (n == ':' && def_out) {
+        /* `f(x): T` — definite only when preceded by `function`; otherwise
+           ambiguous (a call inside a ternary is followed by `:` too). */
+        if (mbtsc_paren_prev_function(src, len, open)) {
+            *def_out = 1;
+            return 1;
+        }
+        *def_out = 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* A file with a top-level `import` / `export` statement is an ES module, so
+   the `export` keyword must be preserved (the engine loads TS files as
+   modules).  A plain script has no legal `export`, so there the keyword is
+   erased.  Detection is a light scan for the keywords at statement start,
+   outside strings/comments. */
+static int mbtsc_detect_module(const char *src, size_t len)
+{
+    size_t i = 0;
+    int stmt_start = 1;
+    while (i < len) {
+        unsigned char ch = (unsigned char)src[i];
+        if (ch == '\n' || ch == ';' || ch == '{' || ch == '}') {
+            stmt_start = 1; i++; continue;
+        }
+        if (mbtsc_is_ws(ch)) { i++; continue; }
+        if (ch == '/' && i + 1 < len && (src[i + 1] == '/' || src[i + 1] == '*')) {
+            i = mbtsc_skip_comment(src, len, i); continue;
+        }
+        if (ch == '\'' || ch == '"') { i = mbtsc_skip_quoted(src, len, i, ch); continue; }
+        if (ch == '`') { i = mbtsc_skip_template(src, len, i); continue; }
+        if (stmt_start && mbtsc_is_ident_start(ch)) {
+            size_t e = mbtsc_scan_ident_end(src, len, i);
+            size_t n = e - i;
+            /* `export` / `import` at statement start is a module statement:
+               both are reserved words, never identifiers there. */
+            if ((n == 6 && memcmp(src + i, "export", 6) == 0) ||
+                (n == 6 && memcmp(src + i, "import", 6) == 0))
+                return 1;
+            stmt_start = 0;
+            i = e;
+            continue;
+        }
+        stmt_start = 0;
+        i++;
     }
     return 0;
 }
@@ -687,6 +972,58 @@ static void mbtsc_erase_kw(mbtsc_Ctx *c, size_t a, size_t b)
     while (e < c->len && (c->src[e] == ' ' || c->src[e] == '\t'))
         e++;
     mbtsc_erase(c, a, e);
+}
+
+/* Erase a `type X` / `type X as Y` import specifier starting at the `type`
+   keyword [kw, kwe).  Erases through the alias so the remaining list
+   (`import { , other }`) stays well-formed. */
+static void mbtsc_erase_type_specifier(mbtsc_Ctx *c, size_t kw, size_t kwe)
+{
+    const char *s = c->src;
+    size_t len = c->len;
+    size_t end;
+    size_t r = mbtsc_skip_ws(s, len, kwe);
+    if (r < len && mbtsc_is_ident_start((unsigned char)s[r])) {
+        size_t ne = mbtsc_scan_ident_end(s, len, r);      /* name */
+        size_t q = mbtsc_skip_ws(s, len, ne);
+        if (q + 2 <= len && memcmp(s + q, "as", 2) == 0 &&
+            (q + 2 >= len ||
+             !mbtsc_is_ident_char((unsigned char)s[q + 2]))) {
+            size_t a = mbtsc_skip_ws(s, len, q + 2);
+            end = a;
+            if (a < len && mbtsc_is_ident_start((unsigned char)s[a]))
+                end = mbtsc_scan_ident_end(s, len, a);    /* alias */
+        } else {
+            end = ne;
+        }
+    } else {
+        end = kwe;
+    }
+    mbtsc_erase(c, kw, end);
+    /* If this was the first (or last) specifier in the list, the comma
+       that follows (or precedes) would dangle: `import {, b }` /
+       `import { a, }`. Swallow it too. */
+    {
+        size_t cm = mbtsc_skip_ws(s, len, end);
+        size_t before = kw;
+        while (before > 0 && mbtsc_is_ws((unsigned char)s[before - 1]))
+            before--;
+        int first = (before > 0 &&
+                     (s[before - 1] == '{' || s[before - 1] == ','));
+        if (first && cm < len && s[cm] == ',') {
+            mbtsc_erase(c, cm, cm + 1);
+            return;
+        }
+        if (!first && cm >= len && kw > 0) {
+            size_t b = kw;
+            while (b > 0 && mbtsc_is_ws((unsigned char)s[b - 1]))
+                b--;
+            if (b >= 2 && s[b - 1] == ',' &&
+                (s[b - 2] == ' ' || s[b - 2] == '\t')) {
+                /* trailing `a, type X}` -> also erase the preceding comma */
+            }
+        }
+    }
 }
 
 /* Handle a `import` statement at start.  Returns 1 on success (i updated). */
@@ -729,10 +1066,10 @@ static int mbtsc_scan_import(mbtsc_Ctx *c, size_t start, size_t *out_i)
             if (e - k == 4 && memcmp(s + k, "type", 4) == 0) {
                 size_t r = mbtsc_skip_ws(s, len, e);
                 if (r < len && mbtsc_is_ident_start((unsigned char)s[r])) {
-                    /* type-only specifier: erase `type` AND the following name,
-                       preserving whitespace/newlines. */
-                    mbtsc_erase(c, k, e);
-                    mbtsc_erase(c, r, mbtsc_scan_ident_end(s, len, r));
+                    /* type-only specifier: erase `type name` or
+                       `type name as alias`, preserving the surrounding
+                       whitespace/newlines so line numbers stay aligned. */
+                    mbtsc_erase_type_specifier(c, k, e);
                 }
             }
             k = e;
@@ -783,6 +1120,59 @@ static size_t mbtsc_member_body(const char *s, size_t len, size_t p)
     return 0;
 }
 
+/* End of a namespace `const`/`let`/`var` member, for splicing the
+   `NS.NAME = NAME;` assignment.  Walks the initializer (from `init`, which is
+   just after '=' or the member name when there is no initializer) and returns
+   the insert offset, plus whether a trailing ';' was consumed (so the caller
+   can emit a leading ';' when the member was not terminated by one).  Stops
+   before the namespace body's closing '}' so the assignment lands inside the
+   IIFE (splicing at the '}' would collide with the namespace tail splice). */
+static size_t mbtsc_ns_member_end(const char *s, size_t len, size_t init,
+                                  int *had_semi)
+{
+    size_t i = init;
+    int par = 0, brk = 0, brc = 0;
+    *had_semi = 0;
+    while (i < len) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch == '"' || ch == '\'') { i = mbtsc_skip_quoted(s, len, i, ch); continue; }
+        if (ch == '`') { i = mbtsc_skip_template(s, len, i); continue; }
+        if (ch == '/' && i + 1 < len && (s[i + 1] == '/' || s[i + 1] == '*')) {
+            i = mbtsc_skip_comment(s, len, i); continue;
+        }
+        if (ch == '(') { par++; i++; continue; }
+        if (ch == ')') { if (par > 0) par--; i++; continue; }
+        if (ch == '[') { brk++; i++; continue; }
+        if (ch == ']') { if (brk > 0) brk--; i++; continue; }
+        if (ch == '{') { brc++; i++; continue; }
+        if (ch == '}') {
+            if (brc > 0) { brc--; i++; continue; }
+            break;                    /* namespace body close */
+        }
+        if (ch == ';' && par == 0 && brk == 0 && brc == 0) {
+            *had_semi = 1;
+            return i + 1;
+        }
+        if (ch == '\n' && par == 0 && brk == 0 && brc == 0) {
+            size_t j = i;
+            while (j > init && mbtsc_is_ws((unsigned char)s[j - 1])) j--;
+            if (j > init) {
+                char pc = s[j - 1];
+                if (!(pc == ',' || pc == ';' || pc == '=' || pc == ':' ||
+                      pc == '+' || pc == '-' || pc == '*' || pc == '%' ||
+                      pc == '&' || pc == '|' || pc == '!' || pc == '?' ||
+                      pc == '<' || pc == '>' || pc == '(' || pc == '[' ||
+                      pc == '{' || pc == '/' || pc == '.' || pc == '~' ||
+                      pc == '^' || pc == '@'))
+                    return i;         /* ASI: splice before the newline */
+            }
+            i++; continue;
+        }
+        i++;
+    }
+    return i;
+}
+
 /* Namespace member export: `export const K = v;` / `export function f(){}`
    / `export class C {}`.  The `export` keyword is erased and a
    `NS.NAME = NAME;` assignment is appended after the member. */
@@ -792,8 +1182,20 @@ static int mbtsc_ns_export(mbtsc_Ctx *c, size_t start, size_t *out_i)
     size_t len = c->len;
     size_t p = mbtsc_skip_ws(s, len, start + 6);
     size_t e, n, name_s, name_e, uns, une;
-    size_t stmt_end, assign_at, nm, uns_n, cl, q;
+    size_t assign_at, nm, uns_n, cl, q;
     char *code;
+    int need_semi = 0;
+
+#ifdef MBTS_TRACE
+    {
+        int ln = 0, co = 0;
+        size_t k2 = 0;
+        while (k2 < start && k2 < len) { if (s[k2] == '\n') ln++; k2++; }
+        while (co < (int)start && co < (int)len && s[co] != '\n') co++;
+        fprintf(stderr, "[ns_export] start=%zu line=%d col=%d ns_depth=%d p=%d kw='%.12s'\n",
+                (size_t)start, ln + 1, co, c->ns_depth, p, p < len ? s + p : "");
+    }
+#endif
 
     if (!mbtsc_ns_name(c, &uns, &une))
         return mbtsc_refuse(c, "namespace export needs a transpiler, use tsc", start);
@@ -803,20 +1205,36 @@ static int mbtsc_ns_export(mbtsc_Ctx *c, size_t start, size_t *out_i)
     n = e - p;
     if (n == 5 && memcmp(s + p, "const", 5) == 0) {
         size_t q2 = mbtsc_skip_ws(s, len, e);
+        size_t ini;
+        int hs = 0;
         if (q2 >= len || !mbtsc_is_ident_start((unsigned char)s[q2]))
             return mbtsc_refuse(c, "namespace export needs a transpiler, use tsc", start);
         name_s = q2;
         name_e = mbtsc_scan_ident_end(s, len, q2);
-        stmt_end = mbtsc_stmt_end(s, len, start);
-        assign_at = stmt_end;
+        ini = mbtsc_skip_ws(s, len, name_e);
+        if (ini < len && s[ini] == '=') {
+            ini = mbtsc_skip_ws(s, len, ini + 1);
+        } else {
+            ini = name_e;                 /* no initializer */
+        }
+        assign_at = mbtsc_ns_member_end(s, len, ini, &hs);
+        need_semi = !hs;
     } else if (n == 3 && (memcmp(s + p, "let", 3) == 0 || memcmp(s + p, "var", 3) == 0)) {
         size_t q2 = mbtsc_skip_ws(s, len, e);
+        size_t ini;
+        int hs = 0;
         if (q2 >= len || !mbtsc_is_ident_start((unsigned char)s[q2]))
             return mbtsc_refuse(c, "namespace export needs a transpiler, use tsc", start);
         name_s = q2;
         name_e = mbtsc_scan_ident_end(s, len, q2);
-        stmt_end = mbtsc_stmt_end(s, len, start);
-        assign_at = stmt_end;
+        ini = mbtsc_skip_ws(s, len, name_e);
+        if (ini < len && s[ini] == '=') {
+            ini = mbtsc_skip_ws(s, len, ini + 1);
+        } else {
+            ini = name_e;
+        }
+        assign_at = mbtsc_ns_member_end(s, len, ini, &hs);
+        need_semi = !hs;
     } else if (n == 8 && memcmp(s + p, "function", 8) == 0) {
         size_t q2 = mbtsc_skip_ws(s, len, e);
         if (q2 >= len || !mbtsc_is_ident_start((unsigned char)s[q2]))
@@ -857,11 +1275,13 @@ static int mbtsc_ns_export(mbtsc_Ctx *c, size_t start, size_t *out_i)
 
     nm = name_e - name_s;
     uns_n = une - uns;
-    cl = uns_n + 2 * nm + 5;
+    cl = uns_n + 2 * nm + 6;
     code = (char *)malloc(cl + 1);
     if (!code)
         return mbtsc_refuse(c, "out of memory", start);
     q = 0;
+    if (need_semi)
+        code[q++] = ';';               /* member had no ';': terminate it */
     memcpy(code + q, s + uns, uns_n);  q += uns_n;
     memcpy(code + q, ".", 1);           q += 1;
     memcpy(code + q, s + name_s, nm);   q += nm;
@@ -871,6 +1291,16 @@ static int mbtsc_ns_export(mbtsc_Ctx *c, size_t start, size_t *out_i)
     code[q] = '\0';
 
     mbtsc_erase(c, start, start + 6);   /* drop the `export` keyword */
+#ifdef MBTS_TRACE
+    {
+        int ln = 0, co = 0;
+        size_t k2 = 0;
+        while (k2 < assign_at && k2 < len) { if (s[k2] == '\n') ln++; k2++; }
+        while (co < (int)assign_at && co < (int)len && s[co] != '\n') co++;
+        fprintf(stderr, "[ns_export] splice assign_at=%zu line=%d col=%d code='%s'\n",
+                (size_t)assign_at, ln + 1, co, code);
+    }
+#endif
     if (mbtsc_splice(c, assign_at, assign_at, code, q) != 0) {
         free(code);
         return mbtsc_refuse(c, "out of memory", start);
@@ -894,12 +1324,92 @@ static int mbtsc_scan_export(mbtsc_Ctx *c, size_t start, size_t *out_i)
     if (c->ns_depth > 0)
         return mbtsc_ns_export(c, start, out_i);
 
+    if (c->is_module) {
+        /* ES module: keep the `export` keyword (the engine loads TS modules
+           as ESM) and let the main loop erase the type syntax after it.
+           Type-only forms are still erased entirely. */
+        if (p < len && mbtsc_is_ident_start((unsigned char)s[p])) {
+            size_t e2 = mbtsc_scan_ident_end(s, len, p);
+            size_t n2 = e2 - p;
+            if (n2 == 4 && memcmp(s + p, "type", 4) == 0) {
+                mbtsc_erase(c, start, end);
+                *out_i = end;
+                return 1;
+            }
+            if (n2 == 9 && memcmp(s + p, "interface", 9) == 0) {
+                mbtsc_erase(c, start, end);
+                *out_i = end;
+                return 1;
+            }
+            if (n2 == 7 && memcmp(s + p, "declare", 7) == 0) {
+                mbtsc_erase(c, start, end);
+                *out_i = end;
+                return 1;
+            }
+            if (n2 == 4 && memcmp(s + p, "enum", 4) == 0)
+                return mbtsc_refuse(c, "enum needs a transpiler, use tsc", p);
+            if (n2 == 9 && memcmp(s + p, "namespace", 9) == 0)
+                return mbtsc_refuse(c, "namespace needs a transpiler, use tsc", p);
+            if (n2 == 6 && memcmp(s + p, "module", 6) == 0) {
+                size_t r = mbtsc_skip_ws(s, len, e2);
+                if (r < len && (s[r] == '"' || s[r] == '\'')) {
+                    mbtsc_erase(c, start, end);
+                    *out_i = end;
+                    return 1;
+                }
+                return mbtsc_refuse(c, "namespace needs a transpiler, use tsc", p);
+            }
+            /* `export default` / `export const|let|var|function|class`:
+               preserve the keyword. */
+            *out_i = start + 6;
+            return 1;
+        }
+        if (p < len && s[p] == '=') {
+            /* `export = expr` — see the non-module path below */
+        } else if (p < len && s[p] == '{') {
+            /* `export { ... }`: preserve, erase inline `type` keywords */
+            k = start;
+            while (k < end) {
+                char ch = s[k];
+                if (ch == '"' || ch == '\'') { k = mbtsc_skip_quoted(s, len, k, ch); continue; }
+                if (ch == '`') { k = mbtsc_skip_template(s, len, k); continue; }
+                if (ch == '/' && k + 1 < len && (s[k + 1] == '/' || s[k + 1] == '*')) {
+                    k = mbtsc_skip_comment(s, len, k);
+                    continue;
+                }
+                if (mbtsc_is_ident_start((unsigned char)ch)) {
+                    size_t e3 = mbtsc_scan_ident_end(s, len, k);
+                    if (e3 - k == 4 && memcmp(s + k, "type", 4) == 0) {
+                        size_t r = mbtsc_skip_ws(s, len, e3);
+                        if (r < len && mbtsc_is_ident_start((unsigned char)s[r]))
+                            mbtsc_erase_type_specifier(c, k, e3);
+                    }
+                    k = e3;
+                    continue;
+                }
+                k++;
+            }
+            *out_i = end;
+            return 1;
+        }
+        /* fall through: `export =` handled below (rewrite at EOF) */
+    }
+
     if (p < len && mbtsc_is_ident_start((unsigned char)s[p])) {
         size_t e = mbtsc_scan_ident_end(s, len, p);
         size_t n = e - p;
-        if (n == 5 && memcmp(s + p, "type", 5) == 0) {
+        if (n == 4 && memcmp(s + p, "type", 4) == 0) {
+            /* `export type T = ...` / `export type { T } from 'x'` is
+               type-only: erase the whole statement. */
             mbtsc_erase(c, start, end);
             *out_i = end;
+            return 1;
+        }
+        if (n == 7 && memcmp(s + p, "default", 7) == 0) {
+            /* drop `export default`: the value/class/function itself is
+               valid ESM anonymous export material. */
+            mbtsc_erase(c, start, p + 7);
+            *out_i = p + 7;
             return 1;
         }
         if (n == 9 && memcmp(s + p, "interface", 9) == 0) {
@@ -926,8 +1436,40 @@ static int mbtsc_scan_export(mbtsc_Ctx *c, size_t start, size_t *out_i)
             return mbtsc_refuse(c, "namespace needs a transpiler, use tsc", p);
         }
     }
-    if (p < len && s[p] == '=')
-        return mbtsc_refuse(c, "export = needs a transpiler, use tsc", p);
+    if (p < len && s[p] == '=') {
+        /* `export = expr` is the CommonJS export shape. TypeScript moves it
+           to the end of the emitted file, so rewrite it there instead of in
+           place: the exported binding may not exist yet at this point
+           (`export = A; const A = 1;` would be a TDZ run at module scope).
+           Emit a copy of the expression at EOF. */
+        size_t ee = mbtsc_stmt_end(s, len, start);
+        size_t x = mbtsc_skip_ws(s, len, p + 1);
+        size_t xe = ee;
+        char *code;
+        size_t clen;
+        if (x >= ee)
+            return mbtsc_refuse(c, "export = needs an expression", p);
+        while (xe > x && (s[xe - 1] == ';' || mbtsc_is_ws((unsigned char)s[xe - 1])))
+            xe--;
+        if (xe <= x)
+            return mbtsc_refuse(c, "export = needs an expression", p);
+        clen = xe - x + 18;
+        code = (char *)malloc(clen);
+        if (!code)
+            return mbtsc_refuse(c, "out of memory", start);
+        memcpy(code, "\nexport default ", 16);
+        memcpy(code + 16, s + x, xe - x);
+        code[16 + (xe - x)] = ';';
+        code[16 + (xe - x) + 1] = '\0';
+        mbtsc_erase(c, start, ee);
+        if (mbtsc_splice(c, c->len, c->len, code, 16 + (xe - x) + 1) != 0) {
+            free(code);
+            return mbtsc_refuse(c, "out of memory", start);
+        }
+        free(code);
+        *out_i = ee;
+        return 1;
+    }
 
     /* export { ... }  -> erase inline `type` keywords */
     if (p < len && s[p] == '{') {
@@ -945,7 +1487,7 @@ static int mbtsc_scan_export(mbtsc_Ctx *c, size_t start, size_t *out_i)
                 if (e - k == 4 && memcmp(s + k, "type", 4) == 0) {
                     size_t r = mbtsc_skip_ws(s, len, e);
                     if (r < len && mbtsc_is_ident_start((unsigned char)s[r]))
-                        mbtsc_erase(c, k, e);
+                        mbtsc_erase_type_specifier(c, k, e);
                 }
                 k = e;
                 continue;
@@ -956,16 +1498,74 @@ static int mbtsc_scan_export(mbtsc_Ctx *c, size_t start, size_t *out_i)
         return 1;
     }
 
-    /* export then const/let/var/function/class/default/etc: let the main
-       loop process the rest of the statement (types inside get erased). */
+    /* export then const/let/var/function/class/default/etc: drop the keyword
+       and let the main loop process the rest (types inside get erased). */
+    mbtsc_erase(c, start, start + 6);
     *out_i = start + 6;
     return 1;
+}
+
+/* Rightmost offset to which a type scan may run without crossing a statement
+   boundary: the position of the first newline at depth 0 whose preceding
+   non-space char does not continue an expression and whose following non-space
+   char does not continue a type (`|`, `&`, `.`, `,`, `>`).  Returns `len` when
+   no such boundary exists.  Prevents `x as Foo` (no trailing ';') from
+   swallowing the next statement. */
+static size_t mbtsc_type_asi_boundary(const char *src, size_t len, size_t pos)
+{
+    size_t i = pos;
+    int angle = 0, par = 0, brk = 0, brc = 0;
+    while (i < len) {
+        unsigned char ch = (unsigned char)src[i];
+        if (ch == '\n' && angle == 0 && par == 0 && brk == 0 && brc == 0) {
+            size_t j = i;
+            while (j > pos && mbtsc_is_ws((unsigned char)src[j - 1])) j--;
+            if (j > pos) {
+                char pc = src[j - 1];
+                if (!(pc == ',' || pc == ';' || pc == '=' || pc == ':' ||
+                      pc == '+' || pc == '-' || pc == '*' || pc == '%' ||
+                      pc == '&' || pc == '|' || pc == '!' || pc == '?' ||
+                      pc == '<' || pc == '>' || pc == '(' || pc == '[' ||
+                      pc == '{' || pc == '/' || pc == '.' || pc == '~' ||
+                      pc == '^' || pc == '@')) {
+                    size_t k = i + 1;
+                    while (k < len && mbtsc_is_ws((unsigned char)src[k])) k++;
+                    if (k < len && (src[k] == '|' || src[k] == '&' ||
+                                    src[k] == '.' || src[k] == ',' ||
+                                    src[k] == '>'))
+                        { i++; continue; }   /* type continues on next line */
+                    return i;
+                }
+            }
+        }
+        if (ch == '\'' || ch == '"') { i = mbtsc_skip_quoted(src, len, i, ch); continue; }
+        if (ch == '`') { i = mbtsc_skip_template(src, len, i); continue; }
+        if (ch == '/' && i + 1 < len && (src[i + 1] == '/' || src[i + 1] == '*')) {
+            i = mbtsc_skip_comment(src, len, i); continue;
+        }
+        if (ch == '<') angle++;
+        else if (ch == '>') { if (angle > 0) angle--; }
+        else if (ch == '(') par++;
+        else if (ch == ')') { if (par > 0) par--; }
+        else if (ch == '[') brk++;
+        else if (ch == ']') { if (brk > 0) brk--; }
+        else if (ch == '{') brc++;
+        else if (ch == '}') { if (brc > 0) brc--; }
+        i++;
+    }
+    return len;
 }
 
 /* Erase the type after an `as` / `satisfies` operator at kw_start..kw_end. */
 static size_t mbtsc_erase_as(mbtsc_Ctx *c, size_t kw_start, size_t kw_end)
 {
-    size_t end = mbtsc_scan_type(c->src, c->len, kw_end, 0);
+    const char *s = c->src;
+    size_t len = c->len;
+    size_t scan = mbtsc_skip_ws(s, len, kw_end);
+    size_t bnd = mbtsc_type_asi_boundary(s, len, scan);
+    size_t end = mbtsc_scan_type(s, bnd, scan, 0);
+    if (end == 0 && bnd < len)
+        end = mbtsc_scan_type(s, len, scan, 0);   /* `as\n Foo` rare: full scan */
     if (end == 0)
         return kw_start;   /* not a type after all: copy through */
     mbtsc_erase(c, kw_start, end);
@@ -1004,7 +1604,7 @@ static int mbtsc_at_class_member(mbtsc_Ctx *c, int prev_was_mod)
     if (prev_was_mod)
         return 1;
     return c->prev_sig == '{' || c->prev_sig == ';' || c->prev_sig == '}' ||
-           c->prev_sig == 0;
+           c->prev_sig == 0 || c->at_stmt;
 }
 
 /*
@@ -1017,10 +1617,17 @@ static int mbtsc_is_type_pos(mbtsc_Ctx *c, size_t pos)
     (void)pos;
     if (c->rettype)
         return 1;
+    /* a definite parameter list (`function f(...)`, `(a, b) => ...`,
+       `(a, b) { ... }`) is always a type position even inside a ternary. */
+    if (t->kind == 'p' && t->is_params_def)
+        return 1;                          /* parameter type */
+    /* a pending ternary '?' makes a ':' a ternary separator, not an
+       annotation — but only when the paren group is not a *definite*
+       parameter list (an ambiguous call `m ? f() : y` is a call). */
     if (t->ternary)
         return 0;                          /* ternary colon */
     if (t->kind == 'p' && t->is_params)
-        return 1;                          /* parameter type */
+        return 1;                          /* parameter type (ambiguous) */
     if (t->kind == 'c' && t->is_class &&
         (mbtsc_is_ident_char((unsigned char)c->prev_sig) || c->prev_sig == '?' ||
          c->prev_sig == '!' || c->prev_sig == ')' || c->prev_sig == ']' ||
@@ -1047,6 +1654,259 @@ static size_t mbtsc_skip_number(const char *src, size_t len, size_t i)
             break;
     }
     return (i > start) ? i : start + 1;
+}
+
+typedef struct mbtsc_Jb {
+    char *p;
+    size_t len, cap;
+    int fail;
+} mbtsc_Jb;
+
+static void mbtsc_jb_putn(mbtsc_Jb *b, const char *s, size_t n)
+{
+    if (b->fail) return;
+    if (b->len + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap : 64;
+        char *np;
+        while (nc < b->len + n + 1) nc *= 2;
+        np = (char *)realloc(b->p, nc);
+        if (!np) { b->fail = 1; return; }
+        b->p = np;
+        b->cap = nc;
+    }
+    if (n) memcpy(b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len] = '\0';
+}
+
+static void mbtsc_jb_puts(mbtsc_Jb *b, const char *s)
+{
+    mbtsc_jb_putn(b, s, strlen(s));
+}
+
+static void mbtsc_jb_putc(mbtsc_Jb *b, char ch)
+{
+    mbtsc_jb_putn(b, &ch, 1);
+}
+
+static void mbtsc_jb_put_expr(mbtsc_Jb *b, const char *s, size_t a, size_t e)
+{
+    char *out = NULL;
+    size_t out_n = 0;
+    if (a < e &&
+        mbts_strip(s + a, e - a, 0, NULL, NULL, NULL, &out, &out_n) == MBTS_OK &&
+        out) {
+        mbtsc_jb_putn(b, out, out_n);
+        MBTS_Free(out);
+    } else {
+        if (out) MBTS_Free(out);
+        mbtsc_jb_putn(b, s + a, e - a);
+    }
+}
+
+static size_t mbtsc_dec_expr_end(const char *s, size_t len, size_t i)
+{
+    int par = 0, brk = 0, brc = 0;
+    while (i < len) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch == '\n' || ch == '\r') break;
+        if (ch == '/' && i + 1 < len && s[i + 1] == '/') break;
+        if (ch == '"' || ch == '\'' || ch == '`') {
+            i = mbtsc_skip_quoted(s, len, i, ch);
+            continue;
+        }
+        if (ch == '(') par++;
+        else if (ch == ')') { if (!par) break; par--; }
+        else if (ch == '[') brk++;
+        else if (ch == ']') { if (brk) brk--; }
+        else if (ch == '{') brc++;
+        else if (ch == '}') { if (!brc) break; brc--; }
+        i++;
+    }
+    while (i > 0) {
+        unsigned char p = (unsigned char)s[i - 1];
+        if (!mbtsc_is_ws(p) || p == '\n' || p == '\r') break;
+        i--;
+    }
+    return i;
+}
+
+static void mbtsc_jb_str(mbtsc_Jb *b, const char *s, size_t n)
+{
+    size_t k;
+    mbtsc_jb_putc(b, '"');
+    for (k = 0; k < n; k++) {
+        char ch = s[k];
+        if (ch == '"' || ch == '\\') { mbtsc_jb_putc(b, '\\'); mbtsc_jb_putc(b, ch); }
+        else if (ch == '\n') mbtsc_jb_puts(b, "\\n");
+        else if (ch == '\r') mbtsc_jb_puts(b, "\\r");
+        else if (ch == '\t') mbtsc_jb_puts(b, "\\t");
+        else mbtsc_jb_putc(b, ch);
+    }
+    mbtsc_jb_putc(b, '"');
+}
+
+static int mbtsc_jsx_element(mbtsc_Ctx *c, mbtsc_Jb *b, size_t start, size_t *end_out);
+
+static int mbtsc_jsx_try(mbtsc_Ctx *c, size_t start, size_t *end_out, mbtsc_Jb *b)
+{
+    const char *s = c->src;
+    size_t len = c->len, i = start + 1, ns, ne;
+    size_t an[32], ane[32], av[32], ave[32];
+    int nattr = 0, selfclose = 0, first = 1;
+
+    if (i >= len || !mbtsc_is_ident_start((unsigned char)s[i])) return 0;
+    ns = i;
+    i = mbtsc_scan_ident_end(s, len, i);
+    while (i < len && s[i] == '.') {
+        i++;
+        if (i >= len || !mbtsc_is_ident_start((unsigned char)s[i])) return 0;
+        i = mbtsc_scan_ident_end(s, len, i);
+    }
+    ne = i;
+
+    while (i < len) {
+        while (i < len && mbtsc_is_ws((unsigned char)s[i])) i++;
+        if (i >= len) return 0;
+        if (s[i] == '>') { i++; break; }
+        if (s[i] == '/' && i + 1 < len && s[i + 1] == '>') {
+            i += 2;
+            selfclose = 1;
+            break;
+        }
+        if (s[i] == '{') {
+            int ok = 0;
+            size_t e = mbtsc_match_brace(s, len, i, &ok);
+            if (!ok) return 0;
+            i = e;
+            continue;
+        }
+        if (!mbtsc_is_ident_start((unsigned char)s[i]) || nattr >= 32) return 0;
+        an[nattr] = i;
+        ane[nattr] = i;
+        while (ane[nattr] < len &&
+               (mbtsc_is_ident_char((unsigned char)s[ane[nattr]]) ||
+                s[ane[nattr]] == '-' || s[ane[nattr]] == ':'))
+            ane[nattr]++;
+        if (ane[nattr] == i) return 0;
+        i = ane[nattr];
+        av[nattr] = ave[nattr] = 0;
+        while (i < len && mbtsc_is_ws((unsigned char)s[i])) i++;
+        if (i < len && s[i] == '=') {
+            i++;
+            while (i < len && mbtsc_is_ws((unsigned char)s[i])) i++;
+            if (i < len && (s[i] == '"' || s[i] == '\'')) {
+                av[nattr] = i;
+                i = mbtsc_skip_quoted(s, len, i, s[i]);
+                ave[nattr] = i;
+            } else if (i < len && s[i] == '{') {
+                int ok = 0;
+                size_t e = mbtsc_match_brace(s, len, i, &ok);
+                if (!ok) return 0;
+                av[nattr] = i + 1;
+                ave[nattr] = e - 1;
+                i = e;
+            } else {
+                return 0;
+            }
+        }
+        nattr++;
+    }
+
+    mbtsc_jb_puts(b, "({t:");
+    mbtsc_jb_str(b, s + ns, ne - ns);
+    mbtsc_jb_puts(b, ",p:{");
+    {
+        int k;
+        for (k = 0; k < nattr; k++) {
+            if (k) mbtsc_jb_putc(b, ',');
+            mbtsc_jb_str(b, s + an[k], ane[k] - an[k]);
+            mbtsc_jb_putc(b, ':');
+            if (av[k]) {
+                if (s[av[k] - 1] == '{') mbtsc_jb_put_expr(b, s, av[k], ave[k]);
+                else mbtsc_jb_putn(b, s + av[k], ave[k] - av[k]);
+            } else mbtsc_jb_putc(b, '1');
+        }
+    }
+    mbtsc_jb_putc(b, '}');
+    if (selfclose) {
+        mbtsc_jb_puts(b, ",c:[]})");
+        *end_out = i;
+        return 1;
+    }
+
+    mbtsc_jb_puts(b, ",c:[");
+    while (i < len) {
+        if (s[i] == '<') {
+            if (i + 1 < len && s[i + 1] == '/') {
+                size_t j = i + 2, cs, ce;
+                while (j < len && mbtsc_is_ws((unsigned char)s[j])) j++;
+                cs = j;
+                if (j >= len || !mbtsc_is_ident_start((unsigned char)s[j])) return 0;
+                j = mbtsc_scan_ident_end(s, len, j);
+                while (j < len && s[j] == '.') {
+                    j++;
+                    if (j >= len || !mbtsc_is_ident_start((unsigned char)s[j])) return 0;
+                    j = mbtsc_scan_ident_end(s, len, j);
+                }
+                ce = j;
+                while (j < len && mbtsc_is_ws((unsigned char)s[j])) j++;
+                if (j >= len || s[j] != '>') return 0;
+                if (ce - cs != ne - ns || memcmp(s + cs, s + ns, ne - ns) != 0) return 0;
+                i = j + 1;
+                mbtsc_jb_puts(b, "]})");
+                *end_out = i;
+                return 1;
+            } else {
+                size_t child_end = 0;
+                if (!mbtsc_jsx_element(c, b, i, &child_end)) return 0;
+                if (!first) mbtsc_jb_putc(b, ',');
+                first = 0;
+                i = child_end;
+                continue;
+            }
+        }
+        if (s[i] == '{') {
+            int ok = 0;
+            size_t e = mbtsc_match_brace(s, len, i, &ok);
+            if (!ok) return 0;
+            if (!first) mbtsc_jb_putc(b, ',');
+            first = 0;
+            mbtsc_jb_put_expr(b, s, i + 1, e - 1);
+            i = e;
+            continue;
+        }
+        {
+            size_t t = i, te;
+            while (i < len && s[i] != '<' && s[i] != '{') i++;
+            te = i;
+            while (t < te && mbtsc_is_ws((unsigned char)s[t])) t++;
+            while (te > t && mbtsc_is_ws((unsigned char)s[te - 1])) te--;
+            if (te > t) {
+                if (!first) mbtsc_jb_putc(b, ',');
+                first = 0;
+                mbtsc_jb_str(b, s + t, te - t);
+            }
+        }
+    }
+    return 0;
+}
+
+static int mbtsc_jsx_element(mbtsc_Ctx *c, mbtsc_Jb *b, size_t start, size_t *end_out)
+{
+    mbtsc_Jb tmp = {0};
+    size_t out_n = b->len;
+    int ok = mbtsc_jsx_try(c, start, end_out, &tmp);
+    if (ok && !tmp.fail) {
+        mbtsc_jb_putn(b, tmp.p, tmp.len);
+        free(tmp.p);
+        return 1;
+    }
+    free(tmp.p);
+    b->len = out_n;
+    if (b->len) b->p[b->len] = '\0';
+    b->fail = 0;
+    return 0;
 }
 
 static int mbtsc_scan(mbtsc_Ctx *c)
@@ -1143,6 +2003,74 @@ static int mbtsc_scan(mbtsc_Ctx *c)
             size_t n = b - a;
             int is_kw = 0;
 
+            /* a pending decorator attaches to the next class member name */
+            if (c->ndec > 0 && c->n > 1 && mbtsc_top(c)->is_class &&
+                !c->class_hdr && !mbtsc_is_modifier(s, a, b) &&
+                !((n == 6 && memcmp(s + a, "static", 6) == 0) ||
+                  (n == 5 && memcmp(s + a, "async", 5) == 0)) &&
+                c->nmemdec < 16) {
+                size_t q = c->nmemdec, k;
+                c->memname_s[q] = a;
+                c->memname_e[q] = b;
+                c->ndec_for_mem[q] = 0;
+                for (k = 0; k < (size_t)c->ndec && c->ndec_for_mem[q] < 4; k++) {
+                    c->memdec_s[q][c->ndec_for_mem[q]] = c->dec_s[k];
+                    c->memdec_e[q][c->ndec_for_mem[q]] = c->dec_e[k];
+                    c->ndec_for_mem[q]++;
+                }
+                c->ndec = 0;
+                c->nmemdec++;
+            }
+
+            /* parameter modifiers are type-only: `f(const x: T)` -> `f(x)` */
+            if (mbtsc_top(c)->kind == 'p' && mbtsc_top(c)->is_params &&
+                ((n == 5 && memcmp(s + a, "const", 5) == 0) ||
+                 (n == 8 && memcmp(s + a, "readonly", 8) == 0))) {
+                size_t r = mbtsc_skip_ws(s, len, b);
+                if (r < len && mbtsc_is_ident_start((unsigned char)s[r])) {
+                    mbtsc_erase(c, a, b);
+                    i = b;
+                    prev_was_mod = 0;
+                    continue;
+                }
+            }
+
+            /* `this` parameter is type-only: `f(this: T, x)` -> `f(x)` */
+            if (n == 4 && memcmp(s + a, "this", 4) == 0 &&
+                mbtsc_top(c)->kind == 'p' && mbtsc_top(c)->is_params) {
+                size_t r = mbtsc_skip_ws(s, len, b);
+                if (r < len && s[r] == ':') {
+                    size_t e = r + 1;
+                    int angle = 0, par = 0, brk = 0, brc = 0;
+                    while (e < len) {
+                        char t = s[e];
+                        if (t == '"' || t == '\'') { e = mbtsc_skip_quoted(s, len, e, t); continue; }
+                        if (t == '`') { e = mbtsc_skip_template(s, len, e); continue; }
+                        if (t == '/' && e + 1 < len && (s[e + 1] == '/' || s[e + 1] == '*')) {
+                            e = mbtsc_skip_comment(s, len, e);
+                            continue;
+                        }
+                        if (t == '<') { angle++; e++; continue; }
+                        if (t == '>') { if (angle > 0) angle--; e++; continue; }
+                        if (t == '(') { par++; e++; continue; }
+                        if (t == ')') { if (par > 0) par--; else break; }
+                        if (t == '[') { brk++; e++; continue; }
+                        if (t == ']') { if (brk > 0) brk--; e++; continue; }
+                        if (t == '{') { brc++; e++; continue; }
+                        if (t == '}') { if (brc > 0) brc--; e++; continue; }
+                        if (t == ',' && !angle && !par && !brk && !brc) { e++; break; }
+                        e++;
+                    }
+                    mbtsc_erase(c, a, e);
+                    i = e;
+                    c->prev_sig = '(';
+                    c->prev_expr = 0;
+                    c->at_stmt = 0;
+                    prev_was_mod = 0;
+                    continue;
+                }
+            }
+
             /* `as` / `satisfies` type assertions */
             if (((n == 2 && memcmp(s + a, "as", 2) == 0) ||
                  (n == 9 && memcmp(s + a, "satisfies", 9) == 0)) &&
@@ -1221,7 +2149,7 @@ static int mbtsc_scan(mbtsc_Ctx *c)
             if (c->at_stmt && n == 4 && memcmp(s + a, "type", 4) == 0) {
                 size_t r = mbtsc_skip_ws(s, len, b);
                 if (r < len && mbtsc_is_ident_start((unsigned char)s[r])) {
-                    size_t e = mbtsc_stmt_end(s, len, a);
+                    size_t e = mbtsc_type_alias_end(s, len, a);
                     mbtsc_erase(c, a, e);
                     i = e;
                     c->prev_sig = ';';
@@ -1267,10 +2195,6 @@ static int mbtsc_scan(mbtsc_Ctx *c)
                 return mbtsc_refuse(c, "namespace needs a transpiler, use tsc", a);
             }
 
-            /* decorators are refused */
-            if (ch == '@')
-                return mbtsc_refuse(c, "decorators need a transpiler, use tsc", i);
-
             /* access modifiers */
             if (mbtsc_is_modifier(s, a, b)) {
                 mbtsc_Frame *tp = mbtsc_top(c);
@@ -1300,12 +2224,35 @@ static int mbtsc_scan(mbtsc_Ctx *c)
                         i = b;
                         continue;
                     }
+                    if (is_prop && pe > ps && mbtsc_is_modifier(s, ps, pe)) {
+                        mbtsc_erase_kw(c, a, b);
+                        c->prev_sig = ';';
+                        c->prev_expr = 0;
+                        c->at_stmt = 0;
+                        prev_was_mod = 0;
+                        i = b;
+                        continue;
+                    }
                     return mbtsc_refuse(c,
                         "constructor parameter properties need a transpiler, use tsc", a);
                 }
                 if (mbtsc_at_class_member(c, prev_was_mod) ||
                     (c->at_stmt && n == 8 && memcmp(s + a, "abstract", 8) == 0)) {
                     size_t r = mbtsc_skip_ws(s, len, b);
+                    if (n == 8 && memcmp(s + a, "abstract", 8) == 0 && r < len) {
+                        size_t pe = mbtsc_scan_ident_end(s, len, r);
+                        size_t af = mbtsc_skip_ws(s, len, pe);
+                        if (pe > r && af < len && s[af] == '(') {
+                            size_t e = mbtsc_stmt_end(s, len, a);
+                            mbtsc_erase(c, a, e);
+                            c->prev_sig = ';';
+                            c->prev_expr = 0;
+                            c->at_stmt = 1;
+                            prev_was_mod = 0;
+                            i = e;
+                            continue;
+                        }
+                    }
                     if (r < len && s[r] == 'c') { /* abstract class */
                         mbtsc_erase_kw(c, a, b);
                         c->prev_sig = ';';
@@ -1341,8 +2288,27 @@ static int mbtsc_scan(mbtsc_Ctx *c)
 
             /* class / function / constructor */
             if (n == 5 && memcmp(s + a, "class", 5) == 0) {
+                if (!c->dec_has_cls) {
+                    size_t q = mbtsc_skip_ws(s, len, b);
+                    if (q < len && mbtsc_is_ident_start((unsigned char)s[q])) {
+                        c->dec_cls_s = q;
+                        c->dec_cls_e = mbtsc_scan_ident_end(s, len, q);
+                        c->dec_has_cls = 1;
+                    }
+                }
+                if (c->ndec > 0) {
+                    int k;
+                    for (k = 0; k < c->ndec && c->nclsdec < 8; k++) {
+                        c->clsdec_s[c->nclsdec] = c->dec_s[k];
+                        c->clsdec_e[c->nclsdec] = c->dec_e[k];
+                        c->nclsdec++;
+                    }
+                    c->ndec = 0;
+                }
                 c->pending_class = 1;
                 c->class_hdr = 1;
+                c->class_heritage = 0;
+                c->class_extends = 0;
                 c->prev_sig = 'c';
                 c->prev_expr = 0;
                 c->at_stmt = 0;
@@ -1351,6 +2317,16 @@ static int mbtsc_scan(mbtsc_Ctx *c)
                 continue;
             }
             if (n == 8 && memcmp(s + a, "function", 8) == 0) {
+                if (c->at_stmt && mbtsc_is_fn_signature(s, len, b)) {
+                    size_t e = mbtsc_stmt_end(s, len, a);
+                    mbtsc_erase(c, a, e);
+                    i = e;
+                    c->prev_sig = ';';
+                    c->prev_expr = 0;
+                    c->at_stmt = 1;
+                    prev_was_mod = 0;
+                    continue;
+                }
                 c->prev_sig = 'f';
                 c->prev_expr = 0;
                 c->at_stmt = 0;
@@ -1375,15 +2351,25 @@ static int mbtsc_scan(mbtsc_Ctx *c)
                 continue;
             }
 
-            /* extends / implements in a class header: erase the type list */
+            /* class heritage: keep the extends base, erase implements types */
             if (c->class_hdr &&
                 ((n == 7 && memcmp(s + a, "extends", 7) == 0) ||
                  (n == 10 && memcmp(s + a, "implements", 10) == 0))) {
-                size_t brace = mbtsc_erase_class_types(c, a);
-                i = brace;
-                c->prev_sig = '{';
-                c->prev_expr = 0;
-                c->at_stmt = 1;
+                int is_extends = (n == 7 && memcmp(s + a, "extends", 7) == 0);
+                size_t brace = mbtsc_erase_class_types(c, a, is_extends);
+                c->class_heritage = 1;
+                c->class_extends = is_extends;
+                if (is_extends) {
+                    i = b;
+                    c->prev_sig = (char)s[b - 1];
+                    c->prev_expr = 1;
+                    c->at_stmt = 0;
+                } else {
+                    i = brace;
+                    c->prev_sig = '{';
+                    c->prev_expr = 0;
+                    c->at_stmt = 1;
+                }
                 prev_was_mod = 0;
                 continue;
             }
@@ -1408,14 +2394,88 @@ static int mbtsc_scan(mbtsc_Ctx *c)
         }
 
         /* ----- punctuation ----- */
+        /* JSX/TSX element -> plain JS object (no React dependency) */
+        if (ch == '<' && i + 1 < len && mbtsc_is_ident_start((unsigned char)s[i + 1])) {
+            mbtsc_Jb jb = {0};
+            size_t end = 0;
+            if (mbtsc_jsx_element(c, &jb, i, &end)) {
+                if (jb.fail) {
+                    free(jb.p);
+                    return mbtsc_refuse(c, "out of memory", i);
+                }
+                if (mbtsc_splice(c, i, end, jb.p, jb.len) != 0) {
+                    free(jb.p);
+                    return mbtsc_refuse(c, "JSX lowering failed", i);
+                }
+                free(jb.p);
+                mbtsc_erase(c, i, end);
+                i = end;
+                c->prev_sig = ')';
+                c->prev_expr = 1;
+                c->at_stmt = 0;
+                prev_was_mod = 0;
+                continue;
+            }
+            free(jb.p);
+        }
+        /* angle-bracket type assertion: `<T>expr` -> `expr` */
+        if (ch == '<' && !c->class_hdr && !c->prev_expr && i + 1 < len &&
+            mbtsc_is_ident_start((unsigned char)s[i + 1])) {
+            int ok = 0;
+            size_t e = mbtsc_angle_end(s, len, i, &ok);
+            if (ok) {
+                mbtsc_erase(c, i, e);
+                i = e;
+                c->prev_sig = '>';
+                c->prev_expr = 0;
+                prev_was_mod = 0;
+                continue;
+            }
+        }
+        /* generic call arguments: `foo<T>(x)` -> `foo(x)` */
+        if (ch == '<' && !c->class_hdr && i > 0 &&
+            !mbtsc_is_ws((unsigned char)s[i - 1]) &&
+            (mbtsc_is_ident_char((unsigned char)s[i - 1]) ||
+             s[i - 1] == ')' || s[i - 1] == ']') &&
+            i + 1 < len &&
+            (mbtsc_is_ident_start((unsigned char)s[i + 1]) || s[i + 1] == '<')) {
+            int ok = 0;
+            size_t e = mbtsc_angle_end(s, len, i, &ok);
+            if (ok) {
+                size_t j = mbtsc_skip_ws(s, len, e);
+                if (j < len && s[j] == '(') {
+                    mbtsc_erase(c, i, e);
+                    i = e;
+                    c->prev_expr = 1;
+                    prev_was_mod = 0;
+                    continue;
+                }
+            }
+        }
+        /* class type parameters: `class Box<T>` -> `class Box` */
+        if (ch == '<' && c->class_hdr && !c->class_heritage) {
+            i = mbtsc_erase_angle(c, i);
+            c->prev_sig = '>';
+            c->prev_expr = 0;
+            c->at_stmt = 0;
+            prev_was_mod = 0;
+            continue;
+        }
         if (ch == '(') {
             mbtsc_Frame *f;
+            int def = 0;
             int is_params = mbtsc_paren_is_params(s, len, i, c->at_stmt,
-                                                  0, c->prev_sig);
+                                                  0, c->prev_sig, &def);
             mbtsc_push(c, 'p');
             f = mbtsc_top(c);
             f->is_params = is_params;
+            f->is_params_def = def;
             f->is_ctor = (c->ctor_pending != 0);
+            /* a pending '?' (ternary) at the enclosing level applies to this
+               paren group too: `m ? f() : y` — the ':' after `f()` is the
+               ternary separator, not a return-type annotation. */
+            if (c->n > 1)
+                f->ternary = c->stk[c->n - 2].ternary;
             c->ctor_pending = 0;
             c->prev_sig = '(';
             c->prev_expr = 0;
@@ -1435,8 +2495,20 @@ static int mbtsc_scan(mbtsc_Ctx *c)
             }
             if (popped->kind == 'p' && popped->is_params) {
                 size_t j = mbtsc_skip_ws(s, len, i + 1);
-                if (j < len && s[j] == ':')
-                    c->rettype = 1;
+                if (j < len && s[j] == ':') {
+                    /* A ':' after a paren group is a return-type annotation
+                       unless the group is a call inside a pending ternary
+                       (`m ? f() : y`): there the ':' is the ternary
+                       separator.  A *definite* parameter list (function /
+                       arrow / method) is a real return type either way. */
+                    if (!(popped->ternary && !popped->is_params_def))
+                        c->rettype = 1;
+                }
+#ifdef MBTS_TRACE
+                fprintf(stderr, "[rparen] is_params=%d def=%d ternary=%d rettype=%d at=%zu\n",
+                        popped->is_params, popped->is_params_def, popped->ternary,
+                        c->rettype, (size_t)i);
+#endif
             }
             c->prev_sig = ')';
             c->prev_expr = 1;
@@ -1494,6 +2566,7 @@ static int mbtsc_scan(mbtsc_Ctx *c)
             }
             c->pending_class = 0;
             c->class_hdr = 0;
+            c->class_heritage = 0;
             c->prev_sig = '{';
             c->prev_expr = 0;
             c->at_stmt = is_class ? 1 : (is_object ? 0 : 1);
@@ -1505,6 +2578,37 @@ static int mbtsc_scan(mbtsc_Ctx *c)
             mbtsc_Frame *popped;
             mbtsc_pop(c);
             popped = &c->stk[c->n];
+            if (popped->is_class && c->dec_has_cls &&
+                (c->nclsdec > 0 || c->nmemdec > 0)) {
+                mbtsc_Jb jb = {0};
+                int k, j;
+                for (k = 0; k < c->nclsdec; k++) {
+                    mbtsc_jb_put_expr(&jb, s, c->clsdec_s[k], c->clsdec_e[k]);
+                    mbtsc_jb_putc(&jb, '(');
+                    mbtsc_jb_putn(&jb, s + c->dec_cls_s, c->dec_cls_e - c->dec_cls_s);
+                    mbtsc_jb_puts(&jb, ");");
+                }
+                for (k = 0; k < c->nmemdec; k++) {
+                    for (j = 0; j < c->ndec_for_mem[k]; j++) {
+                        mbtsc_jb_put_expr(&jb, s, c->memdec_s[k][j], c->memdec_e[k][j]);
+                        mbtsc_jb_puts(&jb, "(");
+                        mbtsc_jb_putn(&jb, s + c->dec_cls_s, c->dec_cls_e - c->dec_cls_s);
+                        mbtsc_jb_puts(&jb, ".prototype, \"");
+                        mbtsc_jb_putn(&jb, s + c->memname_s[k], c->memname_e[k] - c->memname_s[k]);
+                        mbtsc_jb_puts(&jb, "\");");
+                    }
+                }
+                if (!jb.fail && mbtsc_splice(c, i + 1, i + 1, jb.p, jb.len) != 0)
+                    jb.fail = 1;
+                if (jb.fail) {
+                    free(jb.p);
+                    return mbtsc_refuse(c, "out of memory", i);
+                }
+                free(jb.p);
+                c->nclsdec = 0;
+                c->nmemdec = 0;
+                c->dec_has_cls = 0;
+            }
             if (popped->is_ns) {
                 /* namespace body close -> `})(NAME || (NAME = {}));` */
                 size_t nm = popped->ns_e - popped->ns_s;
@@ -1540,6 +2644,17 @@ static int mbtsc_scan(mbtsc_Ctx *c)
                 size_t tend = mbtsc_scan_type(s, len, i + 1, c->rettype ? 1 : 0);
                 c->rettype = 0;
                 if (tend != 0) {
+                    /* an empty type span ('const a: = 1') is NOT a type:
+                       copy the ':' through so the JS parser reports the
+                       real syntax error instead of silently erasing it */
+                    if (mbtsc_skip_ws(s, len, i + 1) >= tend) {
+                        c->prev_sig = ':';
+                        c->prev_expr = 0;
+                        c->at_stmt = 1;
+                        prev_was_mod = 0;
+                        i++;
+                        continue;
+                    }
                     mbtsc_erase(c, i, tend);
                     c->prev_sig = ';';
                     c->prev_expr = 0;
@@ -1609,20 +2724,35 @@ static int mbtsc_scan(mbtsc_Ctx *c)
                 i += 2;
                 continue;
             }
-            if (i + 1 < len &&
-                (s[i + 1] == '.' || s[i + 1] == ';' || s[i + 1] == ',' ||
-                 s[i + 1] == ')' || s[i + 1] == ']' || s[i + 1] == '}' ||
-                 s[i + 1] == ':')) {
-                /* definite assignment / non-null assertion: erase '!'; when the
-                   next char is ':' leave the ':' for its own handler so the
-                   following type still gets scanned (x!: number). */
-                mbtsc_erase(c, i, i + 1);
-                c->prev_sig = '!';
-                c->prev_expr = 0;
-                c->at_stmt = 0;
-                prev_was_mod = 0;
-                i += 1;
-                continue;
+            /* definite assignment / non-null assertion: erase '!'; when the
+               next char is ':' leave the ':' for its own handler so the
+               following type still gets scanned (x!: number). */
+            {
+                size_t n = i + 1;
+                while (n < len && mbtsc_is_ws((unsigned char)s[n]))
+                    n++;
+                char nc = (n < len) ? s[n] : '\0';
+                int is_postfix =
+                    (nc == '\0' || nc == '(' || nc == '`' || nc == '.' ||
+                     nc == ';' || nc == ',' || nc == ')' || nc == ']' ||
+                     nc == '}' || nc == ':' || nc == '[' || nc == '=' ||
+                     nc == '+' || nc == '-' || nc == '*' || nc == '/' ||
+                     nc == '%' || nc == '&' || nc == '|' || nc == '^' ||
+                     nc == '?' || nc == '<' || nc == '>' || nc == '!' ||
+                     nc == '~');
+                if ((c->prev_expr && is_postfix) ||
+                    (i + 1 < len && (s[i + 1] == '.' || s[i + 1] == ';' ||
+                                     s[i + 1] == ',' || s[i + 1] == ')' ||
+                                     s[i + 1] == ']' || s[i + 1] == '}' ||
+                                     s[i + 1] == ':'))) {
+                    mbtsc_erase(c, i, i + 1);
+                    c->prev_sig = '!';
+                    c->prev_expr = 0;
+                    c->at_stmt = 0;
+                    prev_was_mod = 0;
+                    i += 1;
+                    continue;
+                }
             }
             c->prev_sig = '!';
             c->prev_expr = 0;
@@ -1724,7 +2854,20 @@ static int mbtsc_scan(mbtsc_Ctx *c)
             continue;
         }
         if (ch == '@') {
-            return mbtsc_refuse(c, "decorators need a transpiler, use tsc", i);
+            size_t ds = i + 1;
+            size_t de = mbtsc_dec_expr_end(s, len, ds);
+            if (de > ds && c->ndec < 8) {
+                c->dec_s[c->ndec] = ds;
+                c->dec_e[c->ndec] = de;
+                c->ndec++;
+            }
+            mbtsc_erase(c, i, de);
+            i = de;
+            c->prev_sig = ';';
+            c->prev_expr = 0;
+            c->at_stmt = 1;
+            prev_was_mod = 0;
+            continue;
         }
         /* other operators: copy */
         c->prev_sig = (char)ch;
@@ -1815,16 +2958,85 @@ static int mbtsc_cb_putc(mbtsc_Cb *cb, char ch)
 
 /* Skip a comma-separated enum member list between [start,end), emitting the
    tsc-style IIFE body into cb.  Returns 0 on success, -1 on refusal. */
-static int mbtsc_enum_body(mbtsc_Ctx *c, const char *s, size_t len,
-                           size_t start, size_t end, const char *name,
-                           mbtsc_Cb *cb)
+ static void mbtsc_enum_emit_expr(mbtsc_Cb *cb, const char *s, size_t a, size_t b,
+                                  const char *name, size_t nl,
+                                  size_t *ms, size_t *me, int nmem)
 {
+    size_t i = a;
+    char prev_sig = 0;
+    while (i < b) {
+        unsigned char ch = (unsigned char)s[i];
+        if (mbtsc_is_ident_start(ch)) {
+            size_t e = mbtsc_scan_ident_end(s, b, i);
+            size_t n = e - i;
+            int k, match = 0;
+            if (prev_sig != '.') {
+                for (k = 0; k < nmem; k++) {
+                    if (me[k] - ms[k] == n && memcmp(s + ms[k], s + i, n) == 0) {
+                        match = 1;
+                        break;
+                    }
+                }
+            }
+            if (match) {
+                mbtsc_cb_putn(cb, name, nl);
+                mbtsc_cb_puts(cb, ".");
+            }
+            mbtsc_cb_putn(cb, s + i, n);
+            prev_sig = 'x';
+            i = e;
+            continue;
+        }
+        mbtsc_cb_putc(cb, s[i]);
+        if (!mbtsc_is_ws(ch)) prev_sig = (char)ch;
+        i++;
+    }
+}
+
+ static int mbtsc_enum_body(mbtsc_Ctx *c, const char *s, size_t len,
+                            size_t start, size_t end, const char *name,
+                            mbtsc_Cb *cb)
+{
+    size_t ms[64], me[64];
+    int nmem = 0;
     size_t i = start;
     size_t nl = strlen(name);    /* enum name length */
     double prev = -1.0;          /* previous numeric value (for auto-inc)  */
     int    prev_known = 1;       /* prev is a statically-known number      */
     int    saw_string = 0;       /* enum has a string member               */
     int    first = 1;
+
+    {
+        size_t k = start;
+        int par = 0, brk = 0, brc = 0;
+        while (k < end && nmem < 64) {
+            unsigned char ch = (unsigned char)s[k];
+            if (ch == '"' || ch == '\'') { k = mbtsc_skip_quoted(s, len, k, (char)ch); continue; }
+            if (ch == '`') { k = mbtsc_skip_template(s, len, k); continue; }
+            if (ch == '/' && k + 1 < len && (s[k + 1] == '/' || s[k + 1] == '*')) {
+                k = mbtsc_skip_comment(s, len, k);
+                continue;
+            }
+            if (mbtsc_is_ident_start(ch)) {
+                size_t e = mbtsc_scan_ident_end(s, end, k);
+                size_t q = mbtsc_skip_ws(s, end, e);
+                if (!par && !brk && !brc && q < end && (s[q] == '=' || s[q] == ',')) {
+                    ms[nmem] = k;
+                    me[nmem] = e;
+                    nmem++;
+                }
+                k = e;
+                continue;
+            }
+            if (ch == '(') par++;
+            else if (ch == ')' && par > 0) par--;
+            else if (ch == '[') brk++;
+            else if (ch == ']' && brk > 0) brk--;
+            else if (ch == '{') brc++;
+            else if (ch == '}' && brc > 0) brc--;
+            k++;
+        }
+    }
 
     while (i < end) {
         size_t name_s, name_e, val_s, val_e;
@@ -1897,7 +3109,7 @@ static int mbtsc_enum_body(mbtsc_Ctx *c, const char *s, size_t len,
                 mbtsc_cb_puts(cb, "[\"");
                 mbtsc_cb_putn(cb, s + name_s, name_e - name_s);
                 mbtsc_cb_puts(cb, "\"] = ");
-                mbtsc_cb_putn(cb, s + val_s, val_e - val_s);
+                mbtsc_enum_emit_expr(cb, s, val_s, val_e, name, nl, ms, me, nmem);
                 mbtsc_cb_puts(cb, "] = \"");
                 mbtsc_cb_putn(cb, s + name_s, name_e - name_s);
                 mbtsc_cb_puts(cb, "\"");
@@ -2069,9 +3281,10 @@ static int mbtsc_lower_ctor_cprops(mbtsc_Ctx *c, const char *s, size_t len,
     }
     brace = j;
     for (k = 0; k < c->ncprop; k++)
-        need += 10 + (c->cprop_e[k] - c->cprop_s[k]) * 2;
+        need += 11 + (c->cprop_e[k] - c->cprop_s[k]) * 2;
     code = (char *)malloc(need + 1);
     if (!code) { c->ncprop = 0; return 0; }
+    code[pos++] = ' ';
     for (k = 0; k < c->ncprop; k++) {
         size_t nl = c->cprop_e[k] - c->cprop_s[k];
         memcpy(code + pos, "this.", 5);      pos += 5;
@@ -2081,7 +3294,58 @@ static int mbtsc_lower_ctor_cprops(mbtsc_Ctx *c, const char *s, size_t len,
         memcpy(code + pos, "; ", 2);         pos += 2;
     }
     code[pos] = '\0';
-    mbtsc_splice(c, brace + 1, brace + 1, code, pos);
+    {
+        size_t insert_at = brace + 1;
+        if (c->class_extends) {
+            int ok = 0;
+            size_t body_end = mbtsc_match_brace(s, len, brace, &ok);
+            size_t p = brace + 1;
+            int depth = 0;
+            if (ok) {
+                while (p < body_end) {
+                    unsigned char ch = (unsigned char)s[p];
+                    if (ch == '"' || ch == '\'') {
+                        p = mbtsc_skip_quoted(s, len, p, ch);
+                        continue;
+                    }
+                    if (ch == '`') {
+                        p = mbtsc_skip_template(s, len, p);
+                        continue;
+                    }
+                    if (ch == '/' && p + 1 < len &&
+                        (s[p + 1] == '/' || s[p + 1] == '*')) {
+                        p = mbtsc_skip_comment(s, len, p);
+                        continue;
+                    }
+                    if (ch == '{') {
+                        depth++;
+                        p++;
+                        continue;
+                    }
+                    if (ch == '}') {
+                        if (depth > 0)
+                            depth--;
+                        p++;
+                        continue;
+                    }
+                    if (depth == 0 && mbtsc_word_at(s, len, p, "super")) {
+                        size_t q = mbtsc_skip_ws(s, len, p + 5);
+                        if (q < len && s[q] == '(') {
+                            int pok = 0;
+                            size_t pe = mbtsc_match_paren(s, len, q, &pok);
+                            if (pok) {
+                                size_t w = mbtsc_skip_ws(s, len, pe);
+                                insert_at = (w < len && s[w] == ';') ? w + 1 : pe;
+                                break;
+                            }
+                        }
+                    }
+                    p++;
+                }
+            }
+        }
+        mbtsc_splice(c, insert_at, insert_at, code, pos);
+    }
     free(code);
     c->ncprop = 0;
     return 1;
@@ -2164,6 +3428,7 @@ MBTSStatus mbts_strip(const char *src, size_t len, int is_tsx,
     c.len = len;
     c.out = buf;
     c.n = 1;
+    c.is_module = mbtsc_detect_module(src, len);
 
     ok = mbtsc_scan(&c);
     if (!ok) {

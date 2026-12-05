@@ -26,6 +26,7 @@
  */
 #include <stdlib.h>
 #include <stdio.h>
+#include <ctype.h>
 #include <stdarg.h>
 #include <inttypes.h>
 #include <string.h>
@@ -400,6 +401,13 @@ struct MBJSRuntime {
     /* Superset selector for the MochiBerry engine/compiler (Takegawa TGPM).
      * NULL means "default engine" (no superset). */
     char *superset;
+
+    int ecma_version;
+
+    MBJSHostGetCodeForEval *host_get_code_for_eval;
+    void *host_get_code_for_eval_opaque;
+    MBJSHostEnsureCanCompileStrings *host_ensure_can_compile;
+    void *host_ensure_can_compile_opaque;
 
     MBJSPromiseHook *promise_hook;
     void *promise_hook_opaque;
@@ -2383,6 +2391,71 @@ static inline bool mbjs_check_stack_overflow(MBJSRuntime *rt, size_t alloca_size
     return unlikely(sp < rt->stack_limit);
 }
 
+static int mbjs_ecma_year_valid(int year)
+{
+    return year == MBJS_ECMA_ES1 || year == MBJS_ECMA_ES2 ||
+           year == MBJS_ECMA_ES3 || year == MBJS_ECMA_ES5 ||
+           year == MBJS_ECMA_ES5_1 ||
+           (year >= MBJS_ECMA_ES2015 && year <= MBJS_ECMA_ES2027);
+}
+
+int MBJS_ParseECMAVersion(const char *spec)
+{
+    const char *p;
+    char buf[32];
+    size_t n = 0;
+    int year = 0;
+
+    if (!spec || !*spec)
+        return MBJS_ECMA_LATEST;
+    p = spec;
+    while (*p && isspace((unsigned char)*p)) p++;
+    n = strlen(p);
+    while (n > 0 && isspace((unsigned char)p[n - 1])) n--;
+    if (n == 0 || n >= sizeof(buf))
+        return -1;
+    for (size_t i = 0; i < n; i++)
+        buf[i] = (char)tolower((unsigned char)p[i]);
+    buf[n] = '\0';
+
+    if (!strcmp(buf, "latest") || !strcmp(buf, "esnext"))
+        return MBJS_ECMA_LATEST;
+    if (!strcmp(buf, "es1")) return MBJS_ECMA_ES1;
+    if (!strcmp(buf, "es2")) return MBJS_ECMA_ES2;
+    if (!strcmp(buf, "es3")) return MBJS_ECMA_ES3;
+    if (!strcmp(buf, "es5")) return MBJS_ECMA_ES5;
+    if (!strcmp(buf, "es5.1") || !strcmp(buf, "es5_1")) return MBJS_ECMA_ES5_1;
+    if (!strcmp(buf, "es6")) return MBJS_ECMA_ES2015;
+    if (!strcmp(buf, "es7")) return MBJS_ECMA_ES2016;
+    if (!strcmp(buf, "es8")) return MBJS_ECMA_ES2017;
+    if (!strcmp(buf, "es9")) return MBJS_ECMA_ES2018;
+    if (!strcmp(buf, "es10")) return MBJS_ECMA_ES2019;
+    if (!strcmp(buf, "es11")) return MBJS_ECMA_ES2020;
+    if (!strcmp(buf, "es12")) return MBJS_ECMA_ES2021;
+    if (!strcmp(buf, "es13")) return MBJS_ECMA_ES2022;
+    if (!strcmp(buf, "es14")) return MBJS_ECMA_ES2023;
+    if (!strcmp(buf, "es15")) return MBJS_ECMA_ES2024;
+    if (!strcmp(buf, "es16")) return MBJS_ECMA_ES2025;
+    if (!strcmp(buf, "es17")) return MBJS_ECMA_ES2026;
+    if (!strcmp(buf, "es18")) return MBJS_ECMA_ES2027;
+
+    p = buf;
+    if (!strncmp(p, "es", 2) || !strncmp(p, "ecma", 4))
+        p += (!strncmp(p, "es", 2) ? 2 : 4);
+    if (*p && *p == 'v') p++;
+    year = (int)strtol(p, NULL, 10);
+    if (!mbjs_ecma_year_valid(year))
+        return -1;
+    return year;
+}
+
+static int mbjs_ecma_from_env(void)
+{
+    const char *spec = getenv("MBJS_ECMA");
+    int year = MBJS_ParseECMAVersion(spec);
+    return year > 0 ? year : MBJS_ECMA_LATEST;
+}
+
 MBJSRuntime *MBJS_NewRuntime2(const MBJSMallocFunctions *mf, void *opaque)
 {
     MBJSRuntime *rt;
@@ -2395,6 +2468,7 @@ MBJSRuntime *MBJS_NewRuntime2(const MBJSMallocFunctions *mf, void *opaque)
     rt = mf->mbjs_calloc(opaque, 1, sizeof(MBJSRuntime));
     if (!rt)
         return NULL;
+    rt->ecma_version = mbjs_ecma_from_env();
     rt->mf = *mf;
     if (!rt->mf.mbjs_malloc_usable_size) {
         /* use dummy function if none provided */
@@ -2648,6 +2722,44 @@ const char *MBJS_GetSuperset(MBJSRuntime *rt)
     return rt->superset;
 }
 
+int MBJS_SetECMAVersion(MBJSRuntime *rt, int year)
+{
+    if (!rt)
+        return -1;
+    if (year == 0) {
+        rt->ecma_version = MBJS_ECMA_LATEST;
+        return 0;
+    }
+    if (!mbjs_ecma_year_valid(year))
+        return -1;
+    rt->ecma_version = year;
+    return 0;
+}
+
+int MBJS_GetECMAVersion(MBJSRuntime *rt)
+{
+    return rt ? rt->ecma_version : -1;
+}
+
+void MBJS_SetHostGetCodeForEval(MBJSRuntime *rt, MBJSHostGetCodeForEval *cb,
+                                void *opaque)
+{
+    if (!rt)
+        return;
+    rt->host_get_code_for_eval = cb;
+    rt->host_get_code_for_eval_opaque = opaque;
+}
+
+void MBJS_SetHostEnsureCanCompileStrings(MBJSRuntime *rt,
+                                         MBJSHostEnsureCanCompileStrings *cb,
+                                         void *opaque)
+{
+    if (!rt)
+        return;
+    rt->host_ensure_can_compile = cb;
+    rt->host_ensure_can_compile_opaque = opaque;
+}
+
 void MBJS_SetCanBlock(MBJSRuntime *rt, bool can_block)
 {
     rt->can_block = can_block;
@@ -2785,6 +2897,10 @@ static inline void mbjs_free_string0(MBJSRuntime *rt, MBJSString *str)
 {
     MBJSStringSlice *slice;
 
+#ifdef MBJS_SHIFT_DEBUG
+    fprintf(stderr, "[shiftdbg] free_string0 str=%p ref=%d kind=%u len=%u\n",
+            (void*)str, (int)MBJS_REF_COUNT(str), (unsigned)str->kind, (unsigned)str->len);
+#endif
     if (str->atom_type) {
         MBJS_FreeAtomStruct(rt, str);
     } else {
@@ -22799,6 +22915,7 @@ typedef struct MBJSParseState {
     MBJSFunctionDef *cur_func;
     bool is_module; /* parsing a module */
     bool allow_html_comments;
+    int ecma_version;
 } MBJSParseState;
 
 typedef struct MBJSOpCode {
@@ -22958,6 +23075,18 @@ int MBJS_PRINTF_FORMAT_ATTR(2, 3) mbjs_parse_error(MBJSParseState *s, MBJS_PRINT
                     s->token.line_num, err_col_num, backtrace_flags);
     return -1;
 }
+
+static inline int mbjs_ecma_ge(MBJSParseState *s, int year)
+{
+    return s->ecma_version >= year;
+}
+
+#define MBJS_ECMA_REQUIRE(s, year, what)                                    \
+    do {                                                                    \
+        if (!mbjs_ecma_ge((s), (year)))                                     \
+            return mbjs_parse_error((s), "%s requires ECMAScript %d or later", \
+                                    (what), (year));                        \
+    } while (0)
 
 #ifndef MBJS_DISABLE_PARSER
 
@@ -23908,6 +24037,24 @@ static __exception int next_token(MBJSParseState *s)
         p++;
         break;
     }
+    if (s->ecma_version < MBJS_ECMA_ES2015 &&
+        (s->token.val == TOK_TEMPLATE || s->token.val == TOK_ARROW ||
+         s->token.val == TOK_ELLIPSIS))
+        return mbjs_parse_error(s, "ES2015 syntax requires ECMAScript 2015 or later");
+    if (s->ecma_version < MBJS_ECMA_ES2016 &&
+        (s->token.val == TOK_POW || s->token.val == TOK_POW_ASSIGN))
+        return mbjs_parse_error(s, "exponentiation requires ECMAScript 2016 or later");
+    if (s->ecma_version < MBJS_ECMA_ES2020 &&
+        (s->token.val == TOK_DOUBLE_QUESTION_MARK ||
+         s->token.val == TOK_QUESTION_MARK_DOT))
+        return mbjs_parse_error(s, "ES2020 syntax requires ECMAScript 2020 or later");
+    if (s->ecma_version < MBJS_ECMA_ES2021 &&
+        (s->token.val == TOK_LAND_ASSIGN || s->token.val == TOK_LOR_ASSIGN ||
+         s->token.val == TOK_DOUBLE_QUESTION_MARK_ASSIGN))
+        return mbjs_parse_error(s, "logical assignment requires ECMAScript 2021 or later");
+    if (s->ecma_version < MBJS_ECMA_ES2022 && s->token.val == TOK_PRIVATE_NAME)
+        return mbjs_parse_error(s, "private names require ECMAScript 2022 or later");
+
     s->token.col_num = max_int(1, s->mark - s->eol);
     s->buf_ptr = p;
 
@@ -25936,6 +26083,7 @@ static __exception int mbjs_parse_class(MBJSParseState *s, bool is_class_expr,
                                       MBJSParseExportEnum export_flag)
 {
     MBJSContext *ctx = s->ctx;
+    MBJS_ECMA_REQUIRE(s, MBJS_ECMA_ES2015, "class");
     MBJSFunctionDef *fd = s->cur_func;
     MBJSAtom name = MBJS_ATOM_NULL, class_name = MBJS_ATOM_NULL, class_name1;
     MBJSAtom class_var_name = MBJS_ATOM_NULL;
@@ -26041,6 +26189,7 @@ static __exception int mbjs_parse_class(MBJSParseState *s, bool is_class_expr,
             if (next_token(s))
                 goto fail;
             if (s->token.val == '{') {
+                MBJS_ECMA_REQUIRE(s, MBJS_ECMA_ES2022, "class static blocks");
                 ClassFieldsDef *cf = &class_fields[is_static];
                 if (!cf->fields_init_fd)
                     if (emit_class_init_start(s, cf))
@@ -28339,6 +28488,10 @@ static __exception int mbjs_parse_unary(MBJSParseState *s, int parse_flags)
         break;
     case TOK_AWAIT:
         if (!(s->cur_func->func_kind & MBJS_FUNC_ASYNC))
+            MBJS_ECMA_REQUIRE(s, MBJS_ECMA_ES2022, "top-level await");
+        else
+            MBJS_ECMA_REQUIRE(s, MBJS_ECMA_ES2017, "await");
+        if (!(s->cur_func->func_kind & MBJS_FUNC_ASYNC))
             return mbjs_parse_error(s, "unexpected 'await' keyword");
         if (!s->cur_func->in_function_body)
             return mbjs_parse_error(s, "await in default expression");
@@ -29395,6 +29548,8 @@ static int is_let(MBJSParseState *s, int decl_mask)
 {
     int res = false;
 
+    if (s->ecma_version < MBJS_ECMA_ES2015)
+        return false;
     if (token_is_pseudo_keyword(s, MBJS_ATOM_let)) {
         MBJSParsePos pos;
         mbjs_parse_get_pos(s, &pos);
@@ -29439,6 +29594,8 @@ static int is_let(MBJSParseState *s, int decl_mask)
 static int is_using(MBJSParseState *s, bool is_for_of)
 {
     int res = false;
+    if (s->ecma_version < MBJS_ECMA_ES2027)
+        return false;
     if (token_is_pseudo_keyword(s, MBJS_ATOM_using)) {
         MBJSParsePos pos;
         mbjs_parse_get_pos(s, &pos);
@@ -29629,6 +29786,8 @@ static __exception int mbjs_parse_for_in_of(MBJSParseState *s, int label_name,
     MBJS_FreeAtom(ctx, var_name);
 
     if (token_is_pseudo_keyword(s, MBJS_ATOM_of)) {
+        MBJS_ECMA_REQUIRE(s, is_async ? MBJS_ECMA_ES2018 : MBJS_ECMA_ES2015,
+                          is_async ? "for-await-of" : "for-of");
         is_for_of = true;
         if (has_initializer)
             goto initializer_error;
@@ -32923,6 +33082,7 @@ static __exception int mbjs_parse_with_clause(MBJSParseState *s, MBJSValue *patt
     *pattributes = MBJS_UNDEFINED;
     if (s->token.val != TOK_WITH)
         return 0; /* no 'with' clause */
+    MBJS_ECMA_REQUIRE(s, MBJS_ECMA_ES2025, "import attributes");
 
     if (next_token(s))
         return -1;
@@ -33052,6 +33212,7 @@ static bool has_unmatched_surrogate(const uint16_t *s, size_t n)
 static __exception int mbjs_parse_export(MBJSParseState *s)
 {
     MBJSContext *ctx = s->ctx;
+    MBJS_ECMA_REQUIRE(s, MBJS_ECMA_ES2015, "module export");
     MBJSModuleDef *m = s->cur_func->module;
     MBJSAtom local_name, export_name;
     int first_export, idx, i, tok;
@@ -33275,6 +33436,7 @@ static int add_import(MBJSParseState *s, MBJSModuleDef *m,
 static __exception int mbjs_parse_import(MBJSParseState *s)
 {
     MBJSContext *ctx = s->ctx;
+    MBJS_ECMA_REQUIRE(s, MBJS_ECMA_ES2015, "module import");
     MBJSModuleDef *m = s->cur_func->module;
     MBJSAtom local_name, import_name, module_name;
     int first_import, i, idx;
@@ -37869,6 +38031,13 @@ static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
                                                MBJSFunctionDef **pfd)
 {
     MBJSContext *ctx = s->ctx;
+    if ((func_kind & MBJS_FUNC_GENERATOR) && s->ecma_version < MBJS_ECMA_ES2015)
+        return mbjs_parse_error(s, "generators require ECMAScript 2015 or later");
+    if ((func_kind & MBJS_FUNC_ASYNC) &&
+        s->ecma_version < ((func_kind & MBJS_FUNC_GENERATOR) ? MBJS_ECMA_ES2018
+                                                             : MBJS_ECMA_ES2017))
+        return mbjs_parse_error(s, "async functions require ECMAScript %d or later",
+                                (func_kind & MBJS_FUNC_GENERATOR) ? 2018 : 2017);
     MBJSFunctionDef *fd = s->cur_func;
     bool is_expr;
     int func_idx, lexical_func_idx = -1;
@@ -37886,6 +38055,7 @@ static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
             peek_token(s, true) != '\n') {
             if (next_token(s))
                 return -1;
+            MBJS_ECMA_REQUIRE(s, MBJS_ECMA_ES2017, "async functions");
             func_kind = MBJS_FUNC_ASYNC;
         }
         if (next_token(s))
@@ -38574,6 +38744,7 @@ static void mbjs_parse_init(MBJSContext *ctx, MBJSParseState *s,
 {
     memset(s, 0, sizeof(*s));
     s->ctx = ctx;
+    s->ecma_version = ctx->rt->ecma_version;
     s->filename = filename;
     s->line_num = line;
     s->col_num = 1;
@@ -38643,6 +38814,11 @@ static MBJSValue __JS_EvalInternal(MBJSContext *ctx, MBJSValueConst this_obj,
     bool is_strict_mode;
 
     mbjs_parse_init(ctx, s, input, input_len, filename, line);
+    if (input_len >= 2 && input[0] == '#' && input[1] == '!' &&
+        s->ecma_version < MBJS_ECMA_ES2023) {
+        mbjs_parse_error(s, "hashbang requires ECMAScript 2023 or later");
+        return MBJS_EXCEPTION;
+    }
     skip_shebang(&s->buf_ptr, s->buf_end);
 
     eval_type = flags & MBJS_EVAL_TYPE_MASK;
@@ -38762,23 +38938,71 @@ static MBJSValue MBJS_EvalInternal(MBJSContext *ctx, MBJSValueConst this_obj,
                               flags, scope_idx);
 }
 
-static MBJSValue MBJS_EvalObject(MBJSContext *ctx, MBJSValueConst this_obj,
-                             MBJSValueConst val, int flags, int scope_idx)
+static MBJSValue mbjs_host_code_for_eval(MBJSContext *ctx, MBJSValueConst val)
 {
-    MBJSValue ret;
+    MBJSValue code;
+
+    if (!ctx->rt->host_get_code_for_eval || !MBJS_IsObject(val))
+        return MBJS_UNDEFINED;
+    code = ctx->rt->host_get_code_for_eval(ctx, val,
+                                          ctx->rt->host_get_code_for_eval_opaque);
+    if (MBJS_IsException(code))
+        return MBJS_EXCEPTION;
+    if (!MBJS_IsString(code)) {
+        MBJS_FreeValue(ctx, code);
+        return MBJS_UNDEFINED;
+    }
+    return code;
+}
+
+static int mbjs_host_ensure_can_compile(MBJSContext *ctx, const char *code,
+                                        MBJSCompileType type)
+{
+    if (!ctx->rt->host_ensure_can_compile)
+        return 0;
+    return ctx->rt->host_ensure_can_compile(ctx, code, type,
+                                            ctx->rt->host_ensure_can_compile_opaque);
+}
+
+static MBJSValue MBJS_EvalObject(MBJSContext *ctx, MBJSValueConst this_obj,
+                              MBJSValueConst val, int flags, int scope_idx)
+{
+    MBJSValue ret, code_val = MBJS_UNDEFINED;
+    MBJSValueConst src = val;
     const char *str;
     size_t len;
+    int eval_type = flags & MBJS_EVAL_TYPE_MASK;
 
-    if (!MBJS_IsString(val))
+    if (MBJS_IsObject(val)) {
+        code_val = mbjs_host_code_for_eval(ctx, val);
+        if (MBJS_IsException(code_val))
+            return MBJS_EXCEPTION;
+        if (MBJS_IsString(code_val))
+            src = code_val;
+    }
+    if (!MBJS_IsString(src)) {
+        MBJS_FreeValue(ctx, code_val);
         return mbjs_dup(val);
-    str = MBJS_ToCStringLen(ctx, &len, val);
-    if (!str)
+    }
+    str = MBJS_ToCStringLen(ctx, &len, src);
+    if (!str) {
+        MBJS_FreeValue(ctx, code_val);
         return MBJS_EXCEPTION;
+    }
+    if (!(flags & MBJS_EVAL_FLAG_COMPILE_CHECKED) &&
+        mbjs_host_ensure_can_compile(ctx, str,
+            eval_type == MBJS_EVAL_TYPE_DIRECT ? MBJS_COMPILE_DIRECT_EVAL
+                                               : MBJS_COMPILE_INDIRECT_EVAL) < 0) {
+        MBJS_FreeCString(ctx, str);
+        MBJS_FreeValue(ctx, code_val);
+        return MBJS_EXCEPTION;
+    }
     ret = MBJS_EvalInternal(ctx, this_obj, str, len, "<input>", 1, flags, scope_idx);
     MBJS_FreeCString(ctx, str);
+    MBJS_FreeValue(ctx, code_val);
     return ret;
-
 }
+
 
 MBJSValue MBJS_EvalThis(MBJSContext *ctx, MBJSValueConst this_obj,
                     const char *input, size_t input_len,
@@ -42875,8 +43099,18 @@ static MBJSValue mbjs_function_constructor(MBJSContext *ctx, MBJSValueConst new_
     s = string_buffer_end(b);
     if (MBJS_IsException(s))
         goto fail1;
+    {
+        const char *code = MBJS_ToCString(ctx, s);
+        if (!code)
+            goto fail1;
+        ret = mbjs_host_ensure_can_compile(ctx, code, MBJS_COMPILE_FUNCTION);
+        MBJS_FreeCString(ctx, code);
+        if (ret < 0)
+            goto fail1;
+    }
 
-    obj = MBJS_EvalObject(ctx, ctx->global_obj, s, MBJS_EVAL_TYPE_INDIRECT, -1);
+    obj = MBJS_EvalObject(ctx, ctx->global_obj, s,
+                          MBJS_EVAL_TYPE_INDIRECT | MBJS_EVAL_FLAG_COMPILE_CHECKED, -1);
     MBJS_FreeValue(ctx, s);
     if (MBJS_IsException(obj))
         goto fail1;
@@ -44625,18 +44859,50 @@ static MBJSValue mbjs_array_pop(MBJSContext *ctx, MBJSValueConst this_val,
             }
         } else {
             if (shift) {
+                int64_t k;
                 res = MBJS_GetPropertyInt64(ctx, obj, 0);
                 if (MBJS_IsException(res))
                     goto exception;
-                if (MBJS_CopySubArray(ctx, obj, 0, 1, len - 1, +1))
-                    goto exception;
+                /* spec 22.1.3.26: move [1..len-1] down to [0..len-2] with a
+                   HasProperty check per element, then delete the last slot */
+                for (k = 1; k < len; k++) {
+                    MBJSAtom prop = MBJS_NewAtomInt64(ctx, k);
+                    int present = MBJS_HasProperty(ctx, obj, prop);
+                    if (present < 0) { MBJS_FreeAtom(ctx, prop); goto exception; }
+                    if (present) {
+                        MBJSValue v = MBJS_GetProperty(ctx, obj, prop);
+                        if (MBJS_IsException(v)) { MBJS_FreeAtom(ctx, prop); goto exception; }
+                        MBJSAtom propPrev = MBJS_NewAtomInt64(ctx, k - 1);
+                                                /* MBJS_SetProperty takes ownership of v (frees it on
+                                                   both success and failure) - do NOT free v here. */
+                                                if (MBJS_SetProperty(ctx, obj, propPrev, v) < 0) {
+                                                    MBJS_FreeAtom(ctx, propPrev);
+                                                    MBJS_FreeAtom(ctx, prop); goto exception;
+                                                }
+                                                MBJS_FreeAtom(ctx, propPrev);
+                    } else {
+                        MBJSAtom propPrev = MBJS_NewAtomInt64(ctx, k - 1);
+                        if (MBJS_DeleteProperty(ctx, obj, propPrev, MBJS_PROP_THROW) < 0) {
+                            MBJS_FreeAtom(ctx, propPrev); MBJS_FreeAtom(ctx, prop); goto exception;
+                        }
+                        MBJS_FreeAtom(ctx, propPrev);
+                    }
+                    MBJS_FreeAtom(ctx, prop);
+                }
+                {
+                    MBJSAtom propLast = MBJS_NewAtomInt64(ctx, newLen);
+                    if (MBJS_DeleteProperty(ctx, obj, propLast, MBJS_PROP_THROW) < 0) {
+                        MBJS_FreeAtom(ctx, propLast); goto exception;
+                    }
+                    MBJS_FreeAtom(ctx, propLast);
+                }
             } else {
                 res = MBJS_GetPropertyInt64(ctx, obj, newLen);
                 if (MBJS_IsException(res))
                     goto exception;
+                if (MBJS_DeletePropertyInt64(ctx, obj, newLen, MBJS_PROP_THROW) < 0)
+                    goto exception;
             }
-            if (MBJS_DeletePropertyInt64(ctx, obj, newLen, MBJS_PROP_THROW) < 0)
-                goto exception;
         }
     }
     if (MBJS_SetProperty(ctx, obj, MBJS_ATOM_length, mbjs_int64(newLen)) < 0)
@@ -59387,6 +59653,127 @@ static int MBJS_AddIntrinsicBasicObjects(MBJSContext *ctx)
     return 0;
 }
 
+static MBJSValue mbjs_ecma_owner(MBJSContext *ctx, const char *path)
+{
+    const char *p, *q;
+    MBJSValue v, tmp;
+    MBJSAtom atom;
+
+    if (!path || !*path)
+        return mbjs_dup(ctx->global_obj);
+    p = path;
+    q = strchr(p, '.');
+    atom = MBJS_NewAtomLen(ctx, p, q ? (size_t)(q - p) : strlen(p));
+    v = MBJS_GetProperty(ctx, ctx->global_obj, atom);
+    MBJS_FreeAtom(ctx, atom);
+    while (q && !MBJS_IsException(v)) {
+        p = q + 1;
+        q = strchr(p, '.');
+        atom = MBJS_NewAtomLen(ctx, p, q ? (size_t)(q - p) : strlen(p));
+        tmp = MBJS_GetProperty(ctx, v, atom);
+        MBJS_FreeAtom(ctx, atom);
+        MBJS_FreeValue(ctx, v);
+        v = tmp;
+    }
+    return v;
+}
+
+static void mbjs_apply_ecma_gates(MBJSContext *ctx)
+{
+    static const struct {
+        int year;
+        const char *owner;
+        const char *name;
+    } gates[] = {
+        {MBJS_ECMA_ES2016, "Array.prototype", "includes"},
+        {MBJS_ECMA_ES2017, "Object", "entries"},
+        {MBJS_ECMA_ES2017, "Object", "values"},
+        {MBJS_ECMA_ES2017, "Object", "getOwnPropertyDescriptors"},
+        {MBJS_ECMA_ES2017, "String.prototype", "padStart"},
+        {MBJS_ECMA_ES2017, "String.prototype", "padEnd"},
+        {MBJS_ECMA_ES1, "Promise.prototype", "finally"},
+        {MBJS_ECMA_ES1, "RegExp.prototype", "flags"},
+        {MBJS_ECMA_ES2019, "Array.prototype", "flat"},
+        {MBJS_ECMA_ES2019, "Array.prototype", "flatMap"},
+        {MBJS_ECMA_ES2019, "Object", "fromEntries"},
+        {MBJS_ECMA_ES2019, "String.prototype", "trimStart"},
+        {MBJS_ECMA_ES2019, "String.prototype", "trimEnd"},
+        {MBJS_ECMA_ES2020, "Promise", "allSettled"},
+        {MBJS_ECMA_ES2020, "String.prototype", "matchAll"},
+        {MBJS_ECMA_ES2021, NULL, "WeakRef"},
+        {MBJS_ECMA_ES2021, NULL, "FinalizationRegistry"},
+        {MBJS_ECMA_ES2021, NULL, "AggregateError"},
+        {MBJS_ECMA_ES2021, "Promise", "any"},
+        {MBJS_ECMA_ES2021, "String.prototype", "replaceAll"},
+        {MBJS_ECMA_ES2022, "Array.prototype", "at"},
+        {MBJS_ECMA_ES2022, "String.prototype", "at"},
+        {MBJS_ECMA_ES2022, "Object", "hasOwn"},
+        {MBJS_ECMA_ES2023, "Array.prototype", "toReversed"},
+        {MBJS_ECMA_ES2023, "Array.prototype", "toSorted"},
+        {MBJS_ECMA_ES2023, "Array.prototype", "with"},
+        {MBJS_ECMA_ES2023, "Array.prototype", "findLast"},
+        {MBJS_ECMA_ES2023, "Array.prototype", "findLastIndex"},
+        {MBJS_ECMA_ES2024, "Object", "groupBy"},
+        {MBJS_ECMA_ES1, "Map.prototype", "groupBy"},
+        {MBJS_ECMA_ES2024, "Promise", "withResolvers"},
+        {MBJS_ECMA_ES2024, "RegExp", "escape"},
+        {MBJS_ECMA_ES2025, "Array", "fromAsync"},
+        {MBJS_ECMA_ES2025, "Iterator", "zip"},
+        {MBJS_ECMA_ES2025, "Iterator", "zipKeyed"},
+        {MBJS_ECMA_ES2025, "JSON", "rawJSON"},
+        {MBJS_ECMA_ES2025, "Math", "f16round"},
+        {MBJS_ECMA_ES2025, "Promise", "try"},
+        {MBJS_ECMA_ES1, "Set.prototype", "union"},
+        {MBJS_ECMA_ES1, "Set.prototype", "intersection"},
+        {MBJS_ECMA_ES1, "Set.prototype", "difference"},
+        {MBJS_ECMA_ES1, "Set.prototype", "symmetricDifference"},
+        {MBJS_ECMA_ES1, "Set.prototype", "isSubsetOf"},
+        {MBJS_ECMA_ES1, "Set.prototype", "isSupersetOf"},
+        {MBJS_ECMA_ES1, "Set.prototype", "isDisjointFrom"},
+        {MBJS_ECMA_ES2027, "Error", "isError"},
+        {MBJS_ECMA_ES1, "Map.prototype", "getOrInsert"},
+        {MBJS_ECMA_ES1, "Map.prototype", "getOrInsertComputed"},
+        {MBJS_ECMA_ES2027, "Math", "sumPrecise"},
+        {MBJS_ECMA_ES1, "Uint8Array.prototype", "toBase64"},
+        {MBJS_ECMA_ES1, "Uint8Array.prototype", "fromBase64"},
+        {MBJS_ECMA_ES1, "Uint8Array.prototype", "toHex"},
+        {MBJS_ECMA_ES1, "Uint8Array.prototype", "fromHex"},
+        {MBJS_ECMA_ES2027, "Atomics", "pause"},
+        {MBJS_ECMA_ES2027, "Iterator.prototype", "chunks"},
+        {MBJS_ECMA_ES2027, "Iterator.prototype", "windows"},
+        {MBJS_ECMA_ES2027, "Iterator.prototype", "includes"},
+        {MBJS_ECMA_ES2027, "Iterator.prototype", "join"},
+        {MBJS_ECMA_ES2027, "Promise", "allKeyed"},
+        {MBJS_ECMA_ES2027, "Promise", "allSettledKeyed"},
+        {MBJS_ECMA_ES2027, "Symbol", "dispose"},
+        {MBJS_ECMA_ES2027, "Symbol", "asyncDispose"},
+    };
+    size_t i;
+
+    for (i = 0; i < countof(gates); i++) {
+        MBJSValue owner;
+        MBJSAtom atom;
+        if (ctx->rt->ecma_version >= gates[i].year)
+            continue;
+        owner = mbjs_ecma_owner(ctx, gates[i].owner);
+        if (MBJS_IsException(owner))
+            continue;
+        if (MBJS_IsObject(owner)) {
+            atom = MBJS_NewAtom(ctx, gates[i].name);
+            MBJS_DeleteProperty(ctx, owner, atom, 0);
+            MBJS_FreeAtom(ctx, atom);
+        }
+        MBJS_FreeValue(ctx, owner);
+    }
+    {
+        MBJSAtom atom = MBJS_NewAtom(ctx, "__mbjsECMA");
+        MBJS_DefinePropertyValue(ctx, ctx->global_obj, atom,
+                                 mbjs_int32(ctx->rt->ecma_version),
+                                 MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE);
+        MBJS_FreeAtom(ctx, atom);
+    }
+}
+
 int MBJS_AddIntrinsicBaseObjects(MBJSContext *ctx)
 {
     MBJSValue obj1, obj2;
@@ -59688,6 +60075,7 @@ int MBJS_AddIntrinsicBaseObjects(MBJSContext *ctx)
     if (MBJS_AddIntrinsicBigInt(ctx))
         return -1;
 #endif
+    mbjs_apply_ecma_gates(ctx);
     return 0;
 }
 

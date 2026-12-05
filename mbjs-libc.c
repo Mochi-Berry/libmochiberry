@@ -23,7 +23,9 @@
  * THE SOFTWARE.
  */
 #include "mbjs.h"
+#include "mbts.h"
 
+#include "builtin-bootprelude.h"
 #include "builtin-mochievents.h"
 #include "builtin-mochipath.h"
 #include "builtin-mochiutil.h"
@@ -1076,8 +1078,55 @@ MBJSModuleDef *mbjs_module_load(MBJSContext *ctx, const char *module_name,
                 return m;
             }
         }
-        val = MBJS_Eval(ctx, buf, buf_len, module_name,
-                      MBJS_EVAL_TYPE_MODULE | MBJS_EVAL_FLAG_COMPILE_ONLY);
+        /* TS modules: erase type syntax from imported modules too, not only
+           the main file (otherwise `import './x.ts'` breaks at the first type
+           annotation). Same superset gate + line-preserving eraser as the
+           main-file path in mbjs-cli.c. */
+        {
+            const char *sbuf = (const char *)buf;
+            size_t slen = buf_len;
+            char *js = NULL;
+            if (buf_len > 0 &&
+                (mbts_superset || mbts_is_ts_filename(module_name))) {
+                const char *diag = NULL;
+                int dline = 0, dcol = 0;
+                size_t jslen = 0;
+                int is_tsx = (module_name && strstr(module_name, ".tsx")) ? 1 : 0;
+                MBTSStatus st =
+                    mbts_strip((const char *)buf, buf_len, is_tsx,
+                               &diag, &dline, &dcol, &js, &jslen);
+                if (st == MBTS_DIAG) {
+                    mbjs_free(ctx, buf);
+                    MBJS_ThrowReferenceError(ctx,
+                                           "%s:%d:%d: TypeScript: %s",
+                                           module_name ? module_name : "?",
+                                           dline, dcol,
+                                           diag ? diag : "unsupported syntax");
+                    return NULL;
+                }
+                if (st == MBTS_OK && js) {
+                    sbuf = js;
+                    slen = jslen;
+                }
+                val = MBJS_Eval(ctx, sbuf, (int)slen, module_name,
+                              MBJS_EVAL_TYPE_MODULE | MBJS_EVAL_FLAG_COMPILE_ONLY);
+                if (getenv("MBJS_MODTS_TRACE") && js) {
+                    MBJSValue ex;
+                    fprintf(stderr, "[modts] %s in=%zu out=%zu exc=%d head=%.60s\n",
+                            module_name ? module_name : "?", buf_len, jslen,
+                            (int)MBJS_IsException(val), (const char *)js);
+                    ex = MBJS_GetPropertyStr(ctx, val, "b");
+                    fprintf(stderr, "[modts]   export b -> undefined=%d\n",
+                            (int)MBJS_IsUndefined(ex));
+                    MBJS_FreeValue(ctx, ex);
+                }
+                if (js)
+                    MBTS_Free(js);
+            } else {
+                val = MBJS_Eval(ctx, buf, buf_len, module_name,
+                              MBJS_EVAL_TYPE_MODULE | MBJS_EVAL_FLAG_COMPILE_ONLY);
+            }
+        }
         break;
     case MBJS_IMPORT_TYPE_JSON:
         val = MBJS_ParseJSON(ctx, buf, buf_len, module_name);
@@ -5323,8 +5372,55 @@ done:
 
 int mbjs_load_patches(MBJSContext *ctx, const char *dir)
 {
-    (void)ctx;
+    MBJSValue val;
     (void)dir;
+    if (!ctx)
+        return -1;
+    /* Boot-time feature patches (Intl shim, ES2025/2026, await-dict,
+       structuredClone). Pure JS, embedded in the binary, self-skipping and
+       gated by the engine's __mbjsECMA version marker.
+       Non-fatal by design: a broken patch must never block engine start, so
+       failures are swallowed (trace them with MBJS_PATCH_TRACE=1). */
+    val = MBJS_Eval(ctx, (const char *)mbjs_builtin_bootprelude_src,
+                    (int)mbjs_builtin_bootprelude_len, "<mbjs-bootpatches>",
+                    MBJS_EVAL_TYPE_GLOBAL);
+    if (MBJS_IsException(val)) {
+        MBJSValue exc = MBJS_GetException(ctx);
+        if (getenv("MBJS_PATCH_TRACE")) {
+            const char *s = MBJS_ToCString(ctx, exc);
+            fprintf(stderr, "[mbjs-patch] boot prelude failed: %s\n",
+                    s ? s : "(unknown)");
+            if (s)
+                MBJS_FreeCString(ctx, s);
+        }
+        MBJS_FreeValue(ctx, exc);
+        MBJS_FreeValue(ctx, val);
+        return -1;
+    }
+    MBJS_FreeValue(ctx, val);
+    if (getenv("MBJS_PATCH_TRACE")) {
+        MBJSValue g = MBJS_GetGlobalObject(ctx);
+        MBJSValue pre = MBJS_GetPropertyStr(ctx, g, "__mbjs_prelude");
+        if (!MBJS_IsException(pre) && MBJS_IsObject(pre)) {
+            MBJSValue loaded = MBJS_GetPropertyStr(ctx, pre, "loaded");
+            MBJSValue failed = MBJS_GetPropertyStr(ctx, pre, "failed");
+            int32_t n = -1;
+            int32_t flen = -1;
+            if (MBJS_IsNumber(loaded) && MBJS_ToInt32(ctx, &n, loaded) < 0)
+                n = -1;
+            if (MBJS_IsObject(failed)) {
+                MBJSValue l = MBJS_GetPropertyStr(ctx, failed, "length");
+                if (MBJS_IsNumber(l) && MBJS_ToInt32(ctx, &flen, l) < 0)
+                    flen = -1;
+                MBJS_FreeValue(ctx, l);
+            }
+            fprintf(stderr, "[mbjs-patch] prelude loaded=%d failed=%d\n", n, flen);
+            MBJS_FreeValue(ctx, loaded);
+            MBJS_FreeValue(ctx, failed);
+        }
+        MBJS_FreeValue(ctx, pre);
+        MBJS_FreeValue(ctx, g);
+    }
     return 0;
 }
 void mbjs_std_add_helpers(MBJSContext *ctx, int argc, char **argv)
@@ -5336,8 +5432,20 @@ void mbjs_std_add_helpers(MBJSContext *ctx, int argc, char **argv)
     global_obj = MBJS_GetGlobalObject(ctx);
 
     console = MBJS_NewObject(ctx);
+    /* log/info/warn/debug/error/trace map to stdout; only error/warn go to
+       stderr, matching the WHATWG console contract used by npm-land code. */
     MBJS_SetPropertyStr(ctx, console, "log",
                       MBJS_NewCFunction(ctx, mbjs_print, "log", 1));
+    MBJS_SetPropertyStr(ctx, console, "info",
+                      MBJS_NewCFunction(ctx, mbjs_print, "info", 1));
+    MBJS_SetPropertyStr(ctx, console, "debug",
+                      MBJS_NewCFunction(ctx, mbjs_print, "debug", 1));
+    MBJS_SetPropertyStr(ctx, console, "trace",
+                      MBJS_NewCFunction(ctx, mbjs_print, "trace", 1));
+    MBJS_SetPropertyStr(ctx, console, "error",
+                      MBJS_NewCFunction(ctx, mbjs_print, "error", 1));
+    MBJS_SetPropertyStr(ctx, console, "warn",
+                      MBJS_NewCFunction(ctx, mbjs_print, "warn", 1));
     MBJS_SetPropertyStr(ctx, global_obj, "console", console);
 
     /* same methods as the mozilla JS shell */
@@ -5550,7 +5658,19 @@ static void mbjs_std_promise_rejection_check(MBJSContext *ctx)
             mbjs_std_dump_error1(ctx, rp->reason);
             fflush(stderr);
         }
-        exit(1);
+        /* Opt-out for long-running hosts (bots, servers): MBJS_NO_EXIT_ON_REJECTION=1
+           reports the rejection but keeps the process alive. The entries are freed
+           so each rejection is printed exactly once. Default remains exit(1) to
+           preserve CLI semantics and api-test expectations. */
+        if (getenv("MBJS_NO_EXIT_ON_REJECTION")) {
+            struct list_head *el1;
+            list_for_each_safe(el, el1, &ts->rejected_promise_list) {
+                MBJSRejectedPromiseEntry *rp = list_entry(el, MBJSRejectedPromiseEntry, link);
+                free_rp(rt, rp);
+            }
+        } else {
+            exit(1);
+        }
     }
 }
 

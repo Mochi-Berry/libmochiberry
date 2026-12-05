@@ -44,7 +44,31 @@
  * patches/ (patch_ecma2025.js, patch_ecma2026.js, ...) together provide the
  * ECMA-262 2026 candidate feature set. Syntax-only proposals are delivered
  * by the engine; the rest are installed at boot by patches/patch_loader.js. */
-#define MBJS_ECMA_LEVEL 2026
+#define MBJS_ECMA_LEVEL 2027
+
+/* ECMAScript edition selector. Years follow ECMA-262 editions:
+   1997 (ES1), 1998 (ES2), 1999 (ES3), 2009 (ES5), 2011 (ES5.1),
+   2015..2027 (ES6..ES18). ES4 was abandoned and is not selectable.
+   MBJS_ECMA_LATEST tracks MBJS_ECMA_LEVEL. */
+#define MBJS_ECMA_ES1     1997
+#define MBJS_ECMA_ES2     1998
+#define MBJS_ECMA_ES3     1999
+#define MBJS_ECMA_ES5     2009
+#define MBJS_ECMA_ES5_1   2011
+#define MBJS_ECMA_ES2015  2015
+#define MBJS_ECMA_ES2016  2016
+#define MBJS_ECMA_ES2017  2017
+#define MBJS_ECMA_ES2018  2018
+#define MBJS_ECMA_ES2019  2019
+#define MBJS_ECMA_ES2020  2020
+#define MBJS_ECMA_ES2021  2021
+#define MBJS_ECMA_ES2022  2022
+#define MBJS_ECMA_ES2023  2023
+#define MBJS_ECMA_ES2024  2024
+#define MBJS_ECMA_ES2025  2025
+#define MBJS_ECMA_ES2026  2026
+#define MBJS_ECMA_ES2027  2027
+#define MBJS_ECMA_LATEST  MBJS_ECMA_LEVEL
 
 
 #include <stdbool.h>
@@ -486,6 +510,7 @@ static inline bool MBJS_VALUE_IS_NAN(MBJSValue v)
 /* allow top-level await in normal script. MBJS_Eval() returns a
    promise. Only allowed with MBJS_EVAL_TYPE_GLOBAL */
 #define MBJS_EVAL_FLAG_ASYNC (1 << 7)
+#define MBJS_EVAL_FLAG_COMPILE_CHECKED (1 << 8)
 
 typedef MBJSValue MBJSCFunction(MBJSContext *ctx, MBJSValueConst this_val, int argc, MBJSValueConst *argv);
 typedef MBJSValue MBJSCFunctionMagic(MBJSContext *ctx, MBJSValueConst this_val, int argc, MBJSValueConst *argv, int magic);
@@ -1276,6 +1301,29 @@ MBJS_EXTERN void MBJS_SetCanBlock(MBJSRuntime *rt, bool can_block);
 /* Superset selector (Takegawa TGPM). NULL/"default" = plain engine. */
 MBJS_EXTERN int MBJS_SetSuperset(MBJSRuntime *rt, const char *name);
 MBJS_EXTERN const char *MBJS_GetSuperset(MBJSRuntime *rt);
+/* ECMAScript edition selector. Accepts 1997/1998/1999/2009/2011 and
+   2015..2027, plus aliases es1/es5/es6/es2015/.../es2027 and "latest".
+   Pass year 0 to reset to MBJS_ECMA_LATEST. Returns 0 on success, -1 if
+   the edition is unknown. The initial value comes from MBJS_ECMA env or
+   MBJS_ECMA_LATEST. */
+MBJS_EXTERN int MBJS_SetECMAVersion(MBJSRuntime *rt, int year);
+MBJS_EXTERN int MBJS_GetECMAVersion(MBJSRuntime *rt);
+MBJS_EXTERN int MBJS_ParseECMAVersion(const char *spec);
+
+typedef enum {
+    MBJS_COMPILE_DIRECT_EVAL = 0,
+    MBJS_COMPILE_INDIRECT_EVAL = 1,
+    MBJS_COMPILE_FUNCTION = 2,
+} MBJSCompileType;
+
+typedef MBJSValue MBJSHostGetCodeForEval(MBJSContext *ctx, MBJSValueConst arg, void *opaque);
+typedef int MBJSHostEnsureCanCompileStrings(MBJSContext *ctx, const char *code_string,
+                                            MBJSCompileType type, void *opaque);
+MBJS_EXTERN void MBJS_SetHostGetCodeForEval(MBJSRuntime *rt,
+                                            MBJSHostGetCodeForEval *cb, void *opaque);
+MBJS_EXTERN void MBJS_SetHostEnsureCanCompileStrings(MBJSRuntime *rt,
+                                                     MBJSHostEnsureCanCompileStrings *cb,
+                                                     void *opaque);
 /* set the [IsHTMLDDA] internal slot */
 MBJS_EXTERN void MBJS_SetIsHTMLDDA(MBJSContext *ctx, MBJSValueConst obj);
 

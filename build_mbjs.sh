@@ -40,7 +40,7 @@ done
 wait
 
 ar rcs "$OUT/libmbjs.a" $(for f in $LIBSRC; do echo "$OUT/$f.o"; done)
-"$GCC" -o "$OUT/mbjs.exe" "$OUT/mbjs-cli.o" "$OUT/mbjs-repl.o" "$OUT/standalone.o" "$OUT/libmbjs.a" -lm -lpthread
+"$GCC" -o "$OUT/mbjs.exe" "$OUT/mbjs-cli.o" "$OUT/mbjs-repl.o" "$OUT/standalone.o" "$OUT/mbjs-jit.o" "$OUT/libmbjs.a" -lm -lpthread -Wl,--export-all-symbols
 "$GCC" $CFLAGS -o "$OUT/run-test262.exe" run-test262.c "$OUT/libmbjs.a" -lm -lpthread
 
 echo "[OK] $OUT/mbjs.exe        $(stat -c%s "$OUT/mbjs.exe") byte"

@@ -429,6 +429,6 @@ if (!js_has(String, "dedent")) {
 /* ------------------------------------------------------------------ */
 
 js_record("import attributes", "engine syntax (ES2025) - native");
-js_record("import defer", "engine syntax (stage 3, ES2027 candidate) - native");
+js_record("import defer", "engine syntax (stage 3, ES2027 candidate) - not implemented");
 js_record("Temporal", "stage 4, ES2027 - engine delivery (needs Intl/ICU)");
 js_record("Atomics.pause", typeof Atomics !== "undefined" && typeof Atomics.pause === "function" ? "native" : "n/a");
