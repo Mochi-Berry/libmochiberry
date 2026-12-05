@@ -14,6 +14,9 @@ QJS_       →  MBJS_            (build options, env vars)
 quickjs    →  mbjs             (files, docs, module specifiers)
 ```
 
+# Mochi Berry
+![Mochi Bewwy](archanaberry/mochiberry.png)
+
 ## What this repo gives you
 
 | Piece | Where | What it is |
@@ -506,3 +509,6 @@ MIT — see `LICENSE`. This fork builds on the work of Fabrice Bellard, Charlie
 Gordon, Ben Noordhuis, Saúl Ibarra Corretgé and the QuickJS community.
 
 [ECMAScript]: https://tc39.es/ecma262/
+
+# Mochi Berry Chan (Mascot Chan)
+![mochi chan](archanaberry/mochichan.png)

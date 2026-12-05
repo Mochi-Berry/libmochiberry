@@ -1,0 +1,11 @@
+{
+  "name": "libmochiberry",
+  "version": "0.1.0",
+  "kind": "source-repo",
+  "entry_point": null,
+  "status": "source",
+  "build": {
+    "command": "cmake -S . -B build && cmake --build build"
+  },
+  "note": "no native module here: this directory is the engine build, not a plugin."
+}
