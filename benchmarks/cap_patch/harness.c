@@ -29,6 +29,11 @@ enum {
     OP_JLT,     /* pop b, pop a; if (a<b) rel */
     OP_SUB,
     OP_RET,
+    /* internal fused-superblock pseudo-ops (never emitted by emit_fib; used
+     * only as the `kind` tag of a group LEADER inside build_trace) */
+    OP_L2AS,    /* LOAD a; LOAD b; ADD; STORE d   -> locals[d]=locals[a]+locals[b] */
+    OP_L2S,     /* LOAD s; STORE d                -> locals[d]=locals[s]            */
+    OP_LISS,    /* LOAD s; PUSHI i; SUB; STORE d  -> locals[d]=locals[s]-i          */
 };
 
 typedef struct { int op; int32_t imm; } Ins;
@@ -155,12 +160,93 @@ static size_t find_dword(const uint8_t *buf, size_t len, uint32_t marker)
     return (size_t)-1;
 }
 
+/* find the first marker at or after `from` — the fused superblocks carry
+ * 2-3 HOLE_SLOT markers and we patch them in source order. */
+static size_t find_dword_from(const uint8_t *buf, size_t len, uint32_t marker,
+                              size_t from)
+{
+    for (size_t k = from; k + 4 <= len; k++) {
+        uint32_t v; memcpy(&v, buf + k, 4);
+        if (v == marker) return k;
+    }
+    return (size_t)-1;
+}
+
+/* ---- fused-superblock peephole matcher -------------------------------
+ * Each returns the number of opcodes consumed (0 = no match). The caller
+ * guarantees no branch targets any INTERIOR pc of the group, so a fused
+ * stencil never skips a reachable entry point. Net stack delta is 0 for
+ * every pattern, so r13 is untouched. */
+static int match_l2as(const Ins *c, int len, int pc)   /* LOAD a;LOAD b;ADD;STORE d */
+{
+    if (pc + 3 >= len) return 0;
+    if (c[pc].op == OP_LOAD && c[pc+1].op == OP_LOAD &&
+        c[pc+2].op == OP_ADD && c[pc+3].op == OP_STORE) return 4;
+    return 0;
+}
+static int match_l2s(const Ins *c, int len, int pc)    /* LOAD s;STORE d */
+{
+    if (pc + 1 >= len) return 0;
+    if (c[pc].op == OP_LOAD && c[pc+1].op == OP_STORE) return 2;
+    return 0;
+}
+static int match_liss(const Ins *c, int len, int pc)   /* LOAD s;PUSHI i;SUB;STORE d */
+{
+    if (pc + 3 >= len) return 0;
+    if (c[pc].op == OP_LOAD && c[pc+1].op == OP_PUSHI &&
+        c[pc+2].op == OP_SUB && c[pc+3].op == OP_STORE) return 4;
+    return 0;
+}
+
+/* TRUE if any branch in the whole program targets an INTERIOR pc of the
+ * candidate group [pc, pc+g-1] — i.e. any pc in (pc, pc+g-1]. If so the
+ * fusion must be REJECTED: a fused stencil executes its group straight
+ * through, so a jump into the middle would skip real work. */
+static int branch_targets_interior(const Ins *c, int len, int pc, int g)
+{
+    for (int q = 0; q < len; q++) {
+        int tgt;
+        if (c[q].op == OP_JMP)      tgt = q + c[q].imm;
+        else if (c[q].op == OP_JLT) tgt = q + c[q].imm;
+        else continue;
+        if (tgt > pc && tgt < pc + g) return 1;   /* strictly interior */
+    }
+    (void)len;
+    return 0;
+}
+
 typedef struct { uint8_t *code; size_t len; } Trace;
 
 static Trace build_trace(const Ins *code, int len)
 {
     Trace t; t.len = 0;
     t.code = (uint8_t*)alloc_exec(1 << 20);
+    /* kind[pc] / grp[pc]: fused-superblock assignment. kind <0 = the pc is an
+     * INTERIOR of a group started earlier (never emits its own stencil);
+     * kind >=0 = the LEADER pc emits that group's fused stencil. Ordinary
+     * single-opcode pcs use their own op value. */
+    int *kind = (int*)malloc(len * sizeof(int));
+    int *glen = (int*)malloc(len * sizeof(int));
+    /* First pass: greedy peephole fusion, guarded so no branch targets an
+     * interior pc of a group (interior pcs are unreachable entry points). */
+    int n_grp = 0;
+    for (int pc = 0; pc < len; pc++) {
+        int g;
+        if ((g = match_l2as(code, len, pc)) && !branch_targets_interior(code, len, pc, g)) {
+            kind[pc] = OP_L2AS; glen[pc] = g;
+            for (int k = 1; k < g; k++) { kind[pc+k] = -1; glen[pc+k] = 0; }
+        } else if ((g = match_liss(code, len, pc)) && !branch_targets_interior(code, len, pc, g)) {
+            kind[pc] = OP_LISS; glen[pc] = g;
+            for (int k = 1; k < g; k++) { kind[pc+k] = -1; glen[pc+k] = 0; }
+        } else if ((g = match_l2s(code, len, pc)) && !branch_targets_interior(code, len, pc, g)) {
+            kind[pc] = OP_L2S; glen[pc] = g;
+            for (int k = 1; k < g; k++) { kind[pc+k] = -1; glen[pc+k] = 0; }
+        } else {
+            kind[pc] = code[pc].op; glen[pc] = 1;
+        }
+        if (kind[pc] >= 0) n_grp++;
+    }
+
     size_t *pc_off = (size_t*)malloc(len * sizeof(size_t));
     const uint8_t *st; size_t sz;
 
@@ -172,7 +258,8 @@ static Trace build_trace(const Ins *code, int len)
     size_t base = t.len;
 
     for (int pc = 0; pc < len; pc++) {
-        switch (code[pc].op) {
+        if (kind[pc] < 0) continue;            /* interior of a fused group */
+        switch (kind[pc]) {
         case OP_PUSHI: st = stencil_pushi; sz = STENCIL_PUSHI_SIZE; break;
         case OP_LOAD:  st = stencil_load;  sz = STENCIL_LOAD_SIZE;  break;
         case OP_STORE: st = stencil_store; sz = STENCIL_STORE_SIZE; break;
@@ -181,6 +268,9 @@ static Trace build_trace(const Ins *code, int len)
         case OP_JMP:   st = stencil_jmp;   sz = STENCIL_JMP_SIZE;   break;
         case OP_JLT:   st = stencil_jlt;   sz = STENCIL_JLT_SIZE;   break;
         case OP_RET:   st = stencil_ret;   sz = STENCIL_RET_SIZE;   break;
+        case OP_L2AS:  st = stencil_l2as;  sz = STENCIL_L2AS_SIZE;  break;
+        case OP_L2S:   st = stencil_l2s;   sz = STENCIL_L2S_SIZE;   break;
+        case OP_LISS:  st = stencil_liss;  sz = STENCIL_LISS_SIZE;  break;
         default:       st = stencil_jmp;   sz = STENCIL_JMP_SIZE;   break;
         }
         pc_off[pc] = t.len;
@@ -194,11 +284,13 @@ static Trace build_trace(const Ins *code, int len)
     t.len += STENCIL_RET_SIZE;
 
     for (int pc = 0; pc < len; pc++) {
+        if (kind[pc] < 0) continue;            /* interior of a fused group */
         size_t off = pc_off[pc];
-        int op = code[pc].op;
-        /* fallthrough target: next pc, or end stub for the last insn */
-        int fall_pc = (pc + 1 < len) ? pc + 1 : -1;
-        /* size of THIS pc's stencil (sz was clobbered by the emit loop) */
+        int op = kind[pc];
+        int g = glen[pc];
+        /* fallthrough target: the pc AFTER the whole group, or end stub */
+        int after = pc + g;
+        int fall_pc = (after < len) ? after : -1;
         switch (op) {
         case OP_PUSHI: sz = STENCIL_PUSHI_SIZE; break;
         case OP_LOAD:  sz = STENCIL_LOAD_SIZE;  break;
@@ -208,38 +300,14 @@ static Trace build_trace(const Ins *code, int len)
         case OP_JMP:   sz = STENCIL_JMP_SIZE;   break;
         case OP_JLT:   sz = STENCIL_JLT_SIZE;   break;
         case OP_RET:   sz = STENCIL_RET_SIZE;   break;
+        case OP_L2AS:  sz = STENCIL_L2AS_SIZE;  break;
+        case OP_L2S:   sz = STENCIL_L2S_SIZE;   break;
+        case OP_LISS:  sz = STENCIL_LISS_SIZE;  break;
         default:       sz = STENCIL_JMP_SIZE;   break;
         }
-        if (op == OP_PUSHI || op == OP_LOAD || op == OP_STORE) {
-            /* The marker dword sits AFTER the opcode byte at an OP-DEPENDENT
-             * offset: PUSHI imm at +1 (`b9 <imm32>`, marker at +5), LOAD slot at
-             * +1, STORE slot at +6 (the value read comes first). Scan ONLY this
-             * stencil's own bytes — a fixed 64-byte window bleeds into the next
-             * stencil and patches its hole instead. */
-            size_t scan = off + 1;
-            size_t scanlen = sz - 1;
-            uint32_t marker = (op == OP_PUSHI) ? HOLE_IMM : HOLE_SLOT;
-            size_t h = find_dword(t.code + scan, scanlen, marker);
-            if (h != (size_t)-1) {
-                int32_t v = code[pc].imm;
-                memcpy(t.code + scan + h, &v, 4);
-            }
-            size_t j = find_jmp_disp(t.code + off, sz);
-            if (j != (size_t)-1) {
-                int32_t dest = (fall_pc >= 0) ? (int32_t)pc_off[fall_pc]
-                                              : (int32_t)end_off;
-                int32_t disp = dest - (int32_t)(off + j + 4);
-                memcpy(t.code + off + j, &disp, 4);
-            }
-        } else if (op == OP_ADD || op == OP_SUB) {
-            size_t j = find_jmp_disp(t.code + off, sz);
-            if (j != (size_t)-1) {
-                int32_t dest = (fall_pc >= 0) ? (int32_t)pc_off[fall_pc]
-                                              : (int32_t)end_off;
-                int32_t disp = dest - (int32_t)(off + j + 4);
-                memcpy(t.code + off + j, &disp, 4);
-            }
-        } else if (op == OP_JMP) {
+        /* Patch all jmp disp holes (fused stencils carry exactly one; jlt
+         * carries its taken-target separately). */
+        if (op == OP_JMP) {
             size_t j = find_jmp_disp(t.code + off, sz);
             if (j != (size_t)-1) {
                 int target = pc + code[pc].imm;
@@ -252,6 +320,39 @@ static Trace build_trace(const Ins *code, int len)
             if (k != (size_t)-1) {
                 int32_t disp = (int32_t)pc_off[target] - (int32_t)(off + k + 4);
                 memcpy(t.code + off + k, &disp, 4);
+            }
+            size_t j = find_jmp_disp(t.code + off, sz);
+            if (j != (size_t)-1) {
+                int32_t dest = (fall_pc >= 0) ? (int32_t)pc_off[fall_pc]
+                                              : (int32_t)end_off;
+                int32_t disp = dest - (int32_t)(off + j + 4);
+                memcpy(t.code + off + j, &disp, 4);
+            }
+        } else {
+            /* Operand-carrying stencil: patch every marker in source order,
+             * then the single jmp disp. For a fused group the operand values
+             * come from the group's own opcodes in order. */
+            size_t scan = off + 1;
+            size_t scanlen = sz - 1;
+            size_t h = 0;
+            for (int k = 0; k < g; k++) {
+                int opk = code[pc + k].op;
+                /* Only LOAD/STORE (slot) and PUSHI (imm) carry an operand the
+                 * stencil has a marker for. ADD/SUB inside a fused group
+                 * operate on values already in registers and have NO marker —
+                 * skip them or find_dword_from would consume the NEXT
+                 * operand's slot marker and mis-patch. */
+                if (opk == OP_ADD || opk == OP_SUB || opk == OP_RET) continue;
+                uint32_t marker = (opk == OP_PUSHI) ? HOLE_IMM : HOLE_SLOT;
+                h = find_dword_from(t.code + scan, scanlen, marker, h);
+                if (h == (size_t)-1) {
+                    fprintf(stderr, "candp: group pc=%d op=%d: marker %u for operand k=%d not found\n",
+                            pc, op, marker, k);
+                    exit(1);
+                }
+                int32_t v = code[pc + k].imm;
+                memcpy(t.code + scan + h, &v, 4);
+                h += 4;   /* advance past this marker for the next find */
             }
             size_t j = find_jmp_disp(t.code + off, sz);
             if (j != (size_t)-1) {
@@ -279,6 +380,8 @@ static Trace build_trace(const Ins *code, int len)
         }
     }
     (void)end_off;
+    (void)base;
+    free(kind); free(glen);
     free(pc_off);
     return t;
 }

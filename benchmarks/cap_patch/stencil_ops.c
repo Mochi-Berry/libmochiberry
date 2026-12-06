@@ -119,6 +119,55 @@ void cp_jmp(void) {
     );
 }
 
+/* ---- fused superblocks (peephole, no r13 traffic) ----------------------
+ * These collapse the common straight-line groups in real bytecode into ONE
+ * stencil so the hot loop pays no per-op dispatch and no value-stack
+ * round-trip. Each is written for net stack delta 0, so r13 is untouched.
+ * Slot/imm operands are patched in order by find_dword (first, then next).
+ * ----------------------------------------------------------------------- */
+
+/* LOAD s1; LOAD s2; ADD; STORE d   ->  locals[d] = locals[s1] + locals[s2]
+ * NOTE: locals[] sits at offset 0 of Ctx (offset 64 is the value stack), so
+ * these read/write (%r15,%rdx,8) directly — no +64 base and no r13 traffic. */
+__attribute__((naked, section(".stencil.l2as")))
+void cp_load2add_store(void) {
+    __asm__ volatile(
+        "mov  $0x5a5a0003, %edx     \n"   /* HOLE_SLOT #1 = s1 */
+        "mov  (%r15,%rdx,8), %rax   \n"   /* locals[s1] */
+        "mov  $0x5a5a0003, %edx     \n"   /* HOLE_SLOT #2 = s2 */
+        "add  (%r15,%rdx,8), %rax   \n"   /* + locals[s2] */
+        "mov  $0x5a5a0003, %edx     \n"   /* HOLE_SLOT #3 = d  */
+        "mov  %rax, (%r15,%rdx,8)   \n"   /* locals[d] = sum */
+        "jmp  0x2aaaaaaa            \n"   /* HOLE_JMP -> next */
+    );
+}
+
+/* LOAD s; STORE d   ->  locals[d] = locals[s]  (local-to-local move) */
+__attribute__((naked, section(".stencil.l2s")))
+void cp_load_store(void) {
+    __asm__ volatile(
+        "mov  $0x5a5a0003, %edx     \n"   /* HOLE_SLOT #1 = s */
+        "mov  (%r15,%rdx,8), %rax   \n"
+        "mov  $0x5a5a0003, %edx     \n"   /* HOLE_SLOT #2 = d */
+        "mov  %rax, (%r15,%rdx,8)   \n"
+        "jmp  0x2aaaaaaa            \n"   /* HOLE_JMP -> next */
+    );
+}
+
+/* LOAD s; PUSHI imm; SUB; STORE d  ->  locals[d] = locals[s] - imm
+ * (SUB is a-b with a = locals[s], b = the immediate) */
+__attribute__((naked, section(".stencil.liss")))
+void cp_loadi_sub_store(void) {
+    __asm__ volatile(
+        "mov  $0x5a5a0003, %edx     \n"   /* HOLE_SLOT #1 = s */
+        "mov  (%r15,%rdx,8), %rax   \n"   /* locals[s] */
+        "sub  $0x5a5a0001, %rax     \n"   /* HOLE_IMM  = imm  (locals[s] - imm) */
+        "mov  $0x5a5a0003, %edx     \n"   /* HOLE_SLOT #2 = d */
+        "mov  %rax, (%r15,%rdx,8)   \n"
+        "jmp  0x2aaaaaaa            \n"   /* HOLE_JMP -> next */
+    );
+}
+
 __attribute__((naked, section(".stencil.jlt")))
 void cp_jlt(void) {
     __asm__ volatile(

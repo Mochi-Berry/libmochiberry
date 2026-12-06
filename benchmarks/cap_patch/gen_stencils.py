@@ -14,6 +14,10 @@ HANDLERS = {
     "cp_entry": "entry", "cp_pushi": "pushi", "cp_load": "load",
     "cp_store": "store", "cp_add": "add", "cp_sub": "sub",
     "cp_jmp": "jmp", "cp_jlt": "jlt", "cp_ret": "ret",
+    # fused superblocks (peephole, no r13 traffic)
+    "cp_load2add_store": "l2as",
+    "cp_load_store": "l2s",
+    "cp_loadi_sub_store": "liss",
 }
 
 def native(p):
