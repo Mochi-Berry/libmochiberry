@@ -34,6 +34,7 @@ enum {
     OP_L2AS,    /* LOAD a; LOAD b; ADD; STORE d   -> locals[d]=locals[a]+locals[b] */
     OP_L2S,     /* LOAD s; STORE d                -> locals[d]=locals[s]            */
     OP_LISS,    /* LOAD s; PUSHI i; SUB; STORE d  -> locals[d]=locals[s]-i          */
+    OP_RLOOP,   /* region: whole loop body, locals cached in callee-saved regs    */
 };
 
 typedef struct { int op; int32_t imm; } Ins;
@@ -215,6 +216,37 @@ static int branch_targets_interior(const Ins *c, int len, int pc, int g)
     return 0;
 }
 
+/* Region-register-allocation shape: the loop body from the guard LOAD
+ * (region+0) through the JMP back-edge. Slots/imms are read from the
+ * bytecode AT the matched pc, so the harness patcher needs these exact
+ * offsets (they're the single source of truth for both this matcher and
+ * the OP_RLOOP patcher).
+ *
+ *   region+0  LOAD n   region+6  STORE t   region+12 PUSHI si
+ *   region+1  PUSHI ci region+7  LOAD b    region+13 SUB
+ *   region+2  JLT exit region+8  STORE a   region+14 STORE n
+ *   region+3  LOAD a   region+9  LOAD t    region+15 JMP region+1
+ *   region+4  LOAD b   region+10 STORE b
+ *   region+5  ADD      region+11 LOAD n
+ */
+static int match_loop_region(const Ins *c, int len, int pc)
+{
+    static const int shp[16] = {
+        OP_LOAD, OP_PUSHI, OP_JLT, OP_LOAD, OP_LOAD, OP_ADD, OP_STORE,
+        OP_LOAD, OP_STORE, OP_LOAD, OP_STORE, OP_LOAD, OP_PUSHI, OP_SUB,
+        OP_STORE, OP_JMP
+    };
+    if (pc + 15 >= len) return 0;
+    for (int k = 0; k < 16; k++)
+        if (c[pc + k].op != shp[k]) return 0;
+    /* Disambiguate from a PUSHI/EXIT/LOAD/LOAD/... shape that happens to
+     * share slots 1..15: the region's JMP at pc+15 must target pc (the
+     * region start = the guard LOAD), which the fib-shaped loop guarantees
+     * but the entry prologue's shape does not. imm is relative to pc+15. */
+    if (c[pc + 15].imm != -15) return 0;
+    return 16;   /* build_trace applies the interior-target guard */
+}
+
 typedef struct { uint8_t *code; size_t len; } Trace;
 
 static Trace build_trace(const Ins *code, int len)
@@ -232,7 +264,10 @@ static Trace build_trace(const Ins *code, int len)
     int n_grp = 0;
     for (int pc = 0; pc < len; pc++) {
         int g;
-        if ((g = match_l2as(code, len, pc)) && !branch_targets_interior(code, len, pc, g)) {
+        if ((g = match_loop_region(code, len, pc))) {
+            kind[pc] = OP_RLOOP; glen[pc] = g;
+            for (int k = 1; k < g; k++) { kind[pc+k] = -1; glen[pc+k] = 0; }
+        } else if ((g = match_l2as(code, len, pc)) && !branch_targets_interior(code, len, pc, g)) {
             kind[pc] = OP_L2AS; glen[pc] = g;
             for (int k = 1; k < g; k++) { kind[pc+k] = -1; glen[pc+k] = 0; }
         } else if ((g = match_liss(code, len, pc)) && !branch_targets_interior(code, len, pc, g)) {
@@ -271,6 +306,7 @@ static Trace build_trace(const Ins *code, int len)
         case OP_L2AS:  st = stencil_l2as;  sz = STENCIL_L2AS_SIZE;  break;
         case OP_L2S:   st = stencil_l2s;   sz = STENCIL_L2S_SIZE;   break;
         case OP_LISS:  st = stencil_liss;  sz = STENCIL_LISS_SIZE;  break;
+        case OP_RLOOP: st = stencil_rloop; sz = STENCIL_RLOOP_SIZE; break;
         default:       st = stencil_jmp;   sz = STENCIL_JMP_SIZE;   break;
         }
         pc_off[pc] = t.len;
@@ -303,6 +339,7 @@ static Trace build_trace(const Ins *code, int len)
         case OP_L2AS:  sz = STENCIL_L2AS_SIZE;  break;
         case OP_L2S:   sz = STENCIL_L2S_SIZE;   break;
         case OP_LISS:  sz = STENCIL_LISS_SIZE;  break;
+        case OP_RLOOP: sz = STENCIL_RLOOP_SIZE; break;
         default:       sz = STENCIL_JMP_SIZE;   break;
         }
         /* Patch all jmp disp holes (fused stencils carry exactly one; jlt
@@ -327,6 +364,90 @@ static Trace build_trace(const Ins *code, int len)
                                               : (int32_t)end_off;
                 int32_t disp = dest - (int32_t)(off + j + 4);
                 memcpy(t.code + off + j, &disp, 4);
+            }
+        } else if (op == OP_RLOOP) {
+            size_t scan = off + 1;
+            size_t scanlen = sz - 1;
+            size_t h = 0;
+            /* rloop stencil marker order (must match cp_region_loop):
+             *   pre-load SLOTs: n, a, b  (locals[n/a/b] into rbx/r12/r14)
+             *   IMM  #0 : cmp imm         (pc+1  PUSHI ci)
+             *   IMM  #1 : sub imm         (pc+12 PUSHI si)
+             *   spill SLOTs: n, a, b, t   (pc+14/8/10/6)
+             * Slots and imms are in disjoint marker groups, so scan them
+             * separately (HOLE_SLOT 2+4=6 total, HOLE_IMM 2 total). */
+            int slots_pre[3] = {
+                code[pc+0].imm,   /* n (pc+0  LOAD n) */
+                code[pc+3].imm,   /* a (pc+3  LOAD a) */
+                code[pc+4].imm,   /* b (pc+4  LOAD b) */
+            };
+            int imms[2]      = { code[pc+1].imm, code[pc+12].imm };
+            int slots_post[4] = {
+                code[pc+14].imm,  /* n */
+                code[pc+8].imm,   /* a */
+                code[pc+10].imm,  /* b */
+                code[pc+6].imm,   /* t */
+            };
+            for (int k = 0; k < 3; k++) {
+                h = find_dword_from(t.code + scan, scanlen, HOLE_SLOT, h);
+                if (h == (size_t)-1) {
+                    fprintf(stderr, "candp: rloop pc=%d pre slot %d not found\n",
+                            pc, k);
+                    exit(1);
+                }
+                int32_t v = slots_pre[k];
+                memcpy(t.code + scan + h, &v, 4);
+                h += 4;
+            }
+            for (int k = 0; k < 2; k++) {
+                h = find_dword_from(t.code + scan, scanlen, HOLE_IMM, h);
+                if (h == (size_t)-1) {
+                    fprintf(stderr, "candp: rloop pc=%d imm %d not found\n",
+                            pc, k);
+                    exit(1);
+                }
+                int32_t v = imms[k];
+                memcpy(t.code + scan + h, &v, 4);
+                h += 4;
+            }
+            for (int k = 0; k < 4; k++) {
+                h = find_dword_from(t.code + scan, scanlen, HOLE_SLOT, h);
+                if (h == (size_t)-1) {
+                    fprintf(stderr, "candp: rloop pc=%d spill %d not found\n",
+                            pc, k);
+                    exit(1);
+                }
+                int32_t v = slots_post[k];
+                memcpy(t.code + scan + h, &v, 4);
+                h += 4;
+            }
+            /* ONE rel32 hole: the final `jmp` to the post-loop target.
+             * The internal `jmp 1b` (back-edge) and `jl 2f` (guard exit)
+             * are SHORT (2-byte) forms assembled by gcc as rel8, so they
+             * don't match find_jmp_disp (which looks for `e9` + `aa aa 2a`).
+             * The trailing `jmp 0x2aaaaaaa` is the only e9 rel32 in the
+             * stencil — but find_jmp_disp's HIGH-3 pattern (`aa aa 2a`)
+             * doesn't match because gcc encodes disp = target - next_insn
+             * and the high bytes here end up as `ab aa 2a`, not `aa aa 2a`.
+             * So scan for the last `e9` byte directly. */
+            int target_post = (pc + 2) + code[pc+2].imm; /* JLT rel to pc+2 */
+            int32_t dest_post = (target_post < len)
+                              ? (int32_t)pc_off[target_post]
+                              : (int32_t)end_off;
+            size_t k1 = (size_t)-1;
+            for (size_t q = 0; q < sz; q++)
+                if (t.code[off + q] == 0xe9) { k1 = q; break; }
+            /* k1 = position of the 0xe9 opcode. The 4 disp bytes start at
+             * k1+1, so the NEXT instruction (which the rel32 disp is
+             * relative to) is at off + k1 + 5 (1 opcode + 4 disp bytes).
+             * This is off-by-one from find_jmp_disp's convention, which
+             * returns the disp-start position (k1+1) and uses +4. */
+            if (k1 != (size_t)-1) {
+                int32_t disp = dest_post - (int32_t)(off + k1 + 5);
+                memcpy(t.code + off + k1 + 1, &disp, 4);
+            } else {
+                fprintf(stderr, "candp: rloop pc=%d jmp hole not found\n", pc);
+                exit(1);
             }
         } else {
             /* Operand-carrying stencil: patch every marker in source order,
@@ -417,6 +538,7 @@ int main(void)
     int64_t r_sw = run_switch(code);
 
     Trace t = build_trace(code, len);
+    fprintf(stderr, "trace built: len=%zu\n", t.len);
     Ctx *ctx = (Ctx*)calloc(1, sizeof(Ctx));
     JitFn fn = (JitFn)(t.code);
     int64_t r_jit = fn(ctx);

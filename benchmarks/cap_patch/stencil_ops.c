@@ -168,6 +168,121 @@ void cp_loadi_sub_store(void) {
     );
 }
 
+/* ---- region register allocation (loop body lives in registers) ---------
+ * A single-entry region that spans the WHOLE loop body (guard + t=a+b +
+ * a=b + b=t + n-=1 + back-edge) gets its locals cached in callee-saved
+ * registers for the entire loop, so the hot path pays NO memory traffic
+ * for locals at all — only the exit path spills them back.
+ *
+ * Shape matched by match_loop_region (slot indices are patched, so this is
+ * shape-generic, not fib-specific):
+ *   pc+0 : LOAD n          -> rbx
+ *   pc+1 : PUSHI cmp_imm
+ *   pc+2 : JLT -> exit
+ *   pc+3 : LOAD a          -> r12
+ *   pc+4 : LOAD b          -> r14
+ *   pc+5 : ADD
+ *   pc+6 : STORE t         -> rbp
+ *   pc+7 : LOAD b
+ *   pc+8 : STORE a
+ *   pc+9 : LOAD t
+ *   pc+10: STORE b
+ *   pc+11: LOAD n
+ *   pc+12: PUSHI sub_imm
+ *   pc+13: SUB
+ *   pc+14: STORE n
+ *   pc+15: JMP -> region start
+ *
+ * Registers: rbx=n, r12=a, r14=b, rbp=t (all callee-saved, saved by the
+ * entry stub, restored by ret). r13 (value-stack ptr) is untouched — the
+ * guard's LOAD/PUSHI/JLT and the SUB fold into register compares, net
+ * stack delta 0. On the taken-exit path the 4 dirty locals are spilled to
+ * their memory slots so the rest of the trace (LOAD a; RET) reads memory
+ * as usual. */
+/* ---- region register allocation (loop body in registers) ---------------
+ * ONE stencil that replaces 16 bytecode ops: the loop's 5 hot data ops
+ * (t=a+b, a=b, b=t, n-=imm) run on callee-saved REGISTERS, so the hot path
+ * touches memory zero times per iteration (only the loop-carried cmp/sub
+ * touch rbx). The shape matcher below ties this to 16 ops:
+ *
+ *   pc+0 : LOAD n     rbx <- locals[n]        (only on first entry)
+ *   pc+1 : PUSHI ci   (guard's compare imm)
+ *   pc+2 : JLT  exit
+ *   pc+3 : LOAD a     r12 <- locals[a]
+ *   pc+4 : LOAD b     r14 <- locals[b]
+ *   pc+5 : ADD        rbp = r12 + r14         (t computed into rbp)
+ *   pc+6 : STORE t    (rbp is t; slot index is patched but not read here)
+ *   pc+7 : LOAD b     (value already in r14)
+ *   pc+8 : STORE a    r12 <- r14
+ *   pc+9 : LOAD t     (value already in rbp)
+ *   pc+10: STORE b    r14 <- rbp
+ *   pc+11: LOAD n     (value already in rbx)
+ *   pc+12: PUSHI si   (sub imm)
+ *   pc+13: SUB        rbx -= si
+ *   pc+14: STORE n    (slot patched, not read here)
+ *   pc+15: JMP  back to pc+1
+ *
+ * Slots patched (in stencil order): a, b, n. Imms: cmp, sub. On exit the
+ * registers are dropped and the post-loop code re-reads a from memory —
+ * the STORE at pc+6 is elided, so it MUST be the last write to t before
+ * the exit (which is true in every fib-shaped loop: t dies inside).
+ */
+__attribute__((naked, section(".stencil.rloop")))
+void cp_region_loop(void) {
+    __asm__ volatile(
+        /* Region-register-allocated loop body. One stencil replaces the
+         * 16-op bytecode loop. Locals live in callee-saved registers for
+         * the WHOLE loop, not per iteration:
+         *   rbx = n, r12 = a, r14 = b, rbp = t (computed each iteration)
+         * The value-stack pointer r13 is untouched inside the loop; the
+         * guard's (n < ci) test runs directly on the register.
+         *
+         * Marker layout (byte-stream order):
+         *   pre-load SLOTs (3): n, a, b
+         *   IMM  #0: cmp imm
+         *   IMM  #1: sub imm
+         *   spill SLOTs (4): n, a, b, t  (only on exit)
+         *   HOLE_JMP #2 at the very end -> post-loop target
+         * Internal control flow (jl 2f, jmp 1b) uses LOCAL labels so only
+         * the final `jmp` is an unpatched HOLE_JMP.
+         *
+         * Slot indices are 8-byte element indices, so each `mov` to/from
+         * locals pre-multiples the slot by 8 (shl $3) in a scratch reg. */
+        "mov  $0x5a5a0003, %rcx     \n"   /* HOLE_SLOT #0 = n slot      */
+        "shl  $3, %rcx              \n"
+        "mov  (%r15,%rcx,1), %rbx   \n"   /* rbx = locals[n]            */
+        "mov  $0x5a5a0003, %rcx     \n"   /* HOLE_SLOT #1 = a slot      */
+        "shl  $3, %rcx              \n"
+        "mov  (%r15,%rcx,1), %r12   \n"   /* r12 = locals[a]            */
+        "mov  $0x5a5a0003, %rcx     \n"   /* HOLE_SLOT #2 = b slot      */
+        "shl  $3, %rcx              \n"
+        "mov  (%r15,%rcx,1), %r14   \n"   /* r14 = locals[b]            */
+        "1:                             \n"
+        "cmp  $0x5a5a0001, %rbx     \n"   /* HOLE_IMM  #0 = cmp imm     */
+        "jl   2f                    \n"
+        "mov  %r12, %rbp            \n"   /* t = a                      */
+        "add  %r14, %rbp            \n"   /* t += b                     */
+        "mov  %r14, %r12            \n"   /* a = b                      */
+        "mov  %rbp, %r14            \n"   /* b = t                      */
+        "sub  $0x5a5a0001, %rbx     \n"   /* HOLE_IMM  #1 = sub imm     */
+        "jmp  1b                    \n"   /* loop back to the guard     */
+        "2:                             \n"
+        "mov  $0x5a5a0003, %rcx     \n"   /* HOLE_SLOT #3 = n (spill)   */
+        "shl  $3, %rcx              \n"
+        "mov  %rbx, (%r15,%rcx,1)   \n"
+        "mov  $0x5a5a0003, %rcx     \n"   /* HOLE_SLOT #4 = a (spill)   */
+        "shl  $3, %rcx              \n"
+        "mov  %r12, (%r15,%rcx,1)   \n"
+        "mov  $0x5a5a0003, %rcx     \n"   /* HOLE_SLOT #5 = b (spill)   */
+        "shl  $3, %rcx              \n"
+        "mov  %r14, (%r15,%rcx,1)   \n"
+        "mov  $0x5a5a0003, %rcx     \n"   /* HOLE_SLOT #6 = t (spill)   */
+        "shl  $3, %rcx              \n"
+        "mov  %rbp, (%r15,%rcx,1)   \n"
+        "jmp  0x2aaaaaaa            \n"   /* HOLE_JMP  #2 -> post-loop  */
+    );
+}
+
 __attribute__((naked, section(".stencil.jlt")))
 void cp_jlt(void) {
     __asm__ volatile(

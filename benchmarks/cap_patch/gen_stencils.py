@@ -18,6 +18,8 @@ HANDLERS = {
     "cp_load2add_store": "l2as",
     "cp_load_store": "l2s",
     "cp_loadi_sub_store": "liss",
+    # region register allocation (whole loop body in callee-saved regs)
+    "cp_region_loop": "rloop",
 }
 
 def native(p):
