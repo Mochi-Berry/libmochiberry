@@ -41,7 +41,7 @@ echo "      interpreter: ${I_MS} ms  ($OUT_I)"
 # --- 2. JIT ---------------------------------------------------------------
 echo "[2/3] JIT (cc -O2 -> dlopen, cached dispatch)..."
 mkdir -p build
-cc -O2 -I. -Idist/include benchmarks/bench_jit.c mbjs-jit.c \
+cc -O2 -I. -Idist/include benchmarks/bench_jit.c mbjs-jit.c mbjs-turboj.c \
     -Ldist -lmochiberry -Wl,-rpath,"\$ORIGIN/../dist" -o build/bench-jit -lm -ldl || {
     echo "      FAIL: could not build the JIT benchmark harness" >&2
     exit 1

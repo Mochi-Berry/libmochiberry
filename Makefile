@@ -124,7 +124,7 @@ jscheck:
 # (mbjs_sources); adding them here makes 'make mbjsc' build the real binary
 # instead of only syntax-checking mbjsc.c.
 MBJS_ENGINE_SRC = dtoa.c libregexp.c libunicode.c mbjs.c mbjs-mem.c \
-                  mbjs-jit.c mbjs-llvm.c mbjs-mulch.c mbjs-superset.c
+                  mbjs-jit.c mbjs-turboj.c mbjs-llvm.c mbjs-mulch.c mbjs-superset.c
 
 mbjsc: mbjsc.c $(MBJS_ENGINE_SRC) mbjsc.ico mbjsc.rc
 	@if command -v windres >/dev/null 2>&1; then \
@@ -206,8 +206,9 @@ memtest: $(BUILD_DIR)
 	$(BUILD_DIR)/test-mem
 
 jittest: $(BUILD_DIR) libmochiberry
-	cmake --build $(BUILD_DIR) --target test-jit -j $(JOBS)
+	cmake --build $(BUILD_DIR) --target test-jit test-turboj -j $(JOBS)
 	$(BUILD_DIR)/test-jit
+	$(BUILD_DIR)/test-turboj
 
 libmochiberry:
 	sh scripts/build-libmochiberry.sh

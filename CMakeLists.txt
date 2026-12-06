@@ -276,6 +276,7 @@ set(mbjs_sources
     mbjs.c
     mbjs-mem.c
     mbjs-jit.c
+    mbjs-turboj.c
     mbjs-llvm.c
     mbjs-mulch.c
     mbjs-superset.c
@@ -572,6 +573,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mbjs-jit.c" AND EXISTS "${CMAKE_CURRENT_S
     add_executable(test-jit
         tests/test_jit.c
         mbjs-jit.c
+        mbjs-turboj.c
     )
     target_include_directories(test-jit PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -582,6 +584,15 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mbjs-jit.c" AND EXISTS "${CMAKE_CURRENT_S
     set_target_properties(test-jit PROPERTIES
         BUILD_RPATH ${CMAKE_CURRENT_SOURCE_DIR}/dist)
 endif()
+
+# Direct machine-code tier (MochiJIT Tier 0 + TurboJet Tier 1).
+add_executable(test-turboj
+    tests/test_turboj.c
+    mbjs-turboj.c
+)
+target_include_directories(test-turboj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(test-turboj PRIVATE ${mbjs_defines})
+target_link_libraries(test-turboj PRIVATE mbjs)
 
 # Unicode generator
 #

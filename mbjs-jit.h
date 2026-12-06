@@ -9,11 +9,19 @@
  *   - A "compiled function" is a plain C function pointer with the same
  *     signature as MBJS_Call(): (ctx, this_val, argc, argv) -> MBJSValue.
  *
- *   - The built-in backend (MBJS_JIT_BACKEND_CC) compiles a JS source string
- *     to native machine code *at runtime* — the source is wrapped in a tiny C
- *     shim, compiled with the system C compiler (-O2), and loaded with
- *     dlopen(). This is a real compile-on-first-use JIT pipeline; it is how
- *     you get JIT on any host that has a C toolchain.
+ *   - Tier 0 (MochiJIT, mbjs-turboj.c) emits x86-64 machine code directly:
+ *     source -> parser -> template emitter -> executable memory. There is no
+ *     C compiler, no temporary file and no dlopen, so compilation is measured
+ *     in microseconds. Tier 1 (TurboJet) is the guarded fast path on top of
+ *     it: int32 arguments enter native code, everything else (strings,
+ *     doubles, overflow, division by zero, unsupported operations) deopts to
+ *     the interpreter with the original JS semantics.
+ *
+ *   - The general-purpose backend (MBJS_JIT_BACKEND_CC) remains the fallback
+ *     for sources outside the Tier 0 subset: the source is wrapped in a tiny
+ *     C shim, compiled with the system C compiler (-O2), and loaded with
+ *     dlopen(). This is how you get JIT for arbitrary JS on any host that
+ *     has a C toolchain.
  *
  *   - On bare-metal / custom OSes there is no compiler and no dlopen, so the
  *     backend resolves to MBJS_JIT_BACKEND_NONE and mbjs_jit_compile()
@@ -43,9 +51,9 @@ extern "C" {
 #endif
 
 typedef enum MBJSJitBackend {
-    MBJS_JIT_BACKEND_AUTO = 0, /* resolve to CC when a toolchain is available */
-    MBJS_JIT_BACKEND_NONE,     /* interpreter only; compilation always fails   */
-    MBJS_JIT_BACKEND_CC,       /* runtime C compilation + dlopen               */
+    MBJS_JIT_BACKEND_AUTO = 0, /* Tier 0/1 first, CC fallback when available  */
+    MBJS_JIT_BACKEND_NONE,     /* interpreter only; compilation always fails  */
+    MBJS_JIT_BACKEND_CC,       /* force runtime C compilation + dlopen        */
 } MBJSJitBackend;
 
 /* A JIT-compiled function. Same contract as MBJS_Call(); the return value is
@@ -66,7 +74,24 @@ typedef struct MBJSJitStats {
     unsigned long cache_disk_misses;/* persistent cache: compiled and stored */
     unsigned long cache_disk_writes;/* persistent cache: .so stored on disk  */
     unsigned long cache_disk_errors;/* persistent cache: store/load failures */
+    /* Tier 0/1 direct machine-code path (MochiJIT/TurboJet). */
+    unsigned long turbo_compiles;      /* sources emitted as x86-64 code     */
+    unsigned long turbo_compile_fails; /* sources outside the fast subset    */
+    unsigned long turbo_compile_us;    /* cumulative compile latency (µs)     */
+    unsigned long turbo_calls;         /* entries into the Tier 1 guard      */
+    unsigned long turbo_deopts;        /* guard/overflow bailouts            */
 } MBJSJitStats;
+
+/* Execution tiers exposed by the JIT object. Tier 0 is the direct x86-64
+ * template emitter (no C toolchain); Tier 1 is the guarded/deoptimizing
+ * fast path built on top of it. The CC backend remains the general-purpose
+ * fallback for sources the template compiler does not understand. */
+typedef enum MBJSJitTier {
+    MBJS_JIT_TIER_NONE = 0,   /* interpreter only                          */
+    MBJS_JIT_TIER_MOCHI = 1,  /* Tier 0: direct template emission          */
+    MBJS_JIT_TIER_TURBO = 2,  /* Tier 1: guarded int fast path + deopt     */
+    MBJS_JIT_TIER_CC = 3      /* runtime C compilation + dlopen fallback   */
+} MBJSJitTier;
 
 typedef struct MBJSJitOptions {
     const char *cc;        /* compiler binary; NULL = $CC, then "cc"          */
@@ -86,15 +111,25 @@ typedef struct MBJSJitOptions {
 
 typedef struct MBJSJit MBJSJit;
 
-/* Create a JIT with the requested backend. AUTO resolves to CC only when a C
- * compiler and dlopen are actually available (never on bare-metal builds).
- * `opts` may be NULL for defaults. Returns NULL only on allocation failure. */
+/* Create a JIT with the requested backend. AUTO tries the direct machine-code
+ * tier first and keeps CC as the fallback for unsupported sources; it
+ * resolves to interpreter-only when no C compiler + dlopen are available.
+ * Passing CC explicitly forces the runtime-C backend, skipping the direct
+ * tier entirely. `opts` may be NULL for defaults. Returns NULL only on
+ * allocation failure. */
 MBJS_EXTERN MBJSJit *mbjs_jit_new(MBJSJitBackend backend, const MBJSJitOptions *opts);
 
 MBJS_EXTERN void mbjs_jit_free(MBJSJit *jit);
 
 /* Resolved backend name: "cc", "none". */
 MBJS_EXTERN const char *mbjs_jit_backend_name(const MBJSJit *jit);
+
+/* Highest tier this JIT instance has actually used:
+ * "none" (nothing compiled yet), "mochijit" (Tier 0 direct machine code),
+ * "turbojet" (Tier 1 guarded fast path) or "cc" (runtime C compilation
+ * fallback). */
+MBJS_EXTERN const char *mbjs_jit_tier_name(const MBJSJit *jit);
+MBJS_EXTERN MBJSJitTier mbjs_jit_tier(const MBJSJit *jit);
 
 /* Last error message from a failed compile (empty string if none). The
  * returned pointer is owned by the JIT. */

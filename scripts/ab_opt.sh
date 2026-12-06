@@ -19,7 +19,7 @@ cd "$ROOT"
 
 BASE_CFLAGS="-std=gnu11 -D_GNU_SOURCE -I. -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-ident -fno-jump-tables"
 LDFLAGS="-Wl,--gc-sections"
-ENGINE="dtoa libregexp libunicode mbjs mbjs-mem mbjs-mulch mbjs-superset mbjs-inline mbjs-jit mbjs-llvm"
+ENGINE="dtoa libregexp libunicode mbjs mbjs-mem mbjs-mulch mbjs-superset mbjs-inline mbjs-jit mbjs-turboj mbjs-llvm"
 
 build_variant() {   # $1 = name, $2 = opt level
     local name="$1" opt="$2"

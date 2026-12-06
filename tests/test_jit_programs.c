@@ -150,9 +150,11 @@ int main(void)
 
         /* JIT stats */
         st = mbjs_jit_stats(jit);
-        printf("JIT stats: compile_ok=%lu cache_hits=%lu native_calls=%lu\n",
-               (unsigned long)st.compile_ok, (unsigned long)st.cache_hits,
-               (unsigned long)st.native_calls);
+        printf("JIT stats: tier=%s compile_ok=%lu turbo_compiles=%lu "
+               "cache_hits=%lu native_calls=%lu\n",
+               mbjs_jit_tier_name(jit), (unsigned long)st.compile_ok,
+               (unsigned long)st.turbo_compiles,
+               (unsigned long)st.cache_hits, (unsigned long)st.native_calls);
     } else {
         printf("JIT backend = none (skipping JIT compile tests)\n");
         printf("Falling back to interpreter for both programs.\n\n");

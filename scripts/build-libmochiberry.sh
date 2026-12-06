@@ -67,7 +67,7 @@ echo "writing libmochiberry.pc..."
 } > dist/libmochiberry.pc
 
 echo "copying headers..."
-cp mbjs.h mbjs-version.h mbjs-libc.h mbjs-mem.h mbjs-jit.h dist/include/ 2>/dev/null || \
+cp mbjs.h mbjs-version.h mbjs-libc.h mbjs-mem.h mbjs-jit.h mbjs-turboj.h dist/include/ 2>/dev/null || \
     cp mbjs.h mbjs-version.h mbjs-libc.h mbjs-mem.h dist/include/
 
 echo "building embed host (simple machine)..."

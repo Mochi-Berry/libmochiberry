@@ -13,7 +13,7 @@ CFLAGS="-O2 -g -std=gnu11 -D_GNU_SOURCE -I."
 echo "== compile icon resources"
 windres -i mbjs.rc -o build_manual/mbjs-icon.o
 windres -i mbjsc.rc -o build_manual/mbjsc-icon.o
-for f in dtoa libregexp libunicode mbjs mbjs-superset mbjs-libc mbjs-mem mbjs-mulch mbts mbjs-cli mbjs-repl mbjs-jit mbjs-llvm; do
+for f in dtoa libregexp libunicode mbjs mbjs-superset mbjs-libc mbjs-mem mbjs-mulch mbts mbjs-cli mbjs-repl mbjs-jit mbjs-turboj mbjs-llvm; do
   if [ ! -f "$f.c" ]; then
     # mbjs-superset has no .c in the tree (header only): keep the prebuilt object
     echo "== skip $f.c (no source; using prebuilt build_manual/$f.o)"
@@ -31,7 +31,7 @@ echo "== archive"
 rm -f build_manual/libmbjs.a
 ar rcs build_manual/libmbjs.a build_manual/dtoa.o build_manual/libregexp.o build_manual/libunicode.o \
   build_manual/mbjs.o build_manual/mbjs-superset.o build_manual/mbjs-libc.o build_manual/mbjs-mem.o build_manual/mbts.o \
-  build_manual/mbjs-mulch.o build_manual/mbjs-jit.o build_manual/mbjs-llvm.o
+  build_manual/mbjs-mulch.o build_manual/mbjs-jit.o build_manual/mbjs-turboj.o build_manual/mbjs-llvm.o
 echo "== link mbjs.exe"
 # --export-all-symbols is REQUIRED: native plugin DLLs (mochijsnative.dll,
 # mochiwasmy.dll, ...) resolve the MBJS_* engine ABI from the host image at

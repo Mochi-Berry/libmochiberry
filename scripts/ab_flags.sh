@@ -38,7 +38,7 @@ mkdir -p "$OUT"
 MB_FLAGS="-O2 -std=gnu11 -D_GNU_SOURCE -I$ROOT_WIN -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-ident -fno-jump-tables"
 MB_PLAIN="-O2 -std=gnu11 -D_GNU_SOURCE -I$ROOT_WIN"
 
-ENGINE="dtoa libregexp libunicode mbjs mbjs-mem mbjs-mulch mbjs-superset mbjs-inline mbjs-jit mbjs-llvm"
+ENGINE="dtoa libregexp libunicode mbjs mbjs-mem mbjs-mulch mbjs-superset mbjs-inline mbjs-jit mbjs-turboj mbjs-llvm"
 CLI="mbjs-cli mbjs-repl"
 EXTRA="mbts mbjs-libc"
 

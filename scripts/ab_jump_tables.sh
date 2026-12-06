@@ -19,7 +19,7 @@ cd "$ROOT"
 
 BASE_CFLAGS="-O2 -std=gnu11 -D_GNU_SOURCE -I. -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-ident"
 LDFLAGS="-Wl,--gc-sections"
-ENGINE="dtoa libregexp libunicode mbjs mbjs-mem mbjs-mulch mbjs-superset mbjs-inline mbjs-jit mbjs-llvm"
+ENGINE="dtoa libregexp libunicode mbjs mbjs-mem mbjs-mulch mbjs-superset mbjs-inline mbjs-jit mbjs-turboj mbjs-llvm"
 
 build_variant() {   # $1 = name, $2 = extra flag ("" or "-fno-jump-tables")
     local name="$1" extra="$2"

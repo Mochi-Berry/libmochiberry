@@ -9,7 +9,7 @@ OUT=build/syntax
 mkdir -p "$OUT"
 CFLAGS="-O1 -std=gnu11 -D_GNU_SOURCE -I. -fsyntax-only"
 
-FILES="mbjs mbjs-libc mbjs-mem mbjs-mulch mbjs-superset mbjs-inline mbjs-jit mbjs-llvm
+FILES="mbjs mbjs-libc mbjs-mem mbjs-mulch mbjs-superset mbjs-inline mbjs-jit mbjs-turboj mbjs-llvm
        mbjs-cli mbjs-repl mbjs-opt mbjs-routine mbts mbvm
        mbjsc mbjsc-namelist mbjsc-emit mbjsc-pseudo mbjsc-module mbjsc-compile
        run-test262 api-test ctest"

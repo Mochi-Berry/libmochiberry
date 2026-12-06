@@ -109,7 +109,7 @@ build_target() {
     echo "building $label ($triplet) with $CC ..."
     OUT="dist/$triplet"
     mkdir -p "$OUT/include"
-    cp mbjs.h mbjs-version.h mbjs-libc.h mbjs-mem.h mbjs-jit.h "$OUT/include/" 2>/dev/null || \
+    cp mbjs.h mbjs-version.h mbjs-libc.h mbjs-mem.h mbjs-jit.h mbjs-turboj.h "$OUT/include/" 2>/dev/null || \
         cp mbjs.h mbjs-version.h mbjs-libc.h "$OUT/include/"
 
     case "$kind" in

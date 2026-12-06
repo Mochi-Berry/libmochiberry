@@ -33,7 +33,7 @@ mkdir -p "$OUT"
 # baseline script: same file name, empty body
 printf 'var x = 0;\n' > "$PROBE_BASE_WIN"
 
-ENGINE="dtoa libregexp libunicode mbjs mbjs-mem mbjs-mulch mbjs-superset mbjs-inline mbjs-jit mbjs-llvm"
+ENGINE="dtoa libregexp libunicode mbjs mbjs-mem mbjs-mulch mbjs-superset mbjs-inline mbjs-jit mbjs-turboj mbjs-llvm"
 CLI="mbjs-cli mbjs-repl"
 EXTRA="mbts mbjs-libc"
 

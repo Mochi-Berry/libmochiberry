@@ -23,7 +23,7 @@ CFLAGS="-O2 -g -std=gnu11 -D_GNU_SOURCE -I."
 # are referenced by mbjs.c/mbjs-libc.c and were missing here -> the link
 # failed with "undefined reference".  Keep this list in sync with the .o set
 # of the last known-good build/ directory.
-LIBSRC="dtoa libregexp libunicode mbjs mbjs-libc mbjs-mem mbts mbjs-superset mbjs-inline mbjs-jit mbjs-llvm mbjs-mulch mbjs-opt mbjs-routine mbvm"
+LIBSRC="dtoa libregexp libunicode mbjs mbjs-libc mbjs-mem mbts mbjs-superset mbjs-inline mbjs-jit mbjs-turboj mbjs-llvm mbjs-mulch mbjs-opt mbjs-routine mbvm"
 
 echo "[i] gcc: $("$GCC" --version | head -1)"
 echo "[i] sumber: $(stat -c '%y %n' mbjs.c)"

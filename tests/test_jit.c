@@ -134,7 +134,12 @@ int main(void)
         }
         st = mbjs_jit_stats(jit);
         CHECK(st.hot_tracked >= 1, "hot tracker registered the function");
-        CHECK(st.compile_ok >= 1, "at least one successful compilation");
+        CHECK(st.compile_ok + st.turbo_compiles >= 1,
+              "at least one successful compilation");
+        CHECK(st.turbo_compiles >= 1,
+              "Tier 0 machine code compiled without a C toolchain");
+        CHECK(strcmp(mbjs_jit_tier_name(jit), "turbojet") == 0,
+              "JIT reports the turbojet tier");
         CHECK(st.native_calls >= 1, "native calls were dispatched");
     } else {
         printf("note: JIT backend = none (no toolchain in this environment)\n");

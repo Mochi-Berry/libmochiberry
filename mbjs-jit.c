@@ -1,14 +1,18 @@
 /*
  * mbjs-jit.c — just-in-time compilation foundation for MBJS (libmochiberry).
  *
- * See mbjs-jit.h for the design. The built-in backend compiles a JS source
- * string to native code at runtime: the source is embedded in a tiny C shim,
- * compiled with the system C compiler at -O2, loaded via dlopen(), and called
- * through a function pointer with the MBJS_Call() contract.
+ * See mbjs-jit.h for the design. Compilation tries the direct machine-code
+ * tier first (mbjs-turboj.c: source -> x86-64 in executable memory, no C
+ * compiler), with Tier 1 argument guards and deoptimization to the
+ * interpreter. Sources outside that subset fall back to the general-purpose
+ * backend: the source is embedded in a tiny C shim, compiled with the system
+ * C compiler at -O2, loaded via dlopen(), and called through a function
+ * pointer with the MBJS_Call() contract.
  *
  * When there is no toolchain or dlopen (bare-metal, custom OS, freestanding
  * builds) the backend resolves to "none" and everything degrades to the
- * interpreter without changing the API.
+ * interpreter without changing the API. The direct tier only needs
+ * VirtualAlloc/mmap, so it still works on hosts without a C compiler.
  */
 
 #include <errno.h>
@@ -16,8 +20,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <time.h>
+#endif
 
 #include "mbjs-jit.h"
+#include "mbjs-turboj.h"
 
 /* jit_disk_load()/jit_disk_store() use getpid(), mkdir() and rename() outside
  * any platform guard, so the Windows declarations have to be pulled in here. */
@@ -92,6 +100,12 @@ typedef struct MBJSJitCacheEntry {
     MBJSJitFn fn;    /* compiled native entry, never NULL while alive   */
 } MBJSJitCacheEntry;
 
+typedef struct MBJSJitTurboEntry {
+    char *name;      /* may be NULL (falls back to source for identity) */
+    char *source;
+    MBJSTurboProgram *prog;
+} MBJSJitTurboEntry;
+
 /* Bounded so the call path never grows without limit on constrained
  * devices; the oldest entry is dropped when the cache is full. */
 #define MBJS_JIT_CALL_CACHE_MAX 64
@@ -116,6 +130,11 @@ struct MBJSJit {
     MBJSJitCacheEntry *cache;   /* mbjs_jit_call() fn cache (bounded)      */
     size_t cache_count;
     size_t cache_cap;
+    /* Tier 0/1 direct machine-code programs, keyed like the fn cache. */
+    MBJSJitTurboEntry *turbo;
+    size_t turbo_count;
+    size_t turbo_cap;
+    int allow_turbo;            /* AUTO requests Tier 0/1 before CC       */
     char last_error[256];
 };
 
@@ -955,6 +974,122 @@ static MBJSJitFn jit_compile_cc(MBJSJit *jit, MBJSContext *ctx,
 }
 
 /* ------------------------------------------------------------------ */
+/* Tier 0/1: direct machine code (MochiJIT -> TurboJet)               */
+/* ------------------------------------------------------------------ */
+
+/* Monotonic microseconds; used only for turbo_compile_us stats. */
+static unsigned long jit_now_us(void)
+{
+#if defined(_WIN32) && defined(MBJS_JIT_USE_DLOPEN)
+    LARGE_INTEGER freq, ctr;
+    if (!QueryPerformanceFrequency(&freq) || !QueryPerformanceCounter(&ctr))
+        return 0;
+    return (unsigned long)(ctr.QuadPart / (freq.QuadPart / 1000000));
+#elif !defined(_WIN32) && !defined(MBJS_MEM_NO_LIBC)
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long)ts.tv_sec * 1000000UL +
+           (unsigned long)(ts.tv_nsec / 1000);
+#else
+    return 0;
+#endif
+}
+
+static MBJSTurboProgram *jit_turbo_find(MBJSJit *jit, const char *source,
+                                        const char *name)
+{
+    size_t i;
+    for (i = 0; i < jit->turbo_count; i++) {
+        MBJSJitTurboEntry *e = &jit->turbo[i];
+        if (e->source == NULL)
+            continue;
+        if (name != NULL && e->name != NULL) {
+            if (strcmp(e->name, name) == 0)
+                return e->prog;
+            continue;
+        }
+        if (strcmp(e->source, source) == 0)
+            return e->prog;
+    }
+    return NULL;
+}
+
+static int jit_turbo_track(MBJSJit *jit, const char *source, const char *name,
+                           MBJSTurboProgram *prog)
+{
+    MBJSJitTurboEntry *e;
+    if (jit->turbo_count == jit->turbo_cap) {
+        size_t new_cap = jit->turbo_cap ? jit->turbo_cap * 2 : 8;
+        MBJSJitTurboEntry *nt = (MBJSJitTurboEntry *)realloc(
+            jit->turbo, new_cap * sizeof(*nt));
+        if (nt == NULL)
+            return 0;
+        jit->turbo = nt;
+        jit->turbo_cap = new_cap;
+    }
+    e = &jit->turbo[jit->turbo_count];
+    e->source = strdup(source);
+    e->name = name != NULL ? strdup(name) : NULL;
+    if (e->source == NULL || (name != NULL && e->name == NULL)) {
+        free(e->source);
+        free(e->name);
+        return 0;
+    }
+    e->prog = prog;
+    jit->turbo_count++;
+    mbjs_turbo_set_counters(prog, &jit->stats.turbo_calls,
+                            &jit->stats.turbo_deopts, &jit->stats.interp_calls);
+    return 1;
+}
+
+/* Compile-or-find a Tier 0 machine-code program. Returns NULL when the
+ * source is outside the supported subset (the caller keeps the CC path). */
+static MBJSTurboProgram *jit_turbo_get(MBJSJit *jit, const char *source,
+                                       const char *name)
+{
+    MBJSTurboProgram *prog;
+    char err[256];
+    unsigned long t0, dt;
+
+    prog = jit_turbo_find(jit, source, name);
+    if (prog != NULL)
+        return prog;
+    if (!mbjs_turbo_available())
+        return NULL;
+
+    t0 = jit_now_us();
+    prog = mbjs_turbo_compile(source, name, err, sizeof(err));
+    dt = jit_now_us() - t0;
+    if (prog == NULL) {
+        jit->stats.turbo_compile_fails++;
+        if (getenv("MBJS_JIT_DEBUG") != NULL)
+            fprintf(stderr, "mbjs-jit: turboj skipped %s: %s\n",
+                    name != NULL ? name : "<anon>", err);
+        return NULL;
+    }
+    jit->stats.turbo_compiles++;
+    jit->stats.turbo_compile_us += dt;
+    if (!jit_turbo_track(jit, source, name, prog)) {
+        mbjs_turbo_free(prog);
+        return NULL;
+    }
+    return prog;
+}
+
+/* Single entry point used by compile/call/observe: direct machine code first,
+ * runtime C compilation second. */
+static MBJSJitFn jit_compile_any(MBJSJit *jit, MBJSContext *ctx,
+                                 const char *source, const char *name)
+{
+    if (jit->allow_turbo) {
+        MBJSTurboProgram *prog = jit_turbo_get(jit, source, name);
+        if (prog != NULL)
+            return (MBJSJitFn)mbjs_turbo_entry(prog);
+    }
+    return jit_compile_cc(jit, ctx, source, name);
+}
+
+/* ------------------------------------------------------------------ */
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -963,6 +1098,7 @@ MBJSJit *mbjs_jit_new(MBJSJitBackend backend, const MBJSJitOptions *opts)
     MBJSJit *jit = (MBJSJit *)calloc(1, sizeof(*jit));
     const char *cc = NULL;
     int cc_ok = 0;
+    int want_turbo = (backend == MBJS_JIT_BACKEND_AUTO);
 
     if (jit == NULL)
         return NULL;
@@ -986,6 +1122,7 @@ MBJSJit *mbjs_jit_new(MBJSJitBackend backend, const MBJSJitOptions *opts)
 
     jit->backend = backend;
     jit->cc_available = (backend == MBJS_JIT_BACKEND_CC) && cc_ok;
+    jit->allow_turbo = want_turbo && backend == MBJS_JIT_BACKEND_CC;
     jit->hot_threshold = (opts != NULL && opts->hot_threshold)
                              ? opts->hot_threshold
                              : 100;
@@ -1042,6 +1179,7 @@ MBJSJit *mbjs_jit_new(MBJSJitBackend backend, const MBJSJitOptions *opts)
         if (backend == MBJS_JIT_BACKEND_NONE) {
             jit->backend = MBJS_JIT_BACKEND_NONE;
             jit->cc_available = 0;
+            jit->allow_turbo = 0;
         }
     }
     jit_set_empty_err(jit);
@@ -1063,6 +1201,12 @@ void mbjs_jit_free(MBJSJit *jit)
         free(jit->cache[i].source);
     }
     free(jit->cache);
+    for (i = 0; i < jit->turbo_count; i++) {
+        free(jit->turbo[i].source);
+        free(jit->turbo[i].name);
+        mbjs_turbo_free(jit->turbo[i].prog);
+    }
+    free(jit->turbo);
     /* Unload the compiled shims before the scratch dir is removed:
      * on Windows a loaded DLL cannot be deleted. */
     for (i = 0; i < jit->compiled_count; i++) {
@@ -1101,6 +1245,31 @@ const char *mbjs_jit_backend_name(const MBJSJit *jit)
     return jit->backend == MBJS_JIT_BACKEND_CC ? "cc" : "none";
 }
 
+MBJSJitTier mbjs_jit_tier(const MBJSJit *jit)
+{
+    if (jit == NULL || jit->backend == MBJS_JIT_BACKEND_NONE)
+        return MBJS_JIT_TIER_NONE;
+    if (jit->stats.turbo_compiles > 0)
+        return MBJS_JIT_TIER_TURBO;
+    if (jit->stats.compile_ok > 0 || jit->stats.cache_disk_hits > 0)
+        return MBJS_JIT_TIER_CC;
+    return MBJS_JIT_TIER_NONE;
+}
+
+const char *mbjs_jit_tier_name(const MBJSJit *jit)
+{
+    switch (mbjs_jit_tier(jit)) {
+    case MBJS_JIT_TIER_MOCHI:
+        return "mochijit";
+    case MBJS_JIT_TIER_TURBO:
+        return "turbojet";
+    case MBJS_JIT_TIER_CC:
+        return "cc";
+    default:
+        return "none";
+    }
+}
+
 const char *mbjs_jit_last_error(const MBJSJit *jit)
 {
     return jit != NULL ? jit->last_error : "jit: NULL";
@@ -1116,7 +1285,7 @@ MBJSJitFn mbjs_jit_compile(MBJSJit *jit, MBJSContext *ctx, const char *source,
         jit->stats.compile_failed++;
         return NULL;
     }
-    return jit_compile_cc(jit, ctx, source, name);
+    return jit_compile_any(jit, ctx, source, name);
 }
 
 MBJSValue mbjs_jit_call(MBJSJit *jit, MBJSContext *ctx, const char *source,
@@ -1144,7 +1313,7 @@ MBJSValue mbjs_jit_call(MBJSJit *jit, MBJSContext *ctx, const char *source,
             jit->stats.native_calls++;
             return e->fn(ctx, this_val, argc, argv);
         }
-        fn = jit_compile_cc(jit, ctx, source, name);
+        fn = jit_compile_any(jit, ctx, source, name);
         if (fn != NULL) {
             jit->stats.native_calls++;
             jit_cache_store(jit, source, name, fn);
@@ -1184,7 +1353,7 @@ MBJSJitFn mbjs_jit_observe(MBJSJit *jit, MBJSContext *ctx, const char *source,
         return NULL;
     if (e->count < jit->hot_threshold)
         return NULL;
-    e->fn = jit_compile_cc(jit, ctx, e->source, e->name);
+    e->fn = jit_compile_any(jit, ctx, e->source, e->name);
     if (e->fn != NULL) {
         jit->stats.hot_compiled++;
         jit->stats.native_calls++;
@@ -1208,6 +1377,8 @@ void mbjs_jit_cleanup_all(MBJSJit *jit, MBJSContext *ctx)
          * needs compiled[] to stay intact so it can unload the module —
          * do not drop the entries here. */
     }
+    for (i = 0; i < jit->turbo_count; i++)
+        mbjs_turbo_cleanup(jit->turbo[i].prog, ctx);
 }
 
 MBJSJitStats mbjs_jit_stats(const MBJSJit *jit)

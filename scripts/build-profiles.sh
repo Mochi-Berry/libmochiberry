@@ -124,12 +124,12 @@ build_tier() {
         core)
             defs="-DMBJS_NO_TYPEDARRAYS -DMBJS_NO_PERFORMANCE -DMBJS_NO_WEAKREF"
             opt="-O2"
-            engine="$ENGINE_COMMON mbjs-jit"
+            engine="$ENGINE_COMMON mbjs-jit mbjs-turboj"
             ;;
         full)
             defs=""
             opt="-O2"
-            engine="$ENGINE_COMMON mbjs-jit mbjs-llvm"
+            engine="$ENGINE_COMMON mbjs-jit mbjs-turboj mbjs-llvm"
             ;;
         *)
             echo "unknown tier '$tier' (expected: slim core full)" >&2
