@@ -5310,6 +5310,140 @@ MBJSModuleDef *mbjs_init_module_os(MBJSContext *ctx, const char *module_name)
 
 /**********************************************************/
 
+/* ── Error rendering ─────────────────────────────────────────────────────
+ * Error objects have no enumerable own properties, so a key/value serializer
+ * prints them as "{}". Node's console.log prints the stack (name, message,
+ * frames) followed by the cause chain; console.log/print and the REPL share
+ * this renderer so all three agree. */
+static void mbjs_dbuf_put_multiline(DynBuf *b, const char *first_prefix,
+                                    const char *cont_prefix, const char *s)
+{
+    const char *p = s;
+
+    dbuf_putstr(b, first_prefix);
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        if (!nl) {
+            dbuf_putstr(b, p);
+            break;
+        }
+        dbuf_put(b, (const uint8_t *)p, nl - p);
+        dbuf_putc(b, '\n');
+        p = nl + 1;
+        if (*p)
+            dbuf_putstr(b, cont_prefix);
+    }
+}
+
+#define MBJS_ERROR_CAUSE_MAX_DEPTH 10
+
+static void mbjs_format_error(MBJSContext *ctx, DynBuf *b,
+                              MBJSValueConst err, int depth)
+{
+    MBJSValue val;
+    bool printed = false;
+
+    val = MBJS_GetPropertyStr(ctx, err, "stack");
+    if (MBJS_IsString(val)) {
+        const char *s = MBJS_ToCString(ctx, val);
+        if (s) {
+            if (*s) {
+                /* This engine's stack starts at the first "at ..." frame and
+                   omits "Name: message"; Node's starts with both. */
+                const char *head = MBJS_ToCString(ctx, err);
+                size_t hl = head ? strlen(head) : 0;
+                if (hl > 0 && strncmp(s, head, hl) != 0) {
+                    dbuf_putstr(b, head);
+                    dbuf_putc(b, '\n');
+                }
+                if (head)
+                    MBJS_FreeCString(ctx, head);
+                else
+                    MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+                dbuf_putstr(b, s);
+                printed = true;
+            }
+            MBJS_FreeCString(ctx, s);
+        } else {
+            MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+        }
+    } else if (MBJS_IsException(val)) {
+        MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+    }
+    MBJS_FreeValue(ctx, val);
+
+    /* No stack (or an empty one): name + message is the best we have. */
+    if (!printed) {
+        const char *s = MBJS_ToCString(ctx, err);
+        if (s) {
+            dbuf_putstr(b, s);
+            MBJS_FreeCString(ctx, s);
+        } else {
+            MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+        }
+    }
+
+    if (depth >= MBJS_ERROR_CAUSE_MAX_DEPTH)
+        return;
+
+    val = MBJS_GetPropertyStr(ctx, err, "cause");
+    if (MBJS_IsException(val)) {
+        MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+    } else if (!MBJS_IsUndefined(val)) {
+        DynBuf cb;
+
+        dbuf_init(&cb);
+        if (MBJS_IsError(val)) {
+            mbjs_format_error(ctx, &cb, val, depth + 1);
+        } else {
+            const char *s = MBJS_ToCString(ctx, val);
+            if (s) {
+                dbuf_putstr(&cb, s);
+                MBJS_FreeCString(ctx, s);
+            } else {
+                MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+            }
+        }
+        while (cb.size > 0 &&
+               (cb.buf[cb.size - 1] == '\n' || cb.buf[cb.size - 1] == '\r'))
+            cb.size--;
+        if (cb.size > 0) {
+            dbuf_putc(&cb, '\0');
+            while (b->size > 0 &&
+                   (b->buf[b->size - 1] == '\n' || b->buf[b->size - 1] == '\r'))
+                b->size--;
+            dbuf_putstr(b, "\n{\n");
+            mbjs_dbuf_put_multiline(b, "  [cause]: ", "  ",
+                                    (const char *)cb.buf);
+            dbuf_putstr(b, "\n}");
+        }
+        dbuf_free(&cb);
+    }
+    MBJS_FreeValue(ctx, val);
+}
+
+char *mbjs_error_to_cstring(MBJSContext *ctx, MBJSValueConst val)
+{
+    DynBuf b;
+    char *s;
+
+    if (!MBJS_IsError(val))
+        return NULL;
+    dbuf_init(&b);
+    mbjs_format_error(ctx, &b, val, 0);
+    /* console.log adds the newline; a trailing one would print a blank line. */
+    while (b.size > 0 && (b.buf[b.size - 1] == '\n' || b.buf[b.size - 1] == '\r'))
+        b.size--;
+    s = mbjs_malloc(ctx, b.size + 1);
+    if (s) {
+        if (b.size)
+            memcpy(s, b.buf, b.size);
+        s[b.size] = '\0';
+    }
+    dbuf_free(&b);
+    return s;
+}
+
 static MBJSValue mbjs_print(MBJSContext *ctx, MBJSValueConst this_val,
                         int argc, MBJSValueConst *argv)
 {
@@ -5325,6 +5459,14 @@ static MBJSValue mbjs_print(MBJSContext *ctx, MBJSValueConst this_val,
     dbuf_init(&b);
     for(i = 0; i < argc; i++) {
         v = argv[i];
+        if (MBJS_IsError(v)) {
+            char *es = mbjs_error_to_cstring(ctx, v);
+            if (es) {
+                dbuf_printf(&b, "%s%s", &" "[!i], es);
+                mbjs_free(ctx, es);
+                continue;
+            }
+        }
         s = MBJS_ToCString(ctx, v);
         if (!s && MBJS_IsObject(v)) {
             MBJS_FreeValue(ctx, MBJS_GetException(ctx));

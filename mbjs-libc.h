@@ -53,6 +53,9 @@ MBJS_LIBC_EXTERN MBJSValue mbjs_std_await(MBJSContext *ctx, MBJSValue obj);
 MBJS_LIBC_EXTERN void mbjs_std_init_handlers(MBJSRuntime *rt);
 MBJS_LIBC_EXTERN void mbjs_std_free_handlers(MBJSRuntime *rt);
 MBJS_LIBC_EXTERN void mbjs_std_dump_error(MBJSContext *ctx);
+/* Render an Error the way Node's console.log does (stack + cause chain).
+   Returns a newly allocated C string, or NULL if val is not an Error. */
+MBJS_LIBC_EXTERN char *mbjs_error_to_cstring(MBJSContext *ctx, MBJSValueConst val);
 MBJS_LIBC_EXTERN uint8_t *mbjs_load_file(MBJSContext *ctx, size_t *pbuf_len,
                                      const char *filename);
 MBJS_LIBC_EXTERN int mbjs_module_set_import_meta(MBJSContext *ctx, MBJSValueConst func_val,

@@ -312,6 +312,12 @@ static void repl_print_value(MBJSContext *ctx, MBJSValue v, const ReplOpt *o, in
     if (MBJS_IsBool(v))      { fputs(MBJS_ToBool(ctx, v) ? "true" : "false", stdout); return; }
     if (MBJS_IsNumber(v))    { repl_print_number(ctx, v, o); return; }
     if (MBJS_IsString(v))    { repl_print_string_lit(ctx, v, o->show_colors); return; }
+    /* Errors have no enumerable properties: the object printer would show
+       "{}". Print the stack + cause chain instead, like console.log. */
+    if (MBJS_IsError(v)) {
+        char *es = mbjs_error_to_cstring(ctx, v);
+        if (es) { fputs(es, stdout); mbjs_free(ctx, es); return; }
+    }
     if (MBJS_IsObject(v))    { repl_print_object(ctx, v, o, depth); return; }
     /* fallback */
     const char *cs = MBJS_ToCString(ctx, v);
