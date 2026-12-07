@@ -5444,6 +5444,188 @@ char *mbjs_error_to_cstring(MBJSContext *ctx, MBJSValueConst val)
     return s;
 }
 
+/* ── plain object / array rendering (ONE level) ──────────────────────────
+ * console.log({ id, name }) printed "[object Object]". Node prints the
+ * object, so do the same for arrays and plain objects, one level deep.
+ * Not covered (deliberately): deeper nesting (nested values show
+ * [Object]/[Array]), circular references, class-instance type prefixes,
+ * the [Object: null prototype] marker, and Symbols. Everything else
+ * (Date, Map, RegExp, functions) keeps its ToString. */
+static void mbjs_dbuf_put_quoted(DynBuf *b, const char *s)
+{
+    dbuf_putc(b, '\'');
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        switch (c) {
+        case '\\': dbuf_putstr(b, "\\\\"); break;
+        case '\'': dbuf_putstr(b, "\\'"); break;
+        case '\n': dbuf_putstr(b, "\\n"); break;
+        case '\r': dbuf_putstr(b, "\\r"); break;
+        case '\t': dbuf_putstr(b, "\\t"); break;
+        default:
+            if (c < 0x20)
+                dbuf_printf(b, "\\x%02x", c);
+            else
+                dbuf_putc(b, c);
+        }
+    }
+    dbuf_putc(b, '\'');
+}
+
+static bool mbjs_is_ident_start(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           c == '_' || c == '$';
+}
+
+static bool mbjs_is_ident(const char *s)
+{
+    if (!s || !mbjs_is_ident_start((unsigned char)s[0]))
+        return false;
+    for (s++; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (!mbjs_is_ident_start(c) && !(c >= '0' && c <= '9'))
+            return false;
+    }
+    return true;
+}
+
+static void mbjs_format_inline(MBJSContext *ctx, DynBuf *b, MBJSValueConst val)
+{
+    if (MBJS_IsString(val)) {
+        const char *s = MBJS_ToCString(ctx, val);
+        if (s) {
+            mbjs_dbuf_put_quoted(b, s);
+            MBJS_FreeCString(ctx, s);
+        } else {
+            MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+        }
+    } else if (MBJS_IsObject(val)) {
+        dbuf_putstr(b, MBJS_IsArray(val) ? "[Array]" : "[Object]");
+    } else {
+        const char *s = MBJS_ToCString(ctx, val);
+        if (s) {
+            dbuf_putstr(b, s);
+            MBJS_FreeCString(ctx, s);
+        } else {
+            MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+        }
+    }
+}
+
+static void mbjs_format_object_level(MBJSContext *ctx, DynBuf *b,
+                                     MBJSValueConst val)
+{
+    if (MBJS_IsArray(val)) {
+        int64_t len = 0, i;
+        MBJSValue lv = MBJS_GetPropertyStr(ctx, val, "length");
+        MBJS_ToInt64(ctx, &len, lv);
+        MBJS_FreeValue(ctx, lv);
+        if (len <= 0) {
+            dbuf_putstr(b, "[]");
+            return;
+        }
+        dbuf_putstr(b, "[ ");
+        for (i = 0; i < len; i++) {
+            MBJSValue e;
+            if (i)
+                dbuf_putstr(b, ", ");
+            e = MBJS_GetPropertyUint32(ctx, val, (uint32_t)i);
+            if (MBJS_IsException(e)) {
+                MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+                dbuf_putstr(b, "<exception>");
+            } else {
+                mbjs_format_inline(ctx, b, e);
+                MBJS_FreeValue(ctx, e);
+            }
+        }
+        dbuf_putstr(b, " ]");
+    } else {
+        MBJSPropertyEnum *tab = NULL;
+        uint32_t n = 0, i;
+
+        if (MBJS_GetOwnPropertyNames(ctx, &tab, &n, val,
+                MBJS_GPN_STRING_MASK | MBJS_GPN_ENUM_ONLY) < 0) {
+            MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+            dbuf_putstr(b, "{}");
+            return;
+        }
+        if (n == 0) {
+            dbuf_putstr(b, "{}");
+            MBJS_FreePropertyEnum(ctx, tab, n);
+            return;
+        }
+        dbuf_putstr(b, "{ ");
+        for (i = 0; i < n; i++) {
+            const char *k;
+            MBJSValue pv;
+
+            if (i)
+                dbuf_putstr(b, ", ");
+            k = MBJS_AtomToCString(ctx, tab[i].atom);
+            if (!k) {
+                MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+                dbuf_putstr(b, "?");
+                continue;
+            }
+            if (mbjs_is_ident(k))
+                dbuf_putstr(b, k);
+            else
+                mbjs_dbuf_put_quoted(b, k);
+            MBJS_FreeCString(ctx, k);
+            dbuf_putstr(b, ": ");
+            pv = MBJS_GetProperty(ctx, val, tab[i].atom);
+            if (MBJS_IsException(pv)) {
+                MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+                dbuf_putstr(b, "<exception>");
+            } else {
+                mbjs_format_inline(ctx, b, pv);
+                MBJS_FreeValue(ctx, pv);
+            }
+        }
+        dbuf_putstr(b, " }");
+        MBJS_FreePropertyEnum(ctx, tab, n);
+    }
+}
+
+char *mbjs_object_to_cstring(MBJSContext *ctx, MBJSValueConst val)
+{
+    DynBuf b;
+    char *s;
+    bool plain;
+
+    if (!MBJS_IsObject(val))
+        return NULL;
+    plain = MBJS_IsArray(val);
+    if (!plain) {
+        MBJSValue ts = MBJS_ToObjectString(ctx, val);
+        const char *cs;
+
+        if (MBJS_IsException(ts)) {
+            MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+            return NULL;
+        }
+        cs = MBJS_ToCString(ctx, ts);
+        if (cs) {
+            plain = strcmp(cs, "[object Object]") == 0;
+            MBJS_FreeCString(ctx, cs);
+        }
+        MBJS_FreeValue(ctx, ts);
+    }
+    if (!plain)
+        return NULL;
+
+    dbuf_init(&b);
+    mbjs_format_object_level(ctx, &b, val);
+    s = mbjs_malloc(ctx, b.size + 1);
+    if (s) {
+        memcpy(s, b.buf, b.size);
+        s[b.size] = '\0';
+    }
+    dbuf_free(&b);
+    return s;
+}
+
 static MBJSValue mbjs_print(MBJSContext *ctx, MBJSValueConst this_val,
                         int argc, MBJSValueConst *argv)
 {
@@ -5464,6 +5646,14 @@ static MBJSValue mbjs_print(MBJSContext *ctx, MBJSValueConst this_val,
             if (es) {
                 dbuf_printf(&b, "%s%s", &" "[!i], es);
                 mbjs_free(ctx, es);
+                continue;
+            }
+        }
+        {
+            char *os = mbjs_object_to_cstring(ctx, v);
+            if (os) {
+                dbuf_printf(&b, "%s%s", &" "[!i], os);
+                mbjs_free(ctx, os);
                 continue;
             }
         }

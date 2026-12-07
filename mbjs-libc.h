@@ -56,6 +56,9 @@ MBJS_LIBC_EXTERN void mbjs_std_dump_error(MBJSContext *ctx);
 /* Render an Error the way Node's console.log does (stack + cause chain).
    Returns a newly allocated C string, or NULL if val is not an Error. */
 MBJS_LIBC_EXTERN char *mbjs_error_to_cstring(MBJSContext *ctx, MBJSValueConst val);
+/* Render an array or plain object one level deep like Node's console.log
+   (nested values print as [Object]/[Array]); NULL for other values. */
+MBJS_LIBC_EXTERN char *mbjs_object_to_cstring(MBJSContext *ctx, MBJSValueConst val);
 MBJS_LIBC_EXTERN uint8_t *mbjs_load_file(MBJSContext *ctx, size_t *pbuf_len,
                                      const char *filename);
 MBJS_LIBC_EXTERN int mbjs_module_set_import_meta(MBJSContext *ctx, MBJSValueConst func_val,

@@ -29,6 +29,15 @@ grep -q '^TypeError: tm$'                 "$tmp/err.txt" || fail_msg "TypeError 
 grep -q '^AggregateError: agg$'           "$tmp/err.txt" || fail_msg "AggregateError not rendered"
 grep -q '\[cause\]: RangeError: inner'    "$tmp/err.txt" || fail_msg "err.cause not rendered"
 
+# ── 1b. console.log / print of plain objects and arrays ─────────────────
+runmbjs tests/host_object_print.js 2>/dev/null | noise >"$tmp/obj.txt"
+grep -qxF "{ id: 1, name: 'Leanne Graham' }"                     "$tmp/obj.txt" || fail_msg "object with id/name not printed"
+grep -qxF "{ ok: true, none: null, missing: undefined, 'key-dash': 'a b' }" "$tmp/obj.txt" || fail_msg "object keys/quoting"
+grep -qxF "[ 1, 'two', true ]"                                  "$tmp/obj.txt" || fail_msg "array contents"
+grep -qxF "{ nested: [Object], list: [Array] }"                 "$tmp/obj.txt" || fail_msg "one-level nesting marker"
+grep -qxF "{}"                                                  "$tmp/obj.txt" || fail_msg "empty object"
+grep -qxF "[]"                                                  "$tmp/obj.txt" || fail_msg "empty array"
+grep -qxF "{ 'quote\\'key': 'it\\'s' }"                         "$tmp/obj.txt" || fail_msg "quoted key/value escaping"
 # ── 2. REPL: a bare Error prints its stack, not "{}" ────────────────────
 printf 'new Error("boom")\n' | runmbjs -i 2>/dev/null >"$tmp/repl.txt"
 grep -q 'Error: boom'  "$tmp/repl.txt" || fail_msg "REPL did not print 'Error: boom'"
