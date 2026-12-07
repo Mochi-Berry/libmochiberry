@@ -1803,7 +1803,7 @@ bool MBJS_DetectModule(const char *input, size_t input_len)
     MBJSValue val;
     bool is_module;
 
-    is_module = true;
+    is_module = false;
     rt = MBJS_NewRuntime();
     if (!rt)
         return false;

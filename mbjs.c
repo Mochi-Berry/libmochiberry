@@ -38908,7 +38908,11 @@ static MBJSValue __JS_EvalInternal(MBJSContext *ctx, MBJSValueConst this_obj,
     if (flags & MBJS_EVAL_FLAG_COMPILE_ONLY) {
         ret_val = fun_obj;
     } else {
-        ret_val = MBJS_EvalFunctionInternal(ctx, fun_obj, this_obj, var_refs, sf);
+        MBJSValue call_this = this_obj;
+        if (fd->is_strict_mode) {
+            call_this = MBJS_UNDEFINED;
+        }
+        ret_val = MBJS_EvalFunctionInternal(ctx, fun_obj, call_this, var_refs, sf);
     }
     return ret_val;
  fail1:
@@ -65856,7 +65860,7 @@ bool MBJS_DetectModule(const char *input, size_t input_len)
     MBJSValue val;
     bool is_module;
 
-    is_module = true;
+    is_module = false;
     rt = MBJS_NewRuntime();
     if (!rt)
         return false;
