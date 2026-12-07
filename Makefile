@@ -190,6 +190,11 @@ purity-test: purify
 patchtest: $(MBJS)
 	$(MBJS) -m tests/test_patches.js
 
+# Host semantics: Error printing (console/REPL), event loop, unhandled
+# rejections and the network-less fetch stub.
+hosttest: $(MBJS)
+	sh tests/run_host_semantics.sh
+
 # TGPM (Takegawa package manager): native launcher + JS regression tests.
 takegawa: $(BUILD_DIR)
 	cmake --build $(BUILD_DIR) --target takegawa -j $(JOBS)
@@ -312,4 +317,4 @@ unicode_gen: $(BUILD_DIR)
 libunicode-table.h: unicode_gen
 	$(BUILD_DIR)/unicode_gen unicode $@
 
-.PHONY: all amalgam ctest cxxtest debug fuzz jscheck install clean codegen distclean stats test test262 test262-update test262-check purify purify-fix purity-test patchtest v8test memtest jittest libmochiberry ota native nativetest cross baremetal-check x86_16-check baremetal transpile basm beasm berry bench microbench unicode_gen takegawa takegawatest $(MBJS) $(MBJSC)
+.PHONY: all amalgam ctest cxxtest debug fuzz jscheck install clean codegen distclean stats test test262 test262-update test262-check purify purify-fix purity-test patchtest hosttest v8test memtest jittest libmochiberry ota native nativetest cross baremetal-check x86_16-check baremetal transpile basm beasm berry bench microbench unicode_gen takegawa takegawatest $(MBJS) $(MBJSC)
