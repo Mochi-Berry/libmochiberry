@@ -63,8 +63,12 @@ written for V8/Node runs unmodified:
 - `URL` / `URLSearchParams` — full parse/stringify for http(s) URLs.
 - `crypto.getRandomValues` / `randomUUID` — a **non-secure** shim; embedders
   with a hardware RNG should replace it.
-- `fetch` — a rejecting stub (the engine core has no network layer);
-  embedders install a real one.
+- `fetch` — the engine core has no network layer, so **no hosts are
+  reachable**: every call rejects with `TypeError("fetch failed")` whose
+  `cause` is an `Error` explaining that the embedder must install a network
+  layer. It never resolves to a `Response` (in particular never a
+  `Response` with `status` 0). Embedders install a real `fetch` to replace
+  the stub.
 
 Patches receive the engine's system modules through the loader's patch ABI
 (`globalThis.__mbjs_os`, `globalThis.__mbjs_std`); they must only read them.

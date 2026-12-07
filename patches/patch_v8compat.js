@@ -14,8 +14,11 @@
  *   - crypto.getRandomValues is a Math.random()-based shim: fine for ids and
  *     tests, NOT cryptographically secure. Bare-metal boards should install
  *     their hardware RNG over this slot.
- *   - fetch() has no network layer in the engine core; a throwing stub is
- *     installed so feature-detection behaves, and embedders can replace it.
+ *   - fetch() has no network layer in the engine core, so NO host is
+ *     reachable: every call rejects with a TypeError("fetch failed") whose
+ *     cause explains the missing layer, matching how Node reports a failed
+ *     connection. It never resolves with a Response (and never a status 0).
+ *     Embedders install a real fetch to replace the stub.
  */
 
 "use strict";
@@ -498,10 +501,16 @@ if (js_has(globalThis, "URL") && !js_has(URL, "canParse")) {
 
 if (!js_has(globalThis, "fetch")) {
     Object.defineProperty(globalThis, "fetch", {
-        value: function () {
-            return Promise.reject(new Error(
+        value: function fetch() {
+            /* No network layer => no host is reachable. Fail like Node fails
+               a connection (TypeError "fetch failed" + cause) instead of
+               leaving callers with an ambiguous Response/status 0. */
+            const js_cause = new Error(
                 "fetch: no network layer on this platform (libmochiberry); " +
-                "the embedder must install one"));
+                "the embedder must install one");
+            return Promise.reject(new TypeError("fetch failed", {
+                cause: js_cause,
+            }));
         },
         writable: true,
         configurable: true,
