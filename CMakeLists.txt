@@ -305,6 +305,35 @@ if(MBJS_BUILD_LIBC)
     # The definition must be added to the entire project.
     add_compile_definitions(MBJS_BUILD_LIBC)
 endif()
+
+# libmochiberry bridges fused INTO the engine (not as separate plugins): the
+# dynalib loader + mochinode_net + mochinode_sqlite are compiled straight into
+# mbjs and registered from MBJS_NewCustomContext like mbjs:std. Only when the
+# fused source layer is present; otherwise the engine builds exactly as before.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/libmochiberry/mochinode/mochinode_fused.h")
+    list(APPEND mbjs_sources
+        mochi_modules/libmochiberry/mochinode/mochinode_dynalib.c
+        mochi_modules/libmochiberry/mochinode/mochinode_net.c
+        mochi_modules/libmochiberry/mochinode/mochinode_sqlite.c
+        mochi_modules/libmochiberry/libdynalib/dynalib.c
+        mochi_modules/libmochiberry/libdynalib/dynalib_abi.c
+        mochi_modules/libmochiberry/libdynalib/dynalib_trampoline.c
+    )
+    # Global so mbjs-cli.c enables the registration calls and finds the header.
+    list(APPEND mbjs_defines MBJS_BUILD_MOCHINODE)
+    set(MBJS_MOCHINODE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/libmochiberry")
+    # Embedded resolver only for the three bridge TUs, not the whole engine.
+    set_source_files_properties(
+        mochi_modules/libmochiberry/mochinode/mochinode_dynalib.c
+        mochi_modules/libmochiberry/mochinode/mochinode_net.c
+        mochi_modules/libmochiberry/mochinode/mochinode_sqlite.c
+        PROPERTIES COMPILE_DEFINITIONS "MBJS_RUNTIME_EMBEDDED")
+    if(WIN32)
+        list(APPEND mbjs_libs ws2_32)
+    endif()
+    message(STATUS "mochiberry: fusing libmochiberry bridges into the engine "
+                   "(dynalib + net + sqlite)")
+endif()
 list(APPEND mbjs_defines _GNU_SOURCE)
 if(WIN32)
     # NB: Windows 7 is EOL and we are only supporting in so far as it doesn't interfere with progress.
@@ -428,6 +457,9 @@ set_target_properties(mbjs_exe PROPERTIES
     COMPILE_PDB_NAME "mbjs_cli"
 )
 target_compile_definitions(mbjs_exe PRIVATE ${mbjs_defines})
+if(MBJS_MOCHINODE_DIR)
+    target_include_directories(mbjs_exe PRIVATE ${MBJS_MOCHINODE_DIR}/mochinode)
+endif()
 target_link_libraries(mbjs_exe PRIVATE mbjs)
 # Keep the host ABI exported on every platform: Windows native modules and
 # the JIT shim resolve MBJS_* from the host image, non-Windows needs

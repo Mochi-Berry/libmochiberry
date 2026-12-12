@@ -37,6 +37,10 @@
 #include "mbjs-libc.h"
 #include "mbts.h"
 
+#if defined(MBJS_BUILD_MOCHINODE) && __has_include("mochinode_fused.h")
+#include "mochinode_fused.h"
+#endif
+
 #ifdef MBJS_USE_MIMALLOC
 #include <mimalloc.h>
 #endif
@@ -323,6 +327,13 @@ MBJSContext *MBJS_NewCustomContext(MBJSRuntime *rt)
     mbjs_init_module_std(ctx, "mbjs:std");
     mbjs_init_module_os(ctx, "mbjs:os");
     mbjs_init_module_bjson(ctx, "mbjs:bjson");
+#if defined(MBJS_BUILD_MOCHINODE) && __has_include("mochinode_fused.h")
+    /* libmochiberry bridges fused into the engine (dynalib + net + sqlite).
+     * Only present when the fused source layer is built in. */
+    mbjs_init_module_dynalib(ctx, "mbjs:mochinode_dynalib");
+    mbjs_init_module_net(ctx, "mbjs:mochinode_net");
+    mbjs_init_module_sqlite(ctx, "mbjs:mochinode_sqlite");
+#endif
 
     MBJSValue global = MBJS_GetGlobalObject(ctx);
     MBJS_SetPropertyFunctionList(ctx, global, global_obj, countof(global_obj));
