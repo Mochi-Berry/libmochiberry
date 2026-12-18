@@ -46,6 +46,10 @@ MBJS_LIBC_EXTERN MBJSModuleDef *mbjs_init_module_bjson(MBJSContext *ctx,
                                                  const char *module_name);
 MBJS_LIBC_EXTERN void mbjs_std_add_helpers(MBJSContext *ctx, int argc, char **argv);
 MBJS_LIBC_EXTERN int mbjs_load_patches(MBJSContext *ctx, const char *dir);
+/* Source of the embedded boot prelude (the exact JS the engine runs at
+ * startup). run-test262 uses this so the test suite exercises the shipped
+ * engine surface without needing a -P prelude file. */
+MBJS_LIBC_EXTERN const char *mbjs_boot_prelude_source(size_t *len);
 MBJS_LIBC_EXTERN int mbjs_std_loop(MBJSContext *ctx);
 MBJS_LIBC_EXTERN int mbjs_std_loop_once(MBJSContext *ctx);
 MBJS_LIBC_EXTERN int mbjs_std_poll_io(MBJSContext *ctx, int timeout_ms);

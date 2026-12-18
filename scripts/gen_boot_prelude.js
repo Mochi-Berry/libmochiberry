@@ -3,11 +3,9 @@
  * (The .py twin is the canonical source; this port runs where python is absent.)
  */
 const fs = await import('fs');
-const _f = (String(import.meta.url || '').split(String.fromCharCode(92)).join('/')).replace(/^file:\/\//, '');
+const _f = (String(import.meta.url || '').split(String.fromCharCode(92)).join('/')).replace(/^file:\/\//, '').replace(/^\//, '');
 const ROOT = _f.replace(/\/[^/]*$/, '').replace(/\/[^/]*$/, '') + '/';
-const PATCHES = ['patch_intl.js', 'patch_ecma2025.js', 'patch_ecma2026.js',
-    'patch_awaitdict.js', 'patch_ecma2027.js', 'patch_temporal_min.js',
-    'patch_clone.js'];
+const PATCHES = ['patch_ecma2026.js', 'patch_ecma2027.js'];
 const OUT = ROOT + 'builtin-bootprelude.h';
 
 const parts = [
@@ -32,7 +30,7 @@ const minEcma = (name) => {
 };
 
 for (const p of PATCHES) {
-    const full = ROOT + 'patches/' + p;
+    const full = ROOT + 'patchess/' + p;
     if (!fs.existsSync(full)) { console.log('LEWATI (tidak ada):', p); continue; }
     const code = fs.readFileSync(full, 'utf8');
     parts.push('\n/* ===== ' + p + ' ===== */\n');

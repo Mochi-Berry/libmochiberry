@@ -2,7 +2,7 @@ import os
 patches = ["patch_intl.js","patch_ecma2025.js","patch_ecma2026.js","patch_awaitdict.js","patch_temporal_full.js"]
 # Path relatif: drive F: sudah hilang, repo kini di E:/bcf/mochiberry
 HERE = os.path.dirname(os.path.abspath(__file__))
-base = os.path.join(HERE, "patches")
+base = os.path.join(HERE, "patchess")
 parts = ["// prelude\n",
  'globalThis.__mbjs_patches = globalThis.__mbjs_patches || {};\n',
  'globalThis.js_registry = globalThis.__mbjs_patches;\n',

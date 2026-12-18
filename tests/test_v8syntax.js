@@ -25,7 +25,7 @@ import * as std from "mbjs:std";
 /* Install the V8-compat patch layer (structuredClone, TextEncoder/Decoder,
  * URL, timers, crypto) exactly like the production loader does, so parity
  * is measured against the engine + its standard patch stack. */
-await import("patches/patch_loader.js");
+await import("patchess/patch_loader.js");
 
 let failures = 0;
 

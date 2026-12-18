@@ -151,6 +151,21 @@ static void test_unsupported(void)
     CHECK(p == NULL && err[0] != '\0',
           "boolean call argument inside a condition is rejected");
     mbjs_turbo_free(p);
+
+    /* Loop-control keywords outside a loop must be rejected, not emitted. */
+    err[0] = '\0';
+    p = mbjs_turbo_compile("(function (n) { break; return n; })",
+                           "brk-out", err, sizeof(err));
+    CHECK(p == NULL && err[0] != '\0',
+          "'break' outside a loop is rejected");
+    mbjs_turbo_free(p);
+
+    err[0] = '\0';
+    p = mbjs_turbo_compile("(function (n) { continue; return n; })",
+                           "cont-out", err, sizeof(err));
+    CHECK(p == NULL && err[0] != '\0',
+          "'continue' outside a loop is rejected");
+    mbjs_turbo_free(p);
 }
 
 int main(void)
@@ -294,6 +309,106 @@ int main(void)
         mbjs_turbo_free(p);
     }
 
+    /* ---- break / continue / do-while loop control ---- */
+    {
+        static const struct {
+            const char *src;
+            int32_t n;
+            double expect;
+            const char *msg;
+        } lt[] = {
+            {"(function (n) { var i = 0; while (1) { if (i * i > n) { break; } "
+             "i++; } return i; })",
+             50, 8, "break exits a while loop"},
+            {"(function (n) { var s = 0, i = 0; while (i < n) { i++; "
+             "if (i % 2 == 0) { continue; } s += i; } return s; })",
+             10, 25, "continue skips the rest of a while body"},
+            {"(function (n) { var s = 0; for (var i = 0; i < n; i++) { "
+             "if (i % 3 != 0) { continue; } s += i; } return s; })",
+             100, 1683, "continue runs the for-loop update"},
+            {"(function (n) { var s = 0; for (var i = 0;; i++) { s += i; "
+             "if (s > n) { break; } } return s; })",
+             50, 55, "break exits an unbounded for loop"},
+            {"(function (n) { var s = 0, i = 1; do { s += i; i++; } "
+             "while (i <= n); return s; })",
+             10, 55, "do-while sum(1..10) == 55"},
+            {"(function (n) { var c = 0; do { c++; } while (0); return c + n; })",
+             7, 8, "do-while body runs at least once"},
+            {"(function (n) { var s = 0, i = 0; do { i++; if (i % 2 == 0) "
+             "{ continue; } s += i; } while (i < n); return s; })",
+             10, 25, "continue in a do-while jumps to the condition"},
+            {"(function (n) { var s = 0, i = 0, j = 0; for (i = 0; i < n; i++) "
+             "{ for (j = 0; j < n; j++) { if (j > i) { break; } s++; } } "
+             "return s; })",
+             5, 15, "break targets the innermost loop"},
+            {"(function (n) { var s = 0, i = 0, j = 0; for (i = 0; i < n; i++) "
+             "{ for (j = 0;; j++) { if (j >= i) { break; } s += j; } } "
+             "return s; })",
+             6, 20, "nested break/continue compose"},
+            {"(function (n) { var s = 0, i = 0; do { s += i; i++; "
+             "if (i >= n) { break; } } while (1); return s; })",
+             5, 10, "break inside a do-while"},
+        };
+        size_t li;
+        for (li = 0; li < sizeof(lt) / sizeof(lt[0]); li++) {
+            int32_t in = lt[li].n;
+            p = mbjs_turbo_compile(lt[li].src, "loopctl", err, sizeof(err));
+            CHECK(p != NULL, lt[li].msg);
+            if (p != NULL) {
+                fn = (MBJSJitFn)mbjs_turbo_entry(p);
+                check_against_interp(ctx, fn, lt[li].src, 1, &in,
+                                     lt[li].expect, lt[li].msg);
+                mbjs_turbo_free(p);
+            }
+        }
+    }
+
+    /* ---- switch / case / default (incl. fall-through and break) ---- */
+    {
+        static const struct {
+            const char *src;
+            int32_t n;
+            double expect;
+            const char *msg;
+        } sw[] = {
+            {"(function (n) { switch (n) { case 1: return 10; case 2: return 20; "
+             "default: return 0; } })",
+             2, 20, "switch returns from a case"},
+            {"(function (n) { var r = 0; switch (n) { case 0: r = 100; break; "
+             "case 1: r = 200; break; } return r; })",
+             1, 200, "switch break stops fall-through"},
+            {"(function (n) { var r = 0; switch (n) { case 0: case 1: r = 5; "
+             "break; case 2: r = 9; break; } return r; })",
+             0, 5, "stacked case labels share a body"},
+            {"(function (n) { var r = 0; switch (n) { case 0: r += 1; "
+             "case 1: r += 10; case 2: r += 100; break; default: r = -1; } "
+             "return r; })",
+             1, 110, "switch falls through to later cases"},
+            {"(function (n) { var r = 0; switch (n) { default: r = 7; "
+             "case 5: r += 1; } return r; })",
+             9, 8, "default placed before a case still falls through"},
+            {"(function (n) { var r = 0; for (var i = 0; i < n; i++) { "
+             "switch (i % 3) { case 0: r += 1; break; case 1: r += 2; break; "
+             "default: r += 3; } } return r; })",
+             6, 12, "switch inside a loop with break"},
+            {"(function (n) { switch (n) { case -1: return -100; case 0: "
+             "return 0; case 100: return 10000; } return 42; })",
+             -1, -100, "switch matches a negative case label"},
+        };
+        size_t si;
+        for (si = 0; si < sizeof(sw) / sizeof(sw[0]); si++) {
+            int32_t in = sw[si].n;
+            p = mbjs_turbo_compile(sw[si].src, "switch", err, sizeof(err));
+            CHECK(p != NULL, sw[si].msg);
+            if (p != NULL) {
+                fn = (MBJSJitFn)mbjs_turbo_entry(p);
+                check_against_interp(ctx, fn, sw[si].src, 1, &in,
+                                     sw[si].expect, sw[si].msg);
+                mbjs_turbo_free(p);
+            }
+        }
+    }
+
     /* ---- division/modulo: exact division stays native, remainder deopts -- */
     p = mbjs_turbo_compile(DIVMOD, "divmod", err, sizeof(err));
     CHECK(p != NULL, "division/modulo source compiles");
@@ -357,6 +472,55 @@ int main(void)
         MBJS_FreeValue(ctx, r);
         MBJS_FreeValue(ctx, args[0]);
         mbjs_turbo_free(p);
+    }
+
+    /* ---- bitwise and shift operators: JS ToInt32/ToUint32 semantics ---- */
+    {
+        static const struct {
+            const char *src;
+            int n;
+            int32_t a, b;
+            double expect;
+            const char *msg;
+        } bt[] = {
+            {"(function (a, b) { return a & b; })", 2, -7, 3, -7 & 3,
+             "bitwise AND on negatives"},
+            {"(function (a, b) { return a | b; })", 2, 0x40000000, 1,
+             0x40000000 | 1, "bitwise OR"},
+            {"(function (a, b) { return a ^ b; })", 2, -1, 1, -1 ^ 1,
+             "bitwise XOR"},
+            {"(function (a) { return ~a; })", 1, 5, 0, ~5, "bitwise NOT"},
+            {"(function (a, b) { return a << b; })", 2, 1, 31,
+             -2147483648.0, "left shift into the sign bit"},
+            {"(function (a, b) { return a >> b; })", 2, -8, 2, -8 >> 2,
+             "arithmetic right shift"},
+            {"(function (a, b) { return a >>> b; })", 2, -1, 28, 15.0,
+             "unsigned right shift past INT32_MAX"},
+            {"(function (a, b) { return a << b; })", 2, 1, 33, 2.0,
+             "shift count is taken modulo 32"},
+            {"(function (a, b) { return (a & b) | (a ^ b); })", 2, -7, 3,
+             (-7 & 3) | (-7 ^ 3), "bitwise precedence"},
+            {"(function (a, b) { a &= b; return a; })", 2, -7, 3, -7 & 3,
+             "compound &="},
+            {"(function (a, b) { a <<= b; return a; })", 2, 1, 5, 1 << 5,
+             "compound <<="},
+            {"(function (a, b) { a >>>= b; return a; })", 2, -1, 28,
+             15.0, "compound >>>="},
+        };
+        size_t bi;
+        for (bi = 0; bi < sizeof(bt) / sizeof(bt[0]); bi++) {
+            int32_t in[2];
+            in[0] = bt[bi].a;
+            in[1] = bt[bi].b;
+            p = mbjs_turbo_compile(bt[bi].src, "bit", err, sizeof(err));
+            CHECK(p != NULL, bt[bi].msg);
+            if (p != NULL) {
+                fn = (MBJSJitFn)mbjs_turbo_entry(p);
+                check_against_interp(ctx, fn, bt[bi].src, bt[bi].n, in,
+                                     bt[bi].expect, bt[bi].msg);
+                mbjs_turbo_free(p);
+            }
+        }
     }
 
     /* ---- division by zero deopts to Infinity, like the interpreter ---- */

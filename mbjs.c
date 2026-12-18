@@ -48918,9 +48918,149 @@ fail:
     goto done;
 }
 
+/* Iterator.fromAsync (Joint Iteration): native replacement for
+   patchess/patch_ecma2026.js shim. */
+static MBJSValue mbjs_iterator_from_async_next(MBJSContext *ctx, MBJSValueConst this_val,
+                                               int argc, MBJSValueConst *argv)
+{
+    MBJSValue iter, next, ret;
+
+    iter = MBJS_GetPropertyStr(ctx, this_val, "_asyncIterator");
+    if (MBJS_IsException(iter))
+        return iter;
+    next = MBJS_GetPropertyStr(ctx, iter, "next");
+    if (MBJS_IsException(next)) {
+        MBJS_FreeValue(ctx, iter);
+        return next;
+    }
+    ret = MBJS_Call(ctx, next, iter, 0, NULL);
+    MBJS_FreeValue(ctx, next);
+    MBJS_FreeValue(ctx, iter);
+    return ret;
+}
+
+static MBJSValue mbjs_iterator_from_async_return(MBJSContext *ctx, MBJSValueConst this_val,
+                                                 int argc, MBJSValueConst *argv)
+{
+    MBJSValue iter, ret_fn, ret, promise, resolve, result;
+
+    iter = MBJS_GetPropertyStr(ctx, this_val, "_asyncIterator");
+    if (MBJS_IsException(iter))
+        return iter;
+    ret_fn = MBJS_GetPropertyStr(ctx, iter, "return");
+    if (MBJS_IsException(ret_fn)) {
+        MBJS_FreeValue(ctx, iter);
+        return ret_fn;
+    }
+    if (MBJS_IsFunction(ctx, ret_fn)) {
+        ret = MBJS_Call(ctx, ret_fn, iter, argc > 0 ? 1 : 0, argv);
+    } else {
+        ret = MBJS_NewObject(ctx);
+        if (MBJS_IsException(ret))
+            goto fail;
+        if (MBJS_DefinePropertyValueStr(ctx, ret, "value",
+                                       argc > 0 ? mbjs_dup(argv[0]) : MBJS_UNDEFINED,
+                                       MBJS_PROP_C_W_E) < 0 ||
+            MBJS_DefinePropertyValueStr(ctx, ret, "done", MBJS_TRUE,
+                                       MBJS_PROP_C_W_E) < 0) {
+            MBJS_FreeValue(ctx, ret);
+            ret = MBJS_EXCEPTION;
+            goto fail;
+        }
+        promise = MBJS_GetPropertyStr(ctx, ctx->global_obj, "Promise");
+        if (MBJS_IsException(promise)) {
+            MBJS_FreeValue(ctx, ret);
+            ret = promise;
+            goto fail;
+        }
+        resolve = MBJS_GetPropertyStr(ctx, promise, "resolve");
+        if (MBJS_IsException(resolve)) {
+            MBJS_FreeValue(ctx, ret);
+            MBJS_FreeValue(ctx, promise);
+            ret = resolve;
+            goto fail;
+        }
+        result = ret;
+        ret = MBJS_Call(ctx, resolve, promise, 1, &result);
+        MBJS_FreeValue(ctx, result);
+        MBJS_FreeValue(ctx, resolve);
+        MBJS_FreeValue(ctx, promise);
+    }
+    MBJS_FreeValue(ctx, ret_fn);
+    MBJS_FreeValue(ctx, iter);
+    return ret;
+fail:
+    MBJS_FreeValue(ctx, ret_fn);
+    MBJS_FreeValue(ctx, iter);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue mbjs_iterator_from_async_iterator(MBJSContext *ctx, MBJSValueConst this_val,
+                                                   int argc, MBJSValueConst *argv)
+{
+    return mbjs_dup(this_val);
+}
+
+static MBJSValue mbjs_iterator_from_async(MBJSContext *ctx, MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    MBJSValueConst obj = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValue method, iter, wrapper, fn;
+
+    if (MBJS_IsNull(obj) || MBJS_IsUndefined(obj))
+        return MBJS_ThrowTypeError(ctx, "Iterator.fromAsync: null/undefined iterable");
+    method = MBJS_GetProperty(ctx, obj, MBJS_ATOM_Symbol_asyncIterator);
+    if (MBJS_IsException(method))
+        return method;
+    if (!MBJS_IsFunction(ctx, method)) {
+        MBJS_FreeValue(ctx, method);
+        return MBJS_ThrowTypeError(ctx, "Iterator.fromAsync: not an async iterable");
+    }
+    iter = MBJS_Call(ctx, method, obj, 0, NULL);
+    MBJS_FreeValue(ctx, method);
+    if (MBJS_IsException(iter))
+        return iter;
+    if (!MBJS_IsObject(iter)) {
+        MBJS_FreeValue(ctx, iter);
+        return MBJS_ThrowTypeError(ctx, "Iterator.fromAsync: iterator is not an object");
+    }
+    wrapper = MBJS_NewObject(ctx);
+    if (MBJS_IsException(wrapper)) {
+        MBJS_FreeValue(ctx, iter);
+        return wrapper;
+    }
+    if (MBJS_DefinePropertyValueStr(ctx, wrapper, "_asyncIterator", iter,
+                                   MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0)
+        goto fail;
+    fn = MBJS_NewCFunction(ctx, mbjs_iterator_from_async_next, "next", 0);
+    if (MBJS_IsException(fn))
+        goto fail;
+    if (MBJS_DefinePropertyValueStr(ctx, wrapper, "next", fn,
+                                   MBJS_PROP_C_W_E) < 0)
+        goto fail;
+    fn = MBJS_NewCFunction(ctx, mbjs_iterator_from_async_return, "return", 1);
+    if (MBJS_IsException(fn))
+        goto fail;
+    if (MBJS_DefinePropertyValueStr(ctx, wrapper, "return", fn,
+                                   MBJS_PROP_C_W_E) < 0)
+        goto fail;
+    fn = MBJS_NewCFunction(ctx, mbjs_iterator_from_async_iterator,
+                          "[Symbol.asyncIterator]", 0);
+    if (MBJS_IsException(fn))
+        goto fail;
+    if (MBJS_DefinePropertyValue(ctx, wrapper, MBJS_ATOM_Symbol_asyncIterator,
+                                fn, MBJS_PROP_C_W_E) < 0)
+        goto fail;
+    return wrapper;
+fail:
+    MBJS_FreeValue(ctx, wrapper);
+    return MBJS_EXCEPTION;
+}
+
 static const MBJSCFunctionListEntry mbjs_iterator_funcs[] = {
     MBJS_CFUNC_DEF("concat", 0, mbjs_iterator_concat ),
     MBJS_CFUNC_DEF("from", 1, mbjs_iterator_from ),
+    MBJS_CFUNC_DEF("fromAsync", 1, mbjs_iterator_from_async ),
 };
 
 static const MBJSCFunctionListEntry mbjs_iterator_proto_funcs[] = {
@@ -51064,10 +51204,142 @@ static MBJSValue mbjs_string_CreateHTML(MBJSContext *ctx, MBJSValueConst this_va
     return string_buffer_end(b);
 }
 
+/* String.dedent / String.prototype.dedent: native replacement for
+   patchess/patch_ecma2026.js (stage 3 proposal shapes). */
+static bool mbjs_dedent_isspace(int c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+           c == '\f' || c == '\v';
+}
+
+static MBJSValue mbjs_string_dedent_text(MBJSContext *ctx, MBJSValueConst text)
+{
+    MBJSValue sval, ret;
+    const char *s;
+    size_t len, start, end, min_indent, i, j, k, indent;
+    bool first_line = true;
+    StringBuffer b;
+
+    sval = MBJS_ToString(ctx, text);
+    if (MBJS_IsException(sval))
+        return sval;
+    s = MBJS_ToCStringLen(ctx, &len, sval);
+    if (!s) {
+        MBJS_FreeValue(ctx, sval);
+        return MBJS_EXCEPTION;
+    }
+    start = 0;
+    while (start < len && s[start] == '\n')
+        start++;
+    end = len;
+    while (end > start && mbjs_dedent_isspace((unsigned char)s[end - 1]))
+        end--;
+    min_indent = (size_t)-1;
+    for (i = start; i <= end; i = j + 1) {
+        j = i;
+        while (j < end && s[j] != '\n')
+            j++;
+        k = i;
+        while (k < j && mbjs_dedent_isspace((unsigned char)s[k]))
+            k++;
+        if (k < j) {
+            indent = 0;
+            while (i + indent < j && (s[i + indent] == ' ' || s[i + indent] == '\t'))
+                indent++;
+            if (indent < min_indent)
+                min_indent = indent;
+        }
+    }
+    if (min_indent == (size_t)-1)
+        min_indent = 0;
+    string_buffer_init(ctx, &b, 32);
+    for (i = start; i <= end; i = j + 1) {
+        j = i;
+        while (j < end && s[j] != '\n')
+            j++;
+        if (!first_line)
+            string_buffer_putc(&b, '\n');
+        first_line = false;
+        if (j - i > min_indent)
+            string_buffer_write8(&b, (const uint8_t *)s + i + min_indent,
+                                 j - i - min_indent);
+    }
+    ret = string_buffer_end(&b);
+    MBJS_FreeCString(ctx, s);
+    MBJS_FreeValue(ctx, sval);
+    return ret;
+}
+
+static MBJSValue mbjs_string_dedent(MBJSContext *ctx, MBJSValueConst this_val,
+                                    int argc, MBJSValueConst *argv)
+{
+    MBJSValue first, raw, len_val, elem, text, ret;
+    uint32_t len, i;
+    int is_array;
+    StringBuffer b;
+
+    first = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    is_array = mbjs_is_array(ctx, first);
+    if (is_array < 0)
+        return MBJS_EXCEPTION;
+    if (is_array) {
+        raw = MBJS_GetPropertyStr(ctx, first, "raw");
+        if (MBJS_IsException(raw))
+            return raw;
+        if (!MBJS_IsUndefined(raw)) {
+            len_val = MBJS_GetPropertyStr(ctx, first, "length");
+            if (MBJS_IsException(len_val)) {
+                MBJS_FreeValue(ctx, raw);
+                return len_val;
+            }
+            MBJS_ToUint32(ctx, &len, len_val);
+            MBJS_FreeValue(ctx, len_val);
+            string_buffer_init(ctx, &b, 32);
+            for (i = 0; i < len; i++) {
+                elem = MBJS_GetPropertyUint32(ctx, raw, i);
+                if (MBJS_IsException(elem))
+                    goto fail_template;
+                text = MBJS_ToString(ctx, elem);
+                MBJS_FreeValue(ctx, elem);
+                if (MBJS_IsException(text))
+                    goto fail_template;
+                string_buffer_concat_value_free(&b, text);
+                if (i + 1 < (uint32_t)argc) {
+                    text = MBJS_ToString(ctx, argv[i + 1]);
+                    if (MBJS_IsException(text))
+                        goto fail_template;
+                    string_buffer_concat_value_free(&b, text);
+                }
+            }
+            MBJS_FreeValue(ctx, raw);
+            text = string_buffer_end(&b);
+            if (MBJS_IsException(text))
+                return text;
+            ret = mbjs_string_dedent_text(ctx, text);
+            MBJS_FreeValue(ctx, text);
+            return ret;
+        fail_template:
+            MBJS_FreeValue(ctx, raw);
+            ret = string_buffer_end(&b);
+            MBJS_FreeValue(ctx, ret);
+            return MBJS_EXCEPTION;
+        }
+        MBJS_FreeValue(ctx, raw);
+    }
+    return mbjs_string_dedent_text(ctx, first);
+}
+
+static MBJSValue mbjs_string_proto_dedent(MBJSContext *ctx, MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    return mbjs_string_dedent_text(ctx, this_val);
+}
+
 static const MBJSCFunctionListEntry mbjs_string_funcs[] = {
     MBJS_CFUNC_DEF("fromCharCode", 1, mbjs_string_fromCharCode ),
     MBJS_CFUNC_DEF("fromCodePoint", 1, mbjs_string_fromCodePoint ),
     MBJS_CFUNC_DEF("raw", 1, mbjs_string_raw ),
+    MBJS_CFUNC_DEF("dedent", 1, mbjs_string_dedent ),
 };
 
 static const MBJSCFunctionListEntry mbjs_string_proto_funcs[] = {
@@ -51105,6 +51377,7 @@ static const MBJSCFunctionListEntry mbjs_string_proto_funcs[] = {
     MBJS_CFUNC_DEF("valueOf", 0, mbjs_string_toString ),
     MBJS_CFUNC_DEF("localeCompare", 1, mbjs_string_localeCompare ),
     MBJS_CFUNC_DEF("normalize", 0, mbjs_string_normalize ),
+    MBJS_CFUNC_DEF("dedent", 0, mbjs_string_proto_dedent ),
     MBJS_CFUNC_MAGIC_DEF("toLowerCase", 0, mbjs_string_toLowerCase, 1 ),
     MBJS_CFUNC_MAGIC_DEF("toUpperCase", 0, mbjs_string_toLowerCase, 0 ),
     MBJS_CFUNC_MAGIC_DEF("toLocaleLowerCase", 0, mbjs_string_toLowerCase, 1 ),
@@ -53798,7 +54071,9 @@ static JSONParseRecord *json_parse_record_find(JSONParseRecord *pr, MBJSAtom key
     uint32_t h, i;
 
     if (po->hash_size == 0) {
-        for(i = 0; i < po->count; i++) {
+        /* scan backwards: the last entry wins for duplicate keys, matching
+           the value the holder actually ends up with (and hash order) */
+        for(i = po->count; i-- > 0;) {
             if (po->entries[i].atom == key)
                 return &po->entries[i].parse_record;
         }
@@ -54165,16 +54440,106 @@ static MBJSValue internalize_json_property(MBJSContext *ctx, MBJSValueConst hold
     return MBJS_EXCEPTION;
 }
 
+/* Box every primitive in the parsed tree with its source lexeme, mirroring the
+   JSON source-access shim (patchess/patch_ecma2025.js). Keeps the boot-prelude
+   probe JSON.parse("42", undefined, {source:true}).source === "42" satisfied so
+   the native JSON.parse wins over the shim. */
+static int mbjs_json_box_record(MBJSContext *ctx, MBJSValueConst holder, MBJSAtom key,
+                                JSONParseRecord *pr, const char *text_str)
+{
+    MBJSValue val, boxed, src;
+    MBJSPropertyEnum *atoms = NULL;
+    MBJSAtom prop;
+    uint32_t len = 0, i;
+    int ret, is_array;
+
+    val = MBJS_GetProperty(ctx, holder, key);
+    if (MBJS_IsException(val))
+        return -1;
+    if (!pr || !mbjs_same_value(ctx, pr->value, val)) {
+        MBJS_FreeValue(ctx, val);
+        return 0;
+    }
+    if (MBJS_IsObject(val)) {
+        is_array = mbjs_is_array(ctx, val);
+        if (is_array < 0)
+            goto fail;
+        if (is_array) {
+            if (mbjs_get_length32(ctx, &len, val))
+                goto fail;
+            for (i = 0; i < len; i++) {
+                prop = MBJS_NewAtomUInt32(ctx, i);
+                if (prop == MBJS_ATOM_NULL)
+                    goto fail;
+                ret = mbjs_json_box_record(ctx, val, prop,
+                                           i < (uint32_t)pr->u.array.count ?
+                                           &pr->u.array.elements[i] : NULL,
+                                           text_str);
+                MBJS_FreeAtom(ctx, prop);
+                if (ret < 0)
+                    goto fail;
+            }
+        } else {
+            ret = MBJS_GetOwnPropertyNamesInternal(ctx, &atoms, &len,
+                                                   MBJS_VALUE_GET_OBJ(val),
+                                                   MBJS_GPN_ENUM_ONLY | MBJS_GPN_STRING_MASK);
+            if (ret < 0)
+                goto fail;
+            for (i = 0; i < len; i++) {
+                if (mbjs_json_box_record(ctx, val, atoms[i].atom,
+                                         json_parse_record_find(pr, atoms[i].atom),
+                                         text_str) < 0)
+                    goto fail;
+            }
+            mbjs_free_prop_enum(ctx, atoms, len);
+            atoms = NULL;
+        }
+    } else if (!MBJS_IsNull(val)) {
+        src = MBJS_NewStringLen(ctx, text_str + pr->u.primitive.source_pos,
+                                pr->u.primitive.source_len);
+        if (MBJS_IsException(src))
+            goto fail;
+        boxed = MBJS_ToObject(ctx, val);
+        if (MBJS_IsException(boxed)) {
+            MBJS_FreeValue(ctx, src);
+            goto fail;
+        }
+        if (MBJS_DefinePropertyValue(ctx, boxed, MBJS_ATOM_source, src,
+                                     MBJS_PROP_CONFIGURABLE) < 0) {
+            MBJS_FreeValue(ctx, boxed);
+            goto fail;
+        }
+        if (MBJS_SetProperty(ctx, holder, key, boxed) < 0)
+            goto fail;
+    }
+    MBJS_FreeValue(ctx, val);
+    return 0;
+fail:
+    mbjs_free_prop_enum(ctx, atoms, len);
+    MBJS_FreeValue(ctx, val);
+    return -1;
+}
+
 static MBJSValue mbjs_json_parse(MBJSContext *ctx, MBJSValueConst this_val,
                              int argc, MBJSValueConst *argv)
 {
     MBJSValue obj;
     const char *str;
     size_t len;
+    bool with_source = false;
 
     str = MBJS_ToCStringLen(ctx, &len, argv[0]);
     if (!str)
         return MBJS_EXCEPTION;
+    if (argc > 2 && MBJS_IsObject(argv[2])) {
+        MBJSValue source_opt = MBJS_GetPropertyStr(ctx, argv[2], "source");
+        if (MBJS_IsException(source_opt)) {
+            MBJS_FreeCString(ctx, str);
+            return source_opt;
+        }
+        with_source = MBJS_ToBool(ctx, source_opt);
+        MBJS_FreeValue(ctx, source_opt);
+    }
     if (argc > 1 && MBJS_IsFunction(ctx, argv[1])) {
         JSONParseRecord pr_s, *pr = &pr_s, *pr1;
         MBJSValue root;
@@ -54205,6 +54570,44 @@ static MBJSValue mbjs_json_parse(MBJSContext *ctx, MBJSValueConst this_val,
 
         obj = internalize_json_property(ctx, root, MBJS_ATOM_empty_string,
                                         reviver, str, pr);
+        json_free_parse_record(ctx, pr);
+        MBJS_FreeValue(ctx, root);
+    } else if (with_source) {
+        JSONParseRecord pr_s, *pr = &pr_s, *pr1;
+        MBJSValue root;
+        int size;
+
+        root = MBJS_NewObject(ctx);
+        if (MBJS_IsException(root))
+            goto fail;
+        json_parse_record_init_obj(ctx, pr, root);
+        size = 0;
+        pr1 = json_parse_record_add(ctx, pr, MBJS_ATOM_empty_string, &size);
+        if (!pr1) {
+            json_free_parse_record(ctx, pr);
+            MBJS_FreeValue(ctx, root);
+            goto fail;
+        }
+        obj = MBJS_ParseJSON_internal(ctx, str, len, "<input>", pr1);
+        if (MBJS_IsException(obj)) {
+            json_free_parse_record(ctx, pr);
+            MBJS_FreeValue(ctx, root);
+            goto fail;
+        }
+        if (MBJS_DefinePropertyValue(ctx, root, MBJS_ATOM_empty_string, obj,
+                                   MBJS_PROP_C_W_E) < 0) {
+            json_free_parse_record(ctx, pr);
+            MBJS_FreeValue(ctx, root);
+            goto fail;
+        }
+        if (mbjs_json_box_record(ctx, root, MBJS_ATOM_empty_string,
+                                 json_parse_record_find(pr, MBJS_ATOM_empty_string),
+                                 str) < 0) {
+            json_free_parse_record(ctx, pr);
+            MBJS_FreeValue(ctx, root);
+            goto fail;
+        }
+        obj = MBJS_GetProperty(ctx, root, MBJS_ATOM_empty_string);
         json_free_parse_record(ctx, pr);
         MBJS_FreeValue(ctx, root);
     } else {
@@ -61291,6 +61694,8 @@ bool MBJS_IsDate(MBJSValueConst v)
     return MBJS_VALUE_GET_OBJ(v)->class_id == MBJS_CLASS_DATE;
 }
 
+static int temporal_install_date_bridge(MBJSContext *ctx);
+
 int MBJS_AddIntrinsicDate(MBJSContext *ctx)
 {
     MBJSValue obj;
@@ -61304,7 +61709,7 @@ int MBJS_AddIntrinsicDate(MBJSContext *ctx)
     if (MBJS_IsException(obj))
         return -1;
     MBJS_FreeValue(ctx, obj);
-    return 0;
+    return temporal_install_date_bridge(ctx);
 }
 
 /* eval */
@@ -61785,6 +62190,19938 @@ static void mbjs_apply_ecma_gates(MBJSContext *ctx)
     }
 }
 
+/* structuredClone: native implementation. Mirrors the JS polyfill it
+   replaces (patchess/patch_clone.js): primitives and functions pass
+   through, boxed primitives unwrap, cycles and shared references are
+   preserved through a seen Map. */
+static MBJSMapState *clone_seen_state(MBJSValueConst seen)
+{
+    return MBJS_GetOpaque(seen, MBJS_CLASS_MAP);
+}
+
+static int clone_seen_set(MBJSContext *ctx, MBJSValueConst seen,
+                          MBJSValueConst src, MBJSValueConst clone)
+{
+    MBJSMapState *s = clone_seen_state(seen);
+    MBJSMapRecord *mr;
+
+    if (!s)
+        return -1;
+    mr = map_find_record(ctx, s, src);
+    if (mr) {
+        MBJS_FreeValue(ctx, mr->value);
+    } else {
+        mr = map_add_record(ctx, s, src);
+        if (!mr)
+            return -1;
+    }
+    mr->value = mbjs_dup(clone);
+    return 0;
+}
+
+static MBJSValue clone_seen_get(MBJSContext *ctx, MBJSValueConst seen,
+                                MBJSValueConst src)
+{
+    MBJSMapState *s = clone_seen_state(seen);
+    MBJSMapRecord *mr;
+
+    if (!s)
+        return MBJS_UNDEFINED;
+    mr = map_find_record(ctx, s, src);
+    if (!mr)
+        return MBJS_UNDEFINED;
+    return mbjs_dup(mr->value);
+}
+
+static MBJSValue mbjs_clone_value(MBJSContext *ctx, MBJSValueConst val,
+                                  MBJSValueConst seen)
+{
+    MBJSObject *p;
+    MBJSValue obj, ret, v;
+    int class_id;
+    uint32_t i, len;
+    MBJSPropertyEnum *tab;
+
+    if (!MBJS_IsObject(val) || MBJS_IsFunction(ctx, val))
+        return mbjs_dup(val);
+
+    p = MBJS_VALUE_GET_OBJ(val);
+    class_id = p->class_id;
+
+    /* boxed primitives unwrap to their primitive */
+    switch (class_id) {
+    case MBJS_CLASS_NUMBER:
+    case MBJS_CLASS_STRING:
+    case MBJS_CLASS_BOOLEAN:
+    case MBJS_CLASS_BIG_INT:
+        return mbjs_dup(p->u.object_data);
+    default:
+        break;
+    }
+
+    ret = clone_seen_get(ctx, seen, val);
+    if (!MBJS_IsUndefined(ret))
+        return ret;
+
+    if (mbjs_is_array(ctx, val)) {
+        obj = MBJS_NewArray(ctx);
+        if (MBJS_IsException(obj))
+            return obj;
+        if (clone_seen_set(ctx, seen, val, obj)) {
+            MBJS_FreeValue(ctx, obj);
+            return MBJS_EXCEPTION;
+        }
+        if (mbjs_get_length32(ctx, &len, val)) {
+            MBJS_FreeValue(ctx, obj);
+            return MBJS_EXCEPTION;
+        }
+        for (i = 0; i < len; i++) {
+            v = MBJS_GetPropertyUint32(ctx, val, i);
+            if (MBJS_IsException(v))
+                return MBJS_EXCEPTION;
+            ret = mbjs_clone_value(ctx, v, seen);
+            MBJS_FreeValue(ctx, v);
+            if (MBJS_IsException(ret))
+                return MBJS_EXCEPTION;
+            if (MBJS_SetPropertyUint32(ctx, obj, i, ret) < 0)
+                return MBJS_EXCEPTION;
+        }
+        return obj;
+    }
+
+    switch (class_id) {
+    case MBJS_CLASS_DATE:
+        obj = MBJS_NewObjectProtoClass(ctx, ctx->class_proto[MBJS_CLASS_DATE],
+                                       MBJS_CLASS_DATE);
+        if (MBJS_IsException(obj))
+            return obj;
+        if (MBJS_SetObjectData(ctx, obj, mbjs_dup(p->u.object_data))) {
+            MBJS_FreeValue(ctx, obj);
+            return MBJS_EXCEPTION;
+        }
+        break;
+    case MBJS_CLASS_REGEXP:
+        {
+            MBJSValue ctor, args[2];
+
+            ctor = MBJS_GetPropertyStr(ctx, ctx->global_obj, "RegExp");
+            if (MBJS_IsException(ctor))
+                return ctor;
+            args[0] = MBJS_GetPropertyStr(ctx, val, "source");
+            args[1] = MBJS_GetPropertyStr(ctx, val, "flags");
+            if (MBJS_IsException(args[0]) || MBJS_IsException(args[1])) {
+                MBJS_FreeValue(ctx, args[0]);
+                MBJS_FreeValue(ctx, args[1]);
+                MBJS_FreeValue(ctx, ctor);
+                return MBJS_EXCEPTION;
+            }
+            obj = MBJS_CallConstructor(ctx, ctor, 2, args);
+            MBJS_FreeValue(ctx, args[0]);
+            MBJS_FreeValue(ctx, args[1]);
+            MBJS_FreeValue(ctx, ctor);
+            if (MBJS_IsException(obj))
+                return obj;
+        }
+        break;
+    case MBJS_CLASS_MAP:
+    case MBJS_CLASS_SET:
+        {
+            MBJSMapState *src = p->u.map_state;
+            MBJSMapState *dst;
+            struct list_head *el;
+            bool is_set = (class_id == MBJS_CLASS_SET);
+            MBJSValue ctor;
+
+            ctor = MBJS_GetPropertyStr(ctx, ctx->global_obj,
+                                       is_set ? "Set" : "Map");
+            if (MBJS_IsException(ctor))
+                return ctor;
+            obj = MBJS_CallConstructor(ctx, ctor, 0, NULL);
+            MBJS_FreeValue(ctx, ctor);
+            if (MBJS_IsException(obj))
+                return obj;
+            if (clone_seen_set(ctx, seen, val, obj)) {
+                MBJS_FreeValue(ctx, obj);
+                return MBJS_EXCEPTION;
+            }
+            dst = MBJS_GetOpaque(obj, class_id);
+            if (!dst) {
+                MBJS_FreeValue(ctx, obj);
+                return MBJS_EXCEPTION;
+            }
+            list_for_each(el, &src->records) {
+                MBJSMapRecord *rec = list_entry(el, MBJSMapRecord, link);
+                MBJSValue ck, cv;
+                MBJSMapRecord *nrec;
+
+                ck = mbjs_clone_value(ctx, rec->key, seen);
+                if (MBJS_IsException(ck))
+                    return MBJS_EXCEPTION;
+                cv = MBJS_UNDEFINED;
+                if (!is_set) {
+                    cv = mbjs_clone_value(ctx, rec->value, seen);
+                    if (MBJS_IsException(cv)) {
+                        MBJS_FreeValue(ctx, ck);
+                        return MBJS_EXCEPTION;
+                    }
+                }
+                nrec = map_add_record(ctx, dst, ck);
+                if (!nrec) {
+                    MBJS_FreeValue(ctx, ck);
+                    MBJS_FreeValue(ctx, cv);
+                    return MBJS_EXCEPTION;
+                }
+                nrec->value = cv;
+                MBJS_FreeValue(ctx, ck);
+            }
+            return obj;
+        }
+    case MBJS_CLASS_ARRAY_BUFFER:
+        {
+            MBJSArrayBuffer *abuf = p->u.array_buffer;
+
+            if (abuf->detached)
+                return MBJS_ThrowTypeError(ctx, "cannot clone a detached ArrayBuffer");
+            obj = MBJS_NewArrayBufferCopy(ctx, abuf->data, abuf->byte_length);
+            if (MBJS_IsException(obj))
+                return obj;
+        }
+        break;
+    default:
+        if (class_id >= MBJS_CLASS_UINT8C_ARRAY &&
+            class_id <= MBJS_CLASS_FLOAT64_ARRAY) {
+            MBJSValue ctor;
+
+            ctor = MBJS_GetPropertyStr(ctx, val, "constructor");
+            if (MBJS_IsException(ctor))
+                return ctor;
+            obj = MBJS_CallConstructor(ctx, ctor, 1, &val);
+            MBJS_FreeValue(ctx, ctor);
+            if (MBJS_IsException(obj))
+                return obj;
+        } else if (class_id == MBJS_CLASS_DATAVIEW) {
+            MBJSValue ctor, args[3], buf;
+
+            buf = MBJS_GetPropertyStr(ctx, val, "buffer");
+            if (MBJS_IsException(buf))
+                return buf;
+            args[0] = mbjs_clone_value(ctx, buf, seen);
+            MBJS_FreeValue(ctx, buf);
+            if (MBJS_IsException(args[0]))
+                return MBJS_EXCEPTION;
+            args[1] = MBJS_GetPropertyStr(ctx, val, "byteOffset");
+            args[2] = MBJS_GetPropertyStr(ctx, val, "byteLength");
+            ctor = MBJS_GetPropertyStr(ctx, val, "constructor");
+            if (MBJS_IsException(args[1]) || MBJS_IsException(args[2]) ||
+                MBJS_IsException(ctor)) {
+                MBJS_FreeValue(ctx, args[0]);
+                MBJS_FreeValue(ctx, args[1]);
+                MBJS_FreeValue(ctx, args[2]);
+                MBJS_FreeValue(ctx, ctor);
+                return MBJS_EXCEPTION;
+            }
+            obj = MBJS_CallConstructor(ctx, ctor, 3, args);
+            MBJS_FreeValue(ctx, args[0]);
+            MBJS_FreeValue(ctx, args[1]);
+            MBJS_FreeValue(ctx, args[2]);
+            MBJS_FreeValue(ctx, ctor);
+            if (MBJS_IsException(obj))
+                return obj;
+        } else {
+            /* plain object: own enumerable string keys */
+            obj = MBJS_NewObject(ctx);
+            if (MBJS_IsException(obj))
+                return obj;
+            if (clone_seen_set(ctx, seen, val, obj)) {
+                MBJS_FreeValue(ctx, obj);
+                return MBJS_EXCEPTION;
+            }
+            if (MBJS_GetOwnPropertyNames(ctx, &tab, &len, val,
+                                         MBJS_GPN_STRING_MASK | MBJS_GPN_ENUM_ONLY)) {
+                MBJS_FreeValue(ctx, obj);
+                return MBJS_EXCEPTION;
+            }
+            for (i = 0; i < len; i++) {
+                v = MBJS_GetProperty(ctx, val, tab[i].atom);
+                if (MBJS_IsException(v))
+                    goto fail_tab;
+                ret = mbjs_clone_value(ctx, v, seen);
+                MBJS_FreeValue(ctx, v);
+                if (MBJS_IsException(ret))
+                    goto fail_tab;
+                if (MBJS_SetProperty(ctx, obj, tab[i].atom, ret) < 0)
+                    goto fail_tab;
+            }
+            MBJS_FreePropertyEnum(ctx, tab, len);
+            return obj;
+        fail_tab:
+            MBJS_FreePropertyEnum(ctx, tab, len);
+            return MBJS_EXCEPTION;
+        }
+    }
+
+    if (clone_seen_set(ctx, seen, val, obj)) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
+    return obj;
+}
+
+static MBJSValue mbjs_structured_clone(MBJSContext *ctx, MBJSValueConst this_val,
+                                       int argc, MBJSValueConst *argv)
+{
+    MBJSValue seen, ret, ctor;
+
+    if (argc < 1)
+        return MBJS_ThrowTypeError(ctx, "structuredClone requires an argument");
+    ctor = MBJS_GetPropertyStr(ctx, ctx->global_obj, "Map");
+    if (MBJS_IsException(ctor))
+        return ctor;
+    seen = MBJS_CallConstructor(ctx, ctor, 0, NULL);
+    MBJS_FreeValue(ctx, ctor);
+    if (MBJS_IsException(seen))
+        return seen;
+    ret = mbjs_clone_value(ctx, argv[0], seen);
+    MBJS_FreeValue(ctx, seen);
+    return ret;
+}
+
+/* TextEncoder / TextDecoder: native replacement for patchess/patch_v8compat.js */
+static MBJSValue mbjs_textencoder_encode(MBJSContext *ctx, MBJSValueConst this_val,
+                                        int argc, MBJSValueConst *argv)
+{
+    MBJSValue str, res;
+    const char *utf8;
+    size_t len;
+
+    str = (argc > 0 && !MBJS_IsUndefined(argv[0]))
+        ? MBJS_ToString(ctx, argv[0]) : MBJS_NewString(ctx, "");
+    if (MBJS_IsException(str))
+        return str;
+    utf8 = MBJS_ToCStringLen(ctx, &len, str);
+    if (!utf8) {
+        MBJS_FreeValue(ctx, str);
+        return MBJS_EXCEPTION;
+    }
+    res = MBJS_NewUint8ArrayCopy(ctx, (const uint8_t *)utf8, len);
+    MBJS_FreeCString(ctx, utf8);
+    MBJS_FreeValue(ctx, str);
+    return res;
+}
+
+static MBJSValue mbjs_textencoder_encode_into(MBJSContext *ctx, MBJSValueConst this_val,
+                                             int argc, MBJSValueConst *argv)
+{
+    MBJSValue str, res, read;
+    const char *utf8;
+    size_t len, dest_len, n;
+    uint8_t *dest;
+
+    if (argc < 2)
+        return MBJS_ThrowTypeError(ctx, "encodeInto requires (input, destination)");
+    str = MBJS_IsUndefined(argv[0]) ? MBJS_NewString(ctx, "")
+        : MBJS_ToString(ctx, argv[0]);
+    if (MBJS_IsException(str))
+        return str;
+    utf8 = MBJS_ToCStringLen(ctx, &len, str);
+    if (!utf8) {
+        MBJS_FreeValue(ctx, str);
+        return MBJS_EXCEPTION;
+    }
+    dest = MBJS_GetUint8Array(ctx, &dest_len, argv[1]);
+    if (!dest) {
+        MBJS_FreeCString(ctx, utf8);
+        MBJS_FreeValue(ctx, str);
+        return MBJS_EXCEPTION;
+    }
+    n = len < dest_len ? len : dest_len;
+    memcpy(dest, utf8, n);
+    MBJS_FreeCString(ctx, utf8);
+    read = MBJS_GetPropertyStr(ctx, str, "length");
+    MBJS_FreeValue(ctx, str);
+    if (MBJS_IsException(read))
+        return read;
+    res = MBJS_NewObject(ctx);
+    if (MBJS_IsException(res)) {
+        MBJS_FreeValue(ctx, read);
+        return res;
+    }
+    if (MBJS_DefinePropertyValueStr(ctx, res, "read", read, MBJS_PROP_C_W_E) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, res, "written",
+                                    MBJS_NewInt64(ctx, (int64_t)n),
+                                    MBJS_PROP_C_W_E) < 0) {
+        MBJS_FreeValue(ctx, res);
+        return MBJS_EXCEPTION;
+    }
+    return res;
+}
+
+static MBJSValue mbjs_textencoder_get_encoding(MBJSContext *ctx, MBJSValueConst this_val)
+{
+    return MBJS_NewString(ctx, "utf-8");
+}
+
+static MBJSValue mbjs_textdecoder_decode(MBJSContext *ctx, MBJSValueConst this_val,
+                                         int argc, MBJSValueConst *argv)
+{
+    const uint8_t *in = NULL;
+    uint8_t *out;
+    size_t blen = 0, i = 0, o = 0;
+    MBJSValue res;
+
+    if (argc > 0 && !MBJS_IsUndefined(argv[0]) && !MBJS_IsNull(argv[0])) {
+        int class_id = MBJS_GetClassID(argv[0]);
+        uint8_t *buf;
+        size_t offset = 0, ta_len = 0, size = 0;
+
+        if (MBJS_IsArrayBuffer(argv[0])) {
+            buf = MBJS_GetArrayBuffer(ctx, &blen, argv[0]);
+            if (!buf)
+                return MBJS_EXCEPTION;
+            in = buf;
+        } else if (class_id >= MBJS_CLASS_UINT8C_ARRAY &&
+                   class_id <= MBJS_CLASS_FLOAT64_ARRAY) {
+            MBJSValue abuf;
+            size_t abuf_len;
+
+            abuf = MBJS_GetTypedArrayBuffer(ctx, argv[0], &offset, &ta_len, &size);
+            if (MBJS_IsException(abuf))
+                return MBJS_EXCEPTION;
+            buf = MBJS_GetArrayBuffer(ctx, &abuf_len, abuf);
+            MBJS_FreeValue(ctx, abuf);
+            if (!buf)
+                return MBJS_EXCEPTION;
+            in = buf + offset;
+            blen = ta_len;
+        } else {
+            return MBJS_ThrowTypeError(ctx,
+                "TextDecoder.decode: expected ArrayBuffer or typed array");
+        }
+    }
+    out = mbjs_malloc(ctx, blen * 3 + 1);
+    if (!out)
+        return MBJS_ThrowOutOfMemory(ctx);
+    while (i < blen) {
+        uint32_t cp;
+        int len;
+
+        if (in[i] < 0x80) {
+            cp = in[i];
+            len = 1;
+        } else if ((in[i] & 0xe0) == 0xc0) {
+            cp = in[i] & 0x1f;
+            len = 2;
+        } else if ((in[i] & 0xf0) == 0xe0) {
+            cp = in[i] & 0x0f;
+            len = 3;
+        } else if ((in[i] & 0xf8) == 0xf0) {
+            cp = in[i] & 0x07;
+            len = 4;
+        } else {
+            cp = 0xfffd;
+            len = 1;
+        }
+        if (len > 1) {
+            int valid = (i + len <= blen);
+            int j;
+
+            for (j = 1; valid && j < len; j++) {
+                if ((in[i + j] & 0xc0) != 0x80) {
+                    valid = 0;
+                    break;
+                }
+                cp = (cp << 6) | (in[i + j] & 0x3f);
+            }
+            if (!valid || cp > 0x10ffff ||
+                (len == 2 && (cp < 0x80 || cp > 0x7ff)) ||
+                (len == 3 && (cp < 0x800 || cp > 0xffff)) ||
+                (len == 4 && (cp < 0x10000 || cp > 0x10ffff))) {
+                cp = 0xfffd;
+                len = 1;
+            }
+        }
+        /* UTF-8/WTF-8 encode (lone surrogates kept) */
+        if (cp < 0x80) {
+            out[o++] = cp;
+        } else if (cp < 0x800) {
+            out[o++] = 0xc0 | (cp >> 6);
+            out[o++] = 0x80 | (cp & 0x3f);
+        } else if (cp < 0x10000) {
+            out[o++] = 0xe0 | (cp >> 12);
+            out[o++] = 0x80 | ((cp >> 6) & 0x3f);
+            out[o++] = 0x80 | (cp & 0x3f);
+        } else {
+            out[o++] = 0xf0 | (cp >> 18);
+            out[o++] = 0x80 | ((cp >> 12) & 0x3f);
+            out[o++] = 0x80 | ((cp >> 6) & 0x3f);
+            out[o++] = 0x80 | (cp & 0x3f);
+        }
+        i += len;
+    }
+    res = MBJS_NewStringLen(ctx, (const char *)out, o);
+    mbjs_free(ctx, out);
+    return res;
+}
+
+static MBJSValue mbjs_textencoder_constructor(MBJSContext *ctx, MBJSValueConst new_target,
+                                              int argc, MBJSValueConst *argv)
+{
+    MBJSValue obj, proto;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx, "TextEncoder must be called with new");
+    proto = MBJS_GetPropertyStr(ctx, new_target, "prototype");
+    if (MBJS_IsException(proto))
+        return proto;
+    obj = MBJS_NewObjectProto(ctx, proto);
+    MBJS_FreeValue(ctx, proto);
+    return obj;
+}
+
+static MBJSValue mbjs_textdecoder_constructor(MBJSContext *ctx, MBJSValueConst new_target,
+                                              int argc, MBJSValueConst *argv)
+{
+    MBJSValue obj, proto, val;
+    int fatal = 0, ignore_bom = 0;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx, "TextDecoder must be called with new");
+    if (argc > 1 && MBJS_IsObject(argv[1])) {
+        val = MBJS_GetPropertyStr(ctx, argv[1], "fatal");
+        if (MBJS_IsException(val))
+            return val;
+        fatal = MBJS_ToBool(ctx, val);
+        MBJS_FreeValue(ctx, val);
+        if (fatal < 0)
+            return MBJS_EXCEPTION;
+        val = MBJS_GetPropertyStr(ctx, argv[1], "ignoreBOM");
+        if (MBJS_IsException(val))
+            return val;
+        ignore_bom = MBJS_ToBool(ctx, val);
+        MBJS_FreeValue(ctx, val);
+        if (ignore_bom < 0)
+            return MBJS_EXCEPTION;
+    }
+    proto = MBJS_GetPropertyStr(ctx, new_target, "prototype");
+    if (MBJS_IsException(proto))
+        return proto;
+    obj = MBJS_NewObjectProto(ctx, proto);
+    MBJS_FreeValue(ctx, proto);
+    if (MBJS_IsException(obj))
+        return obj;
+    if (MBJS_DefinePropertyValueStr(ctx, obj, "encoding",
+                                    MBJS_NewString(ctx, "utf-8"),
+                                    MBJS_PROP_C_W_E) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "fatal",
+                                    MBJS_NewBool(ctx, fatal),
+                                    MBJS_PROP_C_W_E) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "ignoreBOM",
+                                    MBJS_NewBool(ctx, ignore_bom),
+                                    MBJS_PROP_C_W_E) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
+    return obj;
+}
+
+static const MBJSCFunctionListEntry mbjs_textencoder_proto_funcs[] = {
+    MBJS_CGETSET_DEF("encoding", mbjs_textencoder_get_encoding, NULL),
+    MBJS_CFUNC_DEF("encode", 1, mbjs_textencoder_encode),
+    MBJS_CFUNC_DEF("encodeInto", 2, mbjs_textencoder_encode_into),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "TextEncoder", MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry mbjs_textdecoder_proto_funcs[] = {
+    MBJS_CFUNC_DEF("decode", 1, mbjs_textdecoder_decode),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "TextDecoder", MBJS_PROP_CONFIGURABLE),
+};
+
+/* URLSearchParams: native replacement for patchess/patch_v8compat.js */
+static MBJSValueConst mbjs_urlsp_arg(int argc, MBJSValueConst *argv, int i)
+{
+    return i < argc ? argv[i] : MBJS_UNDEFINED;
+}
+
+static MBJSValue mbjs_urlsp_pairs(MBJSContext *ctx, MBJSValueConst this_val)
+{
+    MBJSValue pairs;
+
+    pairs = MBJS_GetPropertyStr(ctx, this_val, "_pairs");
+    if (MBJS_IsException(pairs))
+        return pairs;
+    if (!MBJS_IsArray(pairs)) {
+        MBJS_FreeValue(ctx, pairs);
+        return MBJS_ThrowTypeError(ctx,
+            "URLSearchParams method called on incompatible receiver");
+    }
+    return pairs;
+}
+
+static int mbjs_urlsp_len(MBJSContext *ctx, MBJSValueConst pairs, uint32_t *plen)
+{
+    MBJSValue lv;
+    int ret;
+
+    lv = MBJS_GetPropertyStr(ctx, pairs, "length");
+    if (MBJS_IsException(lv))
+        return -1;
+    ret = MBJS_ToUint32(ctx, plen, lv);
+    MBJS_FreeValue(ctx, lv);
+    return ret;
+}
+
+static MBJSValue mbjs_urlsp_pair_get(MBJSContext *ctx, MBJSValueConst pairs,
+                                     uint32_t i, uint32_t j)
+{
+    MBJSValue entry, ret;
+
+    entry = MBJS_GetPropertyUint32(ctx, pairs, i);
+    if (MBJS_IsException(entry))
+        return entry;
+    ret = MBJS_GetPropertyUint32(ctx, entry, j);
+    MBJS_FreeValue(ctx, entry);
+    return ret;
+}
+
+static int mbjs_urlsp_push(MBJSContext *ctx, MBJSValueConst pairs,
+                           MBJSValue k, MBJSValue v)
+{
+    MBJSValue entry;
+    uint32_t n;
+
+    if (mbjs_urlsp_len(ctx, pairs, &n)) {
+        MBJS_FreeValue(ctx, k);
+        MBJS_FreeValue(ctx, v);
+        return -1;
+    }
+    entry = MBJS_NewArray(ctx);
+    if (MBJS_IsException(entry)) {
+        MBJS_FreeValue(ctx, k);
+        MBJS_FreeValue(ctx, v);
+        return -1;
+    }
+    MBJS_SetPropertyUint32(ctx, entry, 0, k);
+    MBJS_SetPropertyUint32(ctx, entry, 1, v);
+    if (MBJS_SetPropertyUint32(ctx, pairs, n, entry) < 0)
+        return -1;
+    return 0;
+}
+
+static int mbjs_urlsp_hexval(int c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    return -1;
+}
+
+static bool mbjs_urlsp_utf8_valid(const uint8_t *p, size_t n)
+{
+    size_t i = 0;
+
+    while (i < n) {
+        uint8_t c = p[i];
+        uint32_t cp;
+        size_t len, j;
+
+        if (c < 0x80) {
+            i++;
+            continue;
+        } else if ((c & 0xe0) == 0xc0) {
+            len = 2;
+            cp = c & 0x1f;
+        } else if ((c & 0xf0) == 0xe0) {
+            len = 3;
+            cp = c & 0x0f;
+        } else if ((c & 0xf8) == 0xf0) {
+            len = 4;
+            cp = c & 0x07;
+        } else {
+            return false;
+        }
+        if (i + len > n)
+            return false;
+        for (j = 1; j < len; j++) {
+            if ((p[i + j] & 0xc0) != 0x80)
+                return false;
+            cp = (cp << 6) | (p[i + j] & 0x3f);
+        }
+        if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) ||
+            (len == 4 && cp < 0x10000) || cp > 0x10ffff ||
+            (cp >= 0xd800 && cp <= 0xdfff))
+            return false;
+        i += len;
+    }
+    return true;
+}
+
+/* encodeURIComponent() + the shim's extra [!'()*] escaping */
+static MBJSValue mbjs_urlsp_encode(MBJSContext *ctx, MBJSValueConst val)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    MBJSValue str, res;
+    const char *utf8;
+    char *out;
+    size_t len, i, o = 0;
+
+    str = MBJS_ToString(ctx, val);
+    if (MBJS_IsException(str))
+        return str;
+    utf8 = MBJS_ToCStringLen(ctx, &len, str);
+    if (!utf8) {
+        MBJS_FreeValue(ctx, str);
+        return MBJS_EXCEPTION;
+    }
+    out = mbjs_malloc(ctx, len * 3 + 1);
+    if (!out) {
+        MBJS_FreeCString(ctx, utf8);
+        MBJS_FreeValue(ctx, str);
+        return MBJS_ThrowOutOfMemory(ctx);
+    }
+    for (i = 0; i < len; i++) {
+        unsigned char c = utf8[i];
+
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+            c == '.' || c == '~') {
+            out[o++] = c;
+        } else {
+            out[o++] = '%';
+            out[o++] = hex[c >> 4];
+            out[o++] = hex[c & 15];
+        }
+    }
+    MBJS_FreeCString(ctx, utf8);
+    MBJS_FreeValue(ctx, str);
+    res = MBJS_NewStringLen(ctx, out, o);
+    mbjs_free(ctx, out);
+    return res;
+}
+
+/* decodeURIComponent(s.replace(/\+/g," ")), fallback to the raw input */
+static MBJSValue mbjs_urlsp_decode(MBJSContext *ctx, MBJSValueConst val)
+{
+    MBJSValue str, res;
+    const char *utf8;
+    uint8_t *buf;
+    size_t len, i, o = 0;
+
+    str = MBJS_ToString(ctx, val);
+    if (MBJS_IsException(str))
+        return str;
+    utf8 = MBJS_ToCStringLen(ctx, &len, str);
+    if (!utf8) {
+        MBJS_FreeValue(ctx, str);
+        return MBJS_EXCEPTION;
+    }
+    buf = mbjs_malloc(ctx, len + 1);
+    if (!buf) {
+        MBJS_FreeCString(ctx, utf8);
+        MBJS_FreeValue(ctx, str);
+        return MBJS_ThrowOutOfMemory(ctx);
+    }
+    for (i = 0; i < len; i++) {
+        uint8_t c = utf8[i];
+
+        if (c == '+') {
+            buf[o++] = ' ';
+        } else if (c == '%' && i + 2 < len &&
+                   mbjs_urlsp_hexval(utf8[i + 1]) >= 0 &&
+                   mbjs_urlsp_hexval(utf8[i + 2]) >= 0) {
+            buf[o++] = (mbjs_urlsp_hexval(utf8[i + 1]) << 4) |
+                mbjs_urlsp_hexval(utf8[i + 2]);
+            i += 2;
+        } else {
+            buf[o++] = c;
+        }
+    }
+    MBJS_FreeCString(ctx, utf8);
+    if (!mbjs_urlsp_utf8_valid(buf, o)) {
+        mbjs_free(ctx, buf);
+        return str; /* malformed: keep raw input, like the JS shim */
+    }
+    res = MBJS_NewStringLen(ctx, (const char *)buf, o);
+    mbjs_free(ctx, buf);
+    MBJS_FreeValue(ctx, str);
+    return res;
+}
+
+static MBJSValue mbjs_urlsp_append(MBJSContext *ctx, MBJSValueConst this_val,
+                                   int argc, MBJSValueConst *argv)
+{
+    MBJSValue pairs, k, v;
+
+    pairs = mbjs_urlsp_pairs(ctx, this_val);
+    if (MBJS_IsException(pairs))
+        return pairs;
+    k = MBJS_ToString(ctx, mbjs_urlsp_arg(argc, argv, 0));
+    if (MBJS_IsException(k)) {
+        MBJS_FreeValue(ctx, pairs);
+        return k;
+    }
+    v = MBJS_ToString(ctx, mbjs_urlsp_arg(argc, argv, 1));
+    if (MBJS_IsException(v)) {
+        MBJS_FreeValue(ctx, pairs);
+        MBJS_FreeValue(ctx, k);
+        return v;
+    }
+    if (mbjs_urlsp_push(ctx, pairs, k, v) < 0) {
+        MBJS_FreeValue(ctx, pairs);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, pairs);
+    return MBJS_UNDEFINED;
+}
+
+static MBJSValue mbjs_urlsp_delete(MBJSContext *ctx, MBJSValueConst this_val,
+                                   int argc, MBJSValueConst *argv)
+{
+    MBJSValue pairs, key, newp;
+    MBJSAtom key_atom;
+    uint32_t n, i, j = 0;
+
+    pairs = mbjs_urlsp_pairs(ctx, this_val);
+    if (MBJS_IsException(pairs))
+        return pairs;
+    key = MBJS_ToString(ctx, mbjs_urlsp_arg(argc, argv, 0));
+    if (MBJS_IsException(key)) {
+        MBJS_FreeValue(ctx, pairs);
+        return key;
+    }
+    key_atom = MBJS_ValueToAtom(ctx, key);
+    MBJS_FreeValue(ctx, key);
+    if (key_atom == MBJS_ATOM_NULL) {
+        MBJS_FreeValue(ctx, pairs);
+        return MBJS_EXCEPTION;
+    }
+    if (mbjs_urlsp_len(ctx, pairs, &n))
+        goto fail;
+    newp = MBJS_NewArray(ctx);
+    if (MBJS_IsException(newp))
+        goto fail;
+    for (i = 0; i < n; i++) {
+        MBJSValue entry, ek;
+        MBJSAtom ea;
+
+        entry = MBJS_GetPropertyUint32(ctx, pairs, i);
+        if (MBJS_IsException(entry))
+            goto fail_new;
+        ek = MBJS_GetPropertyUint32(ctx, entry, 0);
+        if (MBJS_IsException(ek)) {
+            MBJS_FreeValue(ctx, entry);
+            goto fail_new;
+        }
+        ea = MBJS_ValueToAtom(ctx, ek);
+        MBJS_FreeValue(ctx, ek);
+        if (ea == MBJS_ATOM_NULL) {
+            MBJS_FreeValue(ctx, entry);
+            goto fail_new;
+        }
+        if (ea != key_atom) {
+            if (MBJS_SetPropertyUint32(ctx, newp, j++, entry) < 0) {
+                MBJS_FreeAtom(ctx, ea);
+                goto fail_new;
+            }
+        } else {
+            MBJS_FreeValue(ctx, entry);
+        }
+        MBJS_FreeAtom(ctx, ea);
+    }
+    MBJS_FreeAtom(ctx, key_atom);
+    MBJS_FreeValue(ctx, pairs);
+    if (MBJS_SetPropertyStr(ctx, this_val, "_pairs", newp) < 0)
+        return MBJS_EXCEPTION;
+    return MBJS_UNDEFINED;
+fail_new:
+    MBJS_FreeValue(ctx, newp);
+fail:
+    MBJS_FreeAtom(ctx, key_atom);
+    MBJS_FreeValue(ctx, pairs);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue mbjs_urlsp_get(MBJSContext *ctx, MBJSValueConst this_val,
+                                int argc, MBJSValueConst *argv)
+{
+    MBJSValue pairs, key, ret = MBJS_NULL;
+    MBJSAtom key_atom;
+    uint32_t n, i;
+
+    pairs = mbjs_urlsp_pairs(ctx, this_val);
+    if (MBJS_IsException(pairs))
+        return pairs;
+    key = MBJS_ToString(ctx, mbjs_urlsp_arg(argc, argv, 0));
+    if (MBJS_IsException(key)) {
+        MBJS_FreeValue(ctx, pairs);
+        return key;
+    }
+    key_atom = MBJS_ValueToAtom(ctx, key);
+    MBJS_FreeValue(ctx, key);
+    if (key_atom == MBJS_ATOM_NULL) {
+        MBJS_FreeValue(ctx, pairs);
+        return MBJS_EXCEPTION;
+    }
+    if (mbjs_urlsp_len(ctx, pairs, &n)) {
+        MBJS_FreeAtom(ctx, key_atom);
+        MBJS_FreeValue(ctx, pairs);
+        return MBJS_EXCEPTION;
+    }
+    for (i = 0; i < n; i++) {
+        MBJSValue ek;
+        MBJSAtom ea;
+
+        ek = mbjs_urlsp_pair_get(ctx, pairs, i, 0);
+        if (MBJS_IsException(ek)) {
+            MBJS_FreeAtom(ctx, key_atom);
+            MBJS_FreeValue(ctx, pairs);
+            return MBJS_EXCEPTION;
+        }
+        ea = MBJS_ValueToAtom(ctx, ek);
+        MBJS_FreeValue(ctx, ek);
+        if (ea == MBJS_ATOM_NULL) {
+            MBJS_FreeAtom(ctx, key_atom);
+            MBJS_FreeValue(ctx, pairs);
+            return MBJS_EXCEPTION;
+        }
+        if (ea == key_atom) {
+            MBJS_FreeAtom(ctx, ea);
+            ret = mbjs_urlsp_pair_get(ctx, pairs, i, 1);
+            break;
+        }
+        MBJS_FreeAtom(ctx, ea);
+    }
+    MBJS_FreeAtom(ctx, key_atom);
+    MBJS_FreeValue(ctx, pairs);
+    return ret;
+}
+
+static MBJSValue mbjs_urlsp_get_all(MBJSContext *ctx, MBJSValueConst this_val,
+                                    int argc, MBJSValueConst *argv)
+{
+    MBJSValue pairs, key, arr, v;
+    MBJSAtom key_atom;
+    uint32_t n, i, j = 0;
+
+    pairs = mbjs_urlsp_pairs(ctx, this_val);
+    if (MBJS_IsException(pairs))
+        return pairs;
+    key = MBJS_ToString(ctx, mbjs_urlsp_arg(argc, argv, 0));
+    if (MBJS_IsException(key)) {
+        MBJS_FreeValue(ctx, pairs);
+        return key;
+    }
+    key_atom = MBJS_ValueToAtom(ctx, key);
+    MBJS_FreeValue(ctx, key);
+    if (key_atom == MBJS_ATOM_NULL) {
+        MBJS_FreeValue(ctx, pairs);
+        return MBJS_EXCEPTION;
+    }
+    if (mbjs_urlsp_len(ctx, pairs, &n))
+        goto fail;
+    arr = MBJS_NewArray(ctx);
+    if (MBJS_IsException(arr))
+        goto fail;
+    for (i = 0; i < n; i++) {
+        MBJSValue ek;
+        MBJSAtom ea;
+
+        ek = mbjs_urlsp_pair_get(ctx, pairs, i, 0);
+        if (MBJS_IsException(ek))
+            goto fail_arr;
+        ea = MBJS_ValueToAtom(ctx, ek);
+        MBJS_FreeValue(ctx, ek);
+        if (ea == MBJS_ATOM_NULL)
+            goto fail_arr;
+        if (ea == key_atom) {
+            v = mbjs_urlsp_pair_get(ctx, pairs, i, 1);
+            if (MBJS_IsException(v)) {
+                MBJS_FreeAtom(ctx, ea);
+                goto fail_arr;
+            }
+            if (MBJS_SetPropertyUint32(ctx, arr, j++, v) < 0) {
+                MBJS_FreeAtom(ctx, ea);
+                goto fail_arr;
+            }
+        }
+        MBJS_FreeAtom(ctx, ea);
+    }
+    MBJS_FreeAtom(ctx, key_atom);
+    MBJS_FreeValue(ctx, pairs);
+    return arr;
+fail_arr:
+    MBJS_FreeValue(ctx, arr);
+fail:
+    MBJS_FreeAtom(ctx, key_atom);
+    MBJS_FreeValue(ctx, pairs);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue mbjs_urlsp_has(MBJSContext *ctx, MBJSValueConst this_val,
+                                int argc, MBJSValueConst *argv)
+{
+    MBJSValue v = mbjs_urlsp_get(ctx, this_val, argc, argv);
+    bool found;
+
+    if (MBJS_IsException(v))
+        return v;
+    found = !MBJS_IsNull(v);
+    MBJS_FreeValue(ctx, v);
+    return MBJS_NewBool(ctx, found);
+}
+
+static MBJSValue mbjs_urlsp_set(MBJSContext *ctx, MBJSValueConst this_val,
+                                int argc, MBJSValueConst *argv)
+{
+    MBJSValue r;
+
+    r = mbjs_urlsp_delete(ctx, this_val, argc, argv);
+    if (MBJS_IsException(r))
+        return r;
+    MBJS_FreeValue(ctx, r);
+    return mbjs_urlsp_append(ctx, this_val, argc, argv);
+}
+
+static MBJSValue mbjs_urlsp_sort(MBJSContext *ctx, MBJSValueConst this_val,
+                                 int argc, MBJSValueConst *argv)
+{
+    MBJSValue pairs;
+    uint32_t n, i, j;
+
+    pairs = mbjs_urlsp_pairs(ctx, this_val);
+    if (MBJS_IsException(pairs))
+        return pairs;
+    if (mbjs_urlsp_len(ctx, pairs, &n)) {
+        MBJS_FreeValue(ctx, pairs);
+        return MBJS_EXCEPTION;
+    }
+    for (i = 1; i < n; i++) {
+        for (j = i; j > 0; j--) {
+            MBJSValue ka, kb, ea, eb;
+            const char *sa, *sb;
+            int cmp;
+
+            ka = mbjs_urlsp_pair_get(ctx, pairs, j - 1, 0);
+            kb = mbjs_urlsp_pair_get(ctx, pairs, j, 0);
+            if (MBJS_IsException(ka) || MBJS_IsException(kb)) {
+                MBJS_FreeValue(ctx, ka);
+                MBJS_FreeValue(ctx, kb);
+                goto fail;
+            }
+            sa = MBJS_ToCString(ctx, ka);
+            sb = MBJS_ToCString(ctx, kb);
+            MBJS_FreeValue(ctx, ka);
+            MBJS_FreeValue(ctx, kb);
+            if (!sa || !sb) {
+                if (sa) MBJS_FreeCString(ctx, sa);
+                if (sb) MBJS_FreeCString(ctx, sb);
+                goto fail;
+            }
+            cmp = strcmp(sa, sb);
+            MBJS_FreeCString(ctx, sa);
+            MBJS_FreeCString(ctx, sb);
+            if (cmp <= 0)
+                break;
+            ea = MBJS_GetPropertyUint32(ctx, pairs, j - 1);
+            eb = MBJS_GetPropertyUint32(ctx, pairs, j);
+            if (MBJS_IsException(ea) || MBJS_IsException(eb)) {
+                MBJS_FreeValue(ctx, ea);
+                MBJS_FreeValue(ctx, eb);
+                goto fail;
+            }
+            MBJS_SetPropertyUint32(ctx, pairs, j - 1, eb);
+            MBJS_SetPropertyUint32(ctx, pairs, j, ea);
+        }
+    }
+    MBJS_FreeValue(ctx, pairs);
+    return MBJS_UNDEFINED;
+fail:
+    MBJS_FreeValue(ctx, pairs);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue mbjs_urlsp_to_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                      int argc, MBJSValueConst *argv)
+{
+    MBJSValue pairs, res;
+    uint32_t n, i;
+
+    pairs = mbjs_urlsp_pairs(ctx, this_val);
+    if (MBJS_IsException(pairs))
+        return pairs;
+    if (mbjs_urlsp_len(ctx, pairs, &n)) {
+        MBJS_FreeValue(ctx, pairs);
+        return MBJS_EXCEPTION;
+    }
+    res = MBJS_NewString(ctx, "");
+    for (i = 0; i < n && !MBJS_IsException(res); i++) {
+        MBJSValue k, v;
+
+        if (i > 0) {
+            res = MBJS_ConcatString(ctx, res, MBJS_NewString(ctx, "&"));
+            if (MBJS_IsException(res))
+                break;
+        }
+        k = mbjs_urlsp_pair_get(ctx, pairs, i, 0);
+        v = mbjs_urlsp_pair_get(ctx, pairs, i, 1);
+        if (MBJS_IsException(k) || MBJS_IsException(v)) {
+            MBJS_FreeValue(ctx, k);
+            MBJS_FreeValue(ctx, v);
+            res = MBJS_EXCEPTION;
+            break;
+        }
+        res = MBJS_ConcatString(ctx, res, mbjs_urlsp_encode(ctx, k));
+        if (!MBJS_IsException(res))
+            res = MBJS_ConcatString(ctx, res, MBJS_NewString(ctx, "="));
+        if (!MBJS_IsException(res))
+            res = MBJS_ConcatString(ctx, res, mbjs_urlsp_encode(ctx, v));
+        MBJS_FreeValue(ctx, k);
+        MBJS_FreeValue(ctx, v);
+    }
+    MBJS_FreeValue(ctx, pairs);
+    return res;
+}
+
+static MBJSValue mbjs_urlsp_entries(MBJSContext *ctx, MBJSValueConst this_val,
+                                    int argc, MBJSValueConst *argv)
+{
+    MBJSValue pairs, ret;
+
+    pairs = mbjs_urlsp_pairs(ctx, this_val);
+    if (MBJS_IsException(pairs))
+        return pairs;
+    ret = MBJS_Invoke(ctx, pairs, MBJS_ATOM_Symbol_iterator, 0, NULL);
+    MBJS_FreeValue(ctx, pairs);
+    return ret;
+}
+
+static MBJSValue mbjs_urlsp_iter_elems(MBJSContext *ctx, MBJSValueConst this_val,
+                                      int argc, MBJSValueConst *argv, int idx)
+{
+    MBJSValue pairs, arr, ret, v;
+    uint32_t n, i;
+
+    pairs = mbjs_urlsp_pairs(ctx, this_val);
+    if (MBJS_IsException(pairs))
+        return pairs;
+    if (mbjs_urlsp_len(ctx, pairs, &n)) {
+        MBJS_FreeValue(ctx, pairs);
+        return MBJS_EXCEPTION;
+    }
+    arr = MBJS_NewArray(ctx);
+    if (MBJS_IsException(arr)) {
+        MBJS_FreeValue(ctx, pairs);
+        return arr;
+    }
+    for (i = 0; i < n; i++) {
+        v = mbjs_urlsp_pair_get(ctx, pairs, i, idx);
+        if (MBJS_IsException(v)) {
+            MBJS_FreeValue(ctx, arr);
+            MBJS_FreeValue(ctx, pairs);
+            return v;
+        }
+        MBJS_SetPropertyUint32(ctx, arr, i, v);
+    }
+    MBJS_FreeValue(ctx, pairs);
+    ret = MBJS_Invoke(ctx, arr, MBJS_ATOM_Symbol_iterator, 0, NULL);
+    MBJS_FreeValue(ctx, arr);
+    return ret;
+}
+
+static MBJSValue mbjs_urlsp_keys(MBJSContext *ctx, MBJSValueConst this_val,
+                                 int argc, MBJSValueConst *argv)
+{
+    return mbjs_urlsp_iter_elems(ctx, this_val, argc, argv, 0);
+}
+
+static MBJSValue mbjs_urlsp_values(MBJSContext *ctx, MBJSValueConst this_val,
+                                   int argc, MBJSValueConst *argv)
+{
+    return mbjs_urlsp_iter_elems(ctx, this_val, argc, argv, 1);
+}
+
+static MBJSValue mbjs_urlsp_for_each(MBJSContext *ctx, MBJSValueConst this_val,
+                                     int argc, MBJSValueConst *argv)
+{
+    MBJSValue pairs, fn;
+    uint32_t n, i;
+
+    pairs = mbjs_urlsp_pairs(ctx, this_val);
+    if (MBJS_IsException(pairs))
+        return pairs;
+    fn = mbjs_urlsp_arg(argc, argv, 0);
+    if (!MBJS_IsFunction(ctx, fn)) {
+        MBJS_FreeValue(ctx, pairs);
+        return MBJS_ThrowTypeError(ctx, "forEach: callback is not a function");
+    }
+    if (mbjs_urlsp_len(ctx, pairs, &n)) {
+        MBJS_FreeValue(ctx, pairs);
+        return MBJS_EXCEPTION;
+    }
+    for (i = 0; i < n; i++) {
+        MBJSValue args[3], r;
+
+        args[0] = mbjs_urlsp_pair_get(ctx, pairs, i, 1);
+        args[1] = mbjs_urlsp_pair_get(ctx, pairs, i, 0);
+        args[2] = mbjs_dup(this_val);
+        if (MBJS_IsException(args[0]) || MBJS_IsException(args[1])) {
+            MBJS_FreeValue(ctx, args[0]);
+            MBJS_FreeValue(ctx, args[1]);
+            MBJS_FreeValue(ctx, args[2]);
+            MBJS_FreeValue(ctx, pairs);
+            return MBJS_EXCEPTION;
+        }
+        r = MBJS_Call(ctx, fn, mbjs_urlsp_arg(argc, argv, 1), 3, args);
+        MBJS_FreeValue(ctx, args[0]);
+        MBJS_FreeValue(ctx, args[1]);
+        MBJS_FreeValue(ctx, args[2]);
+        if (MBJS_IsException(r)) {
+            MBJS_FreeValue(ctx, pairs);
+            return r;
+        }
+        MBJS_FreeValue(ctx, r);
+    }
+    MBJS_FreeValue(ctx, pairs);
+    return MBJS_UNDEFINED;
+}
+
+static MBJSValue mbjs_urlsp_get_size(MBJSContext *ctx, MBJSValueConst this_val)
+{
+    MBJSValue pairs, ret;
+    uint32_t n;
+
+    pairs = mbjs_urlsp_pairs(ctx, this_val);
+    if (MBJS_IsException(pairs))
+        return pairs;
+    if (mbjs_urlsp_len(ctx, pairs, &n)) {
+        MBJS_FreeValue(ctx, pairs);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, pairs);
+    ret = MBJS_NewInt32(ctx, n);
+    return ret;
+}
+
+static MBJSValue mbjs_urlsp_constructor(MBJSContext *ctx, MBJSValueConst new_target,
+                                        int argc, MBJSValueConst *argv)
+{
+    MBJSValue obj, proto, pairs, init;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx, "URLSearchParams must be called with new");
+    proto = MBJS_GetPropertyStr(ctx, new_target, "prototype");
+    if (MBJS_IsException(proto))
+        return proto;
+    obj = MBJS_NewObjectProto(ctx, proto);
+    MBJS_FreeValue(ctx, proto);
+    if (MBJS_IsException(obj))
+        return obj;
+    pairs = MBJS_NewArray(ctx);
+    if (MBJS_IsException(pairs)) {
+        MBJS_FreeValue(ctx, obj);
+        return pairs;
+    }
+    if (MBJS_DefinePropertyValueStr(ctx, obj, "_pairs", pairs,
+                                    MBJS_PROP_C_W_E) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
+    if (argc < 1 || MBJS_IsUndefined(argv[0]) || MBJS_IsNull(argv[0]))
+        return obj;
+    init = argv[0];
+    if (MBJS_IsString(init)) {
+        const char *p;
+        size_t len;
+        MBJSValue s = MBJS_ToString(ctx, init);
+
+        if (MBJS_IsException(s)) {
+            MBJS_FreeValue(ctx, obj);
+            return s;
+        }
+        p = MBJS_ToCStringLen(ctx, &len, s);
+        const char *p0 = p;
+        if (!p) {
+            MBJS_FreeValue(ctx, s);
+            MBJS_FreeValue(ctx, obj);
+            return MBJS_EXCEPTION;
+        }
+        if (len > 0 && (p[0] == '?' || p[0] == '#')) {
+            p++;
+            len--;
+        }
+        while (len > 0) {
+            const char *seg = p;
+            size_t seglen = 0, klen, vlen;
+            const char *eq;
+            MBJSValue raw, k, v;
+
+            while (seglen < len && seg[seglen] != '&')
+                seglen++;
+            eq = memchr(seg, '=', seglen);
+            if (seglen > 0) {
+                if (eq) {
+                    klen = eq - seg;
+                    vlen = seglen - klen - 1;
+                } else {
+                    klen = seglen;
+                    vlen = 0;
+                }
+                raw = MBJS_NewStringLen(ctx, seg, klen);
+                k = MBJS_IsException(raw) ? raw : mbjs_urlsp_decode(ctx, raw);
+                MBJS_FreeValue(ctx, raw);
+                raw = MBJS_NewStringLen(ctx, eq ? eq + 1 : "", vlen);
+                v = MBJS_IsException(raw) ? raw : mbjs_urlsp_decode(ctx, raw);
+                MBJS_FreeValue(ctx, raw);
+                if (MBJS_IsException(k) || MBJS_IsException(v) ||
+                    mbjs_urlsp_push(ctx, pairs, k, v) < 0) {
+                    MBJS_FreeValue(ctx, k);
+                    MBJS_FreeValue(ctx, v);
+                    MBJS_FreeCString(ctx, p);
+                    MBJS_FreeValue(ctx, s);
+                    MBJS_FreeValue(ctx, obj);
+                    return MBJS_EXCEPTION;
+                }
+            }
+            if (seglen < len) {
+                p += seglen + 1;
+                len -= seglen + 1;
+            } else {
+                len = 0;
+            }
+        }
+        MBJS_FreeCString(ctx, p0);
+        MBJS_FreeValue(ctx, s);
+    } else {
+        MBJSValue iter_fn, iter = MBJS_UNDEFINED;
+
+        iter_fn = MBJS_GetProperty(ctx, init, MBJS_ATOM_Symbol_iterator);
+        if (MBJS_IsException(iter_fn)) {
+            MBJS_FreeValue(ctx, obj);
+            return iter_fn;
+        }
+        if (MBJS_IsFunction(ctx, iter_fn)) {
+            MBJSValue next;
+            int done = 0;
+
+            iter = MBJS_Invoke(ctx, init, MBJS_ATOM_Symbol_iterator, 0, NULL);
+            if (MBJS_IsException(iter)) {
+                MBJS_FreeValue(ctx, iter_fn);
+                MBJS_FreeValue(ctx, obj);
+                return iter;
+            }
+            next = MBJS_GetPropertyStr(ctx, iter, "next");
+            while (!done) {
+                MBJSValue r, dv, item, k, v;
+
+                r = MBJS_Call(ctx, next, iter, 0, NULL);
+                if (MBJS_IsException(r)) {
+                    MBJS_FreeValue(ctx, next);
+                    MBJS_FreeValue(ctx, iter);
+                    MBJS_FreeValue(ctx, iter_fn);
+                    MBJS_FreeValue(ctx, obj);
+                    return r;
+                }
+                dv = MBJS_GetPropertyStr(ctx, r, "done");
+                done = MBJS_ToBool(ctx, dv) > 0;
+                MBJS_FreeValue(ctx, dv);
+                if (done) {
+                    MBJS_FreeValue(ctx, r);
+                    break;
+                }
+                item = MBJS_GetPropertyStr(ctx, r, "value");
+                MBJS_FreeValue(ctx, r);
+                k = MBJS_GetPropertyUint32(ctx, item, 0);
+                v = MBJS_GetPropertyUint32(ctx, item, 1);
+                MBJS_FreeValue(ctx, item);
+                if (MBJS_IsException(k) || MBJS_IsException(v) ||
+                    mbjs_urlsp_push(ctx, pairs, k, v) < 0) {
+                    MBJS_FreeValue(ctx, k);
+                    MBJS_FreeValue(ctx, v);
+                    MBJS_FreeValue(ctx, next);
+                    MBJS_FreeValue(ctx, iter);
+                    MBJS_FreeValue(ctx, iter_fn);
+                    MBJS_FreeValue(ctx, obj);
+                    return MBJS_EXCEPTION;
+                }
+            }
+            MBJS_FreeValue(ctx, next);
+            MBJS_FreeValue(ctx, iter);
+        } else if (MBJS_IsObject(init)) {
+            MBJSPropertyEnum *tab;
+            uint32_t plen, i;
+
+            if (MBJS_GetOwnPropertyNames(ctx, &tab, &plen, init,
+                                         MBJS_GPN_STRING_MASK | MBJS_GPN_ENUM_ONLY)) {
+                MBJS_FreeValue(ctx, iter_fn);
+                MBJS_FreeValue(ctx, obj);
+                return MBJS_EXCEPTION;
+            }
+            for (i = 0; i < plen; i++) {
+                MBJSValue k, v;
+
+                k = MBJS_AtomToValue(ctx, tab[i].atom);
+                v = MBJS_GetProperty(ctx, init, tab[i].atom);
+                if (MBJS_IsException(k) || MBJS_IsException(v) ||
+                    mbjs_urlsp_push(ctx, pairs, k, v) < 0) {
+                    MBJS_FreeValue(ctx, k);
+                    MBJS_FreeValue(ctx, v);
+                    MBJS_FreePropertyEnum(ctx, tab, plen);
+                    MBJS_FreeValue(ctx, iter_fn);
+                    MBJS_FreeValue(ctx, obj);
+                    return MBJS_EXCEPTION;
+                }
+            }
+            MBJS_FreePropertyEnum(ctx, tab, plen);
+        }
+        MBJS_FreeValue(ctx, iter_fn);
+    }
+    return obj;
+}
+
+static const MBJSCFunctionListEntry mbjs_urlsp_proto_funcs[] = {
+    MBJS_CFUNC_DEF("append", 2, mbjs_urlsp_append),
+    MBJS_CFUNC_DEF("delete", 1, mbjs_urlsp_delete),
+    MBJS_CFUNC_DEF("get", 1, mbjs_urlsp_get),
+    MBJS_CFUNC_DEF("getAll", 1, mbjs_urlsp_get_all),
+    MBJS_CFUNC_DEF("has", 1, mbjs_urlsp_has),
+    MBJS_CFUNC_DEF("set", 2, mbjs_urlsp_set),
+    MBJS_CFUNC_DEF("sort", 0, mbjs_urlsp_sort),
+    MBJS_CFUNC_DEF("toString", 0, mbjs_urlsp_to_string),
+    MBJS_CFUNC_DEF("entries", 0, mbjs_urlsp_entries),
+    MBJS_CFUNC_DEF("keys", 0, mbjs_urlsp_keys),
+    MBJS_CFUNC_DEF("values", 0, mbjs_urlsp_values),
+    MBJS_CFUNC_DEF("forEach", 1, mbjs_urlsp_for_each),
+    MBJS_CGETSET_DEF("size", mbjs_urlsp_get_size, NULL),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "URLSearchParams", MBJS_PROP_CONFIGURABLE),
+};
+
+/* crypto: native replacement for patchess/patch_v8compat.js shim. */
+static MBJSValue mbjs_crypto_get_random_values(MBJSContext *ctx, MBJSValueConst this_val,
+                                               int argc, MBJSValueConst *argv)
+{
+    MBJSValue buf;
+    uint8_t *data;
+    size_t off, len, elem, size, i;
+    MBJSValueConst arr = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+
+    if (MBJS_GetTypedArrayType(arr) < 0)
+        return MBJS_ThrowTypeError(ctx, "crypto.getRandomValues: expected a typed array");
+    buf = MBJS_GetTypedArrayBuffer(ctx, arr, &off, &len, &elem);
+    if (MBJS_IsException(buf))
+        return buf;
+    data = MBJS_GetArrayBuffer(ctx, &size, buf);
+    if (!data) {
+        MBJS_FreeValue(ctx, buf);
+        return MBJS_ThrowTypeError(ctx, "crypto.getRandomValues: expected a typed array");
+    }
+    for (i = 0; i < len; i++)
+        data[off + i] = (uint8_t)(xorshift64star(&ctx->random_state) >> 56);
+    MBJS_FreeValue(ctx, buf);
+    return mbjs_dup(arr);
+}
+
+static MBJSValue mbjs_crypto_random_uuid(MBJSContext *ctx, MBJSValueConst this_val,
+                                         int argc, MBJSValueConst *argv)
+{
+    static const char hex[] = "0123456789abcdef";
+    uint8_t b[16];
+    char out[37];
+    uint64_t r = 0;
+    int i, o = 0;
+
+    for (i = 0; i < 16; i++) {
+        if (i % 8 == 0)
+            r = xorshift64star(&ctx->random_state);
+        b[i] = (uint8_t)(r >> 56);
+        r <<= 8;
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    for (i = 0; i < 16; i++) {
+        if (i == 4 || i == 6 || i == 8 || i == 10)
+            out[o++] = (char)45;
+        out[o++] = hex[b[i] >> 4];
+        out[o++] = hex[b[i] & 15];
+    }
+    out[o] = (char)0;
+    return MBJS_NewStringLen(ctx, out, o);
+}
+
+/* AbortController / AbortSignal: native replacement for patchess/patch_v8compat.js */
+static MBJSValue mbjs_abort_make_error(MBJSContext *ctx, const char *msg)
+{
+    MBJSValue ctor, arg, res;
+
+    ctor = MBJS_GetPropertyStr(ctx, ctx->global_obj, "Error");
+    if (MBJS_IsException(ctor))
+        return ctor;
+    arg = MBJS_NewString(ctx, msg);
+    if (MBJS_IsException(arg)) {
+        MBJS_FreeValue(ctx, ctor);
+        return arg;
+    }
+    res = MBJS_CallConstructor(ctx, ctor, 1, vc(&arg));
+    MBJS_FreeValue(ctx, arg);
+    MBJS_FreeValue(ctx, ctor);
+    return res;
+}
+
+static MBJSValue mbjs_abort_global_construct(MBJSContext *ctx, const char *name)
+{
+    MBJSValue ctor, res;
+
+    ctor = MBJS_GetPropertyStr(ctx, ctx->global_obj, name);
+    if (MBJS_IsException(ctor))
+        return ctor;
+    res = MBJS_CallConstructor(ctx, ctor, 0, NULL);
+    MBJS_FreeValue(ctx, ctor);
+    return res;
+}
+
+static int mbjs_abort_is_type(MBJSContext *ctx, MBJSValueConst val)
+{
+    const char *str;
+    int res;
+
+    str = MBJS_ToCString(ctx, val);
+    if (!str)
+        return -1;
+    res = (strcmp(str, "abort") == 0);
+    MBJS_FreeCString(ctx, str);
+    return res;
+}
+
+static MBJSValue mbjs_abortsignal_constructor(MBJSContext *ctx,
+                                              MBJSValueConst new_target,
+                                              int argc, MBJSValueConst *argv)
+{
+    MBJSValue obj, proto, listeners;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx, "AbortSignal must be called with new");
+    proto = MBJS_GetPropertyStr(ctx, new_target, "prototype");
+    if (MBJS_IsException(proto))
+        return proto;
+    obj = MBJS_NewObjectProto(ctx, proto);
+    MBJS_FreeValue(ctx, proto);
+    if (MBJS_IsException(obj))
+        return obj;
+    if (MBJS_DefinePropertyValueStr(ctx, obj, "aborted", MBJS_FALSE,
+                                   MBJS_PROP_C_W_E) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "reason", MBJS_UNDEFINED,
+                                   MBJS_PROP_C_W_E) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "onabort", MBJS_NULL,
+                                   MBJS_PROP_C_W_E) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
+    listeners = MBJS_NewArray(ctx);
+    if (MBJS_IsException(listeners) ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_listeners", listeners,
+                                   MBJS_PROP_C_W_E) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
+    return obj;
+}
+
+static int mbjs_abort_signal_abort(MBJSContext *ctx, MBJSValueConst signal,
+                                   MBJSValueConst reason)
+{
+    MBJSValue aborted, event, fn, ret;
+
+    aborted = MBJS_GetPropertyStr(ctx, signal, "aborted");
+    if (MBJS_IsException(aborted))
+        return -1;
+    if (MBJS_ToBool(ctx, aborted)) {
+        MBJS_FreeValue(ctx, aborted);
+        return 0;
+    }
+    MBJS_FreeValue(ctx, aborted);
+    if (MBJS_SetPropertyStr(ctx, signal, "aborted", MBJS_TRUE) < 0)
+        return -1;
+    if (MBJS_SetPropertyStr(ctx, signal, "reason", mbjs_dup(reason)) < 0)
+        return -1;
+    event = MBJS_NewObject(ctx);
+    if (MBJS_IsException(event))
+        return -1;
+    if (MBJS_DefinePropertyValueStr(ctx, event, "type",
+                                   MBJS_NewString(ctx, "abort"),
+                                   MBJS_PROP_C_W_E) < 0) {
+        MBJS_FreeValue(ctx, event);
+        return -1;
+    }
+    fn = MBJS_GetPropertyStr(ctx, signal, "dispatchEvent");
+    if (MBJS_IsException(fn)) {
+        MBJS_FreeValue(ctx, event);
+        return -1;
+    }
+    ret = MBJS_Call(ctx, fn, signal, 1, vc(&event));
+    MBJS_FreeValue(ctx, fn);
+    MBJS_FreeValue(ctx, event);
+    if (MBJS_IsException(ret)) {
+        MBJS_FreeValue(ctx, ret);
+        return -1;
+    }
+    MBJS_FreeValue(ctx, ret);
+    return 0;
+}
+
+static MBJSValue mbjs_abortsignal_dispatch_event(MBJSContext *ctx,
+                                                 MBJSValueConst this_val,
+                                                 int argc, MBJSValueConst *argv)
+{
+    MBJSValue event, type, aborted, listeners, len_val, fn, ret;
+    uint32_t len, i;
+    bool is_abort;
+
+    event = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    if (!MBJS_IsObject(event))
+        return MBJS_TRUE;
+    type = MBJS_GetPropertyStr(ctx, event, "type");
+    if (MBJS_IsException(type))
+        return type;
+    aborted = MBJS_GetPropertyStr(ctx, this_val, "aborted");
+    if (MBJS_IsException(aborted)) {
+        MBJS_FreeValue(ctx, type);
+        return aborted;
+    }
+    is_abort = MBJS_ToBool(ctx, aborted) && mbjs_abort_is_type(ctx, type) > 0;
+    MBJS_FreeValue(ctx, aborted);
+    MBJS_FreeValue(ctx, type);
+    if (!is_abort)
+        return MBJS_TRUE;
+    listeners = MBJS_GetPropertyStr(ctx, this_val, "_listeners");
+    if (MBJS_IsException(listeners))
+        return listeners;
+    len_val = MBJS_GetPropertyStr(ctx, listeners, "length");
+    if (MBJS_IsException(len_val)) {
+        MBJS_FreeValue(ctx, listeners);
+        return len_val;
+    }
+    MBJS_ToUint32(ctx, &len, len_val);
+    MBJS_FreeValue(ctx, len_val);
+    for (i = 0; i < len; i++) {
+        fn = MBJS_GetPropertyUint32(ctx, listeners, i);
+        if (MBJS_IsException(fn)) {
+            MBJS_FreeValue(ctx, listeners);
+            return fn;
+        }
+        if (MBJS_IsFunction(ctx, fn)) {
+            ret = MBJS_Call(ctx, fn, this_val, 1, vc(&event));
+            MBJS_FreeValue(ctx, fn);
+            if (MBJS_IsException(ret)) {
+                MBJS_FreeValue(ctx, ret);
+                MBJS_FreeValue(ctx, listeners);
+                return MBJS_EXCEPTION;
+            }
+            MBJS_FreeValue(ctx, ret);
+        } else {
+            MBJS_FreeValue(ctx, fn);
+        }
+    }
+    MBJS_FreeValue(ctx, listeners);
+    fn = MBJS_GetPropertyStr(ctx, this_val, "onabort");
+    if (MBJS_IsException(fn))
+        return fn;
+    if (MBJS_IsFunction(ctx, fn)) {
+        ret = MBJS_Call(ctx, fn, this_val, 1, vc(&event));
+        MBJS_FreeValue(ctx, fn);
+        if (MBJS_IsException(ret)) {
+            MBJS_FreeValue(ctx, ret);
+            return MBJS_EXCEPTION;
+        }
+        MBJS_FreeValue(ctx, ret);
+    } else {
+        MBJS_FreeValue(ctx, fn);
+    }
+    return MBJS_TRUE;
+}
+
+static MBJSValue mbjs_abortsignal_add_listener(MBJSContext *ctx,
+                                               MBJSValueConst this_val,
+                                               int argc, MBJSValueConst *argv)
+{
+    MBJSValue listeners, len_val, cur;
+    uint32_t len, i;
+
+    if (argc < 2 || !MBJS_IsFunction(ctx, argv[1]))
+        return MBJS_UNDEFINED;
+    if (mbjs_abort_is_type(ctx, argv[0]) <= 0)
+        return MBJS_UNDEFINED;
+    listeners = MBJS_GetPropertyStr(ctx, this_val, "_listeners");
+    if (MBJS_IsException(listeners))
+        return listeners;
+    len_val = MBJS_GetPropertyStr(ctx, listeners, "length");
+    if (MBJS_IsException(len_val)) {
+        MBJS_FreeValue(ctx, listeners);
+        return len_val;
+    }
+    MBJS_ToUint32(ctx, &len, len_val);
+    MBJS_FreeValue(ctx, len_val);
+    for (i = 0; i < len; i++) {
+        cur = MBJS_GetPropertyUint32(ctx, listeners, i);
+        if (MBJS_IsException(cur)) {
+            MBJS_FreeValue(ctx, listeners);
+            return cur;
+        }
+        if (mbjs_same_value(ctx, cur, argv[1])) {
+            MBJS_FreeValue(ctx, cur);
+            MBJS_FreeValue(ctx, listeners);
+            return MBJS_UNDEFINED;
+        }
+        MBJS_FreeValue(ctx, cur);
+    }
+    if (MBJS_SetPropertyUint32(ctx, listeners, len, mbjs_dup(argv[1])) < 0) {
+        MBJS_FreeValue(ctx, listeners);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, listeners);
+    return MBJS_UNDEFINED;
+}
+
+static MBJSValue mbjs_abortsignal_remove_listener(MBJSContext *ctx,
+                                                  MBJSValueConst this_val,
+                                                  int argc, MBJSValueConst *argv)
+{
+    MBJSValue listeners, len_val, cur, next;
+    uint32_t len, i, j;
+
+    if (argc < 2 || !MBJS_IsFunction(ctx, argv[1]))
+        return MBJS_UNDEFINED;
+    if (mbjs_abort_is_type(ctx, argv[0]) <= 0)
+        return MBJS_UNDEFINED;
+    listeners = MBJS_GetPropertyStr(ctx, this_val, "_listeners");
+    if (MBJS_IsException(listeners))
+        return listeners;
+    len_val = MBJS_GetPropertyStr(ctx, listeners, "length");
+    if (MBJS_IsException(len_val)) {
+        MBJS_FreeValue(ctx, listeners);
+        return len_val;
+    }
+    MBJS_ToUint32(ctx, &len, len_val);
+    MBJS_FreeValue(ctx, len_val);
+    for (i = 0; i < len; i++) {
+        cur = MBJS_GetPropertyUint32(ctx, listeners, i);
+        if (MBJS_IsException(cur)) {
+            MBJS_FreeValue(ctx, listeners);
+            return cur;
+        }
+        if (!mbjs_same_value(ctx, cur, argv[1])) {
+            MBJS_FreeValue(ctx, cur);
+            continue;
+        }
+        MBJS_FreeValue(ctx, cur);
+        for (j = i; j + 1 < len; j++) {
+            next = MBJS_GetPropertyUint32(ctx, listeners, j + 1);
+            if (MBJS_IsException(next) ||
+                MBJS_SetPropertyUint32(ctx, listeners, j, next) < 0) {
+                MBJS_FreeValue(ctx, listeners);
+                return MBJS_EXCEPTION;
+            }
+        }
+        if (MBJS_SetPropertyUint32(ctx, listeners, len - 1, MBJS_UNDEFINED) < 0) {
+            MBJS_FreeValue(ctx, listeners);
+            return MBJS_EXCEPTION;
+        }
+        break;
+    }
+    MBJS_FreeValue(ctx, listeners);
+    return MBJS_UNDEFINED;
+}
+
+static MBJSValue mbjs_abortsignal_throw_if_aborted(MBJSContext *ctx,
+                                                   MBJSValueConst this_val,
+                                                   int argc, MBJSValueConst *argv)
+{
+    MBJSValue aborted, reason;
+
+    aborted = MBJS_GetPropertyStr(ctx, this_val, "aborted");
+    if (MBJS_IsException(aborted))
+        return aborted;
+    if (!MBJS_ToBool(ctx, aborted)) {
+        MBJS_FreeValue(ctx, aborted);
+        return MBJS_UNDEFINED;
+    }
+    MBJS_FreeValue(ctx, aborted);
+    reason = MBJS_GetPropertyStr(ctx, this_val, "reason");
+    if (MBJS_IsException(reason))
+        return reason;
+    return MBJS_Throw(ctx, reason);
+}
+
+static MBJSValue mbjs_abortsignal_abort_static(MBJSContext *ctx,
+                                               MBJSValueConst this_val,
+                                               int argc, MBJSValueConst *argv)
+{
+    MBJSValue sig, reason;
+
+    sig = mbjs_abort_global_construct(ctx, "AbortSignal");
+    if (MBJS_IsException(sig))
+        return sig;
+    if (argc > 0 && !MBJS_IsUndefined(argv[0]))
+        reason = mbjs_dup(argv[0]);
+    else
+        reason = mbjs_abort_make_error(ctx, "Aborted");
+    if (MBJS_IsException(reason) ||
+        MBJS_SetPropertyStr(ctx, sig, "aborted", MBJS_TRUE) < 0 ||
+        MBJS_SetPropertyStr(ctx, sig, "reason", reason) < 0) {
+        MBJS_FreeValue(ctx, sig);
+        return MBJS_EXCEPTION;
+    }
+    return sig;
+}
+
+static MBJSValue mbjs_abort_timeout_cb(MBJSContext *ctx, MBJSValueConst this_val,
+                                       int argc, MBJSValueConst *argv, int magic,
+                                       MBJSValueConst *func_data)
+{
+    MBJSValue fn, reason, ret;
+
+    fn = MBJS_GetPropertyStr(ctx, func_data[0], "abort");
+    if (MBJS_IsException(fn))
+        return fn;
+    reason = mbjs_abort_make_error(ctx, "Timeout");
+    if (MBJS_IsException(reason)) {
+        MBJS_FreeValue(ctx, fn);
+        return reason;
+    }
+    ret = MBJS_Call(ctx, fn, func_data[0], 1, vc(&reason));
+    MBJS_FreeValue(ctx, reason);
+    MBJS_FreeValue(ctx, fn);
+    return ret;
+}
+
+static MBJSValue mbjs_abortsignal_timeout(MBJSContext *ctx, MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    MBJSValue ctrl, signal, set_timeout, cb, ms, ret;
+    MBJSValueConst args[2];
+    int64_t delay = 0;
+
+    ctrl = mbjs_abort_global_construct(ctx, "AbortController");
+    if (MBJS_IsException(ctrl))
+        return ctrl;
+    signal = MBJS_GetPropertyStr(ctx, ctrl, "signal");
+    if (MBJS_IsException(signal)) {
+        MBJS_FreeValue(ctx, ctrl);
+        return signal;
+    }
+    set_timeout = MBJS_GetPropertyStr(ctx, ctx->global_obj, "setTimeout");
+    if (MBJS_IsException(set_timeout)) {
+        MBJS_FreeValue(ctx, ctrl);
+        MBJS_FreeValue(ctx, signal);
+        return set_timeout;
+    }
+    if (MBJS_IsFunction(ctx, set_timeout)) {
+        if (argc > 0)
+            MBJS_ToInt64(ctx, &delay, argv[0]);
+        cb = MBJS_NewCFunctionData(ctx, mbjs_abort_timeout_cb, 0, 0, 1, &ctrl);
+        if (MBJS_IsException(cb)) {
+            MBJS_FreeValue(ctx, set_timeout);
+            MBJS_FreeValue(ctx, ctrl);
+            MBJS_FreeValue(ctx, signal);
+            return cb;
+        }
+        ms = MBJS_NewInt64(ctx, delay);
+        args[0] = cb;
+        args[1] = ms;
+        ret = MBJS_Call(ctx, set_timeout, MBJS_UNDEFINED, 2, args);
+        MBJS_FreeValue(ctx, ms);
+        MBJS_FreeValue(ctx, cb);
+        if (MBJS_IsException(ret)) {
+            MBJS_FreeValue(ctx, set_timeout);
+            MBJS_FreeValue(ctx, ctrl);
+            MBJS_FreeValue(ctx, signal);
+            return ret;
+        }
+        MBJS_FreeValue(ctx, ret);
+    }
+    MBJS_FreeValue(ctx, set_timeout);
+    MBJS_FreeValue(ctx, ctrl);
+    return signal;
+}
+
+static MBJSValue mbjs_abort_any_listener(MBJSContext *ctx, MBJSValueConst this_val,
+                                         int argc, MBJSValueConst *argv, int magic,
+                                         MBJSValueConst *func_data)
+{
+    MBJSValue reason;
+    int ret;
+
+    reason = MBJS_GetPropertyStr(ctx, this_val, "reason");
+    if (MBJS_IsException(reason))
+        return reason;
+    ret = mbjs_abort_signal_abort(ctx, func_data[0], reason);
+    MBJS_FreeValue(ctx, reason);
+    if (ret < 0)
+        return MBJS_EXCEPTION;
+    return MBJS_UNDEFINED;
+}
+
+static MBJSValue mbjs_abortsignal_any(MBJSContext *ctx, MBJSValueConst this_val,
+                                      int argc, MBJSValueConst *argv)
+{
+    MBJSValue combined, len_val, sig, aborted, reason, add_fn, cb, ret, type;
+    MBJSValueConst args[2];
+    uint32_t len, i;
+
+    combined = mbjs_abort_global_construct(ctx, "AbortSignal");
+    if (MBJS_IsException(combined))
+        return combined;
+    if (argc < 1)
+        goto fail;
+    len_val = MBJS_GetPropertyStr(ctx, argv[0], "length");
+    if (MBJS_IsException(len_val))
+        goto fail;
+    MBJS_ToUint32(ctx, &len, len_val);
+    MBJS_FreeValue(ctx, len_val);
+    for (i = 0; i < len; i++) {
+        sig = MBJS_GetPropertyUint32(ctx, argv[0], i);
+        if (MBJS_IsException(sig))
+            goto fail;
+        aborted = MBJS_GetPropertyStr(ctx, sig, "aborted");
+        if (MBJS_IsException(aborted)) {
+            MBJS_FreeValue(ctx, sig);
+            goto fail;
+        }
+        if (MBJS_ToBool(ctx, aborted)) {
+            MBJS_FreeValue(ctx, aborted);
+            reason = MBJS_GetPropertyStr(ctx, sig, "reason");
+            MBJS_FreeValue(ctx, sig);
+            if (MBJS_IsException(reason))
+                goto fail;
+            if (mbjs_abort_signal_abort(ctx, combined, reason) < 0) {
+                MBJS_FreeValue(ctx, reason);
+                goto fail;
+            }
+            MBJS_FreeValue(ctx, reason);
+            break;
+        }
+        MBJS_FreeValue(ctx, aborted);
+        add_fn = MBJS_GetPropertyStr(ctx, sig, "addEventListener");
+        if (MBJS_IsException(add_fn)) {
+            MBJS_FreeValue(ctx, sig);
+            goto fail;
+        }
+        cb = MBJS_NewCFunctionData(ctx, mbjs_abort_any_listener, 0, 0, 1, &combined);
+        if (MBJS_IsException(cb)) {
+            MBJS_FreeValue(ctx, add_fn);
+            MBJS_FreeValue(ctx, sig);
+            goto fail;
+        }
+        type = MBJS_NewString(ctx, "abort");
+        if (MBJS_IsException(type)) {
+            MBJS_FreeValue(ctx, cb);
+            MBJS_FreeValue(ctx, add_fn);
+            MBJS_FreeValue(ctx, sig);
+            goto fail;
+        }
+        args[0] = type;
+        args[1] = cb;
+        ret = MBJS_Call(ctx, add_fn, sig, 2, args);
+        MBJS_FreeValue(ctx, type);
+        MBJS_FreeValue(ctx, cb);
+        MBJS_FreeValue(ctx, add_fn);
+        MBJS_FreeValue(ctx, sig);
+        if (MBJS_IsException(ret)) {
+            MBJS_FreeValue(ctx, ret);
+            goto fail;
+        }
+        MBJS_FreeValue(ctx, ret);
+    }
+    return combined;
+fail:
+    MBJS_FreeValue(ctx, combined);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue mbjs_abortcontroller_constructor(MBJSContext *ctx,
+                                                  MBJSValueConst new_target,
+                                                  int argc, MBJSValueConst *argv)
+{
+    MBJSValue obj, proto, signal;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx, "AbortController must be called with new");
+    proto = MBJS_GetPropertyStr(ctx, new_target, "prototype");
+    if (MBJS_IsException(proto))
+        return proto;
+    obj = MBJS_NewObjectProto(ctx, proto);
+    MBJS_FreeValue(ctx, proto);
+    if (MBJS_IsException(obj))
+        return obj;
+    signal = mbjs_abort_global_construct(ctx, "AbortSignal");
+    if (MBJS_IsException(signal) ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "signal", signal,
+                                    MBJS_PROP_C_W_E) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
+    return obj;
+}
+
+static MBJSValue mbjs_abortcontroller_abort(MBJSContext *ctx, MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv)
+{
+    MBJSValue signal, reason;
+    int ret;
+
+    signal = MBJS_GetPropertyStr(ctx, this_val, "signal");
+    if (MBJS_IsException(signal))
+        return signal;
+    if (argc > 0 && !MBJS_IsUndefined(argv[0]))
+        reason = mbjs_dup(argv[0]);
+    else
+        reason = mbjs_abort_make_error(ctx, "Aborted");
+    if (MBJS_IsException(reason)) {
+        MBJS_FreeValue(ctx, signal);
+        return reason;
+    }
+    ret = mbjs_abort_signal_abort(ctx, signal, reason);
+    MBJS_FreeValue(ctx, reason);
+    MBJS_FreeValue(ctx, signal);
+    if (ret < 0)
+        return MBJS_EXCEPTION;
+    return MBJS_UNDEFINED;
+}
+
+static const MBJSCFunctionListEntry mbjs_abortsignal_proto_funcs[] = {
+    MBJS_CFUNC_DEF("addEventListener", 2, mbjs_abortsignal_add_listener),
+    MBJS_CFUNC_DEF("removeEventListener", 2, mbjs_abortsignal_remove_listener),
+    MBJS_CFUNC_DEF("dispatchEvent", 1, mbjs_abortsignal_dispatch_event),
+    MBJS_CFUNC_DEF("throwIfAborted", 0, mbjs_abortsignal_throw_if_aborted),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "AbortSignal", MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry mbjs_abortsignal_funcs[] = {
+    MBJS_CFUNC_DEF("abort", 1, mbjs_abortsignal_abort_static),
+    MBJS_CFUNC_DEF("timeout", 1, mbjs_abortsignal_timeout),
+    MBJS_CFUNC_DEF("any", 1, mbjs_abortsignal_any),
+};
+
+static const MBJSCFunctionListEntry mbjs_abortcontroller_proto_funcs[] = {
+    MBJS_CFUNC_DEF("abort", 1, mbjs_abortcontroller_abort),
+};
+
+/* URL: native replacement for patchess/patch_v8compat.js (URL section). */
+static MBJSValue mbjs_url_slice_str(MBJSContext *ctx, const char *p, size_t len,
+                                    bool lower)
+{
+    char stackbuf[128];
+    char *buf = stackbuf;
+    MBJSValue ret;
+    size_t i;
+
+    if (len >= sizeof(stackbuf)) {
+        buf = mbjs_malloc(ctx, len + 1);
+        if (!buf)
+            return MBJS_EXCEPTION;
+    }
+    for (i = 0; i < len; i++)
+        buf[i] = lower ? (char)tolower((unsigned char)p[i]) : p[i];
+    buf[len] = '\0';
+    ret = MBJS_NewStringLen(ctx, buf, len);
+    if (buf != stackbuf)
+        mbjs_free(ctx, buf);
+    return ret;
+}
+
+static bool mbjs_url_has_scheme(const char *s)
+{
+    size_t i;
+
+    if (!isalpha((unsigned char)s[0]))
+        return false;
+    i = 1;
+    while (isalnum((unsigned char)s[i]) || s[i] == '+' || s[i] == '-' ||
+           s[i] == '.')
+        i++;
+    return s[i] == ':';
+}
+
+static int mbjs_url_set_str(MBJSContext *ctx, MBJSValueConst obj,
+                            const char *name, const char *p, size_t len,
+                            bool lower)
+{
+    MBJSValue v = mbjs_url_slice_str(ctx, p, len, lower);
+
+    if (MBJS_IsException(v))
+        return -1;
+    return MBJS_DefinePropertyValueStr(ctx, obj, name, v, MBJS_PROP_C_W_E);
+}
+
+static MBJSValue mbjs_url_constructor(MBJSContext *ctx, MBJSValueConst new_target,
+                                      int argc, MBJSValueConst *argv)
+{
+    MBJSValue obj, proto, input, base, base_url, origin, v;
+    const char *s, *p;
+    size_t n, off, q, r;
+    size_t scheme_len = 0, userinfo_off = 0, userinfo_len = 0;
+    size_t host_off = 0, host_len = 0, port_off = 0, port_len = 0;
+    size_t path_off = 0, path_len = 0, search_off = 0, search_len = 0;
+    size_t hash_off = 0, hash_len = 0;
+    bool has_base, has_scheme;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx, "URL must be called with new");
+    proto = MBJS_GetPropertyStr(ctx, new_target, "prototype");
+    if (MBJS_IsException(proto))
+        return proto;
+    input = MBJS_ToString(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(input)) {
+        MBJS_FreeValue(ctx, proto);
+        return input;
+    }
+    base = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    has_base = !MBJS_IsUndefined(base);
+    s = MBJS_ToCString(ctx, input);
+    if (!s) {
+        MBJS_FreeValue(ctx, input);
+        MBJS_FreeValue(ctx, proto);
+        return MBJS_EXCEPTION;
+    }
+    has_scheme = mbjs_url_has_scheme(s);
+    MBJS_FreeCString(ctx, s);
+    if (has_base && !has_scheme) {
+        StringBuffer b;
+        const char *c1, *c2;
+
+        base_url = MBJS_CallConstructor(ctx, new_target, 1, &base);
+        if (MBJS_IsException(base_url)) {
+            MBJS_FreeValue(ctx, input);
+            MBJS_FreeValue(ctx, proto);
+            return base_url;
+        }
+        origin = MBJS_GetPropertyStr(ctx, base_url, "origin");
+        MBJS_FreeValue(ctx, base_url);
+        if (MBJS_IsException(origin)) {
+            MBJS_FreeValue(ctx, input);
+            MBJS_FreeValue(ctx, proto);
+            return origin;
+        }
+        c1 = MBJS_ToCString(ctx, origin);
+        c2 = MBJS_ToCString(ctx, input);
+        if (!c1 || !c2) {
+            if (c1)
+                MBJS_FreeCString(ctx, c1);
+            if (c2)
+                MBJS_FreeCString(ctx, c2);
+            MBJS_FreeValue(ctx, origin);
+            MBJS_FreeValue(ctx, input);
+            MBJS_FreeValue(ctx, proto);
+            return MBJS_EXCEPTION;
+        }
+        string_buffer_init(ctx, &b, 32);
+        string_buffer_puts8(&b, c1);
+        if (c2[0] != '/')
+            string_buffer_putc(&b, '/');
+        string_buffer_puts8(&b, c2);
+        MBJS_FreeCString(ctx, c1);
+        MBJS_FreeCString(ctx, c2);
+        MBJS_FreeValue(ctx, origin);
+        v = string_buffer_end(&b);
+        MBJS_FreeValue(ctx, input);
+        if (MBJS_IsException(v)) {
+            MBJS_FreeValue(ctx, proto);
+            return v;
+        }
+        input = v;
+    }
+    s = MBJS_ToCString(ctx, input);
+    if (!s) {
+        MBJS_FreeValue(ctx, input);
+        MBJS_FreeValue(ctx, proto);
+        return MBJS_EXCEPTION;
+    }
+    p = s;
+    n = strlen(s);
+    if (n > 0 && isalpha((unsigned char)p[0])) {
+        size_t j = 1;
+        while (j < n && (isalnum((unsigned char)p[j]) || p[j] == '+' ||
+                         p[j] == '-' || p[j] == '.'))
+            j++;
+        if (j < n && p[j] == ':') {
+            scheme_len = j;
+            p += j + 1;
+            n -= j + 1;
+        }
+    }
+    off = 0;
+    if (n >= 2 && p[0] == '/' && p[1] == '/') {
+        size_t aend, hstart;
+        const char *at, *colon, *rb;
+
+        off = 2;
+        while (off < n && p[off] != '/' && p[off] != '?' && p[off] != '#')
+            off++;
+        aend = off;
+        hstart = 2;
+        at = memchr(p + 2, '@', aend - 2);
+        if (at) {
+            userinfo_off = 2;
+            userinfo_len = at - (p + 2);
+            hstart = (size_t)(at - p) + 1;
+        }
+        if (hstart < aend && p[hstart] == '[') {
+            rb = memchr(p + hstart, ']', aend - hstart);
+            host_off = hstart;
+            if (rb) {
+                host_len = (size_t)(rb - p) + 1 - hstart;
+                hstart = (size_t)(rb - p) + 1;
+            } else {
+                host_len = aend - hstart;
+                hstart = aend;
+            }
+        } else {
+            colon = memchr(p + hstart, ':', aend - hstart);
+            host_off = hstart;
+            if (colon) {
+                host_len = colon - (p + hstart);
+                hstart = (size_t)(colon - p);
+            } else {
+                host_len = aend - hstart;
+                hstart = aend;
+            }
+        }
+        if (hstart < aend && p[hstart] == ':') {
+            hstart++;
+            port_off = hstart;
+            while (hstart < aend && isdigit((unsigned char)p[hstart]))
+                hstart++;
+            port_len = hstart - port_off;
+            off = hstart;
+        }
+    }
+    q = off;
+    while (q < n && p[q] != '?' && p[q] != '#')
+        q++;
+    path_off = off;
+    path_len = q - off;
+    if (q < n && p[q] == '?') {
+        r = q;
+        while (r < n && p[r] != '#')
+            r++;
+        search_off = q;
+        search_len = r - q;
+        q = r;
+    }
+    if (q < n && p[q] == '#') {
+        hash_off = q;
+        hash_len = n - q;
+    }
+    if ((scheme_len == 0 || host_len == 0) && !has_base) {
+        MBJS_ThrowTypeError(ctx, "Invalid URL: %s", s);
+        MBJS_FreeCString(ctx, s);
+        MBJS_FreeValue(ctx, input);
+        MBJS_FreeValue(ctx, proto);
+        return MBJS_EXCEPTION;
+    }
+    obj = MBJS_NewObjectProto(ctx, proto);
+    MBJS_FreeValue(ctx, proto);
+    if (MBJS_IsException(obj))
+        goto fail_s;
+    if (scheme_len > 0)
+        v = mbjs_url_slice_str(ctx, s, scheme_len, true);
+    else
+        v = MBJS_NewString(ctx, "https");
+    if (MBJS_IsException(v) ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_scheme", v, MBJS_PROP_C_W_E) < 0)
+        goto fail_obj;
+    {
+        const char *ui = p + userinfo_off;
+        size_t ul = userinfo_len, ul_user = ul, ul_pass = 0;
+        const char *up = "";
+        const char *colon = ul > 0 ? memchr(ui, ':', ul) : NULL;
+
+        if (colon) {
+            ul_user = colon - ui;
+            up = colon + 1;
+            ul_pass = ul - ul_user - 1;
+        }
+        if (mbjs_url_set_str(ctx, obj, "username", ui, ul_user, false) < 0 ||
+            mbjs_url_set_str(ctx, obj, "password", up, ul_pass, false) < 0)
+            goto fail_obj;
+    }
+    if (mbjs_url_set_str(ctx, obj, "hostname", p + host_off, host_len, true) < 0 ||
+        mbjs_url_set_str(ctx, obj, "port", p + port_off, port_len, false) < 0)
+        goto fail_obj;
+    if (path_len > 0) {
+        if (mbjs_url_set_str(ctx, obj, "pathname", p + path_off, path_len,
+                             false) < 0)
+            goto fail_obj;
+    } else {
+        v = MBJS_NewString(ctx, "/");
+        if (MBJS_IsException(v) ||
+            MBJS_DefinePropertyValueStr(ctx, obj, "pathname", v,
+                                       MBJS_PROP_C_W_E) < 0)
+            goto fail_obj;
+    }
+    if (mbjs_url_set_str(ctx, obj, "search", p + search_off, search_len,
+                         false) < 0 ||
+        mbjs_url_set_str(ctx, obj, "hash", p + hash_off, hash_len, false) < 0)
+        goto fail_obj;
+    {
+        MBJSValue sp_ctor, search_val;
+
+        search_val = MBJS_GetPropertyStr(ctx, obj, "search");
+        if (MBJS_IsException(search_val))
+            goto fail_obj;
+        sp_ctor = MBJS_GetPropertyStr(ctx, ctx->global_obj, "URLSearchParams");
+        if (MBJS_IsException(sp_ctor)) {
+            MBJS_FreeValue(ctx, search_val);
+            goto fail_obj;
+        }
+        v = MBJS_CallConstructor(ctx, sp_ctor, 1, &search_val);
+        MBJS_FreeValue(ctx, sp_ctor);
+        MBJS_FreeValue(ctx, search_val);
+        if (MBJS_IsException(v) ||
+            MBJS_DefinePropertyValueStr(ctx, obj, "searchParams", v,
+                                       MBJS_PROP_C_W_E) < 0)
+            goto fail_obj;
+    }
+    MBJS_FreeCString(ctx, s);
+    MBJS_FreeValue(ctx, input);
+    return obj;
+fail_obj:
+    MBJS_FreeValue(ctx, obj);
+fail_s:
+    MBJS_FreeCString(ctx, s);
+    MBJS_FreeValue(ctx, input);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue mbjs_url_get_href(MBJSContext *ctx, MBJSValueConst this_val)
+{
+    static const char *names[8] = {
+        "_scheme", "username", "password", "hostname",
+        "port", "pathname", "search", "hash"
+    };
+    MBJSValue v[8];
+    const char *c[8];
+    StringBuffer b;
+    int i, j;
+
+    for (i = 0; i < 8; i++) {
+        v[i] = MBJS_UNDEFINED;
+        c[i] = NULL;
+    }
+    for (i = 0; i < 8; i++) {
+        v[i] = MBJS_GetPropertyStr(ctx, this_val, names[i]);
+        if (MBJS_IsException(v[i]))
+            goto fail;
+        c[i] = MBJS_ToCString(ctx, v[i]);
+        if (!c[i])
+            goto fail;
+    }
+    string_buffer_init(ctx, &b, 32);
+    string_buffer_puts8(&b, c[0]);
+    string_buffer_puts8(&b, "://");
+    if (*c[1] || *c[2]) {
+        string_buffer_puts8(&b, c[1]);
+        if (*c[2]) {
+            string_buffer_putc(&b, ':');
+            string_buffer_puts8(&b, c[2]);
+        }
+        string_buffer_putc(&b, '@');
+    }
+    string_buffer_puts8(&b, c[3]);
+    if (*c[4]) {
+        string_buffer_putc(&b, ':');
+        string_buffer_puts8(&b, c[4]);
+    }
+    string_buffer_puts8(&b, *c[5] ? c[5] : "/");
+    string_buffer_puts8(&b, c[6]);
+    string_buffer_puts8(&b, c[7]);
+    for (i = 0; i < 8; i++) {
+        MBJS_FreeCString(ctx, c[i]);
+        MBJS_FreeValue(ctx, v[i]);
+    }
+    return string_buffer_end(&b);
+fail:
+    for (j = 0; j < 8; j++) {
+        if (c[j])
+            MBJS_FreeCString(ctx, c[j]);
+        if (!MBJS_IsException(v[j]))
+            MBJS_FreeValue(ctx, v[j]);
+    }
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue mbjs_url_get_protocol(MBJSContext *ctx, MBJSValueConst this_val)
+{
+    MBJSValue v;
+    const char *s;
+    StringBuffer b;
+
+    v = MBJS_GetPropertyStr(ctx, this_val, "_scheme");
+    if (MBJS_IsException(v))
+        return v;
+    s = (char *)MBJS_ToCString(ctx, v);
+    if (!s) {
+        MBJS_FreeValue(ctx, v);
+        return MBJS_EXCEPTION;
+    }
+    string_buffer_init(ctx, &b, 8);
+    string_buffer_puts8(&b, s);
+    string_buffer_putc(&b, ':');
+    MBJS_FreeCString(ctx, s);
+    MBJS_FreeValue(ctx, v);
+    return string_buffer_end(&b);
+}
+
+static MBJSValue mbjs_url_origin_host(MBJSContext *ctx, MBJSValueConst this_val,
+                                      bool origin)
+{
+    MBJSValue vs = MBJS_UNDEFINED, vh = MBJS_UNDEFINED, vp = MBJS_UNDEFINED;
+    const char *cs = NULL, *ch = NULL, *cp = NULL;
+    StringBuffer b;
+    MBJSValue ret;
+
+    vs = MBJS_GetPropertyStr(ctx, this_val, "_scheme");
+    if (MBJS_IsException(vs))
+        goto fail;
+    cs = MBJS_ToCString(ctx, vs);
+    if (!cs)
+        goto fail;
+    vh = MBJS_GetPropertyStr(ctx, this_val, "hostname");
+    if (MBJS_IsException(vh))
+        goto fail;
+    ch = MBJS_ToCString(ctx, vh);
+    if (!ch)
+        goto fail;
+    vp = MBJS_GetPropertyStr(ctx, this_val, "port");
+    if (MBJS_IsException(vp))
+        goto fail;
+    cp = MBJS_ToCString(ctx, vp);
+    if (!cp)
+        goto fail;
+    string_buffer_init(ctx, &b, 32);
+    if (origin) {
+        string_buffer_puts8(&b, cs);
+        string_buffer_puts8(&b, "://");
+    }
+    string_buffer_puts8(&b, ch);
+    if (*cp) {
+        string_buffer_putc(&b, ':');
+        string_buffer_puts8(&b, cp);
+    }
+    ret = string_buffer_end(&b);
+    MBJS_FreeCString(ctx, cs);
+    MBJS_FreeCString(ctx, ch);
+    MBJS_FreeCString(ctx, cp);
+    MBJS_FreeValue(ctx, vs);
+    MBJS_FreeValue(ctx, vh);
+    MBJS_FreeValue(ctx, vp);
+    return ret;
+fail:
+    if (cs)
+        MBJS_FreeCString(ctx, cs);
+    if (ch)
+        MBJS_FreeCString(ctx, ch);
+    if (cp)
+        MBJS_FreeCString(ctx, cp);
+    if (!MBJS_IsException(vs))
+        MBJS_FreeValue(ctx, vs);
+    if (!MBJS_IsException(vh))
+        MBJS_FreeValue(ctx, vh);
+    if (!MBJS_IsException(vp))
+        MBJS_FreeValue(ctx, vp);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue mbjs_url_get_origin(MBJSContext *ctx, MBJSValueConst this_val)
+{
+    return mbjs_url_origin_host(ctx, this_val, true);
+}
+
+static MBJSValue mbjs_url_get_host(MBJSContext *ctx, MBJSValueConst this_val)
+{
+    return mbjs_url_origin_host(ctx, this_val, false);
+}
+
+static MBJSValue mbjs_url_to_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                    int argc, MBJSValueConst *argv)
+{
+    return MBJS_GetPropertyStr(ctx, this_val, "href");
+}
+
+static MBJSValue mbjs_url_can_parse(MBJSContext *ctx, MBJSValueConst this_val,
+                                    int argc, MBJSValueConst *argv)
+{
+    MBJSValue res, exc;
+    MBJSValueConst args[2];
+
+    if (argc < 1)
+        return MBJS_FALSE;
+    args[0] = argv[0];
+    args[1] = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    res = MBJS_CallConstructor(ctx, this_val, 2, args);
+    if (MBJS_IsException(res)) {
+        exc = MBJS_GetException(ctx);
+        MBJS_FreeValue(ctx, exc);
+        return MBJS_FALSE;
+    }
+    MBJS_FreeValue(ctx, res);
+    return MBJS_TRUE;
+}
+
+static const MBJSCFunctionListEntry mbjs_url_proto_funcs[] = {
+    MBJS_CGETSET_DEF("href", mbjs_url_get_href, NULL),
+    MBJS_CGETSET_DEF("protocol", mbjs_url_get_protocol, NULL),
+    MBJS_CGETSET_DEF("origin", mbjs_url_get_origin, NULL),
+    MBJS_CGETSET_DEF("host", mbjs_url_get_host, NULL),
+    MBJS_CFUNC_DEF("toString", 0, mbjs_url_to_string),
+    MBJS_CFUNC_DEF("toJSON", 0, mbjs_url_to_string),
+};
+
+static const MBJSCFunctionListEntry mbjs_url_funcs[] = {
+    MBJS_CFUNC_DEF("canParse", 2, mbjs_url_can_parse),
+};
+
+/* Intl: native replacement for the core of patchess/patch_intl.js
+   (BCP 47 canonicalization, Intl.getCanonicalLocales, Intl.Locale). */
+
+typedef struct IntlArena {
+    MBJSContext *ctx;
+    char *p;
+    size_t used, cap;
+} IntlArena;
+
+static void *intl_arena_alloc(IntlArena *a, size_t n)
+{
+    void *r;
+    n = (n + 7) & ~(size_t)7;
+    if (a->used + n > a->cap) {
+        size_t nc = a->cap ? a->cap : 256;
+        char *np;
+        while (nc < a->used + n)
+            nc *= 2;
+        np = mbjs_realloc_rt(a->ctx->rt, a->p, nc);
+        if (!np)
+            return NULL;
+        a->p = np;
+        a->cap = nc;
+    }
+    r = a->p + a->used;
+    a->used += n;
+    return r;
+}
+
+static char *intl_arena_strdup(IntlArena *a, const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *d = intl_arena_alloc(a, n);
+    if (d)
+        memcpy(d, s, n);
+    return d;
+}
+
+static void intl_arena_free(IntlArena *a)
+{
+    mbjs_free_rt(a->ctx->rt, a->p);
+    a->p = NULL;
+    a->used = a->cap = 0;
+}
+
+typedef struct IntlBuf {
+    MBJSContext *ctx;
+    char *s;
+    size_t len, cap;
+} IntlBuf;
+
+static void intl_buf_init(IntlBuf *b, MBJSContext *ctx)
+{
+    b->ctx = ctx;
+    b->s = NULL;
+    b->len = b->cap = 0;
+}
+
+static int intl_buf_grow(IntlBuf *b, size_t extra)
+{
+    size_t nc;
+    char *np;
+    if (b->len + extra + 1 <= b->cap)
+        return 0;
+    nc = b->cap ? b->cap : 32;
+    while (nc < b->len + extra + 1)
+        nc *= 2;
+    np = mbjs_realloc_rt(b->ctx->rt, b->s, nc);
+    if (!np)
+        return -1;
+    b->s = np;
+    b->cap = nc;
+    return 0;
+}
+
+static int intl_buf_appendn(IntlBuf *b, const char *s, size_t n)
+{
+    if (intl_buf_grow(b, n))
+        return -1;
+    memcpy(b->s + b->len, s, n);
+    b->len += n;
+    b->s[b->len] = '\0';
+    return 0;
+}
+
+static int intl_buf_append(IntlBuf *b, const char *s)
+{
+    return intl_buf_appendn(b, s, strlen(s));
+}
+
+static int intl_buf_appendc(IntlBuf *b, char c)
+{
+    return intl_buf_appendn(b, &c, 1);
+}
+
+static int intl_buf_sub(IntlBuf *b, const char *s)
+{
+    if (b->len && intl_buf_appendc(b, '-'))
+        return -1;
+    return intl_buf_append(b, s);
+}
+
+static int intl_buf_sub_value(IntlBuf *b, const char *v)
+{
+    for (;;) {
+        const char *d = strchr(v, '-');
+        size_t n = d ? (size_t)(d - v) : strlen(v);
+        if (n) {
+            if (intl_buf_appendc(b, '-'))
+                return -1;
+            if (intl_buf_appendn(b, v, n))
+                return -1;
+        }
+        if (!d)
+            return 0;
+        v = d + 1;
+    }
+}
+
+static char *intl_buf_take(IntlBuf *b)
+{
+    char *s = b->s;
+    if (!s) {
+        s = mbjs_malloc_rt(b->ctx->rt, 1);
+        if (s)
+            s[0] = '\0';
+    }
+    b->s = NULL;
+    b->len = b->cap = 0;
+    return s;
+}
+
+static void intl_buf_free(IntlBuf *b)
+{
+    mbjs_free_rt(b->ctx->rt, b->s);
+    b->s = NULL;
+    b->len = b->cap = 0;
+}
+
+static int intl_is_alpha(int c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static int intl_is_digit(int c)
+{
+    return c >= '0' && c <= '9';
+}
+
+static int intl_is_alnum(int c)
+{
+    return intl_is_alpha(c) || intl_is_digit(c);
+}
+
+static int intl_lower_c(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? c + 32 : c;
+}
+
+static int intl_upper_c(int c)
+{
+    return (c >= 'a' && c <= 'z') ? c - 32 : c;
+}
+
+static void intl_lower_inplace(char *s)
+{
+    for (; *s; s++)
+        *s = intl_lower_c((unsigned char)*s);
+}
+
+static void intl_upper_inplace(char *s)
+{
+    for (; *s; s++)
+        *s = intl_upper_c((unsigned char)*s);
+}
+
+static int intl_all_chars(const char *s, size_t min, size_t max,
+                          int (*pred)(int))
+{
+    size_t n = strlen(s), i;
+    if (n < min || n > max)
+        return 0;
+    for (i = 0; i < n; i++)
+        if (!pred((unsigned char)s[i]))
+            return 0;
+    return 1;
+}
+
+static int intl_is_language_subtag(const char *s)
+{
+    size_t n = strlen(s);
+    return (n == 2 || n == 3 || (n >= 5 && n <= 8)) &&
+        intl_all_chars(s, 2, 8, intl_is_alpha);
+}
+
+static int intl_is_script_subtag(const char *s)
+{
+    return intl_all_chars(s, 4, 4, intl_is_alpha);
+}
+
+static int intl_is_region_subtag(const char *s)
+{
+    size_t n = strlen(s);
+    if (n == 2)
+        return intl_all_chars(s, 2, 2, intl_is_alpha);
+    return intl_all_chars(s, 3, 3, intl_is_digit);
+}
+
+static int intl_is_variant_subtag(const char *s)
+{
+    size_t n = strlen(s);
+    if (n >= 5 && n <= 8)
+        return intl_all_chars(s, 5, 8, intl_is_alnum);
+    if (n == 4)
+        return intl_is_digit((unsigned char)s[0]) &&
+            intl_all_chars(s + 1, 3, 3, intl_is_alnum);
+    return 0;
+}
+
+static int intl_ci_equal(const char *a, const char *b)
+{
+    while (*a && *b) {
+        if (intl_lower_c((unsigned char)*a) != intl_lower_c((unsigned char)*b))
+            return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+static int intl_cmp_str(const void *pa, const void *pb)
+{
+    return strcmp(*(char *const *)pa, *(char *const *)pb);
+}
+
+static void intl_sort(char **v, int n)
+{
+    if (n > 1)
+        qsort(v, n, sizeof(char *), intl_cmp_str);
+}
+
+static const char *const intl_region_aliases =
+    "100:BG 104:MM 108:BI 112:BY 116:KH 120:CM 124:CA 132:CV 136:KY 140:CF "
+    "144:LK 148:TD 152:CL 156:CN 158:TW 162:CX 166:CC 170:CO 172:RU 174:KM "
+    "175:YT 178:CG 180:CD 184:CK 188:CR 191:HR 192:CU 196:CY 200:CZ 203:CZ "
+    "204:BJ 208:DK 212:DM 214:DO 218:EC 222:SV 226:GQ 230:ET 231:ET 232:ER "
+    "233:EE 234:FO 238:FK 239:GS 242:FJ 246:FI 248:AX 249:FR 250:FR 254:GF "
+    "258:PF 260:TF 262:DJ 266:GA 268:GE 270:GM 275:PS 276:DE 278:DE 280:DE "
+    "288:GH 292:GI 296:KI 300:GR 304:GL 308:GD 312:GP 316:GU 320:GT 324:GN "
+    "328:GY 332:HT 334:HM 336:VA 340:HN 344:HK 348:HU 352:IS 356:IN 360:ID "
+    "364:IR 368:IQ 372:IE 376:IL 380:IT 384:CI 388:JM 392:JP 398:KZ 400:JO "
+    "404:KE 408:KP 410:KR 414:KW 417:KG 418:LA 422:LB 426:LS 428:LV 430:LR "
+    "434:LY 438:LI 440:LT 442:LU 446:MO 450:MG 454:MW 458:MY 462:MV 466:ML "
+    "470:MT 474:MQ 478:MR 480:MU 484:MX 492:MC 496:MN 498:MD 499:ME 500:MS "
+    "504:MA 508:MZ 512:OM 516:NA 520:NR 524:NP 528:NL 530:CW 531:CW 532:CW "
+    "533:AW 534:SX 535:BQ 536:SA 540:NC 548:VU 554:NZ 558:NI 562:NE 566:NG "
+    "570:NU 574:NF 578:NO 580:MP 581:UM 582:FM 583:FM 584:MH 585:PW 586:PK "
+    "591:PA 598:PG 600:PY 604:PE 608:PH 612:PN 616:PL 620:PT 624:GW 626:TL "
+    "630:PR 634:QA 638:RE 642:RO 643:RU 646:RW 652:BL 654:SH 659:KN 660:AI "
+    "662:LC 663:MF 666:PM 670:VC 674:SM 678:ST 682:SA 686:SN 688:RS 690:SC "
+    "694:SL 702:SG 703:SK 704:VN 705:SI 706:SO 710:ZA 716:ZW 720:YE 724:ES "
+    "728:SS 729:SD 732:EH 736:SD 740:SR 744:SJ 748:SZ 752:SE 756:CH 760:SY "
+    "762:TJ 764:TH 768:TG 772:TK 776:TO 780:TT 784:AE 788:TN 792:TR 795:TM "
+    "796:TC 798:TV 800:UG 804:UA 807:MK 810:RU 818:EG 826:GB 830:JE 831:GG "
+    "832:JE 833:IM 834:TZ 840:US 850:VI 854:BF 858:UY 860:UZ 862:VE 876:WF "
+    "882:WS 886:YE 887:YE 890:RS 891:RS 894:ZM 958:AA 959:QM 960:QN 962:QP "
+    "963:QQ 964:QR 965:QS 966:QT 967:EU 968:QV 969:QW 970:QX 971:QY 972:QZ "
+    "973:XA 974:XB 975:XC 976:XD 977:XE 978:XF 979:XG 980:XH 981:XI 982:XJ "
+    "983:XK 984:XL 985:XM 986:XN 987:XO 988:XP 989:XQ 990:XR 991:XS 992:XT "
+    "993:XU 994:XV 995:XW 996:XX 997:XY 998:XZ 999:ZZ 004:AF 008:AL 010:AQ "
+    "012:DZ 016:AS 020:AD 024:AO 028:AG 031:AZ 032:AR 036:AU 040:AT 044:BS "
+    "048:BH 050:BD 051:AM 052:BB 056:BE 060:BM 062:034 064:BT 068:BO 070:BA "
+    "072:BW 074:BV 076:BR 084:BZ 086:IO 090:SB 092:VG 096:BN "
+    "AN:CW BU:MM CS:RS CT:KI DD:DE DY:BJ FQ:AQ FX:FR HV:BF JT:UM MI:UM "
+    "NH:VU NQ:AQ NT:SA PC:FM PU:UM PZ:PA QU:EU RH:ZW SU:RU TP:TL UK:GB "
+    "VD:VN WK:UM YD:YE YU:RS ZR:CD";
+
+static void intl_region_alias(const char *code, char *out)
+{
+    size_t cl = strlen(code);
+    const char *p = intl_region_aliases;
+    while (*p) {
+        const char *sp = strchr(p, ' ');
+        size_t el = sp ? (size_t)(sp - p) : strlen(p);
+        if (el > cl && p[cl] == ':' && !memcmp(p, code, cl)) {
+            size_t tl = el - cl - 1;
+            if (tl > 6)
+                tl = 6;
+            memcpy(out, p + cl + 1, tl);
+            out[tl] = '\0';
+            return;
+        }
+        if (!sp)
+            break;
+        p = sp + 1;
+    }
+    strcpy(out, code);
+}
+
+static const char *intl_language_alias(const char *lang)
+{
+    static const struct {
+        const char *from, *to;
+    } tab[] = {
+        { "iw", "he" }, { "in", "id" }, { "ji", "yi" }, { "jw", "jv" },
+    };
+    int i;
+    for (i = 0; i < (int)countof(tab); i++)
+        if (!strcmp(lang, tab[i].from))
+            return tab[i].to;
+    return lang;
+}
+
+static const char *intl_ca_alias(const char *v)
+{
+    static const struct {
+        const char *from, *to;
+    } tab[] = {
+        { "gregorian", "gregory" }, { "islamicc", "islamic-civil" },
+        { "islamiccivil", "islamic-civil" },
+        { "ethiopic-amete-alem", "ethioaa" },
+        { "ethiopicametealem", "ethioaa" },
+    };
+    int i;
+    for (i = 0; i < (int)countof(tab); i++)
+        if (!strcmp(v, tab[i].from))
+            return tab[i].to;
+    return v;
+}
+
+static const char *intl_co_alias(const char *v)
+{
+    static const struct {
+        const char *from, *to;
+    } tab[] = {
+        { "phonebook", "phonebk" }, { "punctuation", "punct" },
+        { "reformed", "standard" }, { "direct", "standard" },
+    };
+    int i;
+    for (i = 0; i < (int)countof(tab); i++)
+        if (!strcmp(v, tab[i].from))
+            return tab[i].to;
+    return v;
+}
+
+static const char *intl_canon_u_value(const char *key, const char *v)
+{
+    if (!strcmp(key, "ca"))
+        return intl_ca_alias(v);
+    if (!strcmp(key, "co"))
+        return intl_co_alias(v);
+    return v;
+}
+
+static int intl_u_value_drop(const char *key, const char *v)
+{
+    if (!strcmp(v, "true"))
+        return 1;
+    if (!strcmp(v, "yes") &&
+        (!strcmp(key, "kb") || !strcmp(key, "kc") || !strcmp(key, "kh") ||
+         !strcmp(key, "kk") || !strcmp(key, "kn")))
+        return 1;
+    return 0;
+}
+
+typedef struct IntlRec {
+    IntlArena arena;
+    char *language, *script, *region;
+    char **variants;
+    int nvariants;
+    char **attrs;
+    int nattrs;
+    char **kwkeys, **kwvals;
+    int nkw;
+    char **extkeys, **extvals;
+    int next;
+    char **pu;
+    int npu;
+} IntlRec;
+
+static void intl_rec_init(IntlRec *r, MBJSContext *ctx)
+{
+    memset(r, 0, sizeof(*r));
+    r->arena.ctx = ctx;
+}
+
+static void intl_rec_free(IntlRec *r)
+{
+    intl_arena_free(&r->arena);
+}
+
+static int intl_vec_push(IntlArena *a, char ***vec, int *n, char *s)
+{
+    char **nv = intl_arena_alloc(a, sizeof(char *) * (*n + 1));
+    if (!nv)
+        return -1;
+    if (*n)
+        memcpy(nv, *vec, sizeof(char *) * *n);
+    nv[*n] = s;
+    *vec = nv;
+    (*n)++;
+    return 0;
+}
+
+static int intl_pair_push(IntlArena *a, char ***kp, char ***vp, int *n,
+                          char *k, char *v)
+{
+    char **nk = intl_arena_alloc(a, sizeof(char *) * (*n + 1));
+    char **nv = intl_arena_alloc(a, sizeof(char *) * (*n + 1));
+    if (!nk || !nv)
+        return -1;
+    if (*n) {
+        memcpy(nk, *kp, sizeof(char *) * *n);
+        memcpy(nv, *vp, sizeof(char *) * *n);
+    }
+    nk[*n] = k;
+    nv[*n] = v;
+    (*n)++;
+    *kp = nk;
+    *vp = nv;
+    return 0;
+}
+
+static int intl_kw_find(IntlRec *r, const char *key)
+{
+    int i;
+    for (i = 0; i < r->nkw; i++)
+        if (!strcmp(r->kwkeys[i], key))
+            return i;
+    return -1;
+}
+
+static char *intl_kw_get(IntlRec *r, const char *key)
+{
+    int i = intl_kw_find(r, key);
+    return i < 0 ? NULL : r->kwvals[i];
+}
+
+static int intl_kw_set(IntlRec *r, const char *key, const char *val)
+{
+    int i = intl_kw_find(r, key);
+    char *k, *v;
+    if (i >= 0) {
+        v = intl_arena_strdup(&r->arena, val);
+        if (!v)
+            return -1;
+        r->kwvals[i] = v;
+        return 0;
+    }
+    k = intl_arena_strdup(&r->arena, key);
+    v = intl_arena_strdup(&r->arena, val);
+    if (!k || !v)
+        return -1;
+    return intl_pair_push(&r->arena, &r->kwkeys, &r->kwvals, &r->nkw, k, v);
+}
+
+static int intl_valid_transformed(char **p, int n)
+{
+    int i, vs, k;
+    if (n == 0)
+        return 1;
+    if (!intl_is_language_subtag(p[0]))
+        return 1;
+    i = 1;
+    if (i < n && intl_is_script_subtag(p[i]))
+        i++;
+    if (i < n && intl_is_region_subtag(p[i]))
+        i++;
+    vs = i;
+    while (i < n && intl_is_variant_subtag(p[i])) {
+        for (k = vs; k < i; k++)
+            if (intl_ci_equal(p[k], p[i]))
+                return 0;
+        i++;
+    }
+    return 1;
+}
+
+static int intl_parse_tag(const char *tag, IntlRec *r)
+{
+    MBJSContext *ctx = r->arena.ctx;
+    size_t len = strlen(tag);
+    char *buf, *s;
+    char **p = NULL;
+    int n = 0, i, ret = -1;
+
+    if (len == 0)
+        return -1;
+    buf = mbjs_malloc_rt(ctx->rt, len + 1);
+    if (!buf)
+        return -2;
+    memcpy(buf, tag, len + 1);
+    s = buf;
+    for (;;) {
+        char *d = strchr(s, '-');
+        char **np;
+        size_t k;
+        if (d)
+            *d = '\0';
+        if (*s == '\0')
+            goto invalid;
+        for (k = 0; s[k]; k++)
+            if (!intl_is_alnum((unsigned char)s[k]))
+                goto invalid;
+        np = mbjs_realloc_rt(ctx->rt, p, sizeof(char *) * (n + 1));
+        if (!np) {
+            ret = -2;
+            goto out;
+        }
+        p = np;
+        p[n++] = s;
+        if (!d)
+            break;
+        s = d + 1;
+    }
+
+    r->language = intl_arena_strdup(&r->arena, p[0]);
+    if (!r->language)
+        goto oom;
+    intl_lower_inplace(r->language);
+    {
+        const char *al = intl_language_alias(r->language);
+        if (al != r->language) {
+            r->language = intl_arena_strdup(&r->arena, al);
+            if (!r->language)
+                goto oom;
+        }
+    }
+
+    i = 1;
+    if (i < n && intl_is_script_subtag(p[i])) {
+        r->script = intl_arena_alloc(&r->arena, 5);
+        if (!r->script)
+            goto oom;
+        memcpy(r->script, p[i], 4);
+        r->script[4] = '\0';
+        intl_lower_inplace(r->script);
+        r->script[0] = intl_upper_c((unsigned char)r->script[0]);
+        i++;
+    }
+    if (i < n && intl_is_region_subtag(p[i])) {
+        char up[8], rc[8];
+        strncpy(up, p[i], sizeof(up) - 1);
+        up[sizeof(up) - 1] = '\0';
+        intl_upper_inplace(up);
+        intl_region_alias(up, rc);
+        r->region = intl_arena_strdup(&r->arena, rc);
+        if (!r->region)
+            goto oom;
+        i++;
+    }
+    while (i < n && intl_is_variant_subtag(p[i])) {
+        char *v = intl_arena_strdup(&r->arena, p[i]);
+        int k;
+        if (!v)
+            goto oom;
+        intl_lower_inplace(v);
+        for (k = 0; k < r->nvariants; k++)
+            if (!strcmp(r->variants[k], v))
+                goto invalid;
+        if (intl_vec_push(&r->arena, &r->variants, &r->nvariants, v))
+            goto oom;
+        i++;
+    }
+    {
+        char seen[64];
+        int nseen = 0;
+
+        while (i < n && strlen(p[i]) == 1 &&
+               intl_lower_c((unsigned char)p[i][0]) != 'x') {
+            char single = intl_lower_c((unsigned char)p[i][0]);
+            int start, j, k, dup = 0;
+
+            for (k = 0; k < nseen; k++)
+                if (seen[k] == single)
+                    dup = 1;
+            if (dup)
+                goto invalid;
+            if (nseen < (int)sizeof(seen))
+                seen[nseen++] = single;
+            i++;
+            start = i;
+            while (i < n && strlen(p[i]) >= 2) {
+                if (strlen(p[i]) > 8)
+                    goto invalid;
+                i++;
+            }
+            if (i == start)
+                goto invalid;
+            if (single == 'u') {
+                j = start;
+                while (j < i && strlen(p[j]) >= 3) {
+                    char *at = intl_arena_strdup(&r->arena, p[j]);
+                    if (!at)
+                        goto oom;
+                    intl_lower_inplace(at);
+                    if (intl_vec_push(&r->arena, &r->attrs, &r->nattrs, at))
+                        goto oom;
+                    j++;
+                }
+                while (j < i) {
+                    char *key = intl_arena_strdup(&r->arena, p[j]);
+                    char *val;
+                    IntlBuf vb;
+                    int vs, q;
+                    if (!key)
+                        goto oom;
+                    intl_lower_inplace(key);
+                    j++;
+                    vs = j;
+                    while (j < i && strlen(p[j]) >= 3)
+                        j++;
+                    intl_buf_init(&vb, ctx);
+                    for (q = vs; q < j; q++) {
+                        if (q > vs && intl_buf_appendc(&vb, '-')) {
+                            intl_buf_free(&vb);
+                            goto oom;
+                        }
+                        if (intl_buf_append(&vb, p[q])) {
+                            intl_buf_free(&vb);
+                            goto oom;
+                        }
+                    }
+                    val = intl_buf_take(&vb);
+                    if (!val)
+                        goto oom;
+                    intl_lower_inplace(val);
+                    {
+                        const char *cv = intl_canon_u_value(key, val);
+                        char *nv = intl_arena_strdup(&r->arena, cv);
+                        mbjs_free_rt(ctx->rt, val);
+                        if (!nv)
+                            goto oom;
+                        val = nv;
+                        if (!strcmp(key, "kf") && !strcmp(val, "true")) {
+                            val = intl_arena_strdup(&r->arena, "");
+                            if (!val)
+                                goto oom;
+                        }
+                    }
+                    if (intl_kw_find(r, key) < 0) {
+                        if (intl_pair_push(&r->arena, &r->kwkeys,
+                                           &r->kwvals, &r->nkw, key, val))
+                            goto oom;
+                    }
+                }
+            } else {
+                IntlBuf vb;
+                char *val;
+                char sb[2];
+                int ei, q;
+                intl_buf_init(&vb, ctx);
+                for (q = start; q < i; q++) {
+                    if (q > start && intl_buf_appendc(&vb, '-')) {
+                        intl_buf_free(&vb);
+                        goto oom;
+                    }
+                    if (intl_buf_append(&vb, p[q])) {
+                        intl_buf_free(&vb);
+                        goto oom;
+                    }
+                }
+                val = intl_buf_take(&vb);
+                if (!val)
+                    goto oom;
+                intl_lower_inplace(val);
+                {
+                    char *av = intl_arena_strdup(&r->arena, val);
+                    mbjs_free_rt(ctx->rt, val);
+                    if (!av)
+                        goto oom;
+                    val = av;
+                }
+                sb[0] = single;
+                sb[1] = '\0';
+                for (ei = 0; ei < r->next; ei++)
+                    if (!strcmp(r->extkeys[ei], sb))
+                        break;
+                if (ei < r->next) {
+                    r->extvals[ei] = val;
+                } else {
+                    char *k = intl_arena_strdup(&r->arena, sb);
+                    if (!k)
+                        goto oom;
+                    if (intl_pair_push(&r->arena, &r->extkeys,
+                                       &r->extvals, &r->next, k, val))
+                        goto oom;
+                }
+            }
+            if (single == 't' && !intl_valid_transformed(p + start, i - start))
+                goto invalid;
+        }
+    }
+    if (i < n && intl_lower_c((unsigned char)p[i][0]) == 'x') {
+        i++;
+        if (i == n)
+            goto invalid;
+        for (; i < n; i++) {
+            char *v;
+            if (strlen(p[i]) > 8)
+                goto invalid;
+            v = intl_arena_strdup(&r->arena, p[i]);
+            if (!v)
+                goto oom;
+            intl_lower_inplace(v);
+            if (intl_vec_push(&r->arena, &r->pu, &r->npu, v))
+                goto oom;
+        }
+    } else if (i != n) {
+        goto invalid;
+    }
+    intl_sort(r->variants, r->nvariants);
+    ret = 0;
+    goto out;
+invalid:
+    ret = -1;
+    goto out;
+oom:
+    ret = -2;
+out:
+    mbjs_free_rt(ctx->rt, p);
+    mbjs_free_rt(ctx->rt, buf);
+    return ret;
+}
+
+static char *intl_build_tag(IntlRec *r)
+{
+    MBJSContext *ctx = r->arena.ctx;
+    IntlBuf b;
+    char **singles = NULL;
+    int nsingles = 0, i;
+    int has_u = r->nattrs > 0 || r->nkw > 0;
+    char *ret = NULL;
+
+    intl_buf_init(&b, ctx);
+    if (intl_buf_sub(&b, r->language))
+        goto out;
+    if (r->script && intl_buf_sub(&b, r->script))
+        goto out;
+    if (r->region && intl_buf_sub(&b, r->region))
+        goto out;
+    if (r->nvariants) {
+        char **vv = intl_arena_alloc(&r->arena,
+                                    sizeof(char *) * r->nvariants);
+        if (!vv)
+            goto out;
+        memcpy(vv, r->variants, sizeof(char *) * r->nvariants);
+        intl_sort(vv, r->nvariants);
+        for (i = 0; i < r->nvariants; i++)
+            if (intl_buf_sub(&b, vv[i]))
+                goto out;
+    }
+    singles = intl_arena_alloc(&r->arena, sizeof(char *) * (r->next + 1));
+    if (!singles)
+        goto out;
+    for (i = 0; i < r->next; i++)
+        singles[nsingles++] = r->extkeys[i];
+    if (has_u)
+        singles[nsingles++] = "u";
+    intl_sort(singles, nsingles);
+    for (i = 0; i < nsingles; i++) {
+        const char *sg = singles[i];
+        if (intl_buf_sub(&b, sg))
+            goto out;
+        if (!strcmp(sg, "u")) {
+            if (r->nattrs) {
+                char **av = intl_arena_alloc(&r->arena,
+                                            sizeof(char *) * r->nattrs);
+                int q;
+                if (!av)
+                    goto out;
+                memcpy(av, r->attrs, sizeof(char *) * r->nattrs);
+                intl_sort(av, r->nattrs);
+                for (q = 0; q < r->nattrs; q++)
+                    if (intl_buf_sub(&b, av[q]))
+                        goto out;
+            }
+            if (r->nkw) {
+                char **kv = intl_arena_alloc(&r->arena,
+                                            sizeof(char *) * r->nkw);
+                int q;
+                if (!kv)
+                    goto out;
+                memcpy(kv, r->kwkeys, sizeof(char *) * r->nkw);
+                intl_sort(kv, r->nkw);
+                for (q = 0; q < r->nkw; q++) {
+                    const char *val;
+                    if (intl_buf_sub(&b, kv[q]))
+                        goto out;
+                    val = intl_kw_get(r, kv[q]);
+                    if (!val || intl_u_value_drop(kv[q], val))
+                        continue;
+                    if (intl_buf_sub_value(&b, val))
+                        goto out;
+                }
+            }
+        } else {
+            int ei;
+            for (ei = 0; ei < r->next; ei++) {
+                if (!strcmp(r->extkeys[ei], sg)) {
+                    if (intl_buf_sub_value(&b, r->extvals[ei]))
+                        goto out;
+                    break;
+                }
+            }
+        }
+    }
+    if (r->npu) {
+        if (intl_buf_sub(&b, "x"))
+            goto out;
+        for (i = 0; i < r->npu; i++)
+            if (intl_buf_sub(&b, r->pu[i]))
+                goto out;
+    }
+    ret = intl_buf_take(&b);
+out:
+    if (!ret)
+        intl_buf_free(&b);
+    return ret;
+}
+
+static char *intl_canonicalize_tag(MBJSContext *ctx, const char *tag)
+{
+    IntlRec r;
+    char *out = NULL;
+    intl_rec_init(&r, ctx);
+    if (intl_parse_tag(tag, &r) == 0)
+        out = intl_build_tag(&r);
+    intl_rec_free(&r);
+    return out;
+}
+
+static MBJSClassID intl_locale_class_id;
+static MBJSClassID intl_listformat_class_id;
+
+static int intl_is_locale(MBJSContext *ctx, MBJSValueConst v)
+{
+    (void)ctx;
+    return MBJS_IsObject(v) && intl_locale_class_id != 0 &&
+        MBJS_GetClassID(v) == intl_locale_class_id;
+}
+
+static int intl_is_listformat(MBJSContext *ctx, MBJSValueConst v)
+{
+    (void)ctx;
+    return MBJS_IsObject(v) && intl_listformat_class_id != 0 &&
+        MBJS_GetClassID(v) == intl_listformat_class_id;
+}
+
+static MBJSValue intl_make_locale(MBJSContext *ctx, const char *tag)
+{
+    MBJSValue obj = MBJS_NewObjectClass(ctx, intl_locale_class_id);
+    if (MBJS_IsException(obj))
+        return obj;
+    if (MBJS_DefinePropertyValueStr(ctx, obj, "_localeTag",
+                                   MBJS_NewString(ctx, tag),
+                                   MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
+    return obj;
+}
+
+static char *intl_locale_tag(MBJSContext *ctx, MBJSValueConst this_val)
+{
+    MBJSValue v;
+    char *s;
+    if (!intl_is_locale(ctx, this_val)) {
+        MBJS_ThrowTypeError(ctx, "Intl.Locale method called on incompatible receiver");
+        return NULL;
+    }
+    v = MBJS_GetPropertyStr(ctx, this_val, "_localeTag");
+    if (!MBJS_IsString(v)) {
+        MBJS_FreeValue(ctx, v);
+        MBJS_ThrowTypeError(ctx, "Intl.Locale method called on incompatible receiver");
+        return NULL;
+    }
+    s = (char *)MBJS_ToCString(ctx, v);
+    MBJS_FreeValue(ctx, v);
+    return s;
+}
+
+static int intl_locale_record(MBJSContext *ctx, MBJSValueConst this_val,
+                              IntlRec *r, char **ptag)
+{
+    char *tag = intl_locale_tag(ctx, this_val);
+    int ret;
+    if (!tag)
+        return -1;
+    intl_rec_init(r, ctx);
+    ret = intl_parse_tag(tag, r);
+    if (ret != 0) {
+        intl_rec_free(r);
+        if (ret == -1)
+            MBJS_ThrowRangeError(ctx, "Invalid language tag: %s", tag);
+        else
+            MBJS_ThrowOutOfMemory(ctx);
+        MBJS_FreeCString(ctx, tag);
+        return -1;
+    }
+    *ptag = tag;
+    return 0;
+}
+
+static int intl_valid_unicode_type(const char *v)
+{
+    const char *s = v;
+    for (;;) {
+        const char *d = strchr(s, '-');
+        size_t n = d ? (size_t)(d - s) : strlen(s);
+        size_t k;
+        if (n < 3 || n > 8)
+            return 0;
+        for (k = 0; k < n; k++)
+            if (!intl_is_alnum((unsigned char)s[k]))
+                return 0;
+        if (!d)
+            return 1;
+        s = d + 1;
+    }
+}
+
+static char *intl_read_string_opt(MBJSContext *ctx, MBJSValueConst options,
+                                  const char *name, int *err)
+{
+    MBJSValue v;
+    char *s = NULL;
+    *err = 0;
+    if (MBJS_IsUndefined(options))
+        return NULL;
+    v = MBJS_GetPropertyStr(ctx, options, name);
+    if (MBJS_IsException(v)) {
+        *err = 1;
+        return NULL;
+    }
+    if (!MBJS_IsUndefined(v)) {
+        s = (char *)MBJS_ToCString(ctx, v);
+        if (!s)
+            *err = 1;
+    }
+    MBJS_FreeValue(ctx, v);
+    return s;
+}
+
+static void intl_read_bool_opt(MBJSContext *ctx, MBJSValueConst options,
+                               const char *name, int *present, int *val,
+                               int *err)
+{
+    MBJSValue v;
+    *present = 0;
+    *err = 0;
+    if (MBJS_IsUndefined(options))
+        return;
+    v = MBJS_GetPropertyStr(ctx, options, name);
+    if (MBJS_IsException(v)) {
+        *err = 1;
+        return;
+    }
+    if (!MBJS_IsUndefined(v)) {
+        *present = 1;
+        *val = MBJS_ToBool(ctx, v);
+        if (*val < 0) {
+            *val = 0;
+            *err = 1;
+        }
+    }
+    MBJS_FreeValue(ctx, v);
+}
+
+static MBJSValue intl_locale_ctor(MBJSContext *ctx, MBJSValueConst new_target,
+                                  int argc, MBJSValueConst *argv)
+{
+    IntlRec r;
+    MBJSValueConst tag = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    char *tagc = NULL, *lang = NULL, *script = NULL, *region = NULL;
+    char *ca = NULL, *co = NULL, *hc = NULL, *kf = NULL, *nu = NULL;
+    int kn = 0, kn_present = 0, err = 0;
+    char *final_tag = NULL;
+    MBJSValue result = MBJS_EXCEPTION;
+
+    (void)new_target;
+    intl_rec_init(&r, ctx);
+
+    if (intl_is_locale(ctx, tag)) {
+        MBJSValue tv = MBJS_GetPropertyStr(ctx, tag, "_localeTag");
+        if (MBJS_IsException(tv))
+            goto done;
+        tagc = (char *)MBJS_ToCString(ctx, tv);
+        MBJS_FreeValue(ctx, tv);
+        if (!tagc)
+            goto done;
+    } else if (MBJS_IsString(tag) || MBJS_IsObject(tag)) {
+        tagc = (char *)MBJS_ToCString(ctx, tag);
+        if (!tagc)
+            goto done;
+    } else {
+        MBJS_ThrowTypeError(ctx, "First argument to Intl.Locale constructor can't be empty or missing");
+        goto done;
+    }
+    if (intl_parse_tag(tagc, &r) != 0) {
+        MBJS_ThrowRangeError(ctx, "Incorrect locale information provided");
+        goto done;
+    }
+    if (MBJS_IsNull(options)) {
+        MBJS_ThrowTypeError(ctx, "Intl.Locale options must be an object");
+        goto done;
+    }
+    lang = intl_read_string_opt(ctx, options, "language", &err);
+    if (err) goto done;
+    script = intl_read_string_opt(ctx, options, "script", &err);
+    if (err) goto done;
+    region = intl_read_string_opt(ctx, options, "region", &err);
+    if (err) goto done;
+    ca = intl_read_string_opt(ctx, options, "calendar", &err);
+    if (err) goto done;
+    co = intl_read_string_opt(ctx, options, "collation", &err);
+    if (err) goto done;
+    hc = intl_read_string_opt(ctx, options, "hourCycle", &err);
+    if (err) goto done;
+    kf = intl_read_string_opt(ctx, options, "caseFirst", &err);
+    if (err) goto done;
+    intl_read_bool_opt(ctx, options, "numeric", &kn_present, &kn, &err);
+    if (err) goto done;
+    nu = intl_read_string_opt(ctx, options, "numberingSystem", &err);
+    if (err) goto done;
+
+    if (lang) {
+        if (!intl_is_language_subtag(lang)) {
+            MBJS_ThrowRangeError(ctx, "Intl.Locale: invalid language value");
+            goto done;
+        }
+        intl_lower_inplace(lang);
+        r.language = intl_arena_strdup(&r.arena, intl_language_alias(lang));
+        if (!r.language)
+            goto oom;
+    }
+    if (script) {
+        if (!intl_is_script_subtag(script)) {
+            MBJS_ThrowRangeError(ctx, "Intl.Locale: invalid script value");
+            goto done;
+        }
+        {
+            char *d = intl_arena_alloc(&r.arena, 5);
+            if (!d)
+                goto oom;
+            memcpy(d, script, 4);
+            d[4] = '\0';
+            intl_lower_inplace(d);
+            d[0] = intl_upper_c((unsigned char)d[0]);
+            r.script = d;
+        }
+    }
+    if (region) {
+        char up[8], rc[8];
+        if (!intl_is_region_subtag(region)) {
+            MBJS_ThrowRangeError(ctx, "Intl.Locale: invalid region value");
+            goto done;
+        }
+        strncpy(up, region, sizeof(up) - 1);
+        up[sizeof(up) - 1] = '\0';
+        intl_upper_inplace(up);
+        intl_region_alias(up, rc);
+        r.region = intl_arena_strdup(&r.arena, rc);
+        if (!r.region)
+            goto oom;
+    }
+    if (ca) {
+        if (!intl_valid_unicode_type(ca)) {
+            MBJS_ThrowRangeError(ctx, "Intl.Locale: invalid calendar value");
+            goto done;
+        }
+        intl_lower_inplace(ca);
+        if (intl_kw_set(&r, "ca", intl_ca_alias(ca)))
+            goto oom;
+    }
+    if (co) {
+        if (!intl_valid_unicode_type(co)) {
+            MBJS_ThrowRangeError(ctx, "Intl.Locale: invalid collation value");
+            goto done;
+        }
+        intl_lower_inplace(co);
+        if (intl_kw_set(&r, "co", intl_co_alias(co)))
+            goto oom;
+    }
+    if (hc) {
+        if (strcmp(hc, "h11") && strcmp(hc, "h12") &&
+            strcmp(hc, "h23") && strcmp(hc, "h24")) {
+            MBJS_ThrowRangeError(ctx, "Intl.Locale: invalid hourCycle value");
+            goto done;
+        }
+        if (intl_kw_set(&r, "hc", hc))
+            goto oom;
+    }
+    if (kf) {
+        if (strcmp(kf, "upper") && strcmp(kf, "lower") && strcmp(kf, "false")) {
+            MBJS_ThrowRangeError(ctx, "Intl.Locale: invalid caseFirst value");
+            goto done;
+        }
+        if (intl_kw_set(&r, "kf", kf))
+            goto oom;
+    }
+    if (kn_present) {
+        if (intl_kw_set(&r, "kn", kn ? "true" : "false"))
+            goto oom;
+    }
+    if (nu) {
+        if (!intl_valid_unicode_type(nu)) {
+            MBJS_ThrowRangeError(ctx, "Intl.Locale: invalid numberingSystem value");
+            goto done;
+        }
+        intl_lower_inplace(nu);
+        if (intl_kw_set(&r, "nu", nu))
+            goto oom;
+    }
+    final_tag = intl_build_tag(&r);
+    if (!final_tag)
+        goto oom;
+    result = intl_make_locale(ctx, final_tag);
+    goto done;
+oom:
+    MBJS_ThrowOutOfMemory(ctx);
+done:
+    if (final_tag)
+        mbjs_free_rt(ctx->rt, final_tag);
+    if (tagc)
+        MBJS_FreeCString(ctx, tagc);
+    if (lang) MBJS_FreeCString(ctx, lang);
+    if (script) MBJS_FreeCString(ctx, script);
+    if (region) MBJS_FreeCString(ctx, region);
+    if (ca) MBJS_FreeCString(ctx, ca);
+    if (co) MBJS_FreeCString(ctx, co);
+    if (hc) MBJS_FreeCString(ctx, hc);
+    if (kf) MBJS_FreeCString(ctx, kf);
+    if (nu) MBJS_FreeCString(ctx, nu);
+    intl_rec_free(&r);
+    return result;
+}
+
+enum {
+    INTL_F_LANGUAGE, INTL_F_SCRIPT, INTL_F_REGION, INTL_F_VARIANTS,
+    INTL_F_BASENAME, INTL_F_CALENDAR, INTL_F_COLLATION, INTL_F_HOURCYCLE,
+    INTL_F_CASEFIRST, INTL_F_NUMERIC, INTL_F_NUMBERINGSYSTEM,
+    INTL_F_FIRSTDAY
+};
+
+static MBJSValue intl_rec_basename(MBJSContext *ctx, IntlRec *r)
+{
+    IntlBuf b;
+    int i;
+    char *s;
+    MBJSValue ret;
+
+    intl_buf_init(&b, ctx);
+    if (intl_buf_sub(&b, r->language) ||
+        (r->script && intl_buf_sub(&b, r->script)) ||
+        (r->region && intl_buf_sub(&b, r->region)))
+        goto oom;
+    for (i = 0; i < r->nvariants; i++)
+        if (intl_buf_sub(&b, r->variants[i]))
+            goto oom;
+    s = intl_buf_take(&b);
+    if (!s)
+        goto oom;
+    ret = MBJS_NewString(ctx, s);
+    mbjs_free_rt(ctx->rt, s);
+    return ret;
+oom:
+    intl_buf_free(&b);
+    return MBJS_ThrowOutOfMemory(ctx);
+}
+
+static MBJSValue intl_kw_value(MBJSContext *ctx, IntlRec *r, const char *key)
+{
+    char *v = intl_kw_get(r, key);
+    return v ? MBJS_NewString(ctx, v) : MBJS_UNDEFINED;
+}
+
+static MBJSValue intl_locale_field(MBJSContext *ctx, MBJSValueConst this_val,
+                                   int field)
+{
+    IntlRec r;
+    char *tag;
+    MBJSValue ret = MBJS_EXCEPTION;
+
+    if (intl_locale_record(ctx, this_val, &r, &tag))
+        return MBJS_EXCEPTION;
+    switch (field) {
+    case INTL_F_LANGUAGE:
+        ret = r.language ? MBJS_NewString(ctx, r.language) : MBJS_UNDEFINED;
+        break;
+    case INTL_F_SCRIPT:
+        ret = r.script ? MBJS_NewString(ctx, r.script) : MBJS_UNDEFINED;
+        break;
+    case INTL_F_REGION:
+        ret = r.region ? MBJS_NewString(ctx, r.region) : MBJS_UNDEFINED;
+        break;
+    case INTL_F_VARIANTS:
+        /* ponytail: node dropped the variants accessor; always undefined */
+        ret = MBJS_UNDEFINED;
+        break;
+    case INTL_F_BASENAME:
+        ret = intl_rec_basename(ctx, &r);
+        break;
+    case INTL_F_CALENDAR:
+        ret = intl_kw_value(ctx, &r, "ca");
+        break;
+    case INTL_F_COLLATION:
+        ret = intl_kw_value(ctx, &r, "co");
+        break;
+    case INTL_F_HOURCYCLE:
+        ret = intl_kw_value(ctx, &r, "hc");
+        break;
+    case INTL_F_CASEFIRST:
+        ret = intl_kw_value(ctx, &r, "kf");
+        break;
+    case INTL_F_NUMERIC: {
+        char *v = intl_kw_get(&r, "kn");
+        ret = MBJS_NewBool(ctx, v ? strcmp(v, "false") != 0 : 0);
+        break;
+    }
+    case INTL_F_NUMBERINGSYSTEM:
+        ret = intl_kw_value(ctx, &r, "nu");
+        break;
+    case INTL_F_FIRSTDAY:
+        ret = intl_kw_value(ctx, &r, "fw");
+        break;
+    }
+    intl_rec_free(&r);
+    MBJS_FreeCString(ctx, tag);
+    return ret;
+}
+
+#define INTL_LOCALE_GETTER(name, field) \
+    static MBJSValue intl_locale_get_##name(MBJSContext *ctx, \
+                                           MBJSValueConst this_val) \
+    { \
+        return intl_locale_field(ctx, this_val, field); \
+    }
+
+INTL_LOCALE_GETTER(language, INTL_F_LANGUAGE)
+INTL_LOCALE_GETTER(script, INTL_F_SCRIPT)
+INTL_LOCALE_GETTER(region, INTL_F_REGION)
+INTL_LOCALE_GETTER(variants, INTL_F_VARIANTS)
+INTL_LOCALE_GETTER(base_name, INTL_F_BASENAME)
+INTL_LOCALE_GETTER(calendar, INTL_F_CALENDAR)
+INTL_LOCALE_GETTER(collation, INTL_F_COLLATION)
+INTL_LOCALE_GETTER(hour_cycle, INTL_F_HOURCYCLE)
+INTL_LOCALE_GETTER(case_first, INTL_F_CASEFIRST)
+INTL_LOCALE_GETTER(numeric, INTL_F_NUMERIC)
+INTL_LOCALE_GETTER(numbering_system, INTL_F_NUMBERINGSYSTEM)
+INTL_LOCALE_GETTER(first_day, INTL_F_FIRSTDAY)
+
+static MBJSValue intl_locale_to_string(MBJSContext *ctx,
+                                      MBJSValueConst this_val,
+                                      int argc, MBJSValueConst *argv)
+{
+    char *tag = intl_locale_tag(ctx, this_val);
+    MBJSValue ret;
+    (void)argc;
+    (void)argv;
+    if (!tag)
+        return MBJS_EXCEPTION;
+    ret = MBJS_NewString(ctx, tag);
+    MBJS_FreeCString(ctx, tag);
+    return ret;
+}
+
+static const struct IntlLikely {
+    const char *lang, *script, *region;
+} intl_likely[] = {
+    { "en", "Latn", "US" }, { "id", "Latn", "ID" }, { "ar", "Arab", "EG" },
+    { "he", "Hebr", "IL" }, { "zh", "Hans", "CN" }, { "ja", "Jpan", "JP" },
+    { "ko", "Kore", "KR" }, { "ru", "Cyrl", "RU" }, { "es", "Latn", "ES" },
+    { "fr", "Latn", "FR" }, { "de", "Latn", "DE" }, { "pt", "Latn", "BR" },
+    { "hi", "Deva", "IN" }, { "th", "Thai", "TH" }, { "vi", "Latn", "VN" },
+    { "tr", "Latn", "TR" }, { "pl", "Latn", "PL" }, { "nl", "Latn", "NL" },
+    { "it", "Latn", "IT" }, { "sv", "Latn", "SE" }, { "da", "Latn", "DK" },
+    { "nb", "Latn", "NO" }, { "fi", "Latn", "FI" }, { "cs", "Latn", "CZ" },
+    { "el", "Grek", "GR" }, { "hu", "Latn", "HU" }, { "ro", "Latn", "RO" },
+    { "uk", "Cyrl", "UA" }, { "ms", "Latn", "MY" }, { "fa", "Arab", "IR" },
+};
+
+static const struct IntlLikely *intl_likely_find(const char *lang)
+{
+    int i;
+    for (i = 0; i < (int)countof(intl_likely); i++)
+        if (!strcmp(lang, intl_likely[i].lang))
+            return &intl_likely[i];
+    return NULL;
+}
+
+static MBJSValue intl_locale_maximize(MBJSContext *ctx,
+                                     MBJSValueConst this_val,
+                                     int argc, MBJSValueConst *argv)
+{
+    IntlRec r;
+    char *tag, *out;
+    const struct IntlLikely *lk;
+    MBJSValue ret = MBJS_EXCEPTION;
+
+    (void)argc;
+    (void)argv;
+    if (intl_locale_record(ctx, this_val, &r, &tag))
+        return MBJS_EXCEPTION;
+    lk = intl_likely_find(r.language);
+    if (lk) {
+        if (!r.script) {
+            r.script = intl_arena_strdup(&r.arena, lk->script);
+            if (!r.script)
+                goto oom;
+        }
+        if (!r.region) {
+            r.region = intl_arena_strdup(&r.arena, lk->region);
+            if (!r.region)
+                goto oom;
+        }
+    }
+    out = intl_build_tag(&r);
+    if (!out)
+        goto oom;
+    ret = intl_make_locale(ctx, out);
+    mbjs_free_rt(ctx->rt, out);
+    goto done;
+oom:
+    MBJS_ThrowOutOfMemory(ctx);
+done:
+    intl_rec_free(&r);
+    MBJS_FreeCString(ctx, tag);
+    return ret;
+}
+
+static MBJSValue intl_locale_minimize(MBJSContext *ctx,
+                                     MBJSValueConst this_val,
+                                     int argc, MBJSValueConst *argv)
+{
+    IntlRec r;
+    char *tag, *out;
+    const struct IntlLikely *lk;
+    MBJSValue ret = MBJS_EXCEPTION;
+
+    (void)argc;
+    (void)argv;
+    if (intl_locale_record(ctx, this_val, &r, &tag))
+        return MBJS_EXCEPTION;
+    lk = intl_likely_find(r.language);
+    if (lk) {
+        if (r.script && !strcmp(r.script, lk->script))
+            r.script = NULL;
+        if (r.region && !strcmp(r.region, lk->region))
+            r.region = NULL;
+    }
+    out = intl_build_tag(&r);
+    if (!out)
+        goto oom;
+    ret = intl_make_locale(ctx, out);
+    mbjs_free_rt(ctx->rt, out);
+    goto done;
+oom:
+    MBJS_ThrowOutOfMemory(ctx);
+done:
+    intl_rec_free(&r);
+    MBJS_FreeCString(ctx, tag);
+    return ret;
+}
+
+static MBJSValue intl_locale_list2(MBJSContext *ctx, MBJSValueConst this_val,
+                                   const char *key, const char *def,
+                                   const char *def2)
+{
+    IntlRec r;
+    char *tag, *v;
+    MBJSValue arr = MBJS_EXCEPTION;
+
+    if (intl_locale_record(ctx, this_val, &r, &tag))
+        return MBJS_EXCEPTION;
+    v = intl_kw_get(&r, key);
+    arr = MBJS_NewArray(ctx);
+    if (!MBJS_IsException(arr)) {
+        if (MBJS_SetPropertyUint32(ctx, arr, 0,
+                                  MBJS_NewString(ctx, v ? v : def)) < 0) {
+            MBJS_FreeValue(ctx, arr);
+            arr = MBJS_EXCEPTION;
+        } else if (!v && def2 &&
+                   MBJS_SetPropertyUint32(ctx, arr, 1,
+                                          MBJS_NewString(ctx, def2)) < 0) {
+            MBJS_FreeValue(ctx, arr);
+            arr = MBJS_EXCEPTION;
+        }
+    }
+    intl_rec_free(&r);
+    MBJS_FreeCString(ctx, tag);
+    return arr;
+}
+
+static MBJSValue intl_locale_get_calendars(MBJSContext *ctx,
+                                          MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return intl_locale_list2(ctx, this_val, "ca", "gregory", NULL);
+}
+
+static MBJSValue intl_locale_get_collations(MBJSContext *ctx,
+                                           MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return intl_locale_list2(ctx, this_val, "co", "emoji", "eor");
+}
+
+static MBJSValue intl_locale_get_hour_cycles(MBJSContext *ctx,
+                                            MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return intl_locale_list2(ctx, this_val, "hc", "h12", NULL);
+}
+
+static MBJSValue intl_locale_get_numbering_systems(MBJSContext *ctx,
+                                                  MBJSValueConst this_val,
+                                                  int argc,
+                                                  MBJSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return intl_locale_list2(ctx, this_val, "nu", "latn", NULL);
+}
+
+static MBJSValue intl_locale_get_time_zones(MBJSContext *ctx,
+                                           MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv)
+{
+    /* ponytail: CLDR timezone expansion not ported; returns the raw -u-tz */
+    IntlRec r;
+    char *tag, *v;
+    MBJSValue ret = MBJS_EXCEPTION;
+
+    (void)argc;
+    (void)argv;
+    if (intl_locale_record(ctx, this_val, &r, &tag))
+        return MBJS_EXCEPTION;
+    v = intl_kw_get(&r, "tz");
+    if (!v) {
+        ret = MBJS_UNDEFINED;
+    } else {
+        ret = MBJS_NewArray(ctx);
+        if (!MBJS_IsException(ret) &&
+            MBJS_SetPropertyUint32(ctx, ret, 0, MBJS_NewString(ctx, v)) < 0) {
+            MBJS_FreeValue(ctx, ret);
+            ret = MBJS_EXCEPTION;
+        }
+    }
+    intl_rec_free(&r);
+    MBJS_FreeCString(ctx, tag);
+    return ret;
+}
+
+static int intl_first_day_of_week(const char *region)
+{
+    static const char *const mon_first[] = {
+        "GB", "IE", "FR", "DE", "ES", "IT", "NL", "BE", "AT", "CH", "SE",
+        "NO", "DK", "FI", "PL", "CZ", "SK", "PT", "IS", "AU", "NZ", "ZA",
+        "IN", "SG", "HU", "RO", "RU", "UA", "GR", "BG", "HR", "SI", "EE",
+        "LV", "LT", "TR",
+    };
+    static const char *const sat_first[] = {
+        "EG", "SA", "AE", "QA", "KW", "BH", "OM", "JO", "DZ", "LY", "SD",
+        "SY", "YE",
+    };
+    int i;
+    if (!region)
+        return 7;
+    for (i = 0; i < (int)countof(sat_first); i++)
+        if (!strcmp(region, sat_first[i]))
+            return 6;
+    for (i = 0; i < (int)countof(mon_first); i++)
+        if (!strcmp(region, mon_first[i]))
+            return 1;
+    return 7;
+}
+
+static int intl_weekend_fri_sat(const char *region)
+{
+    static const char *const tab[] = {
+        "EG", "SA", "AE", "QA", "KW", "BH", "OM", "JO", "DZ", "LY", "SD",
+        "SY", "YE",
+    };
+    int i;
+    for (i = 0; i < (int)countof(tab); i++)
+        if (region && !strcmp(region, tab[i]))
+            return 1;
+    return 0;
+}
+
+static MBJSValue intl_locale_get_week_info(MBJSContext *ctx,
+                                          MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    IntlRec r;
+    char *tag;
+    MBJSValue obj = MBJS_EXCEPTION, w;
+    int first, wel, wes;
+
+    (void)argc;
+    (void)argv;
+    if (intl_locale_record(ctx, this_val, &r, &tag))
+        return MBJS_EXCEPTION;
+    first = intl_first_day_of_week(r.region);
+    if (intl_weekend_fri_sat(r.region)) {
+        wel = 5;
+        wes = 6;
+    } else {
+        wel = 6;
+        wes = 7;
+    }
+    obj = MBJS_NewObject(ctx);
+    if (!MBJS_IsException(obj)) {
+        if (MBJS_DefinePropertyValueStr(ctx, obj, "firstDay",
+                                        MBJS_NewInt32(ctx, first),
+                                        MBJS_PROP_C_W_E) < 0) {
+            MBJS_FreeValue(ctx, obj);
+            obj = MBJS_EXCEPTION;
+            goto out;
+        }
+        w = MBJS_NewArray(ctx);
+        if (MBJS_IsException(w)) {
+            MBJS_FreeValue(ctx, obj);
+            obj = MBJS_EXCEPTION;
+            goto out;
+        }
+        MBJS_SetPropertyUint32(ctx, w, 0, MBJS_NewInt32(ctx, wel));
+        MBJS_SetPropertyUint32(ctx, w, 1, MBJS_NewInt32(ctx, wes));
+        if (MBJS_DefinePropertyValueStr(ctx, obj, "weekend", w,
+                                        MBJS_PROP_C_W_E) < 0) {
+            MBJS_FreeValue(ctx, obj);
+            obj = MBJS_EXCEPTION;
+        }
+    }
+out:
+    intl_rec_free(&r);
+    MBJS_FreeCString(ctx, tag);
+    return obj;
+}
+
+static int intl_is_rtl_lang(const char *lang)
+{
+    static const char *const tab[] = {
+        "ar", "he", "fa", "ur", "ps", "sd", "ug", "yi", "dv", "ku", "ckb",
+    };
+    int i;
+    for (i = 0; i < (int)countof(tab); i++)
+        if (!strcmp(lang, tab[i]))
+            return 1;
+    return 0;
+}
+
+static MBJSValue intl_locale_get_text_info(MBJSContext *ctx,
+                                          MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    IntlRec r;
+    char *tag;
+    MBJSValue obj = MBJS_EXCEPTION;
+
+    (void)argc;
+    (void)argv;
+    if (intl_locale_record(ctx, this_val, &r, &tag))
+        return MBJS_EXCEPTION;
+    obj = MBJS_NewObject(ctx);
+    if (!MBJS_IsException(obj) &&
+        MBJS_DefinePropertyValueStr(ctx, obj, "direction",
+                                    MBJS_NewString(ctx,
+                                                   intl_is_rtl_lang(r.language) ?
+                                                   "rtl" : "ltr"),
+                                    MBJS_PROP_C_W_E) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        obj = MBJS_EXCEPTION;
+    }
+    intl_rec_free(&r);
+    MBJS_FreeCString(ctx, tag);
+    return obj;
+}
+
+static MBJSValue intl_get_canonical_locales(MBJSContext *ctx,
+                                           MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv)
+{
+    MBJSValueConst locales = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValue ret, lenv;
+    double d;
+    int len, k;
+
+    (void)this_val;
+    if (MBJS_IsUndefined(locales))
+        return MBJS_NewArray(ctx);
+    if (MBJS_IsString(locales)) {
+        const char *s = MBJS_ToCString(ctx, locales);
+        char *canon;
+        MBJSValue str;
+        if (!s)
+            return MBJS_EXCEPTION;
+        canon = intl_canonicalize_tag(ctx, s);
+        if (!canon) {
+            MBJSValue e = MBJS_ThrowRangeError(ctx, "Invalid language tag: %s", s);
+            MBJS_FreeCString(ctx, s);
+            return e;
+        }
+        MBJS_FreeCString(ctx, s);
+        ret = MBJS_NewArray(ctx);
+        if (MBJS_IsException(ret)) {
+            mbjs_free_rt(ctx->rt, canon);
+            return ret;
+        }
+        str = MBJS_NewString(ctx, canon);
+        mbjs_free_rt(ctx->rt, canon);
+        if (MBJS_SetPropertyUint32(ctx, ret, 0, str) < 0) {
+            MBJS_FreeValue(ctx, ret);
+            return MBJS_EXCEPTION;
+        }
+        return ret;
+    }
+    if (intl_is_locale(ctx, locales)) {
+        MBJSValue tv = MBJS_GetPropertyStr(ctx, locales, "_localeTag");
+        MBJSValue arr;
+        if (MBJS_IsException(tv))
+            return MBJS_EXCEPTION;
+        arr = MBJS_NewArray(ctx);
+        if (!MBJS_IsException(arr) &&
+            MBJS_SetPropertyUint32(ctx, arr, 0, tv) < 0) {
+            MBJS_FreeValue(ctx, arr);
+            return MBJS_EXCEPTION;
+        }
+        if (MBJS_IsException(arr))
+            MBJS_FreeValue(ctx, tv);
+        return arr;
+    }
+    if (MBJS_IsNull(locales))
+        return MBJS_ThrowTypeError(ctx, "Cannot convert undefined or null to object");
+    lenv = MBJS_GetPropertyStr(ctx, locales, "length");
+    if (MBJS_IsException(lenv))
+        return MBJS_EXCEPTION;
+    if (MBJS_ToFloat64(ctx, &d, lenv)) {
+        MBJS_FreeValue(ctx, lenv);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, lenv);
+    if (!(d > 0)) {
+        len = 0;
+    } else {
+        if (d > 1000000)
+            d = 1000000;
+        len = (int)floor(d);
+    }
+    ret = MBJS_NewArray(ctx);
+    if (MBJS_IsException(ret))
+        return ret;
+    for (k = 0; k < len; k++) {
+        MBJSValue kv = MBJS_GetPropertyUint32(ctx, locales, k);
+        char *tag = NULL, *canon;
+        MBJSValue str;
+
+        if (MBJS_IsException(kv))
+            goto fail;
+        if (MBJS_IsUndefined(kv)) {
+            MBJS_ThrowTypeError(ctx, "Locale list element %d is undefined", k);
+            MBJS_FreeValue(ctx, kv);
+            goto fail;
+        }
+        if (intl_is_locale(ctx, kv)) {
+            MBJSValue tv = MBJS_GetPropertyStr(ctx, kv, "_localeTag");
+            if (MBJS_IsException(tv)) {
+                MBJS_FreeValue(ctx, kv);
+                goto fail;
+            }
+            tag = (char *)MBJS_ToCString(ctx, tv);
+            MBJS_FreeValue(ctx, tv);
+            if (!tag) {
+                MBJS_FreeValue(ctx, kv);
+                goto fail;
+            }
+        } else if (MBJS_IsString(kv) || MBJS_IsObject(kv)) {
+            tag = (char *)MBJS_ToCString(ctx, kv);
+            if (!tag) {
+                MBJS_FreeValue(ctx, kv);
+                goto fail;
+            }
+        } else {
+            MBJS_ThrowTypeError(ctx, "Language ID should be string or object.");
+            MBJS_FreeValue(ctx, kv);
+            goto fail;
+        }
+        MBJS_FreeValue(ctx, kv);
+        canon = intl_canonicalize_tag(ctx, tag);
+        if (!canon) {
+            MBJS_ThrowRangeError(ctx, "Invalid language tag: %s", tag);
+            MBJS_FreeCString(ctx, tag);
+            goto fail;
+        }
+        MBJS_FreeCString(ctx, tag);
+        str = MBJS_NewString(ctx, canon);
+        mbjs_free_rt(ctx->rt, canon);
+        if (MBJS_SetPropertyUint32(ctx, ret, k, str) < 0)
+            goto fail;
+    }
+    return ret;
+fail:
+    MBJS_FreeValue(ctx, ret);
+    return MBJS_EXCEPTION;
+}
+
+/* Intl.supportedValuesOf */
+static MBJSValue intl_string_list(MBJSContext *ctx, const char *const *list, int n)
+{
+    MBJSValue arr = MBJS_NewArray(ctx);
+    int i;
+
+    if (MBJS_IsException(arr))
+        return arr;
+    for (i = 0; i < n; i++) {
+        if (MBJS_SetPropertyUint32(ctx, arr, i, MBJS_NewString(ctx, list[i])) < 0) {
+            MBJS_FreeValue(ctx, arr);
+            return MBJS_EXCEPTION;
+        }
+    }
+    return arr;
+}
+
+static MBJSValue intl_supported_values_of(MBJSContext *ctx,
+                                          MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    /* ponytail: fixed lists mirror the boot shim; derive them from the
+       embedded Intl tables (e.g. intl_dtf_zones) once the dataset grows. */
+    static const char *const calendars[] = { "gregory" };
+    static const char *const currencies[] = { "EUR", "GBP", "IDR", "JPY", "USD" };
+    static const char *const numbering_systems[] = { "latn" };
+    static const char *const time_zones[] = {
+        "Asia/Jakarta", "Asia/Jayapura", "Asia/Makassar", "UTC",
+    };
+    static const char *const units[] = {
+        "day", "hour", "minute", "month", "second", "week", "year",
+    };
+    const char *key;
+    MBJSValue keyv, ret;
+
+    (void)this_val;
+    keyv = MBJS_ToString(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(keyv))
+        return keyv;
+    key = MBJS_ToCString(ctx, keyv);
+    MBJS_FreeValue(ctx, keyv);
+    if (!key)
+        return MBJS_EXCEPTION;
+    if (!strcmp(key, "calendar")) {
+        ret = intl_string_list(ctx, calendars, countof(calendars));
+    } else if (!strcmp(key, "collation")) {
+        ret = intl_string_list(ctx, NULL, 0);
+    } else if (!strcmp(key, "currency")) {
+        ret = intl_string_list(ctx, currencies, countof(currencies));
+    } else if (!strcmp(key, "numberingSystem")) {
+        ret = intl_string_list(ctx, numbering_systems, countof(numbering_systems));
+    } else if (!strcmp(key, "timeZone")) {
+        ret = intl_string_list(ctx, time_zones, countof(time_zones));
+    } else if (!strcmp(key, "unit")) {
+        ret = intl_string_list(ctx, units, countof(units));
+    } else {
+        MBJS_FreeCString(ctx, key);
+        return MBJS_ThrowRangeError(ctx, "invalid key");
+    }
+    MBJS_FreeCString(ctx, key);
+    return ret;
+}
+
+/* Intl.ListFormat */
+
+typedef struct IntlListPat {
+    const char *two, *start, *middle, *end;
+} IntlListPat;
+
+/* [language][type][style]; type conjunction/disjunction/unit, style long/short/narrow */
+static const IntlListPat intl_list_patterns[5][3][3] = {
+    /* en */
+    {
+        {
+            { " and ", ", ", ", ", ", and " },
+            { " & ", ", ", ", ", ", & " },
+            { ", ", ", ", ", ", ", " },
+        },
+        {
+            { " or ", ", ", ", ", ", or " },
+            { " or ", ", ", ", ", ", or " },
+            { " or ", ", ", ", ", ", or " },
+        },
+        {
+            { ", ", ", ", ", ", ", " },
+            { ", ", ", ", ", ", ", " },
+            { " ", " ", " ", " " },
+        },
+    },
+    /* es */
+    {
+        {
+            { " y ", ", ", ", ", " y " },
+            { " y ", ", ", ", ", " y " },
+            { " y ", ", ", ", ", " y " },
+        },
+        {
+            { " o ", ", ", ", ", " o " },
+            { " o ", ", ", ", ", " o " },
+            { " o ", ", ", ", ", " o " },
+        },
+        {
+            { " y ", ", ", ", ", " y " },
+            { " y ", ", ", ", ", ", " },
+            { " ", " ", " ", " " },
+        },
+    },
+    /* id */
+    {
+        {
+            { " dan ", ", ", ", ", ", dan " },
+            { " dan ", ", ", ", ", ", dan " },
+            { ", ", ", ", ", ", ", " },
+        },
+        {
+            { " atau ", ", ", ", ", ", atau " },
+            { " atau ", ", ", ", ", ", atau " },
+            { " atau ", ", ", ", ", ", atau " },
+        },
+        {
+            { ", ", ", ", ", ", ", " },
+            { ", ", ", ", ", ", ", " },
+            { ", ", ", ", ", ", ", " },
+        },
+    },
+    /* fr */
+    {
+        {
+            { " et ", ", ", ", ", " et " },
+            { " et ", ", ", ", ", " et " },
+            { ", ", ", ", ", ", ", " },
+        },
+        {
+            { " ou ", ", ", ", ", " ou " },
+            { " ou ", ", ", ", ", " ou " },
+            { ", ", ", ", ", ", ", " },
+        },
+        {
+            { " et ", ", ", ", ", " et " },
+            { " et ", ", ", ", ", " et " },
+            { " ", " ", " ", " " },
+        },
+    },
+    /* de */
+    {
+        {
+            { " und ", ", ", ", ", " und " },
+            { " und ", ", ", ", ", " und " },
+            { " und ", ", ", ", ", " und " },
+        },
+        {
+            { " oder ", ", ", ", ", " oder " },
+            { " oder ", ", ", ", ", " oder " },
+            { " oder ", ", ", ", ", " oder " },
+        },
+        {
+            { ", ", ", ", ", ", " und " },
+            { ", ", ", ", ", ", " und " },
+            { ", ", ", ", ", ", " und " },
+        },
+    },
+};
+
+static int intl_list_lang_index(const char *locale)
+{
+    static const char *const langs[] = { "en", "es", "id", "fr", "de" };
+    char buf[16];
+    int i, n = 0;
+    while (locale[n] && locale[n] != '-' && locale[n] != '_' && n < 15) {
+        buf[n] = intl_lower_c((unsigned char)locale[n]);
+        n++;
+    }
+    buf[n] = '\0';
+    for (i = 0; i < (int)countof(langs); i++)
+        if (!strcmp(buf, langs[i]))
+            return i;
+    return 0;
+}
+
+static const IntlListPat *intl_list_pattern(const char *locale,
+                                           const char *type,
+                                           const char *style)
+{
+    static const char *const types[] = { "conjunction", "disjunction", "unit" };
+    static const char *const styles[] = { "long", "short", "narrow" };
+    int ti = 0, si = 0, i;
+    for (i = 0; i < (int)countof(types); i++)
+        if (!strcmp(type, types[i]))
+            ti = i;
+    for (i = 0; i < (int)countof(styles); i++)
+        if (!strcmp(style, styles[i]))
+            si = i;
+    return &intl_list_patterns[intl_list_lang_index(locale)][ti][si];
+}
+
+static const char *intl_list_sep(const IntlListPat *p, int i, int n)
+{
+    if (n == 2)
+        return p->two;
+    if (i == 1)
+        return p->start;
+    if (i == n - 1)
+        return p->end;
+    return p->middle;
+}
+
+typedef struct IntlStrList {
+    MBJSValue *items;
+    int len, cap;
+} IntlStrList;
+
+static void intl_str_list_init(IntlStrList *l)
+{
+    l->items = NULL;
+    l->len = l->cap = 0;
+}
+
+static void intl_str_list_free(MBJSContext *ctx, IntlStrList *l)
+{
+    int i;
+    for (i = 0; i < l->len; i++)
+        MBJS_FreeValue(ctx, l->items[i]);
+    mbjs_free_rt(ctx->rt, l->items);
+    l->items = NULL;
+    l->len = l->cap = 0;
+}
+
+static int intl_str_list_push(MBJSContext *ctx, IntlStrList *l, MBJSValue v)
+{
+    if (l->len == l->cap) {
+        int nc = l->cap ? l->cap * 2 : 8;
+        MBJSValue *ni = mbjs_realloc_rt(ctx->rt, l->items,
+                                       sizeof(MBJSValue) * nc);
+        if (!ni) {
+            MBJS_FreeValue(ctx, v);
+            return -1;
+        }
+        l->items = ni;
+        l->cap = nc;
+    }
+    l->items[l->len++] = v;
+    return 0;
+}
+
+/* ECMA-402 StringListFromIterable */
+static int intl_string_list_from_iterable(MBJSContext *ctx,
+                                         MBJSValueConst iterable,
+                                         IntlStrList *list)
+{
+    MBJSValue method, iterator, next, step;
+    int ret = -1;
+
+    if (MBJS_IsUndefined(iterable))
+        return 0;
+    if (MBJS_IsNull(iterable) || (!MBJS_IsObject(iterable) && !MBJS_IsString(iterable))) {
+        MBJS_ThrowTypeError(ctx, "StringListFromIterable: value is not iterable");
+        return -1;
+    }
+    method = MBJS_GetProperty(ctx, iterable, MBJS_ATOM_Symbol_iterator);
+    if (MBJS_IsException(method))
+        return -1;
+    if (!MBJS_IsFunction(ctx, method)) {
+        MBJS_FreeValue(ctx, method);
+        MBJS_ThrowTypeError(ctx, "StringListFromIterable: not iterable");
+        return -1;
+    }
+    iterator = MBJS_Call(ctx, method, iterable, 0, NULL);
+    MBJS_FreeValue(ctx, method);
+    if (MBJS_IsException(iterator))
+        return -1;
+    if (!MBJS_IsObject(iterator)) {
+        MBJS_FreeValue(ctx, iterator);
+        MBJS_ThrowTypeError(ctx, "StringListFromIterable: iterator is not an object");
+        return -1;
+    }
+    next = MBJS_GetPropertyStr(ctx, iterator, "next");
+    if (MBJS_IsException(next))
+        goto fail;
+    if (!MBJS_IsFunction(ctx, next)) {
+        MBJS_ThrowTypeError(ctx, "StringListFromIterable: iterator.next is not callable");
+        goto fail;
+    }
+    for (;;) {
+        MBJSValue done, value;
+
+        step = MBJS_Call(ctx, next, iterator, 0, NULL);
+        if (MBJS_IsException(step))
+            goto fail;
+        if (!MBJS_IsObject(step)) {
+            MBJS_FreeValue(ctx, step);
+            MBJS_ThrowTypeError(ctx, "StringListFromIterable: iterator result is not an object");
+            goto fail;
+        }
+        done = MBJS_GetPropertyStr(ctx, step, "done");
+        if (MBJS_IsException(done)) {
+            MBJS_FreeValue(ctx, step);
+            goto fail;
+        }
+        if (MBJS_ToBool(ctx, done)) {
+            MBJS_FreeValue(ctx, done);
+            MBJS_FreeValue(ctx, step);
+            break;
+        }
+        MBJS_FreeValue(ctx, done);
+        value = MBJS_GetPropertyStr(ctx, step, "value");
+        MBJS_FreeValue(ctx, step);
+        if (MBJS_IsException(value))
+            goto fail;
+        if (!MBJS_IsString(value)) {
+            MBJSValue retm = MBJS_GetPropertyStr(ctx, iterator, "return");
+            if (!MBJS_IsException(retm) && MBJS_IsFunction(ctx, retm)) {
+                MBJSValue rv = MBJS_Call(ctx, retm, iterator, 0, NULL);
+                if (MBJS_IsException(rv))
+                    MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+                else
+                    MBJS_FreeValue(ctx, rv);
+            }
+            MBJS_FreeValue(ctx, retm);
+            MBJS_FreeValue(ctx, value);
+            MBJS_ThrowTypeError(ctx, "StringListFromIterable: element is not a string");
+            goto fail;
+        }
+        if (intl_str_list_push(ctx, list, value))
+            goto fail;
+    }
+    ret = 0;
+fail:
+    MBJS_FreeValue(ctx, next);
+    MBJS_FreeValue(ctx, iterator);
+    return ret;
+}
+
+static char *intl_listformat_prop(MBJSContext *ctx, MBJSValueConst this_val,
+                                  const char *name)
+{
+    MBJSValue v = MBJS_GetPropertyStr(ctx, this_val, name);
+    char *s;
+    if (MBJS_IsException(v))
+        return NULL;
+    s = (char *)MBJS_ToCString(ctx, v);
+    MBJS_FreeValue(ctx, v);
+    return s;
+}
+
+static int intl_read_enum_opt(MBJSContext *ctx, MBJSValueConst options,
+                              const char *name, const char *const *allowed,
+                              int nallowed, const char *fallback,
+                              const char **out)
+{
+    MBJSValue v;
+    char *s;
+    int i;
+    *out = fallback;
+    if (MBJS_IsUndefined(options))
+        return 0;
+    v = MBJS_GetPropertyStr(ctx, options, name);
+    if (MBJS_IsException(v))
+        return -1;
+    if (MBJS_IsUndefined(v)) {
+        MBJS_FreeValue(ctx, v);
+        return 0;
+    }
+    s = (char *)MBJS_ToCString(ctx, v);
+    MBJS_FreeValue(ctx, v);
+    if (!s)
+        return -1;
+    for (i = 0; i < nallowed; i++) {
+        if (!strcmp(s, allowed[i])) {
+            MBJS_FreeCString(ctx, s);
+            *out = allowed[i];
+            return 0;
+        }
+    }
+    MBJS_ThrowRangeError(ctx, "Intl option '%s' value %s is invalid", name, s);
+    MBJS_FreeCString(ctx, s);
+    return -1;
+}
+
+static int intl_set_hidden_str(MBJSContext *ctx, MBJSValueConst obj,
+                               const char *name, MBJSValue *pval)
+{
+    MBJSValue v = *pval;
+    *pval = MBJS_UNDEFINED;
+    return MBJS_DefinePropertyValueStr(ctx, obj, name, v,
+                                      MBJS_PROP_WRITABLE |
+                                      MBJS_PROP_CONFIGURABLE);
+}
+
+static MBJSValue intl_listformat_ctor(MBJSContext *ctx,
+                                      MBJSValueConst new_target,
+                                      int argc, MBJSValueConst *argv)
+{
+    MBJSValueConst locales = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    static const char *const types[] = { "conjunction", "disjunction", "unit" };
+    static const char *const styles[] = { "long", "short", "narrow" };
+    static const char *const matchers[] = { "lookup", "best fit" };
+    const char *lm, *type, *style;
+    MBJSValue req = MBJS_UNDEFINED, first = MBJS_UNDEFINED;
+    MBJSValue locale = MBJS_UNDEFINED, typev = MBJS_UNDEFINED;
+    MBJSValue stylev = MBJS_UNDEFINED, obj = MBJS_UNDEFINED;
+
+    (void)new_target;
+    req = intl_get_canonical_locales(ctx, MBJS_UNDEFINED, 1, &locales);
+    if (MBJS_IsException(req))
+        goto fail;
+    first = MBJS_GetPropertyUint32(ctx, req, 0);
+    if (MBJS_IsException(first))
+        goto fail;
+    if (MBJS_IsUndefined(first))
+        locale = MBJS_NewString(ctx, "en-US");
+    else
+        locale = MBJS_ToString(ctx, first);
+    if (MBJS_IsException(locale))
+        goto fail;
+    if (MBJS_IsNull(options)) {
+        MBJS_ThrowTypeError(ctx, "Intl options must be an object");
+        goto fail;
+    }
+    if (intl_read_enum_opt(ctx, options, "localeMatcher", matchers, 2,
+                          "best fit", &lm) ||
+        intl_read_enum_opt(ctx, options, "type", types, 3,
+                           "conjunction", &type) ||
+        intl_read_enum_opt(ctx, options, "style", styles, 3,
+                           "long", &style))
+        goto fail;
+    typev = MBJS_NewString(ctx, type);
+    stylev = MBJS_NewString(ctx, style);
+    if (MBJS_IsException(typev) || MBJS_IsException(stylev))
+        goto fail;
+    obj = MBJS_NewObjectClass(ctx, intl_listformat_class_id);
+    if (MBJS_IsException(obj))
+        goto fail;
+    if (intl_set_hidden_str(ctx, obj, "_locale", &locale) < 0 ||
+        intl_set_hidden_str(ctx, obj, "_type", &typev) < 0 ||
+        intl_set_hidden_str(ctx, obj, "_style", &stylev) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        goto fail;
+    }
+    goto done;
+fail:
+    obj = MBJS_EXCEPTION;
+done:
+    MBJS_FreeValue(ctx, req);
+    MBJS_FreeValue(ctx, first);
+    MBJS_FreeValue(ctx, locale);
+    MBJS_FreeValue(ctx, typev);
+    MBJS_FreeValue(ctx, stylev);
+    return obj;
+}
+
+static MBJSValue intl_make_list_part(MBJSContext *ctx, const char *type,
+                                    MBJSValue value)
+{
+    MBJSValue obj = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj)) {
+        MBJS_FreeValue(ctx, value);
+        return obj;
+    }
+    if (MBJS_SetPropertyStr(ctx, obj, "type",
+                            MBJS_NewString(ctx, type)) < 0) {
+        MBJS_FreeValue(ctx, value);
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
+    if (MBJS_SetPropertyStr(ctx, obj, "value", value) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
+    return obj;
+}
+
+static MBJSValue intl_listformat_format(MBJSContext *ctx,
+                                       MBJSValueConst this_val,
+                                       int argc, MBJSValueConst *argv)
+{
+    MBJSValueConst list = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    char *locale, *type, *style;
+    IntlStrList items;
+    const IntlListPat *pat;
+    IntlBuf b;
+    MBJSValue ret = MBJS_EXCEPTION;
+    int i;
+
+    if (!intl_is_listformat(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.ListFormat method called on incompatible receiver");
+    locale = intl_listformat_prop(ctx, this_val, "_locale");
+    if (!locale)
+        return MBJS_EXCEPTION;
+    type = intl_listformat_prop(ctx, this_val, "_type");
+    style = type ? intl_listformat_prop(ctx, this_val, "_style") : NULL;
+    if (!type || !style) {
+        MBJS_FreeCString(ctx, locale);
+        if (type)
+            MBJS_FreeCString(ctx, type);
+        return MBJS_EXCEPTION;
+    }
+    intl_str_list_init(&items);
+    if (intl_string_list_from_iterable(ctx, list, &items))
+        goto done;
+    pat = intl_list_pattern(locale, type, style);
+    intl_buf_init(&b, ctx);
+    for (i = 0; i < items.len; i++) {
+        char *es;
+        if (i > 0 && intl_buf_append(&b, intl_list_sep(pat, i, items.len)))
+            goto oom;
+        es = (char *)MBJS_ToCString(ctx, items.items[i]);
+        if (!es)
+            goto oom;
+        if (intl_buf_append(&b, es)) {
+            MBJS_FreeCString(ctx, es);
+            goto oom;
+        }
+        MBJS_FreeCString(ctx, es);
+    }
+    {
+        char *s = intl_buf_take(&b);
+        if (!s)
+            goto oom;
+        ret = MBJS_NewString(ctx, s);
+        mbjs_free_rt(ctx->rt, s);
+    }
+    goto done;
+oom:
+    intl_buf_free(&b);
+    MBJS_ThrowOutOfMemory(ctx);
+done:
+    intl_str_list_free(ctx, &items);
+    MBJS_FreeCString(ctx, locale);
+    MBJS_FreeCString(ctx, type);
+    MBJS_FreeCString(ctx, style);
+    return ret;
+}
+
+static MBJSValue intl_listformat_format_to_parts(MBJSContext *ctx,
+                                                MBJSValueConst this_val,
+                                                int argc,
+                                                MBJSValueConst *argv)
+{
+    MBJSValueConst list = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    char *locale, *type, *style;
+    IntlStrList items;
+    const IntlListPat *pat;
+    MBJSValue arr = MBJS_EXCEPTION;
+    int i, idx = 0;
+
+    if (!intl_is_listformat(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.ListFormat method called on incompatible receiver");
+    locale = intl_listformat_prop(ctx, this_val, "_locale");
+    if (!locale)
+        return MBJS_EXCEPTION;
+    type = intl_listformat_prop(ctx, this_val, "_type");
+    style = type ? intl_listformat_prop(ctx, this_val, "_style") : NULL;
+    if (!type || !style) {
+        MBJS_FreeCString(ctx, locale);
+        if (type)
+            MBJS_FreeCString(ctx, type);
+        return MBJS_EXCEPTION;
+    }
+    intl_str_list_init(&items);
+    if (intl_string_list_from_iterable(ctx, list, &items))
+        goto done;
+    pat = intl_list_pattern(locale, type, style);
+    arr = MBJS_NewArray(ctx);
+    if (MBJS_IsException(arr))
+        goto done;
+    for (i = 0; i < items.len; i++) {
+        MBJSValue part;
+        if (i > 0) {
+            part = intl_make_list_part(ctx, "literal",
+                                       MBJS_NewString(ctx, intl_list_sep(pat, i, items.len)));
+            if (MBJS_IsException(part))
+                goto fail;
+            if (MBJS_SetPropertyUint32(ctx, arr, idx++, part) < 0)
+                goto fail;
+        }
+        part = intl_make_list_part(ctx, "element",
+                                   MBJS_DupValue(ctx, items.items[i]));
+        if (MBJS_IsException(part))
+            goto fail;
+        if (MBJS_SetPropertyUint32(ctx, arr, idx++, part) < 0)
+            goto fail;
+    }
+    goto done;
+fail:
+    MBJS_FreeValue(ctx, arr);
+    arr = MBJS_EXCEPTION;
+done:
+    intl_str_list_free(ctx, &items);
+    MBJS_FreeCString(ctx, locale);
+    MBJS_FreeCString(ctx, type);
+    MBJS_FreeCString(ctx, style);
+    return arr;
+}
+
+static MBJSValue intl_listformat_resolved_options(MBJSContext *ctx,
+                                                 MBJSValueConst this_val,
+                                                 int argc,
+                                                 MBJSValueConst *argv)
+{
+    char *locale, *type, *style;
+    MBJSValue obj = MBJS_UNDEFINED;
+
+    (void)argc;
+    (void)argv;
+    if (!intl_is_listformat(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.ListFormat method called on incompatible receiver");
+    locale = intl_listformat_prop(ctx, this_val, "_locale");
+    if (!locale)
+        return MBJS_EXCEPTION;
+    type = intl_listformat_prop(ctx, this_val, "_type");
+    style = type ? intl_listformat_prop(ctx, this_val, "_style") : NULL;
+    if (!type || !style) {
+        MBJS_FreeCString(ctx, locale);
+        if (type)
+            MBJS_FreeCString(ctx, type);
+        return MBJS_EXCEPTION;
+    }
+    obj = MBJS_NewObject(ctx);
+    if (!MBJS_IsException(obj)) {
+        if (MBJS_SetPropertyStr(ctx, obj, "locale",
+                                MBJS_NewString(ctx, locale)) < 0 ||
+            MBJS_SetPropertyStr(ctx, obj, "type",
+                                MBJS_NewString(ctx, type)) < 0 ||
+            MBJS_SetPropertyStr(ctx, obj, "style",
+                                MBJS_NewString(ctx, style)) < 0) {
+            MBJS_FreeValue(ctx, obj);
+            obj = MBJS_EXCEPTION;
+        }
+    }
+    MBJS_FreeCString(ctx, locale);
+    MBJS_FreeCString(ctx, type);
+    MBJS_FreeCString(ctx, style);
+    return obj;
+}
+
+static MBJSValue intl_listformat_supported_locales_of(MBJSContext *ctx,
+                                                     MBJSValueConst this_val,
+                                                     int argc,
+                                                     MBJSValueConst *argv)
+{
+    MBJSValueConst locales = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    static const char *const matchers[] = { "lookup", "best fit" };
+    static const char *const supported[] = { "en", "es", "id", "fr", "de" };
+    MBJSValue req, out = MBJS_UNDEFINED, lenv;
+    double d;
+    int len, i, oi = 0;
+    const char *lm;
+
+    (void)this_val;
+    req = intl_get_canonical_locales(ctx, MBJS_UNDEFINED, 1, &locales);
+    if (MBJS_IsException(req))
+        return req;
+    if (!MBJS_IsUndefined(options)) {
+        if (MBJS_IsNull(options)) {
+            MBJS_FreeValue(ctx, req);
+            return MBJS_ThrowTypeError(ctx, "Intl options must be an object");
+        }
+        if (intl_read_enum_opt(ctx, options, "localeMatcher", matchers, 2,
+                              "best fit", &lm)) {
+            MBJS_FreeValue(ctx, req);
+            return MBJS_EXCEPTION;
+        }
+    }
+    lenv = MBJS_GetPropertyStr(ctx, req, "length");
+    if (MBJS_IsException(lenv))
+        goto fail_req;
+    if (MBJS_ToFloat64(ctx, &d, lenv)) {
+        MBJS_FreeValue(ctx, lenv);
+        goto fail_req;
+    }
+    MBJS_FreeValue(ctx, lenv);
+    len = (d > 0) ? (int)floor(d) : 0;
+    out = MBJS_NewArray(ctx);
+    if (MBJS_IsException(out))
+        goto fail_req;
+    for (i = 0; i < len; i++) {
+        MBJSValue v = MBJS_GetPropertyUint32(ctx, req, i);
+        char *s;
+        int j, ok = 0, dup = 0;
+
+        if (MBJS_IsException(v))
+            goto fail;
+        s = (char *)MBJS_ToCString(ctx, v);
+        MBJS_FreeValue(ctx, v);
+        if (!s)
+            goto fail;
+        {
+            char lang[16];
+            int n = 0;
+            while (s[n] && s[n] != '-' && n < 15) {
+                lang[n] = intl_lower_c((unsigned char)s[n]);
+                n++;
+            }
+            lang[n] = '\0';
+            for (j = 0; j < (int)countof(supported); j++)
+                if (!strcmp(lang, supported[j]))
+                    ok = 1;
+        }
+        if (ok) {
+            for (j = 0; j < oi; j++) {
+                MBJSValue ov = MBJS_GetPropertyUint32(ctx, out, j);
+                char *os = (char *)MBJS_ToCString(ctx, ov);
+                MBJS_FreeValue(ctx, ov);
+                if (os) {
+                    if (!strcmp(os, s))
+                        dup = 1;
+                    MBJS_FreeCString(ctx, os);
+                }
+            }
+            if (!dup &&
+                MBJS_SetPropertyUint32(ctx, out, oi++,
+                                       MBJS_NewString(ctx, s)) < 0) {
+                MBJS_FreeCString(ctx, s);
+                goto fail;
+            }
+        }
+        MBJS_FreeCString(ctx, s);
+    }
+    MBJS_FreeValue(ctx, req);
+    return out;
+fail:
+    MBJS_FreeValue(ctx, out);
+fail_req:
+    MBJS_FreeValue(ctx, req);
+    return MBJS_EXCEPTION;
+}
+
+static const MBJSCFunctionListEntry intl_listformat_proto_funcs[] = {
+    MBJS_CFUNC_DEF("format", 1, intl_listformat_format),
+    MBJS_CFUNC_DEF("formatToParts", 1, intl_listformat_format_to_parts),
+    MBJS_CFUNC_DEF("resolvedOptions", 0, intl_listformat_resolved_options),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Intl.ListFormat",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry intl_listformat_funcs[] = {
+    MBJS_CFUNC_DEF("supportedLocalesOf", 1,
+                   intl_listformat_supported_locales_of),
+};
+
+/* Intl.NumberFormat, Intl.PluralRules, Intl.Collator */
+
+#define INTL_NBSP "\xC2\xA0"
+#define INTL_INFINITY "\xE2\x88\x9E"
+#define INTL_RANGE_DASH "\xE2\x80\x93"
+
+static MBJSClassID intl_numberformat_class_id;
+static MBJSClassID intl_pluralrules_class_id;
+static MBJSClassID intl_collator_class_id;
+
+static int intl_is_numberformat(MBJSContext *ctx, MBJSValueConst v)
+{
+    (void)ctx;
+    return MBJS_IsObject(v) && intl_numberformat_class_id != 0 &&
+        MBJS_GetClassID(v) == intl_numberformat_class_id;
+}
+
+static int intl_is_pluralrules(MBJSContext *ctx, MBJSValueConst v)
+{
+    (void)ctx;
+    return MBJS_IsObject(v) && intl_pluralrules_class_id != 0 &&
+        MBJS_GetClassID(v) == intl_pluralrules_class_id;
+}
+
+static int intl_is_collator(MBJSContext *ctx, MBJSValueConst v)
+{
+    (void)ctx;
+    return MBJS_IsObject(v) && intl_collator_class_id != 0 &&
+        MBJS_GetClassID(v) == intl_collator_class_id;
+}
+
+/* 0 en, 1 id, 2 de (default en) */
+static int intl_num_lang(const char *locale)
+{
+    if (locale[0] == 'i' && locale[1] == 'd' && (!locale[2] || locale[2] == '-' || locale[2] == '_'))
+        return 1;
+    if (locale[0] == 'd' && locale[1] == 'e' && (!locale[2] || locale[2] == '-' || locale[2] == '_'))
+        return 2;
+    return 0;
+}
+
+static int intl_currency_digits(const char *code)
+{
+    static const char *const zero[] = { "IDR", "JPY", "KRW", "VND", "CLP", "ISK" };
+    int i;
+    for (i = 0; i < (int)countof(zero); i++)
+        if (!strcmp(code, zero[i]))
+            return 0;
+    return 2;
+}
+
+static const char *intl_currency_symbol(int lang, const char *code)
+{
+    if (lang == 1) {
+        if (!strcmp(code, "IDR")) return "Rp";
+        if (!strcmp(code, "USD")) return "US$";
+        if (!strcmp(code, "EUR")) return "\xE2\x82\xAC";
+        if (!strcmp(code, "GBP")) return "\xC2\xA3";
+        if (!strcmp(code, "JPY")) return "\xC2\xA5";
+        return code;
+    }
+    if (lang == 2) {
+        if (!strcmp(code, "EUR")) return "\xE2\x82\xAC";
+        if (!strcmp(code, "USD")) return "$";
+        if (!strcmp(code, "GBP")) return "\xC2\xA3";
+        if (!strcmp(code, "JPY")) return "\xC2\xA5";
+        return code;
+    }
+    if (!strcmp(code, "USD")) return "$";
+    if (!strcmp(code, "EUR")) return "\xE2\x82\xAC";
+    if (!strcmp(code, "GBP")) return "\xC2\xA3";
+    if (!strcmp(code, "JPY")) return "\xC2\xA5";
+    return code;
+}
+
+static int intl_char_is_alnum(unsigned char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+        (c >= 'a' && c <= 'z');
+}
+
+static int intl_slot_int(MBJSContext *ctx, MBJSValueConst obj,
+                         const char *name, int dflt)
+{
+    MBJSValue v = MBJS_GetPropertyStr(ctx, obj, name);
+    double d;
+    int r = dflt;
+    if (MBJS_IsException(v))
+        return dflt;
+    if (MBJS_ToFloat64(ctx, &d, v) == 0)
+        r = (int)d;
+    MBJS_FreeValue(ctx, v);
+    return r;
+}
+
+static int intl_slot_bool(MBJSContext *ctx, MBJSValueConst obj,
+                          const char *name, int dflt)
+{
+    MBJSValue v = MBJS_GetPropertyStr(ctx, obj, name);
+    int r = dflt;
+    if (MBJS_IsException(v))
+        return dflt;
+    if (!MBJS_IsUndefined(v)) {
+        int b = MBJS_ToBool(ctx, v);
+        if (b >= 0)
+            r = b;
+    }
+    MBJS_FreeValue(ctx, v);
+    return r;
+}
+
+static int intl_set_hidden_num(MBJSContext *ctx, MBJSValueConst obj,
+                               const char *name, double n)
+{
+    return MBJS_DefinePropertyValueStr(ctx, obj, name,
+                                      MBJS_NewFloat64(ctx, n),
+                                      MBJS_PROP_WRITABLE |
+                                      MBJS_PROP_CONFIGURABLE);
+}
+
+static int intl_set_hidden_bool(MBJSContext *ctx, MBJSValueConst obj,
+                                const char *name, int b)
+{
+    return MBJS_DefinePropertyValueStr(ctx, obj, name,
+                                      MBJS_NewBool(ctx, b),
+                                      MBJS_PROP_WRITABLE |
+                                      MBJS_PROP_CONFIGURABLE);
+}
+
+static MBJSValue intl_read_value_opt(MBJSContext *ctx,
+                                     MBJSValueConst options,
+                                     const char *name)
+{
+    if (MBJS_IsUndefined(options) || MBJS_IsNull(options))
+        return MBJS_UNDEFINED;
+    return MBJS_GetPropertyStr(ctx, options, name);
+}
+
+/* absent -> *out untouched; returns -1 on exception or out of range */
+static int intl_read_number_opt(MBJSContext *ctx, MBJSValueConst options,
+                                const char *name, int lo, int hi,
+                                int *out)
+{
+    MBJSValue v = intl_read_value_opt(ctx, options, name);
+    double d;
+    if (MBJS_IsException(v))
+        return -1;
+    if (MBJS_IsUndefined(v)) {
+        MBJS_FreeValue(ctx, v);
+        return 0;
+    }
+    if (MBJS_ToFloat64(ctx, &d, v)) {
+        MBJS_FreeValue(ctx, v);
+        return -1;
+    }
+    MBJS_FreeValue(ctx, v);
+    d = floor(d);
+    if (!(d >= lo && d <= hi)) {
+        MBJS_ThrowRangeError(ctx,
+            "Intl option '%s' must be between %d and %d", name, lo, hi);
+        return -1;
+    }
+    *out = (int)d;
+    return 0;
+}
+
+static int intl_read_bool_flag_opt(MBJSContext *ctx, MBJSValueConst options,
+                              const char *name, int *out)
+{
+    MBJSValue v = intl_read_value_opt(ctx, options, name);
+    int b;
+    if (MBJS_IsException(v))
+        return -1;
+    if (MBJS_IsUndefined(v)) {
+        MBJS_FreeValue(ctx, v);
+        return 0;
+    }
+    b = MBJS_ToBool(ctx, v);
+    MBJS_FreeValue(ctx, v);
+    if (b < 0)
+        return -1;
+    *out = b;
+    return 0;
+}
+
+/* canonical first locale, or "en-US" when none was given (owned value) */
+static MBJSValue intl_first_locale(MBJSContext *ctx, MBJSValueConst locales)
+{
+    MBJSValue req, first, ret = MBJS_EXCEPTION;
+
+    req = intl_get_canonical_locales(ctx, MBJS_UNDEFINED, 1, &locales);
+    if (MBJS_IsException(req))
+        return req;
+    first = MBJS_GetPropertyUint32(ctx, req, 0);
+    MBJS_FreeValue(ctx, req);
+    if (MBJS_IsException(first))
+        return first;
+    if (MBJS_IsUndefined(first)) {
+        MBJS_FreeValue(ctx, first);
+        return MBJS_NewString(ctx, "en-US");
+    }
+    ret = MBJS_ToString(ctx, first);
+    MBJS_FreeValue(ctx, first);
+    return ret;
+}
+
+/* ── NumberFormat formatting core ──────────────────────────────── */
+
+#define INTL_NF_MAXBUF 1024
+#define INTL_NF_MAXPARTS 260
+
+typedef struct IntlNumFmt {
+    char buf[INTL_NF_MAXBUF];
+    int len;
+    int nparts;
+    struct {
+        const char *type;
+        int off, len;
+    } parts[INTL_NF_MAXPARTS];
+} IntlNumFmt;
+
+static int intl_nf_append(IntlNumFmt *f, const char *s, int n)
+{
+    if (n < 0 || f->len + n >= INTL_NF_MAXBUF)
+        return -1;
+    memcpy(f->buf + f->len, s, n);
+    f->len += n;
+    return 0;
+}
+
+static int intl_nf_part_slice(IntlNumFmt *f, const char *type,
+                              const char *s, int n)
+{
+    int off = f->len;
+    if (f->nparts >= INTL_NF_MAXPARTS)
+        return -1;
+    if (intl_nf_append(f, s, n))
+        return -1;
+    f->parts[f->nparts].type = type;
+    f->parts[f->nparts].off = off;
+    f->parts[f->nparts].len = n;
+    f->nparts++;
+    return 0;
+}
+
+static int intl_nf_part_str(IntlNumFmt *f, const char *type, const char *s)
+{
+    return intl_nf_part_slice(f, type, s, (int)strlen(s));
+}
+
+static int intl_nf_build(MBJSContext *ctx, MBJSValueConst this_val,
+                         MBJSValueConst value, IntlNumFmt *f)
+{
+    char *locale, *style, *currency, *cdisp;
+    double n, v;
+    int lang, minF, maxF, minInt, useGroup, neg, i, ilen, flen, ccyDigits;
+    char numbuf[512], ip[400], fp[160];
+    char *dot;
+    const char *groupSep, *decSep, *sym;
+    int ccySuffix, ccySpace, isCurrency, isPercent;
+
+    f->len = 0;
+    f->nparts = 0;
+
+    if (MBJS_ToFloat64(ctx, &n, value))
+        return -1;
+    if (n != n) {
+        return intl_nf_part_str(f, "nan", "NaN");
+    }
+    if (n == 1.0 / 0.0 || n == -1.0 / 0.0) {
+        if (n < 0 && intl_nf_part_str(f, "minusSign", "-"))
+            return -1;
+        return intl_nf_part_str(f, "infinity", INTL_INFINITY);
+    }
+    locale = intl_listformat_prop(ctx, this_val, "_locale");
+    if (!locale)
+        return -1;
+    style = intl_listformat_prop(ctx, this_val, "_style");
+    if (!style) {
+        MBJS_FreeCString(ctx, locale);
+        return -1;
+    }
+    minF = intl_slot_int(ctx, this_val, "_minF", 0);
+    maxF = intl_slot_int(ctx, this_val, "_maxF", 3);
+    minInt = intl_slot_int(ctx, this_val, "_minInt", 1);
+    useGroup = intl_slot_bool(ctx, this_val, "_useGrouping", 1);
+    lang = intl_num_lang(locale);
+    groupSep = (lang == 0) ? "," : ".";
+    decSep = (lang == 0) ? "." : ",";
+    isPercent = !strcmp(style, "percent");
+    isCurrency = !strcmp(style, "currency");
+    currency = NULL;
+    cdisp = NULL;
+    if (isCurrency) {
+        currency = intl_listformat_prop(ctx, this_val, "_currency");
+        cdisp = intl_listformat_prop(ctx, this_val, "_currencyDisplay");
+        if (!currency || !cdisp) {
+            if (currency)
+                MBJS_FreeCString(ctx, currency);
+            MBJS_FreeCString(ctx, locale);
+            MBJS_FreeCString(ctx, style);
+            return -1;
+        }
+    }
+
+    neg = (n < 0) || (n == 0 && 1.0 / n < 0);
+    v = fabs(n);
+    if (isPercent)
+        v *= 100;
+
+    if (v == 0)
+        v = 0; /* normalize -0 from naive fabs */
+    snprintf(numbuf, sizeof(numbuf), "%.*f", maxF, v);
+    dot = strchr(numbuf, '.');
+    if (dot) {
+        ilen = (int)(dot - numbuf);
+        flen = (int)strlen(dot + 1);
+        if (flen > (int)sizeof(fp) - 1)
+            flen = (int)sizeof(fp) - 1;
+        memcpy(fp, dot + 1, flen);
+        fp[flen] = '\0';
+    } else {
+        ilen = (int)strlen(numbuf);
+        flen = 0;
+        fp[0] = '\0';
+    }
+    if (ilen > (int)sizeof(ip) - 1)
+        ilen = (int)sizeof(ip) - 1;
+    memcpy(ip, numbuf, ilen);
+    ip[ilen] = '\0';
+    while (flen > minF && fp[flen - 1] == '0')
+        fp[--flen] = '\0';
+    while (ilen < minInt && ilen < (int)sizeof(ip) - 2) {
+        memmove(ip + 1, ip, ilen + 1);
+        ip[0] = '0';
+        ilen++;
+    }
+
+    if (neg && intl_nf_part_str(f, "minusSign", "-"))
+        goto oom;
+    if (isCurrency) {
+        sym = !strcmp(cdisp, "code") ? currency :
+            intl_currency_symbol(lang, currency);
+        ccySuffix = (lang == 2);
+        ccySpace = ccySuffix ||
+            intl_char_is_alnum((unsigned char)sym[strlen(sym) - 1]) ||
+            !strcmp(cdisp, "code");
+        if (!ccySuffix) {
+            if (intl_nf_part_str(f, "currency", sym))
+                goto oom;
+            if (ccySpace && intl_nf_part_str(f, "literal", INTL_NBSP))
+                goto oom;
+        }
+    }
+    if (useGroup && ilen > 3) {
+        int first = ilen % 3;
+        if (first == 0)
+            first = 3;
+        if (intl_nf_part_slice(f, "integer", ip, first))
+            goto oom;
+        for (i = first; i < ilen; i += 3) {
+            if (intl_nf_part_str(f, "group", groupSep) ||
+                intl_nf_part_slice(f, "integer", ip + i, 3))
+                goto oom;
+        }
+    } else {
+        if (intl_nf_part_slice(f, "integer", ip, ilen))
+            goto oom;
+    }
+    if (flen > 0) {
+        if (intl_nf_part_str(f, "decimal", decSep) ||
+            intl_nf_part_slice(f, "fraction", fp, flen))
+            goto oom;
+    }
+    if (isPercent) {
+        if (lang == 2 && intl_nf_part_str(f, "literal", INTL_NBSP))
+            goto oom;
+        if (intl_nf_part_str(f, "percentSign", "%"))
+            goto oom;
+    }
+    if (isCurrency && ccySuffix) {
+        if (ccySpace && intl_nf_part_str(f, "literal", INTL_NBSP))
+            goto oom;
+        if (intl_nf_part_str(f, "currency", sym))
+            goto oom;
+    }
+    (void)ccyDigits;
+    if (currency)
+        MBJS_FreeCString(ctx, currency);
+    if (cdisp)
+        MBJS_FreeCString(ctx, cdisp);
+    MBJS_FreeCString(ctx, locale);
+    MBJS_FreeCString(ctx, style);
+    return 0;
+oom:
+    if (currency)
+        MBJS_FreeCString(ctx, currency);
+    if (cdisp)
+        MBJS_FreeCString(ctx, cdisp);
+    MBJS_FreeCString(ctx, locale);
+    MBJS_FreeCString(ctx, style);
+    return -1;
+}
+
+static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
+                                       MBJSValueConst new_target,
+                                       int argc, MBJSValueConst *argv)
+{
+    MBJSValueConst locales = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    static const char *const styles[] = { "decimal", "percent", "currency" };
+    static const char *const cdisps[] = { "symbol", "code", "name", "narrowSymbol" };
+    static const char *const matchers[] = { "lookup", "best fit" };
+    static const char *const nots[] = { "standard" };
+    const char *style, *cdisp = "symbol", *lm, *notation;
+    MBJSValue locale = MBJS_UNDEFINED, ccyv = MBJS_UNDEFINED;
+    MBJSValue obj = MBJS_UNDEFINED, ccyjv = MBJS_UNDEFINED;
+    int minF = -1, maxF = -1, minInt = 1, useGroup = 1;
+    int dmin, dmax, digits = 2;
+    char code[8];
+
+    (void)new_target;
+    locale = intl_first_locale(ctx, locales);
+    if (MBJS_IsException(locale))
+        goto fail;
+    if (MBJS_IsNull(options)) {
+        MBJS_ThrowTypeError(ctx, "Intl options must be an object");
+        goto fail;
+    }
+    if (intl_read_enum_opt(ctx, options, "localeMatcher", matchers, 2,
+                          "best fit", &lm) ||
+        intl_read_enum_opt(ctx, options, "style", styles, 3,
+                           "decimal", &style) ||
+        intl_read_enum_opt(ctx, options, "notation", nots, 1,
+                           "standard", &notation))
+        goto fail;
+    if (intl_read_number_opt(ctx, options, "minimumIntegerDigits", 1, 21,
+                             &minInt) ||
+        intl_read_number_opt(ctx, options, "minimumFractionDigits", 0, 100,
+                             &minF) ||
+        intl_read_number_opt(ctx, options, "maximumFractionDigits", 0, 100,
+                             &maxF) ||
+        intl_read_bool_flag_opt(ctx, options, "useGrouping", &useGroup))
+        goto fail;
+    if (!strcmp(style, "currency")) {
+        int i, ok;
+        char *cs;
+        if (intl_read_enum_opt(ctx, options, "currencyDisplay", cdisps, 4,
+                               "symbol", &cdisp))
+            goto fail;
+        ccyv = intl_read_value_opt(ctx, options, "currency");
+        if (MBJS_IsException(ccyv))
+            goto fail;
+        if (MBJS_IsUndefined(ccyv)) {
+            MBJS_ThrowTypeError(ctx, "Intl.NumberFormat: currency code is required with currency style");
+            goto fail;
+        }
+        cs = (char *)MBJS_ToCString(ctx, ccyv);
+        if (!cs)
+            goto fail;
+        ok = strlen(cs) == 3;
+        for (i = 0; ok && i < 3; i++) {
+            char c = cs[i];
+            if (c >= 'a' && c <= 'z')
+                c = (char)(c - 'a' + 'A');
+            code[i] = c;
+            if (!(c >= 'A' && c <= 'Z'))
+                ok = 0;
+        }
+        code[3] = '\0';
+        MBJS_FreeCString(ctx, cs);
+        if (!ok) {
+            MBJS_ThrowRangeError(ctx, "Intl.NumberFormat: invalid currency code");
+            goto fail;
+        }
+        digits = intl_currency_digits(code);
+        ccyjv = MBJS_NewString(ctx, code);
+        if (MBJS_IsException(ccyjv))
+            goto fail;
+    }
+    if (!strcmp(style, "percent")) {
+        dmin = 0;
+        dmax = 0;
+    } else if (!strcmp(style, "currency")) {
+        dmin = digits;
+        dmax = digits;
+    } else {
+        dmin = 0;
+        dmax = 3;
+    }
+    if (maxF >= 0 && minF < 0)
+        minF = dmin < maxF ? dmin : maxF;
+    if (minF >= 0 && maxF < 0)
+        maxF = dmax > minF ? dmax : minF;
+    if (minF < 0)
+        minF = dmin;
+    if (maxF < 0)
+        maxF = dmax;
+    if (minF > maxF) {
+        MBJS_ThrowRangeError(ctx, "Intl.NumberFormat: minimumFractionDigits exceeds maximumFractionDigits");
+        goto fail;
+    }
+    obj = MBJS_NewObjectClass(ctx, intl_numberformat_class_id);
+    if (MBJS_IsException(obj))
+        goto fail;
+    if (intl_set_hidden_str(ctx, obj, "_locale", &locale) < 0 ||
+        intl_set_hidden_num(ctx, obj, "_minF", minF) < 0 ||
+        intl_set_hidden_num(ctx, obj, "_maxF", maxF) < 0 ||
+        intl_set_hidden_num(ctx, obj, "_minInt", minInt) < 0 ||
+        intl_set_hidden_bool(ctx, obj, "_useGrouping", useGroup) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_style",
+                                    MBJS_NewString(ctx, style),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_currencyDisplay",
+                                    MBJS_NewString(ctx, cdisp),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        goto fail;
+    }
+    if (MBJS_IsException(ccyjv))
+        ccyjv = MBJS_UNDEFINED;
+    if (!MBJS_IsUndefined(ccyjv) &&
+        intl_set_hidden_str(ctx, obj, "_currency", &ccyjv) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        goto fail;
+    }
+    goto done;
+fail:
+    obj = MBJS_EXCEPTION;
+done:
+    MBJS_FreeValue(ctx, locale);
+    MBJS_FreeValue(ctx, ccyv);
+    MBJS_FreeValue(ctx, ccyjv);
+    return obj;
+}
+
+static MBJSValue intl_numberformat_format(MBJSContext *ctx,
+                                         MBJSValueConst this_val,
+                                         int argc, MBJSValueConst *argv)
+{
+    IntlNumFmt f;
+    if (!intl_is_numberformat(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.NumberFormat method called on incompatible receiver");
+    if (intl_nf_build(ctx, this_val, argc > 0 ? argv[0] : MBJS_UNDEFINED, &f))
+        return MBJS_EXCEPTION;
+    return MBJS_NewStringLen(ctx, f.buf, f.len);
+}
+
+static int intl_add_typed_part(MBJSContext *ctx, MBJSValue arr, int *idx,
+                              const char *type, const char *val, int vlen,
+                              const char *source)
+{
+    MBJSValue obj = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj))
+        return -1;
+    if (MBJS_SetPropertyStr(ctx, obj, "type", MBJS_NewString(ctx, type)) < 0)
+        goto fail;
+    if (MBJS_SetPropertyStr(ctx, obj, "value",
+                            MBJS_NewStringLen(ctx, val, vlen)) < 0)
+        goto fail;
+    if (source &&
+        MBJS_SetPropertyStr(ctx, obj, "source", MBJS_NewString(ctx, source)) < 0)
+        goto fail;
+    if (MBJS_SetPropertyUint32(ctx, arr, (*idx)++, obj) < 0)
+        return -1;
+    return 0;
+fail:
+    MBJS_FreeValue(ctx, obj);
+    return -1;
+}
+
+static MBJSValue intl_numberformat_format_to_parts(MBJSContext *ctx,
+                                                  MBJSValueConst this_val,
+                                                  int argc,
+                                                  MBJSValueConst *argv)
+{
+    IntlNumFmt f;
+    MBJSValue arr;
+    int i, idx = 0;
+
+    if (!intl_is_numberformat(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.NumberFormat method called on incompatible receiver");
+    if (intl_nf_build(ctx, this_val, argc > 0 ? argv[0] : MBJS_UNDEFINED, &f))
+        return MBJS_EXCEPTION;
+    arr = MBJS_NewArray(ctx);
+    if (MBJS_IsException(arr))
+        return arr;
+    for (i = 0; i < f.nparts; i++) {
+        if (intl_add_typed_part(ctx, arr, &idx, f.parts[i].type,
+                               f.buf + f.parts[i].off, f.parts[i].len, NULL)) {
+            MBJS_FreeValue(ctx, arr);
+            return MBJS_EXCEPTION;
+        }
+    }
+    return arr;
+}
+
+static int intl_nf_part_eq(const IntlNumFmt *a, int i,
+                           const IntlNumFmt *b, int j)
+{
+    if (strcmp(a->parts[i].type, b->parts[j].type))
+        return 0;
+    if (a->parts[i].len != b->parts[j].len)
+        return 0;
+    return !memcmp(a->buf + a->parts[i].off, b->buf + b->parts[j].off,
+                   a->parts[i].len);
+}
+
+static MBJSValue intl_numberformat_format_range_to_parts(MBJSContext *ctx,
+                                                        MBJSValueConst this_val,
+                                                        int argc,
+                                                        MBJSValueConst *argv)
+{
+    IntlNumFmt fa, fb;
+    MBJSValue arr;
+    int idx = 0, i, pre, suf, na, nb, collapse;
+    char *locale, *style;
+    int lang;
+
+    if (!intl_is_numberformat(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.NumberFormat method called on incompatible receiver");
+    if (intl_nf_build(ctx, this_val, argc > 0 ? argv[0] : MBJS_UNDEFINED, &fa) ||
+        intl_nf_build(ctx, this_val, argc > 1 ? argv[1] : MBJS_UNDEFINED, &fb))
+        return MBJS_EXCEPTION;
+    locale = intl_listformat_prop(ctx, this_val, "_locale");
+    if (!locale)
+        return MBJS_EXCEPTION;
+    style = intl_listformat_prop(ctx, this_val, "_style");
+    if (!style) {
+        MBJS_FreeCString(ctx, locale);
+        return MBJS_EXCEPTION;
+    }
+    lang = intl_num_lang(locale);
+    collapse = !strcmp(style, "decimal") ||
+        (!strcmp(style, "percent") && lang == 2);
+    MBJS_FreeCString(ctx, locale);
+    MBJS_FreeCString(ctx, style);
+    arr = MBJS_NewArray(ctx);
+    if (MBJS_IsException(arr))
+        return arr;
+    na = fa.nparts;
+    nb = fb.nparts;
+    pre = 0;
+    suf = 0;
+    if (collapse && na == nb) {
+        while (pre < na && intl_nf_part_eq(&fa, pre, &fb, pre))
+            pre++;
+        while (suf < na - pre &&
+               intl_nf_part_eq(&fa, na - 1 - suf, &fb, nb - 1 - suf))
+            suf++;
+    }
+    if (pre + suf > 0) {
+        for (i = 0; i < pre; i++) {
+            if (intl_add_typed_part(ctx, arr, &idx, fa.parts[i].type,
+                                   fa.buf + fa.parts[i].off, fa.parts[i].len,
+                                   "shared"))
+                goto fail;
+        }
+        for (i = pre; i < na - suf; i++) {
+            if (intl_add_typed_part(ctx, arr, &idx, fa.parts[i].type,
+                                   fa.buf + fa.parts[i].off, fa.parts[i].len,
+                                   "startRange"))
+                goto fail;
+        }
+        if (intl_add_typed_part(ctx, arr, &idx, "literal", INTL_RANGE_DASH, 3,
+                               "shared"))
+            goto fail;
+        for (i = pre; i < nb - suf; i++) {
+            if (intl_add_typed_part(ctx, arr, &idx, fb.parts[i].type,
+                                   fb.buf + fb.parts[i].off, fb.parts[i].len,
+                                   "endRange"))
+                goto fail;
+        }
+        for (i = na - suf; i < na; i++) {
+            if (intl_add_typed_part(ctx, arr, &idx, fa.parts[i].type,
+                                   fa.buf + fa.parts[i].off, fa.parts[i].len,
+                                   "shared"))
+                goto fail;
+        }
+    } else {
+        const char *sep = collapse ? INTL_RANGE_DASH : " \xE2\x80\x93 ";
+        for (i = 0; i < na; i++) {
+            if (intl_add_typed_part(ctx, arr, &idx, fa.parts[i].type,
+                                   fa.buf + fa.parts[i].off, fa.parts[i].len,
+                                   "startRange"))
+                goto fail;
+        }
+        if (intl_add_typed_part(ctx, arr, &idx, "literal", sep,
+                               (int)strlen(sep), "shared"))
+            goto fail;
+        for (i = 0; i < nb; i++) {
+            if (intl_add_typed_part(ctx, arr, &idx, fb.parts[i].type,
+                                   fb.buf + fb.parts[i].off, fb.parts[i].len,
+                                   "endRange"))
+                goto fail;
+        }
+    }
+    return arr;
+fail:
+    MBJS_FreeValue(ctx, arr);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue intl_numberformat_format_range(MBJSContext *ctx,
+                                               MBJSValueConst this_val,
+                                               int argc, MBJSValueConst *argv)
+{
+    MBJSValue parts, ret;
+    MBJSValueConst args[2];
+    double d;
+    uint32_t len, i;
+    IntlBuf b;
+
+    if (!intl_is_numberformat(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.NumberFormat method called on incompatible receiver");
+    if (argc < 2)
+        return MBJS_ThrowTypeError(ctx, "Intl.NumberFormat.formatRange: start and end are required");
+    if (MBJS_ToFloat64(ctx, &d, argv[0]) || MBJS_ToFloat64(ctx, &d, argv[1]))
+        return MBJS_EXCEPTION;
+    args[0] = argv[0];
+    args[1] = argv[1];
+    parts = intl_numberformat_format_range_to_parts(ctx, this_val, 2, args);
+    if (MBJS_IsException(parts))
+        return parts;
+    {
+        MBJSValue lenv = MBJS_GetPropertyStr(ctx, parts, "length");
+        if (MBJS_IsException(lenv) || MBJS_ToFloat64(ctx, &d, lenv)) {
+            MBJS_FreeValue(ctx, lenv);
+            MBJS_FreeValue(ctx, parts);
+            return MBJS_EXCEPTION;
+        }
+        MBJS_FreeValue(ctx, lenv);
+    }
+    len = (uint32_t)d;
+    intl_buf_init(&b, ctx);
+    for (i = 0; i < len; i++) {
+        MBJSValue pv = MBJS_GetPropertyUint32(ctx, parts, i);
+        MBJSValue vv;
+        char *vs;
+        if (MBJS_IsException(pv))
+            goto fail;
+        vv = MBJS_GetPropertyStr(ctx, pv, "value");
+        MBJS_FreeValue(ctx, pv);
+        if (MBJS_IsException(vv))
+            goto fail;
+        vs = (char *)MBJS_ToCString(ctx, vv);
+        MBJS_FreeValue(ctx, vv);
+        if (!vs)
+            goto fail;
+        if (intl_buf_append(&b, vs)) {
+            MBJS_FreeCString(ctx, vs);
+            goto fail;
+        }
+        MBJS_FreeCString(ctx, vs);
+    }
+    {
+        char *s = intl_buf_take(&b);
+        if (!s)
+            goto fail;
+        ret = MBJS_NewString(ctx, s);
+        mbjs_free_rt(ctx->rt, s);
+    }
+    MBJS_FreeValue(ctx, parts);
+    return ret;
+fail:
+    intl_buf_free(&b);
+    MBJS_FreeValue(ctx, parts);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue intl_numberformat_resolved_options(MBJSContext *ctx,
+                                                   MBJSValueConst this_val,
+                                                   int argc,
+                                                   MBJSValueConst *argv)
+{
+    MBJSValue obj = MBJS_UNDEFINED;
+    char *locale, *style, *cdisp = NULL;
+    MBJSValue ccy = MBJS_UNDEFINED;
+
+    (void)argc;
+    (void)argv;
+    if (!intl_is_numberformat(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.NumberFormat method called on incompatible receiver");
+    locale = intl_listformat_prop(ctx, this_val, "_locale");
+    if (!locale)
+        return MBJS_EXCEPTION;
+    style = intl_listformat_prop(ctx, this_val, "_style");
+    if (!style) {
+        MBJS_FreeCString(ctx, locale);
+        return MBJS_EXCEPTION;
+    }
+    obj = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj))
+        goto done;
+    if (MBJS_SetPropertyStr(ctx, obj, "locale", MBJS_NewString(ctx, locale)) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "style", MBJS_NewString(ctx, style)) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "minimumIntegerDigits",
+                            MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val, "_minInt", 1))) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "minimumFractionDigits",
+                            MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val, "_minF", 0))) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "maximumFractionDigits",
+                            MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val, "_maxF", 3))) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "useGrouping",
+                            MBJS_NewBool(ctx, intl_slot_bool(ctx, this_val, "_useGrouping", 1))) < 0)
+        goto fail_obj;
+    if (!strcmp(style, "currency")) {
+        cdisp = intl_listformat_prop(ctx, this_val, "_currencyDisplay");
+        ccy = MBJS_GetPropertyStr(ctx, this_val, "_currency");
+        if (!cdisp || MBJS_IsException(ccy))
+            goto fail_obj;
+        if (MBJS_SetPropertyStr(ctx, obj, "currency", ccy) < 0)
+            goto fail_obj;
+        ccy = MBJS_UNDEFINED;
+        if (MBJS_SetPropertyStr(ctx, obj, "currencyDisplay",
+                                MBJS_NewString(ctx, cdisp)) < 0)
+            goto fail_obj;
+    }
+    goto done;
+fail_obj:
+    MBJS_FreeValue(ctx, obj);
+    obj = MBJS_EXCEPTION;
+done:
+    MBJS_FreeValue(ctx, ccy);
+    if (cdisp)
+        MBJS_FreeCString(ctx, cdisp);
+    MBJS_FreeCString(ctx, locale);
+    MBJS_FreeCString(ctx, style);
+    return obj;
+}
+
+static int intl_lang_supported_3(const char *s)
+{
+    char lang[16];
+    int n = 0;
+    while (s[n] && s[n] != '-' && n < 15) {
+        lang[n] = intl_lower_c((unsigned char)s[n]);
+        n++;
+    }
+    lang[n] = '\0';
+    return !strcmp(lang, "en") || !strcmp(lang, "id") || !strcmp(lang, "de");
+}
+
+static MBJSValue intl_num_supported_locales_of(MBJSContext *ctx,
+                                              MBJSValueConst this_val,
+                                              int argc,
+                                              MBJSValueConst *argv)
+{
+    MBJSValueConst locales = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValue req, out;
+    double d;
+    int len, i, oi = 0;
+
+    (void)this_val;
+    req = intl_get_canonical_locales(ctx, MBJS_UNDEFINED, 1, &locales);
+    if (MBJS_IsException(req))
+        return req;
+    {
+        MBJSValue lenv = MBJS_GetPropertyStr(ctx, req, "length");
+        if (MBJS_IsException(lenv) || MBJS_ToFloat64(ctx, &d, lenv)) {
+            MBJS_FreeValue(ctx, lenv);
+            MBJS_FreeValue(ctx, req);
+            return MBJS_EXCEPTION;
+        }
+        MBJS_FreeValue(ctx, lenv);
+    }
+    len = (int)d;
+    out = MBJS_NewArray(ctx);
+    if (MBJS_IsException(out)) {
+        MBJS_FreeValue(ctx, req);
+        return out;
+    }
+    for (i = 0; i < len; i++) {
+        MBJSValue v = MBJS_GetPropertyUint32(ctx, req, i);
+        char *s;
+        int j, dup = 0;
+        if (MBJS_IsException(v))
+            goto fail;
+        s = (char *)MBJS_ToCString(ctx, v);
+        MBJS_FreeValue(ctx, v);
+        if (!s)
+            goto fail;
+        if (intl_lang_supported_3(s)) {
+            for (j = 0; j < oi; j++) {
+                MBJSValue ov = MBJS_GetPropertyUint32(ctx, out, j);
+                char *os = (char *)MBJS_ToCString(ctx, ov);
+                MBJS_FreeValue(ctx, ov);
+                if (os) {
+                    if (!strcmp(os, s))
+                        dup = 1;
+                    MBJS_FreeCString(ctx, os);
+                }
+            }
+            if (!dup && MBJS_SetPropertyUint32(ctx, out, oi++,
+                                              MBJS_NewString(ctx, s)) < 0) {
+                MBJS_FreeCString(ctx, s);
+                goto fail;
+            }
+        }
+        MBJS_FreeCString(ctx, s);
+    }
+    MBJS_FreeValue(ctx, req);
+    return out;
+fail:
+    MBJS_FreeValue(ctx, out);
+    MBJS_FreeValue(ctx, req);
+    return MBJS_EXCEPTION;
+}
+
+static const MBJSCFunctionListEntry intl_numberformat_proto_funcs[] = {
+    MBJS_CFUNC_DEF("format", 1, intl_numberformat_format),
+    MBJS_CFUNC_DEF("formatToParts", 1, intl_numberformat_format_to_parts),
+    MBJS_CFUNC_DEF("formatRange", 2, intl_numberformat_format_range),
+    MBJS_CFUNC_DEF("formatRangeToParts", 2,
+                   intl_numberformat_format_range_to_parts),
+    MBJS_CFUNC_DEF("resolvedOptions", 0, intl_numberformat_resolved_options),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Intl.NumberFormat",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry intl_numberformat_funcs[] = {
+    MBJS_CFUNC_DEF("supportedLocalesOf", 1, intl_num_supported_locales_of),
+};
+
+/* ── PluralRules ───────────────────────────────────────────────── */
+
+static const char *intl_plural_category(double n, int lang, int ordinal)
+{
+    double a = fabs(n), m10, m100;
+
+    if (a != a)
+        return "other";
+    if (lang == 1)
+        return "other";
+    if (ordinal) {
+        if (lang != 0)
+            return "other";
+        m10 = fmod(a, 10.0);
+        m100 = fmod(a, 100.0);
+        if (m10 == 1 && m100 != 11)
+            return "one";
+        if (m10 == 2 && m100 != 12)
+            return "two";
+        if (m10 == 3 && m100 != 13)
+            return "few";
+        return "other";
+    }
+    return a == 1.0 ? "one" : "other";
+}
+
+static MBJSValue intl_pluralrules_ctor(MBJSContext *ctx,
+                                      MBJSValueConst new_target,
+                                      int argc, MBJSValueConst *argv)
+{
+    MBJSValueConst locales = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    static const char *const types[] = { "cardinal", "ordinal" };
+    static const char *const matchers[] = { "lookup", "best fit" };
+    const char *type, *lm;
+    MBJSValue locale = MBJS_UNDEFINED, obj = MBJS_UNDEFINED;
+    int minF = -1, maxF = -1, minInt = 1;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx, "Constructor Intl.PluralRules requires 'new'");
+    locale = intl_first_locale(ctx, locales);
+    if (MBJS_IsException(locale))
+        goto fail;
+    if (MBJS_IsNull(options)) {
+        MBJS_ThrowTypeError(ctx, "Intl options must be an object");
+        goto fail;
+    }
+    if (intl_read_enum_opt(ctx, options, "localeMatcher", matchers, 2,
+                          "best fit", &lm) ||
+        intl_read_enum_opt(ctx, options, "type", types, 2,
+                           "cardinal", &type) ||
+        intl_read_number_opt(ctx, options, "minimumIntegerDigits", 1, 21,
+                             &minInt) ||
+        intl_read_number_opt(ctx, options, "minimumFractionDigits", 0, 100,
+                             &minF) ||
+        intl_read_number_opt(ctx, options, "maximumFractionDigits", 0, 100,
+                             &maxF))
+        goto fail;
+    if (minF < 0)
+        minF = 0;
+    if (maxF < 0)
+        maxF = 3;
+    if (minF > maxF) {
+        MBJS_ThrowRangeError(ctx, "Intl.PluralRules: minimumFractionDigits exceeds maximumFractionDigits");
+        goto fail;
+    }
+    obj = MBJS_NewObjectClass(ctx, intl_pluralrules_class_id);
+    if (MBJS_IsException(obj))
+        goto fail;
+    if (intl_set_hidden_str(ctx, obj, "_locale", &locale) < 0 ||
+        intl_set_hidden_num(ctx, obj, "_minF", minF) < 0 ||
+        intl_set_hidden_num(ctx, obj, "_maxF", maxF) < 0 ||
+        intl_set_hidden_num(ctx, obj, "_minInt", minInt) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_type",
+                                    MBJS_NewString(ctx, type),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        goto fail;
+    }
+    goto done;
+fail:
+    obj = MBJS_EXCEPTION;
+done:
+    MBJS_FreeValue(ctx, locale);
+    return obj;
+}
+
+static MBJSValue intl_pluralrules_select(MBJSContext *ctx,
+                                        MBJSValueConst this_val,
+                                        int argc, MBJSValueConst *argv)
+{
+    double n;
+    char *locale, *type;
+    int lang, ordinal;
+    const char *cat;
+
+    if (!intl_is_pluralrules(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.PluralRules method called on incompatible receiver");
+    if (MBJS_ToFloat64(ctx, &n, argc > 0 ? argv[0] : MBJS_UNDEFINED))
+        return MBJS_EXCEPTION;
+    locale = intl_listformat_prop(ctx, this_val, "_locale");
+    if (!locale)
+        return MBJS_EXCEPTION;
+    type = intl_listformat_prop(ctx, this_val, "_type");
+    if (!type) {
+        MBJS_FreeCString(ctx, locale);
+        return MBJS_EXCEPTION;
+    }
+    lang = intl_num_lang(locale);
+    ordinal = !strcmp(type, "ordinal");
+    cat = intl_plural_category(n, lang, ordinal);
+    MBJS_FreeCString(ctx, locale);
+    MBJS_FreeCString(ctx, type);
+    return MBJS_NewString(ctx, cat);
+}
+
+static MBJSValue intl_pluralrules_select_range(MBJSContext *ctx,
+                                              MBJSValueConst this_val,
+                                              int argc,
+                                              MBJSValueConst *argv)
+{
+    double a, b;
+    (void)argv;
+    if (!intl_is_pluralrules(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.PluralRules method called on incompatible receiver");
+    if (MBJS_ToFloat64(ctx, &a, argc > 0 ? argv[0] : MBJS_UNDEFINED) ||
+        MBJS_ToFloat64(ctx, &b, argc > 1 ? argv[1] : MBJS_UNDEFINED))
+        return MBJS_EXCEPTION;
+    (void)a;
+    (void)b;
+    /* CLDR range rules for the implementations we carry collapse to "other" */
+    return MBJS_NewString(ctx, "other");
+}
+
+static MBJSValue intl_pluralrules_resolved_options(MBJSContext *ctx,
+                                                   MBJSValueConst this_val,
+                                                   int argc,
+                                                   MBJSValueConst *argv)
+{
+    static const char *const en_card[] = { "one", "other" };
+    static const char *const en_ord[] = { "one", "two", "few", "other" };
+    static const char *const other_cat[] = { "other" };
+    const char *const *cats;
+    int ncats, i, lang, ordinal;
+    char *locale, *type;
+    MBJSValue obj = MBJS_UNDEFINED, arr = MBJS_UNDEFINED;
+
+    (void)argc;
+    (void)argv;
+    if (!intl_is_pluralrules(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.PluralRules method called on incompatible receiver");
+    locale = intl_listformat_prop(ctx, this_val, "_locale");
+    if (!locale)
+        return MBJS_EXCEPTION;
+    type = intl_listformat_prop(ctx, this_val, "_type");
+    if (!type) {
+        MBJS_FreeCString(ctx, locale);
+        return MBJS_EXCEPTION;
+    }
+    lang = intl_num_lang(locale);
+    ordinal = !strcmp(type, "ordinal");
+    if (lang == 0 && ordinal) {
+        cats = en_ord;
+        ncats = 4;
+    } else if (lang == 0 || lang == 2) {
+        cats = en_card;
+        ncats = 2;
+    } else {
+        cats = other_cat;
+        ncats = 1;
+    }
+    arr = MBJS_NewArray(ctx);
+    if (MBJS_IsException(arr))
+        goto fail;
+    for (i = 0; i < ncats; i++) {
+        if (MBJS_SetPropertyUint32(ctx, arr, i, MBJS_NewString(ctx, cats[i])) < 0)
+            goto fail;
+    }
+    obj = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj))
+        goto fail;
+    if (MBJS_SetPropertyStr(ctx, obj, "locale", MBJS_NewString(ctx, locale)) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "type", MBJS_NewString(ctx, type)) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "minimumIntegerDigits",
+                            MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val, "_minInt", 1))) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "minimumFractionDigits",
+                            MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val, "_minF", 0))) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "maximumFractionDigits",
+                            MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val, "_maxF", 3))) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "pluralCategories", arr) < 0) {
+        arr = MBJS_UNDEFINED;
+        goto fail;
+    }
+    arr = MBJS_UNDEFINED;
+    goto done;
+fail:
+    MBJS_FreeValue(ctx, arr);
+    MBJS_FreeValue(ctx, obj);
+    obj = MBJS_EXCEPTION;
+done:
+    MBJS_FreeCString(ctx, locale);
+    MBJS_FreeCString(ctx, type);
+    return obj;
+}
+
+static const MBJSCFunctionListEntry intl_pluralrules_proto_funcs[] = {
+    MBJS_CFUNC_DEF("select", 1, intl_pluralrules_select),
+    MBJS_CFUNC_DEF("selectRange", 2, intl_pluralrules_select_range),
+    MBJS_CFUNC_DEF("resolvedOptions", 0, intl_pluralrules_resolved_options),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Intl.PluralRules",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry intl_pluralrules_funcs[] = {
+    MBJS_CFUNC_DEF("supportedLocalesOf", 1, intl_num_supported_locales_of),
+};
+
+/* ── Collator ──────────────────────────────────────────────────── */
+
+static int intl_fold_byte(int c)
+{
+    c &= 0xFF;
+    if (c >= 'A' && c <= 'Z')
+        return c - 'A' + 'a';
+    return c;
+}
+
+static int intl_cmp_primary(const char *x, const char *y, int numeric)
+{
+    while (*x && *y) {
+        if (numeric && *x >= '0' && *x <= '9' &&
+            *y >= '0' && *y <= '9') {
+            const char *xa = x, *ya = y, *xb, *yb;
+            int lx, ly, c;
+            while (*xa == '0')
+                xa++;
+            while (*ya == '0')
+                ya++;
+            xb = xa;
+            while (*xb >= '0' && *xb <= '9')
+                xb++;
+            yb = ya;
+            while (*yb >= '0' && *yb <= '9')
+                yb++;
+            lx = (int)(xb - xa);
+            ly = (int)(yb - ya);
+            if (lx != ly)
+                return lx < ly ? -1 : 1;
+            c = memcmp(xa, ya, lx);
+            if (c)
+                return c < 0 ? -1 : 1;
+            x = xb;
+            y = yb;
+            continue;
+        }
+        {
+            int cx = intl_fold_byte((unsigned char)*x);
+            int cy = intl_fold_byte((unsigned char)*y);
+            if (cx != cy)
+                return cx < cy ? -1 : 1;
+        }
+        x++;
+        y++;
+    }
+    if (*x)
+        return 1;
+    if (*y)
+        return -1;
+    return 0;
+}
+
+static int intl_cmp_case(const char *x, const char *y)
+{    while (*x && *y) {
+        unsigned char a = (unsigned char)*x, b = (unsigned char)*y;
+        int fa = intl_fold_byte(a), fb = intl_fold_byte(b);
+        int ua, ub;
+        if (fa != fb)
+            return fa < fb ? -1 : 1;
+        ua = (a >= 'A' && a <= 'Z');
+        ub = (b >= 'A' && b <= 'Z');
+        if (ua != ub)
+            return ua ? 1 : -1;
+        x++;
+        y++;
+    }
+    if (*x)
+        return 1;
+    if (*y)
+        return -1;
+    return 0;
+}
+
+static MBJSValue intl_collator_compare_bound(MBJSContext *ctx,
+                                            MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv,
+                                            int magic,
+                                            MBJSValueConst *func_data);
+
+static MBJSValue intl_collator_ctor(MBJSContext *ctx,
+                                   MBJSValueConst new_target,
+                                   int argc, MBJSValueConst *argv)
+{
+    MBJSValueConst locales = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    static const char *const usages[] = { "sort", "search" };
+    static const char *const senss[] = { "base", "accent", "case", "variant" };
+    static const char *const matchers[] = { "lookup", "best fit" };
+    const char *usage, *sens, *lm;
+    MBJSValue locale = MBJS_UNDEFINED, obj = MBJS_UNDEFINED;
+    int numeric = 0, ignorePunct = 0;
+
+    (void)new_target;
+    locale = intl_first_locale(ctx, locales);
+    if (MBJS_IsException(locale))
+        goto fail;
+    if (MBJS_IsNull(options)) {
+        MBJS_ThrowTypeError(ctx, "Intl options must be an object");
+        goto fail;
+    }
+    if (intl_read_enum_opt(ctx, options, "localeMatcher", matchers, 2,
+                          "best fit", &lm) ||
+        intl_read_enum_opt(ctx, options, "usage", usages, 2,
+                           "sort", &usage) ||
+        intl_read_enum_opt(ctx, options, "sensitivity", senss, 4,
+                           "variant", &sens) ||
+        intl_read_bool_flag_opt(ctx, options, "numeric", &numeric) ||
+        intl_read_bool_flag_opt(ctx, options, "ignorePunctuation", &ignorePunct))
+        goto fail;
+    obj = MBJS_NewObjectClass(ctx, intl_collator_class_id);
+    if (MBJS_IsException(obj))
+        goto fail;
+    if (intl_set_hidden_str(ctx, obj, "_locale", &locale) < 0 ||
+        intl_set_hidden_bool(ctx, obj, "_numeric", numeric) < 0 ||
+        intl_set_hidden_bool(ctx, obj, "_ignorePunctuation", ignorePunct) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_usage",
+                                    MBJS_NewString(ctx, usage),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_sensitivity",
+                                    MBJS_NewString(ctx, sens),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        goto fail;
+    }
+    {
+        MBJSValueConst data[1];
+        MBJSValue bound;
+        data[0] = obj;
+        bound = MBJS_NewCFunctionData(ctx, intl_collator_compare_bound, 2, 0,
+                                      1, data);
+        if (MBJS_IsException(bound)) {
+            MBJS_FreeValue(ctx, obj);
+            goto fail;
+        }
+        if (MBJS_DefinePropertyValueStr(ctx, obj, "compare", bound,
+                                       MBJS_PROP_WRITABLE |
+                                       MBJS_PROP_CONFIGURABLE) < 0) {
+            MBJS_FreeValue(ctx, obj);
+            goto fail;
+        }
+    }
+    goto done;
+fail:
+    obj = MBJS_EXCEPTION;
+done:
+    MBJS_FreeValue(ctx, locale);
+    return obj;
+}
+
+static MBJSValue intl_collator_compare_impl(MBJSContext *ctx,
+                                           MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv)
+{
+    MBJSValue x = MBJS_UNDEFINED, y = MBJS_UNDEFINED;
+    char *sx = NULL, *sy = NULL, *sens = NULL;
+    int numeric = 0, sensLevel = 3, r = 0;
+
+    if (intl_is_collator(ctx, this_val)) {
+        numeric = intl_slot_bool(ctx, this_val, "_numeric", 0);
+        sens = intl_listformat_prop(ctx, this_val, "_sensitivity");
+        if (sens) {
+            if (!strcmp(sens, "base"))
+                sensLevel = 0;
+            else if (!strcmp(sens, "accent"))
+                sensLevel = 1;
+            else if (!strcmp(sens, "case"))
+                sensLevel = 2;
+            else
+                sensLevel = 3;
+        }
+    }
+    x = MBJS_ToString(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(x))
+        goto done;
+    y = MBJS_ToString(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(y))
+        goto done;
+    sx = (char *)MBJS_ToCString(ctx, x);
+    sy = (char *)MBJS_ToCString(ctx, y);
+    if (!sx || !sy) {
+        r = 0;
+        goto done;
+    }
+    r = intl_cmp_primary(sx, sy, numeric);
+    if (r == 0 && sensLevel >= 2)
+        r = intl_cmp_case(sx, sy);
+    if (r == 0 && sensLevel == 3) {
+        int c = strcmp(sx, sy);
+        r = c < 0 ? -1 : (c > 0 ? 1 : 0);
+    }
+done:
+    if (sx)
+        MBJS_FreeCString(ctx, sx);
+    if (sy)
+        MBJS_FreeCString(ctx, sy);
+    if (sens)
+        MBJS_FreeCString(ctx, sens);
+    MBJS_FreeValue(ctx, x);
+    MBJS_FreeValue(ctx, y);
+    if (MBJS_IsException(x) || MBJS_IsException(y))
+        return MBJS_EXCEPTION;
+    return MBJS_NewInt32(ctx, r);
+}
+
+static MBJSValue intl_collator_compare(MBJSContext *ctx,
+                                      MBJSValueConst this_val,
+                                      int argc, MBJSValueConst *argv)
+{
+    return intl_collator_compare_impl(ctx, this_val, argc, argv);
+}
+
+static MBJSValue intl_collator_compare_bound(MBJSContext *ctx,
+                                            MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv,
+                                            int magic,
+                                            MBJSValueConst *func_data)
+{
+    (void)this_val;
+    (void)magic;
+    return intl_collator_compare_impl(ctx, func_data[0], argc, argv);
+}
+
+static MBJSValue intl_collator_resolved_options(MBJSContext *ctx,
+                                               MBJSValueConst this_val,
+                                               int argc,
+                                               MBJSValueConst *argv)
+{
+    MBJSValue obj = MBJS_UNDEFINED;
+    char *locale, *usage, *sens;
+
+    (void)argc;
+    (void)argv;
+    if (!intl_is_collator(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.Collator method called on incompatible receiver");
+    locale = intl_listformat_prop(ctx, this_val, "_locale");
+    if (!locale)
+        return MBJS_EXCEPTION;
+    usage = intl_listformat_prop(ctx, this_val, "_usage");
+    sens = usage ? intl_listformat_prop(ctx, this_val, "_sensitivity") : NULL;
+    if (!usage || !sens) {
+        MBJS_FreeCString(ctx, locale);
+        if (usage)
+            MBJS_FreeCString(ctx, usage);
+        return MBJS_EXCEPTION;
+    }
+    obj = MBJS_NewObject(ctx);
+    if (!MBJS_IsException(obj)) {
+        if (MBJS_SetPropertyStr(ctx, obj, "locale",
+                                MBJS_NewString(ctx, locale)) < 0 ||
+            MBJS_SetPropertyStr(ctx, obj, "usage",
+                                MBJS_NewString(ctx, usage)) < 0 ||
+            MBJS_SetPropertyStr(ctx, obj, "sensitivity",
+                                MBJS_NewString(ctx, sens)) < 0 ||
+            MBJS_SetPropertyStr(ctx, obj, "numeric",
+                                MBJS_NewBool(ctx, intl_slot_bool(ctx, this_val, "_numeric", 0))) < 0 ||
+            MBJS_SetPropertyStr(ctx, obj, "ignorePunctuation",
+                                MBJS_NewBool(ctx, intl_slot_bool(ctx, this_val, "_ignorePunctuation", 0))) < 0) {
+            MBJS_FreeValue(ctx, obj);
+            obj = MBJS_EXCEPTION;
+        }
+    }
+    MBJS_FreeCString(ctx, locale);
+    MBJS_FreeCString(ctx, usage);
+    MBJS_FreeCString(ctx, sens);
+    return obj;
+}
+
+static const MBJSCFunctionListEntry intl_collator_proto_funcs[] = {
+    MBJS_CFUNC_DEF("compare", 2, intl_collator_compare),
+    MBJS_CFUNC_DEF("resolvedOptions", 0, intl_collator_resolved_options),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Intl.Collator",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry intl_collator_funcs[] = {
+    MBJS_CFUNC_DEF("supportedLocalesOf", 1, intl_num_supported_locales_of),
+};
+
+/* Intl.RelativeTimeFormat */
+
+static MBJSClassID intl_relativetimeformat_class_id;
+
+static int intl_is_relativetimeformat(MBJSContext *ctx, MBJSValueConst v)
+{
+    (void)ctx;
+    return MBJS_IsObject(v) && intl_relativetimeformat_class_id != 0 &&
+        MBJS_GetClassID(v) == intl_relativetimeformat_class_id;
+}
+
+/* CLDR relative-time data for en/id/pl, extracted from node's ICU output.
+   lang: 0 en, 1 id, 2 pl; style: 0 long, 1 short, 2 narrow;
+   unit: 0 second .. 7 year; cat: 0 one, 1 few, 2 many, 3 other. */
+typedef struct IntlRtfUnitEntry {
+    signed char lang, style, unit, cat;
+    const char *pre, *suf;
+    const char *pre_past, *suf_past;
+} IntlRtfUnitEntry;
+
+typedef struct IntlRtfAutoEntry {
+    signed char lang, style, unit, value;
+    const char *text;
+} IntlRtfAutoEntry;
+
+static const IntlRtfUnitEntry intl_rtf_unit_table[] = {
+    { 0, 0, 0, 0, "in ", " second", "", " second ago" },
+    { 0, 0, 0, 3, "in ", " seconds", "", " seconds ago" },
+    { 0, 0, 1, 0, "in ", " minute", "", " minute ago" },
+    { 0, 0, 1, 3, "in ", " minutes", "", " minutes ago" },
+    { 0, 0, 2, 0, "in ", " hour", "", " hour ago" },
+    { 0, 0, 2, 3, "in ", " hours", "", " hours ago" },
+    { 0, 0, 3, 0, "in ", " day", "", " day ago" },
+    { 0, 0, 3, 3, "in ", " days", "", " days ago" },
+    { 0, 0, 4, 0, "in ", " week", "", " week ago" },
+    { 0, 0, 4, 3, "in ", " weeks", "", " weeks ago" },
+    { 0, 0, 5, 0, "in ", " month", "", " month ago" },
+    { 0, 0, 5, 3, "in ", " months", "", " months ago" },
+    { 0, 0, 6, 0, "in ", " quarter", "", " quarter ago" },
+    { 0, 0, 6, 3, "in ", " quarters", "", " quarters ago" },
+    { 0, 0, 7, 0, "in ", " year", "", " year ago" },
+    { 0, 0, 7, 3, "in ", " years", "", " years ago" },
+    { 0, 1, 0, 0, "in ", " sec.", "", " sec. ago" },
+    { 0, 1, 0, 3, "in ", " sec.", "", " sec. ago" },
+    { 0, 1, 1, 0, "in ", " min.", "", " min. ago" },
+    { 0, 1, 1, 3, "in ", " min.", "", " min. ago" },
+    { 0, 1, 2, 0, "in ", " hr.", "", " hr. ago" },
+    { 0, 1, 2, 3, "in ", " hr.", "", " hr. ago" },
+    { 0, 1, 3, 0, "in ", " day", "", " day ago" },
+    { 0, 1, 3, 3, "in ", " days", "", " days ago" },
+    { 0, 1, 4, 0, "in ", " wk.", "", " wk. ago" },
+    { 0, 1, 4, 3, "in ", " wk.", "", " wk. ago" },
+    { 0, 1, 5, 0, "in ", " mo.", "", " mo. ago" },
+    { 0, 1, 5, 3, "in ", " mo.", "", " mo. ago" },
+    { 0, 1, 6, 0, "in ", " qtr.", "", " qtr. ago" },
+    { 0, 1, 6, 3, "in ", " qtrs.", "", " qtrs. ago" },
+    { 0, 1, 7, 0, "in ", " yr.", "", " yr. ago" },
+    { 0, 1, 7, 3, "in ", " yr.", "", " yr. ago" },
+    { 0, 2, 0, 0, "in ", "s", "", "s ago" },
+    { 0, 2, 0, 3, "in ", "s", "", "s ago" },
+    { 0, 2, 1, 0, "in ", "m", "", "m ago" },
+    { 0, 2, 1, 3, "in ", "m", "", "m ago" },
+    { 0, 2, 2, 0, "in ", "h", "", "h ago" },
+    { 0, 2, 2, 3, "in ", "h", "", "h ago" },
+    { 0, 2, 3, 0, "in ", "d", "", "d ago" },
+    { 0, 2, 3, 3, "in ", "d", "", "d ago" },
+    { 0, 2, 4, 0, "in ", "w", "", "w ago" },
+    { 0, 2, 4, 3, "in ", "w", "", "w ago" },
+    { 0, 2, 5, 0, "in ", "mo", "", "mo ago" },
+    { 0, 2, 5, 3, "in ", "mo", "", "mo ago" },
+    { 0, 2, 6, 0, "in ", "q", "", "q ago" },
+    { 0, 2, 6, 3, "in ", "q", "", "q ago" },
+    { 0, 2, 7, 0, "in ", "y", "", "y ago" },
+    { 0, 2, 7, 3, "in ", "y", "", "y ago" },
+    { 1, 0, 0, 3, "dalam ", " detik", "", " detik yang lalu" },
+    { 1, 0, 1, 3, "dalam ", " menit", "", " menit yang lalu" },
+    { 1, 0, 2, 3, "dalam ", " jam", "", " jam yang lalu" },
+    { 1, 0, 3, 3, "dalam ", " hari", "", " hari yang lalu" },
+    { 1, 0, 4, 3, "dalam ", " minggu", "", " minggu yang lalu" },
+    { 1, 0, 5, 3, "dalam ", " bulan", "", " bulan yang lalu" },
+    { 1, 0, 6, 3, "dalam ", " kuartal", "", " kuartal yang lalu" },
+    { 1, 0, 7, 3, "dalam ", " tahun", "", " tahun yang lalu" },
+    { 1, 1, 0, 3, "dlm ", " dtk", "", " dtk lalu" },
+    { 1, 1, 1, 3, "dlm ", " mnt", "", " mnt lalu" },
+    { 1, 1, 2, 3, "dalam ", " jam", "", " jam lalu" },
+    { 1, 1, 3, 3, "dalam ", " h", "", " h lalu" },
+    { 1, 1, 4, 3, "dlm ", " mgg", "", " mgg lalu" },
+    { 1, 1, 5, 3, "dlm ", " bln", "", " bln lalu" },
+    { 1, 1, 6, 3, "dlm ", " krtl.", "", " krtl. lalu" },
+    { 1, 1, 7, 3, "dlm ", " thn", "", " thn lalu" },
+    { 1, 2, 0, 3, "dlm ", " dtk", "", " dtk lalu" },
+    { 1, 2, 1, 3, "dlm ", " mnt", "", " mnt lalu" },
+    { 1, 2, 2, 3, "dlm ", " jam", "", " jam lalu" },
+    { 1, 2, 3, 3, "dalam ", " h", "", " h lalu" },
+    { 1, 2, 4, 3, "dlm ", " mgg", "", " mgg lalu" },
+    { 1, 2, 5, 3, "dlm ", " bln", "", " bln lalu" },
+    { 1, 2, 6, 3, "dlm ", " krtl.", "", " krtl. lalu" },
+    { 1, 2, 7, 3, "dlm ", " thn", "", " thn lalu" },
+    { 2, 0, 0, 0, "za ", " sekund\304\231", "", " sekund\304\231 temu" },
+    { 2, 0, 0, 1, "za ", " sekundy", "", " sekundy temu" },
+    { 2, 0, 0, 2, "za ", " sekund", "", " sekund temu" },
+    { 2, 0, 0, 3, "za ", " sekundy", "", " sekundy temu" },
+    { 2, 0, 1, 0, "za ", " minut\304\231", "", " minut\304\231 temu" },
+    { 2, 0, 1, 1, "za ", " minuty", "", " minuty temu" },
+    { 2, 0, 1, 2, "za ", " minut", "", " minut temu" },
+    { 2, 0, 1, 3, "za ", " minuty", "", " minuty temu" },
+    { 2, 0, 2, 0, "za ", " godzin\304\231", "", " godzin\304\231 temu" },
+    { 2, 0, 2, 1, "za ", " godziny", "", " godziny temu" },
+    { 2, 0, 2, 2, "za ", " godzin", "", " godzin temu" },
+    { 2, 0, 2, 3, "za ", " godziny", "", " godziny temu" },
+    { 2, 0, 3, 0, "za ", " dzie\305\204", "", " dzie\305\204 temu" },
+    { 2, 0, 3, 1, "za ", " dni", "", " dni temu" },
+    { 2, 0, 3, 2, "za ", " dni", "", " dni temu" },
+    { 2, 0, 3, 3, "za ", " dnia", "", " dnia temu" },
+    { 2, 0, 4, 0, "za ", " tydzie\305\204", "", " tydzie\305\204 temu" },
+    { 2, 0, 4, 1, "za ", " tygodnie", "", " tygodnie temu" },
+    { 2, 0, 4, 2, "za ", " tygodni", "", " tygodni temu" },
+    { 2, 0, 4, 3, "za ", " tygodnia", "", " tygodnia temu" },
+    { 2, 0, 5, 0, "za ", " miesi\304\205c", "", " miesi\304\205c temu" },
+    { 2, 0, 5, 1, "za ", " miesi\304\205ce", "", " miesi\304\205ce temu" },
+    { 2, 0, 5, 2, "za ", " miesi\304\231cy", "", " miesi\304\231cy temu" },
+    { 2, 0, 5, 3, "za ", " miesi\304\205ca", "", " miesi\304\205ca temu" },
+    { 2, 0, 6, 0, "za ", " kwarta\305\202", "", " kwarta\305\202 temu" },
+    { 2, 0, 6, 1, "za ", " kwarta\305\202y", "", " kwarta\305\202y temu" },
+    { 2, 0, 6, 2, "za ", " kwarta\305\202\303\263w", "", " kwarta\305\202\303\263w temu" },
+    { 2, 0, 6, 3, "za ", " kwarta\305\202u", "", " kwarta\305\202u temu" },
+    { 2, 0, 7, 0, "za ", " rok", "", " rok temu" },
+    { 2, 0, 7, 1, "za ", " lata", "", " lata temu" },
+    { 2, 0, 7, 2, "za ", " lat", "", " lat temu" },
+    { 2, 0, 7, 3, "za ", " roku", "", " roku temu" },
+    { 2, 1, 0, 0, "za ", " sek.", "", " sek. temu" },
+    { 2, 1, 0, 1, "za ", " sek.", "", " sek. temu" },
+    { 2, 1, 0, 2, "za ", " sek.", "", " sek. temu" },
+    { 2, 1, 0, 3, "za ", " sek.", "", " sek. temu" },
+    { 2, 1, 1, 0, "za ", " min", "", " min temu" },
+    { 2, 1, 1, 1, "za ", " min", "", " min temu" },
+    { 2, 1, 1, 2, "za ", " min", "", " min temu" },
+    { 2, 1, 1, 3, "za ", " min", "", " min temu" },
+    { 2, 1, 2, 0, "za ", " godz.", "", " godz. temu" },
+    { 2, 1, 2, 1, "za ", " godz.", "", " godz. temu" },
+    { 2, 1, 2, 2, "za ", " godz.", "", " godz. temu" },
+    { 2, 1, 2, 3, "za ", " godz.", "", " godz. temu" },
+    { 2, 1, 3, 0, "za ", " dzie\305\204", "", " dzie\305\204 temu" },
+    { 2, 1, 3, 1, "za ", " dni", "", " dni temu" },
+    { 2, 1, 3, 2, "za ", " dni", "", " dni temu" },
+    { 2, 1, 3, 3, "za ", " dnia", "", " dnia temu" },
+    { 2, 1, 4, 0, "za ", " tydz.", "", " tydz. temu" },
+    { 2, 1, 4, 1, "za ", " tyg.", "", " tyg. temu" },
+    { 2, 1, 4, 2, "za ", " tyg.", "", " tyg. temu" },
+    { 2, 1, 4, 3, "za ", " tyg.", "", " tyg. temu" },
+    { 2, 1, 5, 0, "za ", " mies.", "", " mies. temu" },
+    { 2, 1, 5, 1, "za ", " mies.", "", " mies. temu" },
+    { 2, 1, 5, 2, "za ", " mies.", "", " mies. temu" },
+    { 2, 1, 5, 3, "za ", " mies.", "", " mies. temu" },
+    { 2, 1, 6, 0, "za ", " kw.", "", " kw. temu" },
+    { 2, 1, 6, 1, "za ", " kw.", "", " kw. temu" },
+    { 2, 1, 6, 2, "za ", " kw.", "", " kw. temu" },
+    { 2, 1, 6, 3, "za ", " kw.", "", " kw. temu" },
+    { 2, 1, 7, 0, "za ", " rok", "", " rok temu" },
+    { 2, 1, 7, 1, "za ", " lata", "", " lata temu" },
+    { 2, 1, 7, 2, "za ", " lat", "", " lat temu" },
+    { 2, 1, 7, 3, "za ", " roku", "", " roku temu" },
+    { 2, 2, 0, 0, "za ", " s", "", " s temu" },
+    { 2, 2, 0, 1, "za ", " s", "", " s temu" },
+    { 2, 2, 0, 2, "za ", " s", "", " s temu" },
+    { 2, 2, 0, 3, "za ", " s", "", " s temu" },
+    { 2, 2, 1, 0, "za ", " min", "", " min temu" },
+    { 2, 2, 1, 1, "za ", " min", "", " min temu" },
+    { 2, 2, 1, 2, "za ", " min", "", " min temu" },
+    { 2, 2, 1, 3, "za ", " min", "", " min temu" },
+    { 2, 2, 2, 0, "za ", " g.", "", " g. temu" },
+    { 2, 2, 2, 1, "za ", " g.", "", " g. temu" },
+    { 2, 2, 2, 2, "za ", " g.", "", " g. temu" },
+    { 2, 2, 2, 3, "za ", " g.", "", " g. temu" },
+    { 2, 2, 3, 0, "za ", " dzie\305\204", "", " dzie\305\204 temu" },
+    { 2, 2, 3, 1, "za ", " dni", "", " dni temu" },
+    { 2, 2, 3, 2, "za ", " dni", "", " dni temu" },
+    { 2, 2, 3, 3, "za ", " dnia", "", " dnia temu" },
+    { 2, 2, 4, 0, "za ", " tydz.", "", " tydz. temu" },
+    { 2, 2, 4, 1, "za ", " tyg.", "", " tyg. temu" },
+    { 2, 2, 4, 2, "za ", " tyg.", "", " tyg. temu" },
+    { 2, 2, 4, 3, "za ", " tyg.", "", " tyg. temu" },
+    { 2, 2, 5, 0, "za ", " mies.", "", " mies. temu" },
+    { 2, 2, 5, 1, "za ", " mies.", "", " mies. temu" },
+    { 2, 2, 5, 2, "za ", " mies.", "", " mies. temu" },
+    { 2, 2, 5, 3, "za ", " mies.", "", " mies. temu" },
+    { 2, 2, 6, 0, "za ", " kw.", "", " kw. temu" },
+    { 2, 2, 6, 1, "za ", " kw.", "", " kw. temu" },
+    { 2, 2, 6, 2, "za ", " kw.", "", " kw. temu" },
+    { 2, 2, 6, 3, "za ", " kw.", "", " kw. temu" },
+    { 2, 2, 7, 0, "za ", " rok", "", " rok temu" },
+    { 2, 2, 7, 1, "za ", " lata", "", " lata temu" },
+    { 2, 2, 7, 2, "za ", " lat", "", " lat temu" },
+    { 2, 2, 7, 3, "za ", " roku", "", " roku temu" },
+};
+
+static const IntlRtfAutoEntry intl_rtf_auto_table[] = {
+    { 0, 0, 3, -1, "yesterday" },
+    { 0, 0, 3, 0, "today" },
+    { 0, 0, 3, 1, "tomorrow" },
+    { 0, 1, 3, -1, "yesterday" },
+    { 0, 1, 3, 0, "today" },
+    { 0, 1, 3, 1, "tomorrow" },
+    { 0, 2, 3, -1, "yesterday" },
+    { 0, 2, 3, 0, "today" },
+    { 0, 2, 3, 1, "tomorrow" },
+    { 1, 0, 3, -2, "kemarin dulu" },
+    { 1, 0, 3, -1, "kemarin" },
+    { 1, 0, 3, 0, "hari ini" },
+    { 1, 0, 3, 1, "besok" },
+    { 1, 0, 3, 2, "lusa" },
+    { 1, 1, 3, -2, "selumbari" },
+    { 1, 1, 3, -1, "kemarin" },
+    { 1, 1, 3, 0, "hari ini" },
+    { 1, 1, 3, 1, "besok" },
+    { 1, 1, 3, 2, "lusa" },
+    { 1, 2, 3, -2, "selumbari" },
+    { 1, 2, 3, -1, "kemarin" },
+    { 1, 2, 3, 0, "hari ini" },
+    { 1, 2, 3, 1, "besok" },
+    { 1, 2, 3, 2, "lusa" },
+    { 2, 0, 3, -2, "przedwczoraj" },
+    { 2, 0, 3, -1, "wczoraj" },
+    { 2, 0, 3, 0, "dzisiaj" },
+    { 2, 0, 3, 1, "jutro" },
+    { 2, 0, 3, 2, "pojutrze" },
+    { 2, 1, 3, -2, "przedwczoraj" },
+    { 2, 1, 3, -1, "wczoraj" },
+    { 2, 1, 3, 0, "dzisiaj" },
+    { 2, 1, 3, 1, "jutro" },
+    { 2, 1, 3, 2, "pojutrze" },
+    { 2, 2, 3, -2, "przedwczoraj" },
+    { 2, 2, 3, -1, "wcz." },
+    { 2, 2, 3, 0, "dziś" },
+    { 2, 2, 3, 1, "jutro" },
+    { 2, 2, 3, 2, "pojutrze" },
+};
+
+static const char *const intl_rtf_unit_names[] = {
+    "second", "minute", "hour", "day", "week", "month", "quarter", "year",
+};
+
+static int intl_rtf_lang(const char *locale)
+{
+    if (locale[0] == 'i' && locale[1] == 'd' &&
+        (!locale[2] || locale[2] == '-' || locale[2] == '_'))
+        return 1;
+    if (locale[0] == 'p' && locale[1] == 'l' &&
+        (!locale[2] || locale[2] == '-' || locale[2] == '_'))
+        return 2;
+    return 0;
+}
+
+static int intl_rtf_lang_supported(const char *s)
+{
+    char lang[16];
+    int n = 0;
+    while (s[n] && s[n] != '-' && n < 15) {
+        lang[n] = intl_lower_c((unsigned char)s[n]);
+        n++;
+    }
+    lang[n] = '\0';
+    return !strcmp(lang, "en") || !strcmp(lang, "id") || !strcmp(lang, "pl");
+}
+
+static int intl_rtf_style_idx(const char *style)
+{
+    if (!strcmp(style, "short"))
+        return 1;
+    if (!strcmp(style, "narrow"))
+        return 2;
+    return 0;
+}
+
+static int intl_rtf_unit_idx(const char *u)
+{
+    int i, n = (int)strlen(u);
+    for (i = 0; i < (int)countof(intl_rtf_unit_names); i++)
+        if (!strcmp(u, intl_rtf_unit_names[i]))
+            return i;
+    if (n > 1 && u[n - 1] == 's') {
+        for (i = 0; i < (int)countof(intl_rtf_unit_names); i++) {
+            const char *name = intl_rtf_unit_names[i];
+            if ((int)strlen(name) == n - 1 && !strncmp(u, name, n - 1))
+                return i;
+        }
+    }
+    return -1;
+}
+
+static int intl_rtf_category(double a, int lang)
+{
+    if (lang == 2) {
+        long long i;
+        int i10, i100;
+        if (floor(a) != a)
+            return 3;
+        if (a == 1)
+            return 0;
+        i = (long long)a;
+        i10 = (int)(i % 10);
+        i100 = (int)(i % 100);
+        if (i10 >= 2 && i10 <= 4 && !(i100 >= 12 && i100 <= 14))
+            return 1;
+        return 2;
+    }
+    if (lang == 1)
+        return 3;
+    return a == 1 ? 0 : 3;
+}
+
+static const IntlRtfUnitEntry *intl_rtf_unit_lookup(int lang, int style,
+                                                    int unit, int cat)
+{
+    int i;
+    for (i = 0; i < (int)countof(intl_rtf_unit_table); i++) {
+        const IntlRtfUnitEntry *e = &intl_rtf_unit_table[i];
+        if (e->lang == lang && e->style == style && e->unit == unit &&
+            e->cat == cat)
+            return e;
+    }
+    return NULL;
+}
+
+static const char *intl_rtf_auto_lookup(int lang, int style, int unit,
+                                       int value)
+{
+    int i;
+    for (i = 0; i < (int)countof(intl_rtf_auto_table); i++) {
+        const IntlRtfAutoEntry *e = &intl_rtf_auto_table[i];
+        if (e->lang == lang && (e->style == style || e->style < 0) &&
+            e->unit == unit && e->value == value)
+            return e->text;
+    }
+    return NULL;
+}
+
+static int intl_add_rtf_part(MBJSContext *ctx, MBJSValue arr, int *idx,
+                             const char *type, const char *val, int vlen,
+                             const char *unit)
+{
+    MBJSValue obj = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj))
+        return -1;
+    if (MBJS_SetPropertyStr(ctx, obj, "type", MBJS_NewString(ctx, type)) < 0)
+        goto fail;
+    if (MBJS_SetPropertyStr(ctx, obj, "value",
+                            MBJS_NewStringLen(ctx, val, vlen)) < 0)
+        goto fail;
+    if (unit &&
+        MBJS_SetPropertyStr(ctx, obj, "unit", MBJS_NewString(ctx, unit)) < 0)
+        goto fail;
+    if (MBJS_SetPropertyUint32(ctx, arr, (*idx)++, obj) < 0)
+        return -1;
+    return 0;
+fail:
+    MBJS_FreeValue(ctx, obj);
+    return -1;
+}
+
+static int intl_rtf_number_parts(MBJSContext *ctx, double v, int lang,
+                                 int unit, MBJSValue arr, int *idx)
+{
+    char numbuf[512], ip[400], fp[160];
+    char *dot;
+    int ilen, flen, i, first;
+    const char *groupSep = lang == 0 ? "," : (lang == 1 ? "." : INTL_NBSP);
+    const char *decSep = lang == 0 ? "." : ",";
+    const char *uname = intl_rtf_unit_names[unit];
+    int group;
+
+    if (v == 0)
+        v = 0;
+    snprintf(numbuf, sizeof(numbuf), "%.3f", v);
+    dot = strchr(numbuf, '.');
+    if (dot) {
+        ilen = (int)(dot - numbuf);
+        flen = (int)strlen(dot + 1);
+        if (flen > (int)sizeof(fp) - 1)
+            flen = (int)sizeof(fp) - 1;
+        memcpy(fp, dot + 1, flen);
+        fp[flen] = '\0';
+    } else {
+        ilen = (int)strlen(numbuf);
+        flen = 0;
+        fp[0] = '\0';
+    }
+    if (ilen > (int)sizeof(ip) - 1)
+        ilen = (int)sizeof(ip) - 1;
+    memcpy(ip, numbuf, ilen);
+    ip[ilen] = '\0';
+    while (flen > 0 && fp[flen - 1] == '0')
+        fp[--flen] = '\0';
+    /* pl: CLDR minimumGroupingDigits=2, so 1000..9999 stay ungrouped */
+    group = ilen > 3 && !(lang == 2 && ilen <= 4);
+    if (group) {
+        first = ilen % 3;
+        if (first == 0)
+            first = 3;
+        if (intl_add_rtf_part(ctx, arr, idx, "integer", ip, first, uname))
+            return -1;
+        for (i = first; i < ilen; i += 3) {
+            if (intl_add_rtf_part(ctx, arr, idx, "group", groupSep,
+                                 (int)strlen(groupSep), uname) ||
+                intl_add_rtf_part(ctx, arr, idx, "integer", ip + i, 3, uname))
+                return -1;
+        }
+    } else {
+        if (intl_add_rtf_part(ctx, arr, idx, "integer", ip, ilen, uname))
+            return -1;
+    }
+    if (flen > 0) {
+        if (intl_add_rtf_part(ctx, arr, idx, "decimal", decSep,
+                             (int)strlen(decSep), uname) ||
+            intl_add_rtf_part(ctx, arr, idx, "fraction", fp, flen, uname))
+            return -1;
+    }
+    return 0;
+}
+
+static MBJSValue intl_rtf_format_parts(MBJSContext *ctx,
+                                      MBJSValueConst this_val,
+                                      MBJSValueConst value,
+                                      MBJSValueConst unitv)
+{
+    char *locale = NULL, *style = NULL, *numeric = NULL, *unitstr = NULL;
+    int lang, styleIdx, unit, cat, past;
+    const char *pre, *suf;
+    const IntlRtfUnitEntry *e;
+    double v, a;
+    MBJSValue arr = MBJS_EXCEPTION, uv;
+    int idx = 0;
+
+    if (!intl_is_relativetimeformat(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.RelativeTimeFormat method called on incompatible receiver");
+    uv = MBJS_ToString(ctx, unitv);
+    if (MBJS_IsException(uv))
+        return uv;
+    unitstr = (char *)MBJS_ToCString(ctx, uv);
+    MBJS_FreeValue(ctx, uv);
+    if (!unitstr)
+        return MBJS_EXCEPTION;
+    unit = intl_rtf_unit_idx(unitstr);
+    if (unit < 0) {
+        MBJS_ThrowRangeError(ctx,
+            "Intl.RelativeTimeFormat: invalid unit %s", unitstr);
+        MBJS_FreeCString(ctx, unitstr);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeCString(ctx, unitstr);
+    if (MBJS_ToFloat64(ctx, &v, value))
+        return MBJS_EXCEPTION;
+    if (v != v || v == 1.0 / 0.0 || v == -1.0 / 0.0)
+        return MBJS_ThrowRangeError(ctx, "Intl.RelativeTimeFormat: value is not finite");
+    locale = intl_listformat_prop(ctx, this_val, "_locale");
+    style = locale ? intl_listformat_prop(ctx, this_val, "_style") : NULL;
+    numeric = style ? intl_listformat_prop(ctx, this_val, "_numeric") : NULL;
+    if (!locale || !style || !numeric) {
+        if (locale)
+            MBJS_FreeCString(ctx, locale);
+        if (style)
+            MBJS_FreeCString(ctx, style);
+        return MBJS_EXCEPTION;
+    }
+    lang = intl_rtf_lang(locale);
+    styleIdx = intl_rtf_style_idx(style);
+    past = (v < 0) || (v == 0 && 1.0 / v < 0);
+    a = fabs(v);
+    if (!strcmp(numeric, "auto")) {
+        double r = floor(a * 1000 + 0.5) / 1000;
+        if (r == floor(r) && r <= 2) {
+            const char *sp = intl_rtf_auto_lookup(lang, styleIdx, unit,
+                                                 past ? -(int)r : (int)r);
+            if (sp) {
+                arr = MBJS_NewArray(ctx);
+                if (MBJS_IsException(arr))
+                    goto done;
+                if (intl_add_rtf_part(ctx, arr, &idx, "literal", sp,
+                                     (int)strlen(sp), NULL))
+                    goto fail;
+                goto done;
+            }
+        }
+    }
+    arr = MBJS_NewArray(ctx);
+    if (MBJS_IsException(arr))
+        goto done;
+    cat = intl_rtf_category(a, lang);
+    e = intl_rtf_unit_lookup(lang, styleIdx, unit, cat);
+    if (!e) {
+        MBJS_FreeValue(ctx, arr);
+        arr = MBJS_EXCEPTION;
+        goto done;
+    }
+    pre = past ? e->pre_past : e->pre;
+    suf = past ? e->suf_past : e->suf;
+    if (pre[0] && intl_add_rtf_part(ctx, arr, &idx, "literal", pre,
+                                   (int)strlen(pre), NULL))
+        goto fail;
+    if (intl_rtf_number_parts(ctx, a, lang, unit, arr, &idx))
+        goto fail;
+    if (suf[0] && intl_add_rtf_part(ctx, arr, &idx, "literal", suf,
+                                   (int)strlen(suf), NULL))
+        goto fail;
+    goto done;
+fail:
+    MBJS_FreeValue(ctx, arr);
+    arr = MBJS_EXCEPTION;
+done:
+    if (locale)
+        MBJS_FreeCString(ctx, locale);
+    if (style)
+        MBJS_FreeCString(ctx, style);
+    if (numeric)
+        MBJS_FreeCString(ctx, numeric);
+    return arr;
+}
+
+static MBJSValue intl_rtf_join_parts(MBJSContext *ctx, MBJSValue parts)
+{
+    MBJSValue ret = MBJS_EXCEPTION, lenv;
+    double d;
+    int len, i;
+    IntlBuf b;
+
+    lenv = MBJS_GetPropertyStr(ctx, parts, "length");
+    if (MBJS_IsException(lenv))
+        return lenv;
+    if (MBJS_ToFloat64(ctx, &d, lenv)) {
+        MBJS_FreeValue(ctx, lenv);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, lenv);
+    len = (int)d;
+    intl_buf_init(&b, ctx);
+    for (i = 0; i < len; i++) {
+        MBJSValue pv = MBJS_GetPropertyUint32(ctx, parts, i), vv;
+        char *vs;
+        if (MBJS_IsException(pv))
+            goto fail;
+        vv = MBJS_GetPropertyStr(ctx, pv, "value");
+        MBJS_FreeValue(ctx, pv);
+        if (MBJS_IsException(vv))
+            goto fail;
+        vs = (char *)MBJS_ToCString(ctx, vv);
+        MBJS_FreeValue(ctx, vv);
+        if (!vs)
+            goto fail;
+        if (intl_buf_append(&b, vs)) {
+            MBJS_FreeCString(ctx, vs);
+            goto fail;
+        }
+        MBJS_FreeCString(ctx, vs);
+    }
+    {
+        char *s = intl_buf_take(&b);
+        if (!s)
+            goto fail;
+        ret = MBJS_NewString(ctx, s);
+        mbjs_free_rt(ctx->rt, s);
+    }
+    return ret;
+fail:
+    intl_buf_free(&b);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue intl_rtf_format(MBJSContext *ctx, MBJSValueConst this_val,
+                                 int argc, MBJSValueConst *argv)
+{
+    MBJSValue parts, ret;
+
+    parts = intl_rtf_format_parts(ctx, this_val,
+                                  argc > 0 ? argv[0] : MBJS_UNDEFINED,
+                                  argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(parts))
+        return parts;
+    ret = intl_rtf_join_parts(ctx, parts);
+    MBJS_FreeValue(ctx, parts);
+    return ret;
+}
+
+static MBJSValue intl_rtf_format_to_parts(MBJSContext *ctx,
+                                         MBJSValueConst this_val,
+                                         int argc, MBJSValueConst *argv)
+{
+    return intl_rtf_format_parts(ctx, this_val,
+                                 argc > 0 ? argv[0] : MBJS_UNDEFINED,
+                                 argc > 1 ? argv[1] : MBJS_UNDEFINED);
+}
+
+static MBJSValue intl_negotiate_locale(MBJSContext *ctx,
+                                      MBJSValueConst locales,
+                                      int (*supported)(const char *))
+{
+    MBJSValue req, ret = MBJS_UNDEFINED, lenv;
+    double d;
+    int len, i;
+
+    req = intl_get_canonical_locales(ctx, MBJS_UNDEFINED, 1, &locales);
+    if (MBJS_IsException(req))
+        return req;
+    lenv = MBJS_GetPropertyStr(ctx, req, "length");
+    if (MBJS_IsException(lenv) || MBJS_ToFloat64(ctx, &d, lenv)) {
+        MBJS_FreeValue(ctx, lenv);
+        MBJS_FreeValue(ctx, req);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, lenv);
+    len = (int)d;
+    for (i = 0; i < len; i++) {
+        MBJSValue v = MBJS_GetPropertyUint32(ctx, req, i);
+        char *s;
+        if (MBJS_IsException(v))
+            goto fail;
+        s = (char *)MBJS_ToCString(ctx, v);
+        MBJS_FreeValue(ctx, v);
+        if (!s)
+            goto fail;
+        if (supported(s) && MBJS_IsUndefined(ret))
+            ret = MBJS_NewString(ctx, s);
+        MBJS_FreeCString(ctx, s);
+        if (MBJS_IsException(ret))
+            goto fail;
+    }
+    MBJS_FreeValue(ctx, req);
+    if (MBJS_IsUndefined(ret))
+        return MBJS_NewString(ctx, "en-US");
+    return ret;
+fail:
+    MBJS_FreeValue(ctx, req);
+    return MBJS_EXCEPTION;
+}
+
+static int intl_check_unicode_type(MBJSContext *ctx, const char *name,
+                                   const char *v)
+{
+    int i, n = (int)strlen(v);
+    if (n < 3 || n > 8) {
+        MBJS_ThrowRangeError(ctx, "Intl.%s: invalid value %s", name, v);
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)v[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+              (c >= 'A' && c <= 'Z'))) {
+            MBJS_ThrowRangeError(ctx, "Intl.%s: invalid value %s", name, v);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static MBJSValue intl_relativetimeformat_ctor(MBJSContext *ctx,
+                                             MBJSValueConst new_target,
+                                             int argc, MBJSValueConst *argv)
+{
+    MBJSValueConst locales = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    static const char *const matchers[] = { "lookup", "best fit" };
+    static const char *const styles[] = { "long", "short", "narrow" };
+    static const char *const numerics[] = { "always", "auto" };
+    const char *lm, *style, *numeric;
+    MBJSValue locale = MBJS_UNDEFINED, obj = MBJS_UNDEFINED;
+    MBJSValue nuv = MBJS_UNDEFINED;
+
+    (void)new_target;
+    if (MBJS_IsNull(options)) {
+        MBJS_ThrowTypeError(ctx,
+            "Intl.RelativeTimeFormat: options cannot be null");
+        return MBJS_EXCEPTION;
+    }
+    locale = intl_negotiate_locale(ctx, locales, intl_rtf_lang_supported);
+    if (MBJS_IsException(locale))
+        return locale;
+    if (intl_read_enum_opt(ctx, options, "localeMatcher", matchers, 2,
+                          "best fit", &lm) ||
+        intl_read_enum_opt(ctx, options, "style", styles, 3,
+                           "long", &style) ||
+        intl_read_enum_opt(ctx, options, "numeric", numerics, 2,
+                           "always", &numeric))
+        goto fail;
+    nuv = intl_read_value_opt(ctx, options, "numberingSystem");
+    if (MBJS_IsException(nuv))
+        goto fail;
+    if (!MBJS_IsUndefined(nuv)) {
+        char *s = (char *)MBJS_ToCString(ctx, nuv);
+        int bad;
+        if (!s)
+            goto fail;
+        bad = intl_check_unicode_type(ctx, "numberingSystem", s);
+        MBJS_FreeCString(ctx, s);
+        if (bad)
+            goto fail;
+    } else {
+        MBJS_FreeValue(ctx, nuv);
+        nuv = MBJS_UNDEFINED;
+    }
+    obj = MBJS_NewObjectClass(ctx, intl_relativetimeformat_class_id);
+    if (MBJS_IsException(obj))
+        goto fail;
+    if (intl_set_hidden_str(ctx, obj, "_locale", &locale) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_style",
+                                    MBJS_NewString(ctx, style),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_numeric",
+                                    MBJS_NewString(ctx, numeric),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        goto fail;
+    }
+    if (!MBJS_IsUndefined(nuv) &&
+        intl_set_hidden_str(ctx, obj, "_nuOption", &nuv) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        goto fail;
+    }
+    goto done;
+fail:
+    obj = MBJS_EXCEPTION;
+done:
+    MBJS_FreeValue(ctx, locale);
+    MBJS_FreeValue(ctx, nuv);
+    return obj;
+}
+
+/* unicode -u-nu- extension value of a canonical locale, copied into buf */
+static const char *intl_locale_nu_ext(const char *locale, char *buf,
+                                      int bufsize)
+{
+    const char *u = strstr(locale, "-u-");
+    const char *p;
+    if (!u)
+        return NULL;
+    p = u + 3;
+    while (*p) {
+        const char *tok = p;
+        int n = 0;
+        while (p[n] && p[n] != '-')
+            n++;
+        if (n == 2 && tok[0] == 'n' && tok[1] == 'u' && p[n] == '-') {
+            const char *val = p + n + 1;
+            int m = 0;
+            while (val[m] && val[m] != '-')
+                m++;
+            if (m > 0 && m < bufsize) {
+                memcpy(buf, val, m);
+                buf[m] = '\0';
+                return buf;
+            }
+            return NULL;
+        }
+        p += n;
+        if (*p == '-')
+            p++;
+    }
+    return NULL;
+}
+
+static int intl_is_supported_nu(const char *nu)
+{
+    return !strcmp(nu, "latn") || !strcmp(nu, "arab") ||
+        !strcmp(nu, "deva") || !strcmp(nu, "hanidec");
+}
+
+static MBJSValue intl_filter_supported_locales(MBJSContext *ctx,
+                                               MBJSValueConst locales,
+                                               int (*supported)(const char *))
+{
+    MBJSValue req, out;
+    double d;
+    int len, i, oi = 0;
+
+    req = intl_get_canonical_locales(ctx, MBJS_UNDEFINED, 1, &locales);
+    if (MBJS_IsException(req))
+        return req;
+    {
+        MBJSValue lenv = MBJS_GetPropertyStr(ctx, req, "length");
+        if (MBJS_IsException(lenv) || MBJS_ToFloat64(ctx, &d, lenv)) {
+            MBJS_FreeValue(ctx, lenv);
+            MBJS_FreeValue(ctx, req);
+            return MBJS_EXCEPTION;
+        }
+        MBJS_FreeValue(ctx, lenv);
+    }
+    len = (int)d;
+    out = MBJS_NewArray(ctx);
+    if (MBJS_IsException(out)) {
+        MBJS_FreeValue(ctx, req);
+        return out;
+    }
+    for (i = 0; i < len; i++) {
+        MBJSValue v = MBJS_GetPropertyUint32(ctx, req, i);
+        char *s;
+        int j, dup = 0;
+        if (MBJS_IsException(v))
+            goto fail;
+        s = (char *)MBJS_ToCString(ctx, v);
+        MBJS_FreeValue(ctx, v);
+        if (!s)
+            goto fail;
+        if (supported(s)) {
+            for (j = 0; j < oi; j++) {
+                MBJSValue ov = MBJS_GetPropertyUint32(ctx, out, j);
+                char *os = (char *)MBJS_ToCString(ctx, ov);
+                MBJS_FreeValue(ctx, ov);
+                if (os) {
+                    if (!strcmp(os, s))
+                        dup = 1;
+                    MBJS_FreeCString(ctx, os);
+                }
+            }
+            if (!dup && MBJS_SetPropertyUint32(ctx, out, oi++,
+                                              MBJS_NewString(ctx, s)) < 0) {
+                MBJS_FreeCString(ctx, s);
+                goto fail;
+            }
+        }
+        MBJS_FreeCString(ctx, s);
+    }
+    MBJS_FreeValue(ctx, req);
+    return out;
+fail:
+    MBJS_FreeValue(ctx, out);
+    MBJS_FreeValue(ctx, req);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue intl_rtf_resolved_options(MBJSContext *ctx,
+                                          MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    MBJSValue obj = MBJS_UNDEFINED, nuv = MBJS_UNDEFINED;
+    char *locale, *style, *numeric, *extNu = NULL, *optNu = NULL;
+    char nuBuf[16];
+    const char *nu = "latn";
+    int strip = 0;
+
+    (void)argc;
+    (void)argv;
+    if (!intl_is_relativetimeformat(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.RelativeTimeFormat method called on incompatible receiver");
+    locale = intl_listformat_prop(ctx, this_val, "_locale");
+    if (!locale)
+        return MBJS_EXCEPTION;
+    style = intl_listformat_prop(ctx, this_val, "_style");
+    numeric = style ? intl_listformat_prop(ctx, this_val, "_numeric") : NULL;
+    if (!style || !numeric) {
+        MBJS_FreeCString(ctx, locale);
+        if (style)
+            MBJS_FreeCString(ctx, style);
+        return MBJS_EXCEPTION;
+    }
+    nuv = MBJS_GetPropertyStr(ctx, this_val, "_nuOption");
+    if (MBJS_IsException(nuv))
+        goto fail;
+    if (!MBJS_IsUndefined(nuv))
+        optNu = (char *)MBJS_ToCString(ctx, nuv);
+    extNu = (char *)intl_locale_nu_ext(locale, nuBuf, sizeof(nuBuf));
+    if (optNu && intl_is_supported_nu(optNu))
+        nu = optNu;
+    else if (extNu && intl_is_supported_nu(extNu))
+        nu = extNu;
+    if (extNu && (!intl_is_supported_nu(extNu) ||
+                  (optNu && intl_is_supported_nu(optNu) &&
+                   strcmp(optNu, extNu))))
+        strip = 1;
+    obj = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj))
+        goto fail;
+    {
+        MBJSValue localev;
+        const char *u;
+        if (strip && (u = strstr(locale, "-u-")))
+            localev = MBJS_NewStringLen(ctx, locale, (int)(u - locale));
+        else
+            localev = MBJS_NewString(ctx, locale);
+        if (MBJS_SetPropertyStr(ctx, obj, "locale", localev) < 0)
+            goto fail_obj;
+    }
+    if (MBJS_SetPropertyStr(ctx, obj, "style",
+                            MBJS_NewString(ctx, style)) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "numeric",
+                            MBJS_NewString(ctx, numeric)) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "numberingSystem",
+                            MBJS_NewString(ctx, nu)) < 0) {
+fail_obj:
+        MBJS_FreeValue(ctx, obj);
+        goto fail;
+    }
+    goto done;
+fail:
+    obj = MBJS_EXCEPTION;
+done:
+    if (optNu)
+        MBJS_FreeCString(ctx, optNu);
+    MBJS_FreeValue(ctx, nuv);
+    MBJS_FreeCString(ctx, locale);
+    MBJS_FreeCString(ctx, style);
+    MBJS_FreeCString(ctx, numeric);
+    return obj;
+}
+
+static const MBJSCFunctionListEntry intl_relativetimeformat_proto_funcs[] = {
+    MBJS_CFUNC_DEF("format", 2, intl_rtf_format),
+    MBJS_CFUNC_DEF("formatToParts", 2, intl_rtf_format_to_parts),
+    MBJS_CFUNC_DEF("resolvedOptions", 0, intl_rtf_resolved_options),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Intl.RelativeTimeFormat",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static MBJSValue intl_rtf_supported_locales_of(MBJSContext *ctx,
+                                              MBJSValueConst this_val,
+                                              int argc, MBJSValueConst *argv)
+{
+    return intl_filter_supported_locales(ctx,
+        argc > 0 ? argv[0] : MBJS_UNDEFINED, intl_rtf_lang_supported);
+}
+
+static const MBJSCFunctionListEntry intl_relativetimeformat_funcs[] = {
+    MBJS_CFUNC_DEF("supportedLocalesOf", 1, intl_rtf_supported_locales_of),
+};
+
+/* Intl.DurationFormat */
+
+static MBJSClassID intl_durationformat_class_id;
+
+/* options snapshot; lang: 0 en, 1 id, 2 de;
+   style: 0 long, 1 short, 2 narrow, 3 digital (numeric accepted as alias);
+   unit_style: 0 long, 1 short, 2 narrow, 3 numeric;
+   unit_display: 0 auto, 1 always; frac_digits: -1 unset. */
+typedef struct {
+    char locale[32];
+    char nu[16];
+    signed char lang, style;
+    signed char unit_style[10];
+    signed char unit_display[10];
+    signed char frac_digits;
+} IntlDfData;
+
+static const char *const intl_df_unit_names[10] = {
+    "years", "months", "weeks", "days", "hours", "minutes", "seconds",
+    "milliseconds", "microseconds", "nanoseconds"
+};
+
+static const char *const intl_df_unit_singular[10] = {
+    "year", "month", "week", "day", "hour", "minute", "second",
+    "millisecond", "microsecond", "nanosecond"
+};
+
+/* CLDR duration-unit data for en/id/de, extracted from node's ICU output.
+   lang: 0 en, 1 id, 2 de; style: 0 long, 1 short, 2 narrow;
+   unit: 0 year .. 9 nanosecond; plural: 0 other, 1 one.
+   The label keeps its leading space so it becomes a literal part. */
+typedef struct IntlDfUnitEntry {
+    signed char lang, style, unit, plural;
+    const char *label;
+} IntlDfUnitEntry;
+
+static const IntlDfUnitEntry intl_df_unit_table[] = {
+{ 0, 0, 0, 0, " year" },
+    { 0, 0, 0, 1, " years" },
+    { 0, 0, 1, 0, " month" },
+    { 0, 0, 1, 1, " months" },
+    { 0, 0, 2, 0, " week" },
+    { 0, 0, 2, 1, " weeks" },
+    { 0, 0, 3, 0, " day" },
+    { 0, 0, 3, 1, " days" },
+    { 0, 0, 4, 0, " hour" },
+    { 0, 0, 4, 1, " hours" },
+    { 0, 0, 5, 0, " minute" },
+    { 0, 0, 5, 1, " minutes" },
+    { 0, 0, 6, 0, " second" },
+    { 0, 0, 6, 1, " seconds" },
+    { 0, 0, 7, 0, " millisecond" },
+    { 0, 0, 7, 1, " milliseconds" },
+    { 0, 0, 8, 0, " microsecond" },
+    { 0, 0, 8, 1, " microseconds" },
+    { 0, 0, 9, 0, " nanosecond" },
+    { 0, 0, 9, 1, " nanoseconds" },
+    { 0, 1, 0, 0, " yr" },
+    { 0, 1, 0, 1, " yrs" },
+    { 0, 1, 1, 0, " mth" },
+    { 0, 1, 1, 1, " mths" },
+    { 0, 1, 2, 0, " wk" },
+    { 0, 1, 2, 1, " wks" },
+    { 0, 1, 3, 0, " day" },
+    { 0, 1, 3, 1, " days" },
+    { 0, 1, 4, 0, " hr" },
+    { 0, 1, 4, 1, " hr" },
+    { 0, 1, 5, 0, " min" },
+    { 0, 1, 5, 1, " min" },
+    { 0, 1, 6, 0, " sec" },
+    { 0, 1, 6, 1, " sec" },
+    { 0, 1, 7, 0, " ms" },
+    { 0, 1, 7, 1, " ms" },
+    { 0, 1, 8, 0, " \316\274s" },
+    { 0, 1, 8, 1, " \316\274s" },
+    { 0, 1, 9, 0, " ns" },
+    { 0, 1, 9, 1, " ns" },
+    { 0, 2, 0, 0, "y" },
+    { 0, 2, 0, 1, "y" },
+    { 0, 2, 1, 0, "m" },
+    { 0, 2, 1, 1, "m" },
+    { 0, 2, 2, 0, "w" },
+    { 0, 2, 2, 1, "w" },
+    { 0, 2, 3, 0, "d" },
+    { 0, 2, 3, 1, "d" },
+    { 0, 2, 4, 0, "h" },
+    { 0, 2, 4, 1, "h" },
+    { 0, 2, 5, 0, "m" },
+    { 0, 2, 5, 1, "m" },
+    { 0, 2, 6, 0, "s" },
+    { 0, 2, 6, 1, "s" },
+    { 0, 2, 7, 0, "ms" },
+    { 0, 2, 7, 1, "ms" },
+    { 0, 2, 8, 0, "\316\274s" },
+    { 0, 2, 8, 1, "\316\274s" },
+    { 0, 2, 9, 0, "ns" },
+    { 0, 2, 9, 1, "ns" },
+    { 1, 0, 0, 0, " tahun" },
+    { 1, 0, 0, 1, " tahun" },
+    { 1, 0, 1, 0, " bulan" },
+    { 1, 0, 1, 1, " bulan" },
+    { 1, 0, 2, 0, " minggu" },
+    { 1, 0, 2, 1, " minggu" },
+    { 1, 0, 3, 0, " hari" },
+    { 1, 0, 3, 1, " hari" },
+    { 1, 0, 4, 0, " jam" },
+    { 1, 0, 4, 1, " jam" },
+    { 1, 0, 5, 0, " menit" },
+    { 1, 0, 5, 1, " menit" },
+    { 1, 0, 6, 0, " detik" },
+    { 1, 0, 6, 1, " detik" },
+    { 1, 0, 7, 0, " milidetik" },
+    { 1, 0, 7, 1, " milidetik" },
+    { 1, 0, 8, 0, " mikrodetik" },
+    { 1, 0, 8, 1, " mikrodetik" },
+    { 1, 0, 9, 0, " nanodetik" },
+    { 1, 0, 9, 1, " nanodetik" },
+    { 1, 1, 0, 0, " thn" },
+    { 1, 1, 0, 1, " thn" },
+    { 1, 1, 1, 0, " bln" },
+    { 1, 1, 1, 1, " bln" },
+    { 1, 1, 2, 0, " mgg" },
+    { 1, 1, 2, 1, " mgg" },
+    { 1, 1, 3, 0, " hr" },
+    { 1, 1, 3, 1, " hr" },
+    { 1, 1, 4, 0, " j" },
+    { 1, 1, 4, 1, " j" },
+    { 1, 1, 5, 0, " mnt" },
+    { 1, 1, 5, 1, " mnt" },
+    { 1, 1, 6, 0, " dtk" },
+    { 1, 1, 6, 1, " dtk" },
+    { 1, 1, 7, 0, " md" },
+    { 1, 1, 7, 1, " md" },
+    { 1, 1, 8, 0, " \316\274d" },
+    { 1, 1, 8, 1, " \316\274d" },
+    { 1, 1, 9, 0, " ndtk" },
+    { 1, 1, 9, 1, " ndtk" },
+    { 1, 2, 0, 0, " thn" },
+    { 1, 2, 0, 1, " thn" },
+    { 1, 2, 1, 0, " bln" },
+    { 1, 2, 1, 1, " bln" },
+    { 1, 2, 2, 0, " mgg" },
+    { 1, 2, 2, 1, " mgg" },
+    { 1, 2, 3, 0, " hr" },
+    { 1, 2, 3, 1, " hr" },
+    { 1, 2, 4, 0, " j" },
+    { 1, 2, 4, 1, " j" },
+    { 1, 2, 5, 0, " mnt" },
+    { 1, 2, 5, 1, " mnt" },
+    { 1, 2, 6, 0, " dtk" },
+    { 1, 2, 6, 1, " dtk" },
+    { 1, 2, 7, 0, " md" },
+    { 1, 2, 7, 1, " md" },
+    { 1, 2, 8, 0, " \316\274d" },
+    { 1, 2, 8, 1, " \316\274d" },
+    { 1, 2, 9, 0, " ndtk" },
+    { 1, 2, 9, 1, " ndtk" },
+    { 2, 0, 0, 0, " Jahr" },
+    { 2, 0, 0, 1, " Jahre" },
+    { 2, 0, 1, 0, " Monat" },
+    { 2, 0, 1, 1, " Monate" },
+    { 2, 0, 2, 0, " Woche" },
+    { 2, 0, 2, 1, " Wochen" },
+    { 2, 0, 3, 0, " Tag" },
+    { 2, 0, 3, 1, " Tage" },
+    { 2, 0, 4, 0, " Stunde" },
+    { 2, 0, 4, 1, " Stunden" },
+    { 2, 0, 5, 0, " Minute" },
+    { 2, 0, 5, 1, " Minuten" },
+    { 2, 0, 6, 0, " Sekunde" },
+    { 2, 0, 6, 1, " Sekunden" },
+    { 2, 0, 7, 0, " Millisekunde" },
+    { 2, 0, 7, 1, " Millisekunden" },
+    { 2, 0, 8, 0, " Mikrosekunde" },
+    { 2, 0, 8, 1, " Mikrosekunden" },
+    { 2, 0, 9, 0, " Nanosekunde" },
+    { 2, 0, 9, 1, " Nanosekunden" },
+    { 2, 1, 0, 0, " J" },
+    { 2, 1, 0, 1, " J" },
+    { 2, 1, 1, 0, " Mon." },
+    { 2, 1, 1, 1, " Mon." },
+    { 2, 1, 2, 0, " Wo." },
+    { 2, 1, 2, 1, " Wo." },
+    { 2, 1, 3, 0, " Tg." },
+    { 2, 1, 3, 1, " Tg." },
+    { 2, 1, 4, 0, " Std." },
+    { 2, 1, 4, 1, " Std." },
+    { 2, 1, 5, 0, " Min." },
+    { 2, 1, 5, 1, " Min." },
+    { 2, 1, 6, 0, " Sek." },
+    { 2, 1, 6, 1, " Sek." },
+    { 2, 1, 7, 0, " ms" },
+    { 2, 1, 7, 1, " ms" },
+    { 2, 1, 8, 0, " \316\274s" },
+    { 2, 1, 8, 1, " \316\274s" },
+    { 2, 1, 9, 0, " ns" },
+    { 2, 1, 9, 1, " ns" },
+    { 2, 2, 0, 0, " J" },
+    { 2, 2, 0, 1, " J" },
+    { 2, 2, 1, 0, " M" },
+    { 2, 2, 1, 1, " M" },
+    { 2, 2, 2, 0, " W" },
+    { 2, 2, 2, 1, " W" },
+    { 2, 2, 3, 0, " T" },
+    { 2, 2, 3, 1, " T" },
+    { 2, 2, 4, 0, "h" },
+    { 2, 2, 4, 1, "h" },
+    { 2, 2, 5, 0, " Min." },
+    { 2, 2, 5, 1, " Min." },
+    { 2, 2, 6, 0, " Sek." },
+    { 2, 2, 6, 1, " Sek." },
+    { 2, 2, 7, 0, "ms" },
+    { 2, 2, 7, 1, " ms" },
+    { 2, 2, 8, 0, "\316\274s" },
+    { 2, 2, 8, 1, " \316\274s" },
+    { 2, 2, 9, 0, " ns" },
+    { 2, 2, 9, 1, " ns" },
+};
+
+static int intl_df_lang_supported(const char *tag)
+{
+    return !strncmp(tag, "en", 2) || !strncmp(tag, "id", 2) ||
+        !strncmp(tag, "de", 2);
+}
+
+static int intl_df_lang_of(const char *locale)
+{
+    if (!strncmp(locale, "id", 2))
+        return 1;
+    if (!strncmp(locale, "de", 2))
+        return 2;
+    return 0;
+}
+
+static const char *intl_df_unit_label(int lang, int style, int unit,
+                                      int plural)
+{
+    size_t i;
+    for (i = 0; i < countof(intl_df_unit_table); i++) {
+        const IntlDfUnitEntry *e = &intl_df_unit_table[i];
+        if (e->lang == lang && e->style == style && e->unit == unit &&
+            e->plural == plural)
+            return e->label;
+    }
+    return "";
+}
+
+static int intl_is_durationformat(MBJSContext *ctx, MBJSValueConst v)
+{
+    (void)ctx;
+    return MBJS_IsObject(v) && intl_durationformat_class_id != 0 &&
+        MBJS_GetClassID(v) == intl_durationformat_class_id;
+}
+
+/* number split into integer/group parts, tagged with the singular unit */
+static int intl_df_number_parts(MBJSContext *ctx, double v, int lang,
+                                int unit, MBJSValue arr, int *idx)
+{
+    char numbuf[64];
+    const char *uname = intl_df_unit_singular[unit];
+    const char *group = lang == 0 ? "," : ".";
+    int ilen, first = 1, i = 0, seg;
+
+    snprintf(numbuf, sizeof numbuf, "%.0f", v);
+    ilen = (int)strlen(numbuf);
+    while (i < ilen) {
+        if (!first && intl_add_rtf_part(ctx, arr, idx, "group", group, 1,
+                                        uname))
+            return -1;
+        seg = (ilen - i) % 3;
+        if (seg == 0)
+            seg = 3;
+        if (intl_add_rtf_part(ctx, arr, idx, "integer", numbuf + i, seg,
+                             uname))
+            return -1;
+        i += seg;
+        first = 0;
+    }
+    return 0;
+}
+
+static int intl_df_add_label(MBJSContext *ctx, MBJSValue arr, int *idx,
+                             const char *label, int unit)
+{
+    const char *uname = intl_df_unit_singular[unit];
+    if (label[0] == ' ') {
+        if (intl_add_rtf_part(ctx, arr, idx, "literal", " ", 1, uname))
+            return -1;
+        label++;
+    }
+    return intl_add_rtf_part(ctx, arr, idx, "unit", label, (int)strlen(label),
+                            uname);
+}
+
+static int intl_df_parse_duration_string(const char *s, double *vals,
+                                         int *present)
+{
+    int mode_time = 0;
+    if (*s++ != 'P')
+        return -1;
+    while (*s) {
+        char *end;
+        double v;
+        if (*s == 'T') {
+            mode_time = 1;
+            s++;
+            continue;
+        }
+        v = strtod(s, &end);
+        if (end == s || v < 0 || v != floor(v))
+            return -1;
+        s = end;
+        switch (*s) {
+        case 'Y':
+            vals[0] = v; present[0] = 1; break;
+        case 'M':
+            if (mode_time) { vals[5] = v; present[5] = 1; }
+            else { vals[1] = v; present[1] = 1; }
+            break;
+        case 'W':
+            vals[2] = v; present[2] = 1; break;
+        case 'D':
+            vals[3] = v; present[3] = 1; break;
+        case 'H':
+            vals[4] = v; present[4] = 1; break;
+        case 'S':
+            vals[6] = v; present[6] = 1; break;
+        default:
+            return -1;
+        }
+        s++;
+    }
+    return 0;
+}
+
+static int intl_df_read_duration(MBJSContext *ctx, MBJSValueConst dv,
+                                 double *vals, int *present)
+{
+    int i, any = 0;
+
+    for (i = 0; i < 10; i++) {
+        vals[i] = 0;
+        present[i] = 0;
+    }
+    if (MBJS_IsString(dv)) {
+        const char *s = MBJS_ToCString(ctx, dv);
+        int r;
+        if (!s)
+            return -1;
+        r = intl_df_parse_duration_string(s, vals, present);
+        MBJS_FreeCString(ctx, s);
+        if (r) {
+            MBJS_ThrowRangeError(ctx, "Invalid duration string");
+            return -1;
+        }
+        for (i = 0; i < 10; i++)
+            if (present[i])
+                any = 1;
+    } else if (MBJS_IsObject(dv)) {
+        for (i = 0; i < 10; i++) {
+            MBJSValue v = MBJS_GetPropertyStr(ctx, dv,
+                                              intl_df_unit_names[i]);
+            double d;
+            if (MBJS_IsException(v))
+                return -1;
+            if (!MBJS_IsUndefined(v)) {
+                if (MBJS_ToFloat64(ctx, &d, v)) {
+                    MBJS_FreeValue(ctx, v);
+                    return -1;
+                }
+                MBJS_FreeValue(ctx, v);
+                if (!isfinite(d) || d != floor(d)) {
+                    MBJS_ThrowRangeError(ctx,
+                        "Duration field %s is not a finite integer",
+                        intl_df_unit_names[i]);
+                    return -1;
+                }
+                if (d < 0) {
+                    MBJS_ThrowRangeError(ctx, "Duration was not valid");
+                    return -1;
+                }
+                vals[i] = d;
+                present[i] = 1;
+                any = 1;
+            } else {
+                MBJS_FreeValue(ctx, v);
+            }
+        }
+    }
+    if (!any) {
+        MBJS_ThrowTypeError(ctx, "Did not provide any valid Duration fields");
+        return -1;
+    }
+    return 0;
+}
+
+static MBJSValue intl_df_format_parts(MBJSContext *ctx, MBJSValueConst this_val,
+                                      int argc, MBJSValueConst *argv,
+                                      int want_parts)
+{
+    IntlDfData *d;
+    MBJSValueConst dv = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValue arr = MBJS_EXCEPTION, ret = MBJS_EXCEPTION;
+    double vals[10];
+    int present[10], shown[10];
+    int idx = 0, i, nword = 0, total, frag = 0, clock = 0, has_time;
+    char frac[16];
+    int frac_len = 0;
+
+    if (!intl_is_durationformat(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.DurationFormat expected");
+    d = MBJS_GetOpaque2(ctx, this_val, intl_durationformat_class_id);
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (intl_df_read_duration(ctx, dv, vals, present))
+        return MBJS_EXCEPTION;
+
+    has_time = present[4] || present[5] || present[6] || present[7] ||
+        present[8] || present[9];
+    if (d->style == 3 && has_time)
+        clock = 1;
+    for (i = 0; i < 10; i++) {
+        shown[i] = 0;
+        if (d->style == 3 && i >= 4)
+            continue;
+        shown[i] = vals[i] != 0 || d->unit_display[i];
+        if (shown[i])
+            nword++;
+    }
+    total = nword + clock;
+
+    if (clock) {
+        double sub = vals[7] * 1e6 + vals[8] * 1e3 + vals[9];
+        if (sub > 0) {
+            snprintf(frac, sizeof frac, "%09.0f", sub);
+            frac_len = 9;
+            while (frac_len > 0 && frac[frac_len - 1] == '0')
+                frac_len--;
+            if (d->frac_digits >= 0) {
+                frac_len = d->frac_digits;
+            }
+        } else if (d->frac_digits > 0) {
+            memset(frac, '0', 9);
+            frac_len = d->frac_digits;
+        }
+        if (frac_len > 9)
+            frac_len = 9;
+    }
+
+    arr = MBJS_NewArray(ctx);
+    if (MBJS_IsException(arr))
+        return MBJS_EXCEPTION;
+
+    for (i = 0; i < 10; i++) {
+        const char *label;
+        int style;
+        if (!shown[i])
+            continue;
+        if (frag > 0) {
+            const char *sep = (d->lang == 0 && d->style == 2) ? " " : ", ";
+            int last = frag == total - 1;
+            if (d->lang == 2 && last && total >= 3)
+                sep = " und ";
+            if (intl_add_rtf_part(ctx, arr, &idx, "literal", sep,
+                                 (int)strlen(sep), NULL))
+                goto fail;
+        }
+        if (intl_df_number_parts(ctx, vals[i], d->lang, i, arr, &idx))
+            goto fail;
+        style = d->unit_style[i];
+        if (style == 3)
+            style = 1;
+        label = intl_df_unit_label(d->lang, style, i, vals[i] == 1 ? 0 : 1);
+        if (intl_df_add_label(ctx, arr, &idx, label, i))
+            goto fail;
+        frag++;
+    }
+
+    if (clock) {
+        char numbuf[40];
+        int len;
+        const char *tsep = d->lang == 1 ? "." : ":";
+        const char *dsep = d->lang == 0 ? "." : ",";
+        if (frag > 0) {
+            const char *sep = (d->lang == 0 && d->style == 2) ? " " : ", ";
+            int last = frag == total - 1;
+            if (d->lang == 2 && last && total >= 3)
+                sep = " und ";
+            if (intl_add_rtf_part(ctx, arr, &idx, "literal", sep,
+                                 (int)strlen(sep), NULL))
+                goto fail;
+        }
+        len = snprintf(numbuf, sizeof numbuf, "%.0f", vals[4]);
+        if (intl_add_rtf_part(ctx, arr, &idx, "integer", numbuf, len,
+                             "hour"))
+            goto fail;
+        if (intl_add_rtf_part(ctx, arr, &idx, "literal", tsep, 1, NULL))
+            goto fail;
+        len = snprintf(numbuf, sizeof numbuf, "%02.0f", vals[5]);
+        if (intl_add_rtf_part(ctx, arr, &idx, "integer", numbuf, len,
+                             "minute"))
+            goto fail;
+        if (intl_add_rtf_part(ctx, arr, &idx, "literal", tsep, 1, NULL))
+            goto fail;
+        len = snprintf(numbuf, sizeof numbuf, "%02.0f", vals[6]);
+        if (intl_add_rtf_part(ctx, arr, &idx, "integer", numbuf, len,
+                             "second"))
+            goto fail;
+        if (frac_len > 0) {
+            if (intl_add_rtf_part(ctx, arr, &idx, "literal", dsep, 1,
+                                 "second"))
+                goto fail;
+            if (intl_add_rtf_part(ctx, arr, &idx, "fraction", frac,
+                                 frac_len, "second"))
+                goto fail;
+        }
+    }
+
+    if (want_parts) {
+        ret = arr;
+        arr = MBJS_UNDEFINED;
+    } else {
+        ret = intl_rtf_join_parts(ctx, arr);
+    }
+fail:
+    MBJS_FreeValue(ctx, arr);
+    return ret;
+}
+
+static MBJSValue intl_durationformat_format(MBJSContext *ctx,
+                                           MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv)
+{
+    return intl_df_format_parts(ctx, this_val, argc, argv, 0);
+}
+
+static MBJSValue intl_durationformat_format_to_parts(MBJSContext *ctx,
+                                                     MBJSValueConst this_val,
+                                                     int argc,
+                                                     MBJSValueConst *argv)
+{
+    return intl_df_format_parts(ctx, this_val, argc, argv, 1);
+}
+
+static MBJSValue intl_durationformat_resolved_options(MBJSContext *ctx,
+                                                      MBJSValueConst this_val,
+                                                      int argc,
+                                                      MBJSValueConst *argv)
+{
+    static const char *const style_names[] = {
+        "long", "short", "narrow", "digital", "numeric"
+    };
+    static const char *const display_names[] = { "auto", "always" };
+    IntlDfData *d;
+    MBJSValue obj;
+    int i;
+    (void)argc;
+    (void)argv;
+
+    if (!intl_is_durationformat(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.DurationFormat expected");
+    d = MBJS_GetOpaque2(ctx, this_val, intl_durationformat_class_id);
+    if (!d)
+        return MBJS_EXCEPTION;
+    obj = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj))
+        return MBJS_EXCEPTION;
+    if (MBJS_SetPropertyStr(ctx, obj, "locale",
+                            MBJS_NewString(ctx, d->locale)) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "numberingSystem",
+                            MBJS_NewString(ctx, d->nu[0] ? d->nu : "latn")) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "style",
+                            MBJS_NewString(ctx, style_names[d->style])) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
+    if (d->frac_digits >= 0 &&
+        MBJS_SetPropertyStr(ctx, obj, "fractionalDigits",
+                            MBJS_NewInt32(ctx, d->frac_digits)) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
+    for (i = 0; i < 10; i++) {
+        char namebuf[24];
+        snprintf(namebuf, sizeof namebuf, "%sDisplay", intl_df_unit_names[i]);
+        if (MBJS_SetPropertyStr(ctx, obj, intl_df_unit_names[i],
+                                MBJS_NewString(ctx,
+                                    style_names[d->unit_style[i]])) < 0 ||
+            MBJS_SetPropertyStr(ctx, obj, namebuf,
+                                MBJS_NewString(ctx,
+                                    display_names[d->unit_display[i]])) < 0) {
+            MBJS_FreeValue(ctx, obj);
+            return MBJS_EXCEPTION;
+        }
+    }
+    return obj;
+}
+
+static MBJSValue intl_durationformat_ctor(MBJSContext *ctx,
+                                          MBJSValueConst new_target,
+                                          int argc, MBJSValueConst *argv)
+{
+    MBJSValueConst locales = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    static const char *const styles[] = {
+        "long", "short", "narrow", "digital", "numeric"
+    };
+    static const char *const unit_styles[] = {
+        "long", "short", "narrow", "numeric"
+    };
+    static const char *const displays[] = { "auto", "always" };
+    const char *style_s, *us, *ds;
+    MBJSValue locale = MBJS_UNDEFINED, obj = MBJS_UNDEFINED, nuv;
+    IntlDfData *d = NULL;
+    char namebuf[24];
+    int i, style, frac;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx,
+            "Constructor Intl.DurationFormat requires 'new'");
+    if (MBJS_IsNull(options))
+        return MBJS_ThrowTypeError(ctx,
+            "Intl.DurationFormat options must be an object");
+    if (intl_read_enum_opt(ctx, options, "style", styles, 5, "short",
+                          &style_s))
+        return MBJS_EXCEPTION;
+    style = 1;
+    for (i = 0; i < 5; i++)
+        if (!strcmp(style_s, styles[i]))
+            style = i;
+    if (style == 4)
+        style = 3;
+
+    locale = intl_negotiate_locale(ctx, locales, intl_df_lang_supported);
+    if (MBJS_IsException(locale))
+        return MBJS_EXCEPTION;
+    obj = MBJS_NewObjectClass(ctx, intl_durationformat_class_id);
+    if (MBJS_IsException(obj))
+        goto fail;
+    d = mbjs_malloc_rt(MBJS_GetRuntime(ctx), sizeof *d);
+    if (!d) {
+        MBJS_ThrowOutOfMemory(ctx);
+        goto fail;
+    }
+    memset(d, 0, sizeof *d);
+    {
+        const char *ls = MBJS_ToCString(ctx, locale);
+        if (!ls)
+            goto fail;
+        snprintf(d->locale, sizeof d->locale, "%s", ls);
+        MBJS_FreeCString(ctx, ls);
+    }
+    d->lang = intl_df_lang_of(d->locale);
+    d->style = style;
+    d->frac_digits = -1;
+
+    for (i = 0; i < 10; i++) {
+        snprintf(namebuf, sizeof namebuf, "%s", intl_df_unit_names[i]);
+        if (intl_read_enum_opt(ctx, options, namebuf, unit_styles, 4,
+                              style == 3 ? "short" : styles[style], &us))
+            goto fail;
+        d->unit_style[i] = 1;
+        {
+            int k;
+            for (k = 0; k < 4; k++)
+                if (!strcmp(us, unit_styles[k]))
+                    d->unit_style[i] = k;
+        }
+        snprintf(namebuf, sizeof namebuf, "%sDisplay",
+                 intl_df_unit_names[i]);
+        if (intl_read_enum_opt(ctx, options, namebuf, displays, 2, "auto",
+                              &ds))
+            goto fail;
+        d->unit_display[i] = !strcmp(ds, "always");
+    }
+
+    if (intl_read_number_opt(ctx, options, "fractionalDigits", 0, 9, &frac))
+        goto fail;
+    /* intl_read_number_opt floors, so reject 1.5 and -1 explicitly */
+    {
+        MBJSValue fv = intl_read_value_opt(ctx, options, "fractionalDigits");
+        double fd;
+        if (MBJS_IsException(fv))
+            goto fail;
+        if (!MBJS_IsUndefined(fv)) {
+            if (MBJS_ToFloat64(ctx, &fd, fv)) {
+                MBJS_FreeValue(ctx, fv);
+                goto fail;
+            }
+            MBJS_FreeValue(ctx, fv);
+            if (!(fd >= 0 && fd <= 9 && fd == floor(fd))) {
+                MBJS_ThrowRangeError(ctx,
+                    "fractionalDigits value is out of range");
+                goto fail;
+            }
+            d->frac_digits = (int)fd;
+        } else {
+            MBJS_FreeValue(ctx, fv);
+        }
+    }
+
+    nuv = intl_read_value_opt(ctx, options, "numberingSystem");
+    if (MBJS_IsException(nuv))
+        goto fail;
+    if (!MBJS_IsUndefined(nuv)) {
+        char *s = (char *)MBJS_ToCString(ctx, nuv);
+        int bad;
+        if (!s) {
+            MBJS_FreeValue(ctx, nuv);
+            goto fail;
+        }
+        bad = intl_check_unicode_type(ctx, "numberingSystem", s);
+        if (!bad)
+            snprintf(d->nu, sizeof d->nu, "%s", s);
+        MBJS_FreeCString(ctx, s);
+        MBJS_FreeValue(ctx, nuv);
+        if (bad)
+            goto fail;
+    } else {
+        MBJS_FreeValue(ctx, nuv);
+    }
+
+    if (MBJS_SetOpaque(obj, d) < 0)
+        goto fail;
+    d = NULL;
+    MBJS_FreeValue(ctx, locale);
+    return obj;
+fail:
+    if (d)
+        mbjs_free_rt(MBJS_GetRuntime(ctx), d);
+    MBJS_FreeValue(ctx, obj);
+    MBJS_FreeValue(ctx, locale);
+    return MBJS_EXCEPTION;
+}
+
+static void intl_durationformat_finalizer(MBJSRuntime *rt, MBJSValueConst obj)
+{
+    IntlDfData *d = MBJS_GetOpaque(obj, intl_durationformat_class_id);
+    if (d) {
+        MBJS_SetOpaque(obj, NULL);
+        mbjs_free_rt(rt, d);
+    }
+}
+
+static const MBJSClassDef intl_durationformat_class_def = {
+    "Intl.DurationFormat",
+    .finalizer = intl_durationformat_finalizer,
+};
+
+static const MBJSCFunctionListEntry intl_durationformat_proto_funcs[] = {
+    MBJS_CFUNC_DEF("format", 1, intl_durationformat_format),
+    MBJS_CFUNC_DEF("formatToParts", 1, intl_durationformat_format_to_parts),
+    MBJS_CFUNC_DEF("resolvedOptions", 0,
+                   intl_durationformat_resolved_options),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Intl.DurationFormat",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry intl_durationformat_funcs[] = {
+    MBJS_CFUNC_DEF("supportedLocalesOf", 1, intl_num_supported_locales_of),
+};
+
+
+/* ── DateTimeFormat ──────────────────────────────────────────── */
+
+/* timezone table: standard + DST offsets for common IANA zones.
+   DST rules are the modern Sunday-based US/EU/IL/AU/NZ rules, matching
+   the boot-prelude shim this replaces. */
+typedef struct IntlDtfZone {
+    const char *id;
+    int std_off, dst_off;
+    char rule;
+} IntlDtfZone;
+
+static const IntlDtfZone intl_dtf_zones[] = {
+    { "utc", 0, 0, 0 },
+    { "etc/utc", 0, 0, 0 },
+    { "etc/gmt", 0, 0, 0 },
+    { "america/new_york", -18000, -14400, 'U' },
+    { "america/chicago", -21600, -18000, 'U' },
+    { "america/denver", -25200, -21600, 'U' },
+    { "america/los_angeles", -28800, -25200, 'U' },
+    { "america/vegas", -28800, -25200, 'U' },
+    { "america/anchorage", -32400, -28800, 'U' },
+    { "america/halifax", -14400, -10800, 'U' },
+    { "america/toronto", -18000, -14400, 'U' },
+    { "america/vancouver", -28800, -25200, 'U' },
+    { "america/edmonton", -25200, -21600, 'U' },
+    { "america/monterrey", -21600, -18000, 'U' },
+    { "america/panama", -18000, -18000, 0 },
+    { "america/bogota", -18000, -18000, 0 },
+    { "america/lima", -18000, -18000, 0 },
+    { "america/sao_paulo", -10800, -10800, 0 },
+    { "america/mexico_city", -21600, -21600, 0 },
+    { "europe/london", 0, 3600, 'E' },
+    { "europe/dublin", 0, 3600, 'E' },
+    { "europe/paris", 3600, 7200, 'E' },
+    { "europe/berlin", 3600, 7200, 'E' },
+    { "europe/madrid", 3600, 7200, 'E' },
+    { "europe/rome", 3600, 7200, 'E' },
+    { "europe/amsterdam", 3600, 7200, 'E' },
+    { "europe/brussels", 3600, 7200, 'E' },
+    { "europe/vienna", 3600, 7200, 'E' },
+    { "europe/stockholm", 3600, 7200, 'E' },
+    { "europe/oslo", 3600, 7200, 'E' },
+    { "europe/copenhagen", 3600, 7200, 'E' },
+    { "europe/prague", 3600, 7200, 'E' },
+    { "europe/warsaw", 3600, 7200, 'E' },
+    { "europe/budapest", 3600, 7200, 'E' },
+    { "europe/zurich", 3600, 7200, 'E' },
+    { "europe/athens", 3600, 7200, 'E' },
+    { "europe/moscow", 10800, 10800, 0 },
+    { "europe/istanbul", 10800, 10800, 0 },
+    { "asia/tokyo", 32400, 32400, 0 },
+    { "asia/seoul", 32400, 32400, 0 },
+    { "asia/shanghai", 28800, 28800, 0 },
+    { "asia/hong_kong", 28800, 28800, 0 },
+    { "asia/singapore", 28800, 28800, 0 },
+    { "asia/kolkata", 19800, 19800, 0 },
+    { "asia/kathmandu", 20700, 20700, 0 },
+    { "asia/bangkok", 25200, 25200, 0 },
+    { "asia/jakarta", 25200, 25200, 0 },
+    { "asia/manila", 28800, 28800, 0 },
+    { "asia/dubai", 14400, 14400, 0 },
+    { "asia/riyadh", 14400, 14400, 0 },
+    { "asia/tehran", 12600, 12600, 0 },
+    { "asia/jerusalem", 7200, 10800, 'I' },
+    { "australia/sydney", 36000, 39600, 'A' },
+    { "australia/melbourne", 36000, 39600, 'A' },
+    { "australia/brisbane", 36000, 36000, 0 },
+    { "australia/perth", 28800, 28800, 0 },
+    { "australia/adelaide", 34200, 37800, 'A' },
+    { "australia/darwin", 30600, 30600, 0 },
+    { "pacific/auckland", 43200, 46800, 'N' },
+    { "pacific/honolulu", -36000, -36000, 0 },
+    { "africa/johannesburg", 7200, 7200, 0 },
+    { "africa/lagos", 3600, 3600, 0 },
+    { "africa/nairobi", 10800, 10800, 0 },
+    { "africa/accra", 0, 0, 0 },
+};
+
+typedef struct IntlDtfArea {
+    const char *area;
+    const char *names;
+} IntlDtfArea;
+
+static const IntlDtfArea intl_dtf_areas[] = {
+    { "factory", "gmt uct utc universal zulu" },
+    { "africa", "abidjan accra addis_ababa algiers asmera bamako bangui banjul bissau blantyre brazzaville bujumbura cairo casablanca ceuta conakry dakar dar_es_salaam djibouti douala el_aaiun freetown gaborone harare johannesburg juba kampala khartoum kigali kinshasa lagos libreville lome luanda lubumbashi lusaka malabo maputo maseru mbabane mogadishu monrovia nairobi ndjamena niamey nouakchott ouagadougou porto-novo sao_tome tripoli tunis windhoek" },
+    { "america", "adak anchorage anguilla antigua araguaina argentina/la_rioja argentina/rio_gallegos argentina/salta argentina/san_juan argentina/san_luis argentina/tucuman argentina/ushuaia aruba asuncion bahia bahia_banderas barbados belem belize blanc-sablon boa_vista bogota boise buenos_aires cambridge_bay campo_grande cancun caracas catamarca cayenne cayman chicago chihuahua ciudad_juarez coral_harbour cordoba costa_rica coyhaique creston cuiaba curacao danmarkshavn dawson dawson_creek denver detroit dominica edmonton eirunepe el_salvador fort_nelson fortaleza glace_bay godthab goose_bay grand_turk grenada guadeloupe guatemala guayaquil guyana halifax havana hermosillo indiana/knox indiana/marengo indiana/petersburg indiana/tell_city indiana/vevay indiana/vincennes indiana/winamac indianapolis inuvik iqaluit jamaica jujuy juneau kentucky/monticello kralendijk la_paz lima los_angeles louisville lower_princes maceio managua manaus marigot martinique matamoros mazatlan mendoza menominee merida metlakatla mexico_city miquelon moncton monterrey montevideo montserrat nassau new_york nome noronha north_dakota/beulah north_dakota/center north_dakota/new_salem ojinaga panama paramaribo phoenix port-au-prince port_of_spain porto_velho puerto_rico punta_arenas rankin_inlet recife regina resolute rio_branco santarem santiago santo_domingo sao_paulo scoresbysund sitka st_barthelemy st_johns st_kitts st_lucia st_thomas st_vincent swift_current tegucigalpa thule tijuana toronto tortola vancouver whitehorse winnipeg yakutat" },
+    { "antarctica", "casey davis dumontdurville macquarie mawson mcmurdo palmer rothera syowa troll vostok" },
+    { "arctic", "longyearbyen" },
+    { "asia", "aden almaty amman anadyr aqtau aqtobe ashgabat atyrau baghdad bahrain baku bangkok barnaul beirut bishkek brunei calcutta chita colombo damascus dhaka dili dubai dushanbe famagusta gaza hebron hong_kong hovd irkutsk jakarta jayapura jerusalem kabul kamchatka karachi katmandu khandyga krasnoyarsk kuala_lumpur kuching kuwait macau magadan makassar manila muscat nicosia novokuznetsk novosibirsk omsk oral phnom_penh pontianak pyongyang qatar qostanay qyzylorda rangoon riyadh saigon sakhalin samarkand seoul shanghai singapore srednekolymsk taipei tashkent tbilisi tehran thimphu tokyo tomsk ulaanbaatar urumqi ust-nera vientiane vladivostok yakutsk yekaterinburg yerevan" },
+    { "atlantic", "azores bermuda canary cape_verde faeroe madeira reykjavik south_georgia st_helena stanley" },
+    { "australia", "adelaide brisbane broken_hill darwin eucla hobart lindeman lord_howe melbourne perth sydney" },
+    { "etc", "gmt greenwich uct utc universal unknown zulu" },
+    { "europe", "amsterdam andorra astrakhan athens belgrade berlin bratislava brussels bucharest budapest busingen chisinau copenhagen dublin gibraltar guernsey helsinki isle_of_man istanbul jersey kaliningrad kiev kirov lisbon ljubljana london luxembourg madrid malta mariehamn minsk monaco moscow oslo paris podgorica prague riga rome samara san_marino sarajevo saratov simferopol skopje sofia stockholm tallinn tirane ulyanovsk vaduz vatican vienna vilnius volgograd warsaw zagreb zurich" },
+    { "indian", "antananarivo chagos christmas cocos comoro kerguelen mahe maldives mauritius mayotte reunion" },
+    { "pacific", "apia auckland bougainville chatham easter efate enderbury fakaofo fiji funafuti galapagos gambier guadalcanal guam honolulu kiritimati kosrae kwajalein majuro marquesas midway nauru niue norfolk noumea pago_pago palau pitcairn ponape port_moresby rarotonga saipan tahiti tarawa tongatapu truk wake wallis" },
+};
+
+static const char *const intl_dtf_months_en[] = {
+    "January", "February", "March", "April", "May", "June", "July",
+    "August", "September", "October", "November", "December",
+};
+static const char *const intl_dtf_months_short_en[] = {
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+    "Nov", "Dec",
+};
+static const char *const intl_dtf_weekdays_en[] = {
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+    "Saturday",
+};
+static const char *const intl_dtf_weekdays_short_en[] = {
+    "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat",
+};
+static const char *const intl_dtf_months_id[] = {
+    "Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli",
+    "Agustus", "September", "Oktober", "November", "Desember",
+};
+static const char *const intl_dtf_months_short_id[] = {
+    "Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt",
+    "Nov", "Des",
+};
+static const char *const intl_dtf_weekdays_id[] = {
+    "Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu",
+};
+static const char *const intl_dtf_weekdays_short_id[] = {
+    "Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab",
+};
+static const char *const intl_dtf_months_de[] = {
+    "Januar", "Februar", "M\303\244rz", "April", "Mai", "Juni", "Juli",
+    "August", "September", "Oktober", "November", "Dezember",
+};
+static const char *const intl_dtf_months_short_de[] = {
+    "Jan.", "Feb.", "M\303\244rz", "Apr.", "Mai", "Juni", "Juli", "Aug.",
+    "Sept.", "Okt.", "Nov.", "Dez.",
+};
+static const char *const intl_dtf_weekdays_de[] = {
+    "Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag",
+    "Samstag",
+};
+static const char *const intl_dtf_weekdays_short_de[] = {
+    "So.", "Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa.",
+};
+
+typedef struct IntlDtfLocale {
+    const char *const *months;
+    const char *const *months_short;
+    const char *const *weekdays;
+    const char *const *weekdays_short;
+    int h12_default;
+    char order; /* 'M' month first, 'D' day first */
+    const char *time_sep;
+    const char *dec_sep;
+} IntlDtfLocale;
+
+static const IntlDtfLocale intl_dtf_locales[] = {
+    { intl_dtf_months_en, intl_dtf_months_short_en, intl_dtf_weekdays_en,
+      intl_dtf_weekdays_short_en, 1, 'M', ":", "." },
+    { intl_dtf_months_id, intl_dtf_months_short_id, intl_dtf_weekdays_id,
+      intl_dtf_weekdays_short_id, 0, 'D', ".", "," },
+    { intl_dtf_months_de, intl_dtf_months_short_de, intl_dtf_weekdays_de,
+      intl_dtf_weekdays_short_de, 0, 'D', ":", "," },
+};
+
+static const char *const intl_dtf_date_styles[] = {
+    "full", "long", "medium", "short",
+};
+static const char *const intl_dtf_num_styles[] = { "numeric", "2-digit" };
+static const char *const intl_dtf_month_styles[] = {
+    "numeric", "2-digit", "long", "short", "narrow",
+};
+static const char *const intl_dtf_wd_styles[] = { "long", "short", "narrow" };
+static const char *const intl_dtf_hour_cycles[] = {
+    "h11", "h12", "h23", "h24",
+};
+
+static int intl_dtf_lang(const char *locale)
+{
+    if (locale[0] == 'i' && locale[1] == 'd' &&
+        (!locale[2] || locale[2] == '-'))
+        return 1;
+    if (locale[0] == 'd' && locale[1] == 'e' &&
+        (!locale[2] || locale[2] == '-'))
+        return 2;
+    return 0;
+}
+
+static int intl_dtf_lang_supported(const char *s)
+{
+    char lang[16];
+    int n = 0;
+    while (s[n] && s[n] != '-' && n < 15) {
+        lang[n] = (char)intl_lower_c((unsigned char)s[n]);
+        n++;
+    }
+    lang[n] = '\0';
+    return !strcmp(lang, "en") || !strcmp(lang, "id") || !strcmp(lang, "de");
+}
+
+static int intl_dtf_is_en_gb(const char *locale)
+{
+    return locale[0] == 'e' && locale[1] == 'n' && locale[2] == '-' &&
+        (locale[3] == 'G' || locale[3] == 'g') &&
+        (locale[4] == 'B' || locale[4] == 'b');
+}
+
+/* -u-hc- extension: 0 h11, 1 h12, 2 h23, 3 h24, -1 none */
+static int intl_dtf_hc_ext(const char *locale)
+{
+    const char *p = locale;
+    while ((p = strstr(p, "-hc-")) != NULL) {
+        if (p[4] == 'h' && p[5] == '1' && p[6] == '1')
+            return 0;
+        if (p[4] == 'h' && p[5] == '1' && p[6] == '2')
+            return 1;
+        if (p[4] == 'h' && p[5] == '2' && p[6] == '3')
+            return 2;
+        if (p[4] == 'h' && p[5] == '2' && p[6] == '4')
+            return 3;
+        p += 4;
+    }
+    return -1;
+}
+
+/* proleptic Gregorian civil date math (Howard Hinnant) */
+static long long intl_days_from_civil(int y, int m, int d)
+{
+    long long era, yoe, doy, doe;
+    y -= m <= 2;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = y - era * 400;
+    doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+static void intl_civil_from_days(long long z, int *py, int *pm, int *pd)
+{
+    long long era, doe, yoe, y, doy, mp, d, m;
+    z += 719468;
+    era = (z >= 0 ? z : z - 146096) / 146097;
+    doe = z - era * 146097;
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    y = yoe + era * 400;
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp = (5 * doy + 2) / 153;
+    d = doy - (153 * mp + 2) / 5 + 1;
+    m = mp < 10 ? mp + 3 : mp - 9;
+    y += m <= 2;
+    *py = (int)y;
+    *pm = (int)m;
+    *pd = (int)d;
+}
+
+static int intl_dtf_weekday(long long days)
+{
+    return (int)(((days + 4) % 7 + 7) % 7);
+}
+
+static long long intl_dtf_utc_from(int y, int mo, int d, int h, int mi, int s)
+{
+    return intl_days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s;
+}
+
+static int intl_dtf_nth_dow(int y, int mo, int dow, int n)
+{
+    int first = intl_dtf_weekday(intl_days_from_civil(y, mo, 1));
+    return 1 + ((dow - first + 7) % 7) + (n - 1) * 7;
+}
+
+static int intl_dtf_last_dow(int y, int mo, int dow)
+{
+    long long z = intl_days_from_civil(y, mo + 1, 1) - 1;
+    int yy, mm, last_day;
+    intl_civil_from_days(z, &yy, &mm, &last_day);
+    return last_day - ((intl_dtf_weekday(z) - dow + 7) % 7);
+}
+
+static void intl_dtf_transitions(char rule, int year, int std_off,
+                                 int dst_off, long long t[2])
+{
+    switch (rule) {
+    case 'U':
+        t[0] = intl_dtf_utc_from(year, 3, intl_dtf_nth_dow(year, 3, 0, 2),
+                                2, 0, 0) - std_off;
+        t[1] = intl_dtf_utc_from(year, 11, intl_dtf_nth_dow(year, 11, 0, 1),
+                                2, 0, 0) - dst_off;
+        break;
+    case 'E':
+        t[0] = intl_dtf_utc_from(year, 3, intl_dtf_last_dow(year, 3, 0),
+                                1, 0, 0);
+        t[1] = intl_dtf_utc_from(year, 10, intl_dtf_last_dow(year, 10, 0),
+                                1, 0, 0);
+        break;
+    case 'I':
+        t[0] = intl_dtf_utc_from(year, 3, intl_dtf_nth_dow(year, 3, 0, 3),
+                                2, 0, 0) - std_off;
+        t[1] = intl_dtf_utc_from(year, 10, intl_dtf_last_dow(year, 10, 0),
+                                2, 0, 0) - dst_off;
+        break;
+    case 'A':
+        t[0] = intl_dtf_utc_from(year, 10, intl_dtf_nth_dow(year, 10, 0, 1),
+                                2, 0, 0) - std_off;
+        t[1] = intl_dtf_utc_from(year + 1, 4,
+                                intl_dtf_nth_dow(year + 1, 4, 0, 1),
+                                3, 0, 0) - dst_off;
+        break;
+    case 'N':
+        t[0] = intl_dtf_utc_from(year, 9, intl_dtf_last_dow(year, 9, 0),
+                                2, 0, 0) - std_off;
+        t[1] = intl_dtf_utc_from(year + 1, 4,
+                                intl_dtf_nth_dow(year + 1, 4, 0, 1),
+                                3, 0, 0) - dst_off;
+        break;
+    default:
+        t[0] = t[1] = 0;
+    }
+}
+
+static int intl_dtf_tz_offset(const IntlDtfZone *z, double epoch_sec)
+{
+    int y, mo, d, yy;
+    long long t[2];
+
+    if (z->dst_off == z->std_off)
+        return z->std_off;
+    intl_civil_from_days((long long)floor(epoch_sec / 86400.0), &y, &mo, &d);
+    for (yy = y - 1; yy <= y + 1; yy++) {
+        intl_dtf_transitions(z->rule, yy, z->std_off, z->dst_off, t);
+        if (epoch_sec >= (double)t[0] && epoch_sec < (double)t[1])
+            return z->dst_off;
+    }
+    return z->std_off;
+}
+
+static int intl_dtf_local_offset(double epoch_sec)
+{
+    time_t t = (time_t)epoch_sec;
+    struct tm gt = *gmtime(&t);
+    return (int)((double)mktime(&gt) - epoch_sec);
+}
+
+static int intl_token_contains(const char *list, const char *tok)
+{
+    int tl = (int)strlen(tok);
+    const char *p = list;
+    while ((p = strstr(p, tok)) != NULL) {
+        if ((p == list || p[-1] == ' ') && (p[tl] == ' ' || p[tl] == '\0'))
+            return 1;
+        p += tl;
+    }
+    return 0;
+}
+
+static void intl_dtf_lower(const char *s, char *buf, int bufsize)
+{
+    int n = 0;
+    while (s[n] && n < bufsize - 1) {
+        buf[n] = (char)intl_lower_c((unsigned char)s[n]);
+        n++;
+    }
+    buf[n] = '\0';
+}
+
+static const IntlDtfZone *intl_dtf_zone_find(const char *lower)
+{
+    int i;
+    for (i = 0; i < (int)countof(intl_dtf_zones); i++)
+        if (!strcmp(intl_dtf_zones[i].id, lower))
+            return &intl_dtf_zones[i];
+    return NULL;
+}
+
+static int intl_dtf_known_zone(const char *id)
+{
+    char lower[128];
+    const char *slash;
+    int i;
+
+    intl_dtf_lower(id, lower, sizeof(lower));
+    slash = strchr(lower, '/');
+    if (!slash) {
+        /* the shim's TZ_NAMES[""] is undefined: single names never match */
+        return 0;
+    }
+    {
+        int area_len = (int)(slash - lower);
+        const char *loc = slash + 1;
+        char area[32];
+        if (area_len >= (int)sizeof(area))
+            return 0;
+        memcpy(area, lower, area_len);
+        area[area_len] = '\0';
+        if (!strcmp(area, "etc")) {
+            int k;
+            if (!strcmp(loc, "utc") || !strcmp(loc, "gmt"))
+                return 1;
+            if (strncmp(loc, "gmt", 3) || (loc[3] != '+' && loc[3] != '-'))
+                return 0;
+            for (k = 4; loc[k] >= '0' && loc[k] <= '9'; k++)
+                ;
+            return loc[k] == '\0' && k > 4 && k <= 6;
+        }
+        for (i = 0; i < (int)countof(intl_dtf_areas); i++)
+            if (!strcmp(intl_dtf_areas[i].area, area))
+                return intl_token_contains(intl_dtf_areas[i].names, loc);
+    }
+    return 0;
+}
+
+static void intl_dtf_canon_tz(const char *lower, char *buf, int bufsize)
+{
+    const char *slash = strchr(lower, '/');
+    int n = 0;
+    if (!slash) {
+        snprintf(buf, bufsize, "%s", !strcmp(lower, "utc") ? "UTC" : lower);
+        return;
+    }
+    if (!strcmp(lower, "etc/utc") || !strcmp(lower, "etc/gmt")) {
+        snprintf(buf, bufsize, "UTC");
+        return;
+    }
+    buf[n++] = (char)intl_upper_c((unsigned char)lower[0]);
+    {
+        const char *p = lower + 1;
+        while (p < slash && n < bufsize - 1)
+            buf[n++] = *p++;
+    }
+    buf[n++] = '/';
+    {
+        const char *p = slash + 1;
+        int start = 1;
+        if (!strncmp(p, "gmt", 3) && (p[3] == '+' || p[3] == '-')) {
+            if (n < bufsize - 4) {
+                memcpy(buf + n, "GMT", 3);
+                n += 3;
+            }
+            p += 3;
+            while (*p && n < bufsize - 1)
+                buf[n++] = *p++;
+        } else {
+            while (*p && n < bufsize - 1) {
+                if (*p == '_') {
+                    buf[n++] = '_';
+                    start = 1;
+                } else {
+                    buf[n++] = start
+                        ? (char)intl_upper_c((unsigned char)*p) : *p;
+                    start = 0;
+                }
+                p++;
+            }
+        }
+    }
+    buf[n] = '\0';
+}
+
+/* fixed offset "+hh", "-hh:mm", "+hhmm": sentinel -2147483647 if no match */
+static int intl_dtf_fixed_offset(const char *tz)
+{
+    const char *p = tz;
+    int sign, h = 0, m = 0, n = 0;
+
+    if (*p != '+' && *p != '-')
+        return -2147483647;
+    sign = *p == '-' ? -1 : 1;
+    p++;
+    while (*p >= '0' && *p <= '9' && n < 2) {
+        h = h * 10 + (*p - '0');
+        p++;
+        n++;
+    }
+    if (n == 0)
+        return -2147483647;
+    if (*p == ':')
+        p++;
+    if (*p) {
+        int k = 0;
+        while (*p >= '0' && *p <= '9' && k < 2) {
+            m = m * 10 + (*p - '0');
+            p++;
+            k++;
+        }
+        if (k != 2 || *p)
+            return -2147483647;
+    }
+    return sign * (h * 3600 + m * 60);
+}
+
+static MBJSClassID intl_datetimeformat_class_id;
+
+static int intl_is_datetimeformat(MBJSContext *ctx, MBJSValueConst v)
+{
+    (void)ctx;
+    return MBJS_IsObject(v) && intl_datetimeformat_class_id != 0 &&
+        MBJS_GetClassID(v) == intl_datetimeformat_class_id;
+}
+
+/* optional hidden string property: NULL when absent */
+static char *intl_dtf_opt_str(MBJSContext *ctx, MBJSValueConst this_val,
+                              const char *name)
+{
+    MBJSValue v = MBJS_GetPropertyStr(ctx, this_val, name);
+    char *s;
+    if (MBJS_IsException(v))
+        return NULL;
+    if (MBJS_IsUndefined(v)) {
+        MBJS_FreeValue(ctx, v);
+        return NULL;
+    }
+    s = (char *)MBJS_ToCString(ctx, v);
+    MBJS_FreeValue(ctx, v);
+    return s;
+}
+
+static int intl_dtf_int_prop(MBJSContext *ctx, MBJSValueConst this_val,
+                             const char *name, int def)
+{
+    MBJSValue v = MBJS_GetPropertyStr(ctx, this_val, name);
+    int32_t x;
+    if (MBJS_IsException(v))
+        return def;
+    if (MBJS_IsUndefined(v)) {
+        MBJS_FreeValue(ctx, v);
+        return def;
+    }
+    if (MBJS_ToInt32(ctx, &x, v))
+        x = def;
+    MBJS_FreeValue(ctx, v);
+    return x;
+}
+
+static int intl_dtf_bool_prop(MBJSContext *ctx, MBJSValueConst this_val,
+                              const char *name, int def)
+{
+    MBJSValue v = MBJS_GetPropertyStr(ctx, this_val, name);
+    int b;
+    if (MBJS_IsException(v))
+        return def;
+    b = MBJS_ToBool(ctx, v);
+    MBJS_FreeValue(ctx, v);
+    return b < 0 ? def : b;
+}
+
+static int intl_dtf_set_opt(MBJSContext *ctx, MBJSValueConst obj,
+                            const char *name, const char *val)
+{
+    MBJSValue v = val ? MBJS_NewString(ctx, val) : MBJS_UNDEFINED;
+    return MBJS_DefinePropertyValueStr(ctx, obj, name, v,
+                                      MBJS_PROP_WRITABLE |
+                                      MBJS_PROP_CONFIGURABLE);
+}
+
+static void intl_dtf_fields(double msec, int *py, int *pmo, int *pd, int *pwd,
+                            int *ph, int *pmi, int *ps, int *pms)
+{
+    long long days = (long long)floor(msec / 86400000.0);
+    long long r = (long long)(msec - (double)days * 86400000.0);
+    intl_civil_from_days(days, py, pmo, pd);
+    *pwd = intl_dtf_weekday(days);
+    *ph = (int)(r / 3600000);
+    *pmi = (int)(r / 60000 % 60);
+    *ps = (int)(r / 1000 % 60);
+    *pms = (int)(r % 1000);
+}
+
+/* time value of a DateTimeFormat argument in milliseconds */
+static int intl_dtf_time_ms(MBJSContext *ctx, MBJSValueConst value,
+                            double *out)
+{
+    if (MBJS_IsUndefined(value)) {
+        *out = (double)time(NULL) * 1000.0;
+        return 0;
+    }
+    if (MBJS_IsObject(value) && MBJS_GetClassID(value) == MBJS_CLASS_DATE) {
+        MBJSValue dv = MBJS_VALUE_GET_OBJ(value)->u.object_data;
+        if (MBJS_IsNumber(dv) && !MBJS_ToFloat64(ctx, out, dv))
+            return 0;
+        *out = NAN;
+        return 0;
+    }
+    {
+        MBJSValue global = MBJS_GetGlobalObject(ctx);
+        MBJSValue date_ctor = MBJS_GetPropertyStr(ctx, global, "Date");
+        MBJSValue dobj, dv;
+        int rc = 0;
+        MBJS_FreeValue(ctx, global);
+        if (MBJS_IsException(date_ctor))
+            return -1;
+        dobj = MBJS_CallConstructor(ctx, date_ctor, 1, &value);
+        MBJS_FreeValue(ctx, date_ctor);
+        if (MBJS_IsException(dobj))
+            return -1;
+        dv = MBJS_VALUE_GET_OBJ(dobj)->u.object_data;
+        if (MBJS_IsNumber(dv)) {
+            if (MBJS_ToFloat64(ctx, out, dv))
+                rc = -1;
+        } else {
+            *out = NAN;
+        }
+        MBJS_FreeValue(ctx, dobj);
+        return rc;
+    }
+}
+
+static int intl_dtf_num_part(MBJSContext *ctx, MBJSValue arr, int *idx,
+                             const char *type, int value, int pad)
+{
+    char buf[16];
+    if (pad && value >= 0 && value < 10)
+        snprintf(buf, sizeof(buf), "0%d", value);
+    else
+        snprintf(buf, sizeof(buf), "%d", value);
+    return intl_add_rtf_part(ctx, arr, idx, type, buf, (int)strlen(buf), NULL);
+}
+
+static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
+                                     MBJSValueConst this_val,
+                                     MBJSValueConst value)
+{
+    char *locale = NULL, *dstyle = NULL, *tstyle = NULL;
+    char *ys = NULL, *ms = NULL, *ds = NULL, *wds = NULL;
+    char *hs = NULL, *mins = NULL, *secs = NULL, *hc = NULL;
+    const IntlDtfLocale *ld;
+    int lang, order, de, zone_idx, fixed, local, h12, frac, cycle;
+    int y, mo, d, wd, h, mi, s, msf, epoch_sec, idx = 0;
+    int have_time, show_hour, show_min, show_sec, pad_min, pad_sec;
+    double t, msec, off;
+    MBJSValue arr = MBJS_EXCEPTION;
+
+    if (!intl_is_datetimeformat(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.DateTimeFormat method called on incompatible receiver");
+    locale = intl_dtf_opt_str(ctx, this_val, "_locale");
+    if (!locale)
+        return MBJS_EXCEPTION;
+    lang = intl_dtf_lang(locale);
+    ld = &intl_dtf_locales[lang];
+    de = lang == 2;
+    order = ld->order == 'D' || (lang == 0 && intl_dtf_is_en_gb(locale));
+    zone_idx = intl_dtf_int_prop(ctx, this_val, "_zone", -1);
+    fixed = intl_dtf_int_prop(ctx, this_val, "_fixed", -2147483647);
+    local = intl_dtf_bool_prop(ctx, this_val, "_local", 1);
+    h12 = intl_dtf_bool_prop(ctx, this_val, "_h12", ld->h12_default);
+    frac = intl_dtf_int_prop(ctx, this_val, "_frac", -1);
+    dstyle = intl_dtf_opt_str(ctx, this_val, "_dstyle");
+    tstyle = intl_dtf_opt_str(ctx, this_val, "_tstyle");
+    ys = intl_dtf_opt_str(ctx, this_val, "_year");
+    ms = intl_dtf_opt_str(ctx, this_val, "_month");
+    ds = intl_dtf_opt_str(ctx, this_val, "_day");
+    wds = intl_dtf_opt_str(ctx, this_val, "_wd");
+    hs = intl_dtf_opt_str(ctx, this_val, "_hour");
+    mins = intl_dtf_opt_str(ctx, this_val, "_minute");
+    secs = intl_dtf_opt_str(ctx, this_val, "_second");
+    hc = intl_dtf_opt_str(ctx, this_val, "_hc");
+    cycle = hc ? (!strcmp(hc, "h11") ? 0 : !strcmp(hc, "h12") ? 1 :
+                  !strcmp(hc, "h23") ? 2 : 3) : 1;
+
+    if (intl_dtf_time_ms(ctx, value, &t))
+        goto done;
+    if (t != t) {
+        arr = MBJS_NewArray(ctx);
+        if (MBJS_IsException(arr))
+            goto done;
+        if (intl_add_rtf_part(ctx, arr, &idx, "literal", "Invalid Date", 12,
+                             NULL))
+            goto fail;
+        goto done;
+    }
+    epoch_sec = (int)floor(t / 1000.0);
+    if (zone_idx >= 0)
+        off = intl_dtf_tz_offset(&intl_dtf_zones[zone_idx], epoch_sec);
+    else if (fixed != -2147483647)
+        off = fixed;
+    else if (!local)
+        off = 0;
+    else
+        off = intl_dtf_local_offset(epoch_sec);
+    msec = t + off * 1000.0;
+    intl_dtf_fields(msec, &y, &mo, &d, &wd, &h, &mi, &s, &msf);
+    arr = MBJS_NewArray(ctx);
+    if (MBJS_IsException(arr))
+        goto done;
+
+    if (dstyle) {
+        if (!strcmp(dstyle, "full")) {
+            if (intl_add_rtf_part(ctx, arr, &idx, "weekday",
+                                  ld->weekdays[wd],
+                                  (int)strlen(ld->weekdays[wd]), NULL) ||
+                intl_add_rtf_part(ctx, arr, &idx, "literal", ", ", 2, NULL))
+                goto fail;
+            if (de) {
+                if (intl_dtf_num_part(ctx, arr, &idx, "day", d, 0) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", ". ", 2, NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "month",
+                                      ld->months[mo - 1],
+                                      (int)strlen(ld->months[mo - 1]), NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", " ", 1, NULL))
+                    goto fail;
+            } else if (order) {
+                if (intl_dtf_num_part(ctx, arr, &idx, "day", d, 1) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", " ", 1, NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "month",
+                                      ld->months[mo - 1],
+                                      (int)strlen(ld->months[mo - 1]), NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", " ", 1, NULL))
+                    goto fail;
+            } else {
+                if (intl_add_rtf_part(ctx, arr, &idx, "month",
+                                      ld->months[mo - 1],
+                                      (int)strlen(ld->months[mo - 1]), NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", " ", 1, NULL) ||
+                    intl_dtf_num_part(ctx, arr, &idx, "day", d, 0) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", ", ", 2, NULL))
+                    goto fail;
+            }
+            if (intl_dtf_num_part(ctx, arr, &idx, "year", y, 0))
+                goto fail;
+        } else if (!strcmp(dstyle, "long")) {
+            if (de) {
+                if (intl_dtf_num_part(ctx, arr, &idx, "day", d, 0) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", ". ", 2, NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "month",
+                                      ld->months[mo - 1],
+                                      (int)strlen(ld->months[mo - 1]), NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", " ", 1, NULL))
+                    goto fail;
+            } else if (order) {
+                if (intl_dtf_num_part(ctx, arr, &idx, "day", d, 0) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", " ", 1, NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "month",
+                                      ld->months[mo - 1],
+                                      (int)strlen(ld->months[mo - 1]), NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", " ", 1, NULL))
+                    goto fail;
+            } else {
+                if (intl_add_rtf_part(ctx, arr, &idx, "month",
+                                      ld->months[mo - 1],
+                                      (int)strlen(ld->months[mo - 1]), NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", " ", 1, NULL) ||
+                    intl_dtf_num_part(ctx, arr, &idx, "day", d, 0) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", ", ", 2, NULL))
+                    goto fail;
+            }
+            if (intl_dtf_num_part(ctx, arr, &idx, "year", y, 0))
+                goto fail;
+        } else if (!strcmp(dstyle, "medium")) {
+            if (de) {
+                if (intl_dtf_num_part(ctx, arr, &idx, "day", d, 1) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", ".", 1, NULL) ||
+                    intl_dtf_num_part(ctx, arr, &idx, "month", mo, 1) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", ".", 1, NULL) ||
+                    intl_dtf_num_part(ctx, arr, &idx, "year", y, 0))
+                    goto fail;
+            } else if (order) {
+                if (intl_dtf_num_part(ctx, arr, &idx, "day", d, 0) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", " ", 1, NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "month",
+                                      ld->months_short[mo - 1],
+                                      (int)strlen(ld->months_short[mo - 1]),
+                                      NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", " ", 1, NULL) ||
+                    intl_dtf_num_part(ctx, arr, &idx, "year", y, 0))
+                    goto fail;
+            } else {
+                if (intl_add_rtf_part(ctx, arr, &idx, "month",
+                                      ld->months_short[mo - 1],
+                                      (int)strlen(ld->months_short[mo - 1]),
+                                      NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", " ", 1, NULL) ||
+                    intl_dtf_num_part(ctx, arr, &idx, "day", d, 0) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", ", ", 2, NULL) ||
+                    intl_dtf_num_part(ctx, arr, &idx, "year", y, 0))
+                    goto fail;
+            }
+        } else if (!strcmp(dstyle, "short")) {
+            if (order) {
+                if (intl_dtf_num_part(ctx, arr, &idx, "day", d, 1) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal",
+                                      de ? "." : "/", 1, NULL) ||
+                    intl_dtf_num_part(ctx, arr, &idx, "month", mo, 1) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal",
+                                      de ? "." : "/", 1, NULL) ||
+                    intl_dtf_num_part(ctx, arr, &idx, "year", y % 100, 1))
+                    goto fail;
+            } else {
+                if (intl_dtf_num_part(ctx, arr, &idx, "month", mo, 0) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", "/", 1, NULL) ||
+                    intl_dtf_num_part(ctx, arr, &idx, "day", d, 0) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", "/", 1, NULL) ||
+                    intl_dtf_num_part(ctx, arr, &idx, "year", y % 100, 1))
+                    goto fail;
+            }
+        }
+    } else if (ys || ms || ds || wds) {
+        if (wds) {
+            int shortw = strcmp(wds, "long") != 0;
+            const char *w = shortw ? ld->weekdays_short[wd] : ld->weekdays[wd];
+            char wbuf[16];
+            if (de && shortw && !(ys || ms || ds)) {
+                size_t wl = strlen(w);
+                if (wl > 1 && w[wl - 1] == '.') {
+                    if (wl > sizeof(wbuf))
+                        wl = sizeof(wbuf);
+                    memcpy(wbuf, w, wl - 1);
+                    wbuf[wl - 1] = '\0';
+                    w = wbuf;
+                }
+            }
+            if (intl_add_rtf_part(ctx, arr, &idx, "weekday", w,
+                                  (int)strlen(w), NULL))
+                goto fail;
+            if ((ys || ms || ds) &&
+                intl_add_rtf_part(ctx, arr, &idx, "literal", ", ", 2, NULL))
+                goto fail;
+        }
+        {
+            int month_num = ms && (!strcmp(ms, "numeric") ||
+                                   !strcmp(ms, "2-digit"));
+            if (order) {
+                if (ds) {
+                    if (intl_dtf_num_part(ctx, arr, &idx, "day", d,
+                                          !strcmp(ds, "2-digit")))
+                        goto fail;
+                    if (ms) {
+                        const char *sep = month_num ? (de ? "." : "/")
+                                                    : (de ? ". " : " ");
+                        if (intl_add_rtf_part(ctx, arr, &idx, "literal", sep,
+                                              (int)strlen(sep), NULL))
+                            goto fail;
+                    }
+                }
+                if (ms) {
+                    if (!strcmp(ms, "long") || !strcmp(ms, "narrow") ||
+                        !strcmp(ms, "short")) {
+                        int longm = !strcmp(ms, "long");
+                        const char *m = longm ? ld->months[mo - 1]
+                                              : ld->months_short[mo - 1];
+                        if (intl_add_rtf_part(ctx, arr, &idx, "month", m,
+                                              (int)strlen(m), NULL))
+                            goto fail;
+                    } else if (intl_dtf_num_part(ctx, arr, &idx, "month", mo,
+                                                 !strcmp(ms, "2-digit"))) {
+                        goto fail;
+                    }
+                }
+                if (ys) {
+                    const char *sep = month_num ? (de ? "." : "/") : " ";
+                    if (!ms && !ds)
+                        sep = "";
+                    if (intl_add_rtf_part(ctx, arr, &idx, "literal", sep,
+                                          (int)strlen(sep), NULL) ||
+                        intl_dtf_num_part(ctx, arr, &idx, "year",
+                        !strcmp(ys, "2-digit") ? ((y % 100) + 100) % 100 : y,
+                                          !strcmp(ys, "2-digit")))
+                        goto fail;
+                } else if (ms && month_num && de) {
+                    if (intl_add_rtf_part(ctx, arr, &idx, "literal", ".", 1,
+                                          NULL))
+                        goto fail;
+                }
+            } else {
+                if (ms) {
+                    if (!strcmp(ms, "long") || !strcmp(ms, "narrow") ||
+                        !strcmp(ms, "short")) {
+                        int longm = !strcmp(ms, "long");
+                        const char *m = longm ? ld->months[mo - 1]
+                                              : ld->months_short[mo - 1];
+                        if (intl_add_rtf_part(ctx, arr, &idx, "month", m,
+                                              (int)strlen(m), NULL))
+                            goto fail;
+                    } else if (intl_dtf_num_part(ctx, arr, &idx, "month", mo,
+                                                 !strcmp(ms, "2-digit"))) {
+                        goto fail;
+                    }
+                    if (ds && intl_add_rtf_part(ctx, arr, &idx, "literal",
+                                                month_num ? "/" : " ", 1,
+                                                NULL))
+                        goto fail;
+                }
+                if (ds && intl_dtf_num_part(ctx, arr, &idx, "day", d,
+                                            !strcmp(ds, "2-digit")))
+                    goto fail;
+                if (ys) {
+                    const char *sep = month_num ? "/" : ", ";
+                    if (!ms && !ds)
+                        sep = "";
+                    if (intl_add_rtf_part(ctx, arr, &idx, "literal", sep,
+                                          (int)strlen(sep), NULL) ||
+                        intl_dtf_num_part(ctx, arr, &idx, "year",
+                        !strcmp(ys, "2-digit") ? ((y % 100) + 100) % 100 : y,
+                                          !strcmp(ys, "2-digit")))
+                        goto fail;
+                }
+            }
+        }
+    }
+
+    have_time = hs || mins || secs || tstyle;
+    if (have_time && idx) {
+        const char *conn = ", ";
+        int long_style =
+            (dstyle && (!strcmp(dstyle, "full") || !strcmp(dstyle, "long"))) ||
+            (tstyle && (!strcmp(tstyle, "full") || !strcmp(tstyle, "long"))) ||
+            (ms && !strcmp(ms, "long"));
+        if (lang == 0) {
+            if (long_style)
+                conn = " at ";
+        } else if (de) {
+            if (long_style)
+                conn = " um ";
+        } else {
+            if (long_style)
+                conn = " pukul ";
+        }
+        if (intl_add_rtf_part(ctx, arr, &idx, "literal", conn,
+                              (int)strlen(conn), NULL))
+            goto fail;
+    }
+    if (have_time) {
+        show_hour = hs != NULL || tstyle != NULL;
+        show_sec = secs != NULL ||
+            (tstyle && (!strcmp(tstyle, "full") || !strcmp(tstyle, "long") ||
+                        !strcmp(tstyle, "medium")));
+        show_min = mins != NULL || show_sec ||
+            (tstyle && !strcmp(tstyle, "short"));
+        pad_min = show_hour || tstyle != NULL;
+        pad_sec = pad_min;
+        {
+            int am = h < 12;
+            int hh;
+            if (h12) {
+                hh = h % 12;
+                if (cycle == 1 && hh == 0)
+                    hh = 12;
+            } else {
+                hh = h;
+                if (cycle == 3 && h == 0)
+                    hh = 24;
+            }
+            if (show_hour &&
+                intl_dtf_num_part(ctx, arr, &idx, "hour", hh,
+                                  h12 ? (hs && !strcmp(hs, "2-digit"))
+                                      : ((hs && !strcmp(hs, "2-digit")) ||
+                                         tstyle != NULL || ys || ms || ds ||
+                                         (!show_min && !show_sec) ||
+                                         (show_min && show_sec && mins &&
+                                          secs && !strcmp(mins, "numeric") &&
+                                          !strcmp(secs, "numeric")) ||
+                                         lang == 0)))
+                goto fail;
+            if (show_min) {
+                if (show_hour &&
+                    intl_add_rtf_part(ctx, arr, &idx, "literal",
+                                      ld->time_sep,
+                                      (int)strlen(ld->time_sep), NULL))
+                    goto fail;
+                if (intl_dtf_num_part(ctx, arr, &idx, "minute", mi, pad_min))
+                    goto fail;
+            }
+            if (show_sec) {
+                if (show_min &&
+                    intl_add_rtf_part(ctx, arr, &idx, "literal",
+                                      ld->time_sep,
+                                      (int)strlen(ld->time_sep), NULL))
+                    goto fail;
+                if (intl_dtf_num_part(ctx, arr, &idx, "second", s, pad_sec))
+                    goto fail;
+            }
+            if (frac >= 0 && show_sec) {
+                char fb[8];
+                snprintf(fb, sizeof(fb), "%03d", msf);
+                if (intl_add_rtf_part(ctx, arr, &idx, "literal", ld->dec_sep,
+                                      (int)strlen(ld->dec_sep), NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "fractionalSecond", fb,
+                                      frac, NULL))
+                    goto fail;
+            }
+            if (show_hour && de && !h12 && !show_min && !show_sec) {
+                if (intl_add_rtf_part(ctx, arr, &idx, "literal", " Uhr", 4,
+                                      NULL))
+                    goto fail;
+            }
+            if (show_hour && h12) {
+                if (intl_add_rtf_part(ctx, arr, &idx, "literal", " ", 1,
+                                      NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "dayPeriod",
+                                      am ? "AM" : "PM", 2, NULL))
+                    goto fail;
+            }
+        }
+    } else if (frac >= 0) {
+        char fb[8];
+        snprintf(fb, sizeof(fb), "%03d", msf);
+        if (intl_add_rtf_part(ctx, arr, &idx, "fractionalSecond", fb, frac,
+                              NULL))
+            goto fail;
+    }
+    goto done;
+fail:
+    MBJS_FreeValue(ctx, arr);
+    arr = MBJS_EXCEPTION;
+done:
+    if (locale)
+        MBJS_FreeCString(ctx, locale);
+    if (dstyle)
+        MBJS_FreeCString(ctx, dstyle);
+    if (tstyle)
+        MBJS_FreeCString(ctx, tstyle);
+    if (ys)
+        MBJS_FreeCString(ctx, ys);
+    if (ms)
+        MBJS_FreeCString(ctx, ms);
+    if (ds)
+        MBJS_FreeCString(ctx, ds);
+    if (wds)
+        MBJS_FreeCString(ctx, wds);
+    if (hs)
+        MBJS_FreeCString(ctx, hs);
+    if (mins)
+        MBJS_FreeCString(ctx, mins);
+    if (secs)
+        MBJS_FreeCString(ctx, secs);
+    if (hc)
+        MBJS_FreeCString(ctx, hc);
+    return arr;
+}
+
+static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
+                                         MBJSValueConst new_target,
+                                         int argc, MBJSValueConst *argv)
+{
+    MBJSValueConst locales = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    MBJSValue locale = MBJS_UNDEFINED, obj = MBJS_UNDEFINED;
+    MBJSValue tzv = MBJS_UNDEFINED, calv = MBJS_UNDEFINED;
+    MBJSValue h12v = MBJS_UNDEFINED, fracv = MBJS_UNDEFINED;
+    const char *dstyle = NULL, *tstyle = NULL, *hcycle = NULL;
+    const char *ys = NULL, *ms = NULL, *ds = NULL, *wds = NULL;
+    const char *hs = NULL, *mins = NULL, *secs = NULL;
+    char tz_buf[128];
+    const char *tz_resolved = "UTC";
+    int zone_idx = -1, fixed = -2147483647, use_local = 1;
+    int h12_opt = -1, h12, frac = -1, lang;
+    const char *hc;
+    const IntlDtfLocale *ld;
+
+    (void)new_target;
+    if (MBJS_IsNull(options)) {
+        MBJS_ThrowTypeError(ctx, "Intl.DateTimeFormat: options cannot be null");
+        return MBJS_EXCEPTION;
+    }
+    locale = intl_negotiate_locale(ctx, locales, intl_dtf_lang_supported);
+    if (MBJS_IsException(locale))
+        return locale;
+    {
+        char *ls = (char *)MBJS_ToCString(ctx, locale);
+        lang = ls ? intl_dtf_lang(ls) : 0;
+        if (ls)
+            MBJS_FreeCString(ctx, ls);
+    }
+    ld = &intl_dtf_locales[lang];
+
+    if (intl_read_enum_opt(ctx, options, "dateStyle", intl_dtf_date_styles,
+                          4, NULL, &dstyle) ||
+        intl_read_enum_opt(ctx, options, "timeStyle", intl_dtf_date_styles,
+                           4, NULL, &tstyle) ||
+        intl_read_enum_opt(ctx, options, "year", intl_dtf_num_styles, 2,
+                           NULL, &ys) ||
+        intl_read_enum_opt(ctx, options, "month", intl_dtf_month_styles, 5,
+                           NULL, &ms) ||
+        intl_read_enum_opt(ctx, options, "day", intl_dtf_num_styles, 2,
+                           NULL, &ds) ||
+        intl_read_enum_opt(ctx, options, "weekday", intl_dtf_wd_styles, 3,
+                           NULL, &wds) ||
+        intl_read_enum_opt(ctx, options, "hour", intl_dtf_num_styles, 2,
+                           NULL, &hs) ||
+        intl_read_enum_opt(ctx, options, "minute", intl_dtf_num_styles, 2,
+                           NULL, &mins) ||
+        intl_read_enum_opt(ctx, options, "second", intl_dtf_num_styles, 2,
+                           NULL, &secs) ||
+        intl_read_enum_opt(ctx, options, "hourCycle", intl_dtf_hour_cycles,
+                           4, NULL, &hcycle))
+        goto fail;
+
+    h12v = intl_read_value_opt(ctx, options, "hour12");
+    if (MBJS_IsException(h12v))
+        goto fail;
+    if (!MBJS_IsUndefined(h12v)) {
+        h12_opt = MBJS_ToBool(ctx, h12v);
+        if (h12_opt < 0)
+            goto fail;
+    }
+    fracv = intl_read_value_opt(ctx, options, "fractionalSecondDigits");
+    if (MBJS_IsException(fracv))
+        goto fail;
+    if (!MBJS_IsUndefined(fracv)) {
+        double fd;
+        if (MBJS_ToFloat64(ctx, &fd, fracv))
+            goto fail;
+        if (fd != 1 && fd != 2 && fd != 3) {
+            MBJS_ThrowRangeError(ctx,
+                "Intl.DateTimeFormat: invalid fractionalSecondDigits");
+            goto fail;
+        }
+        frac = (int)fd;
+    }
+    calv = intl_read_value_opt(ctx, options, "calendar");
+    if (MBJS_IsException(calv))
+        goto fail;
+    tzv = intl_read_value_opt(ctx, options, "timeZone");
+    if (MBJS_IsException(tzv))
+        goto fail;
+    if (!MBJS_IsUndefined(tzv)) {
+        char *tzs = (char *)MBJS_ToCString(ctx, tzv);
+        char lower[128];
+        const IntlDtfZone *zone;
+        if (!tzs)
+            goto fail;
+        use_local = 0;
+        intl_dtf_lower(tzs, lower, sizeof(lower));
+        snprintf(tz_buf, sizeof(tz_buf), "%s", tzs);
+        tz_resolved = tz_buf;
+        zone = intl_dtf_zone_find(lower);
+        if (zone) {
+            zone_idx = (int)(zone - intl_dtf_zones);
+            intl_dtf_canon_tz(lower, tz_buf, sizeof(tz_buf));
+        } else {
+            int fo = intl_dtf_fixed_offset(tzs);
+            if (fo != -2147483647) {
+                fixed = fo;
+            } else if (!strncmp(lower, "etc/gmt", 7) &&
+                       (fo = intl_dtf_fixed_offset(tzs + 7)) != -2147483647) {
+                fixed = -fo;
+            } else if (!intl_dtf_known_zone(tzs)) {
+                MBJS_ThrowRangeError(ctx,
+                    "Invalid time zone specified: %s", tzs);
+                MBJS_FreeCString(ctx, tzs);
+                goto fail;
+            } else {
+                intl_dtf_canon_tz(lower, tz_buf, sizeof(tz_buf));
+            }
+        }
+        MBJS_FreeCString(ctx, tzs);
+    }
+    if (!dstyle && !tstyle && !ys && !ms && !ds && !wds && !hs && !mins &&
+        !secs && frac < 0) {
+        ys = "numeric";
+        ms = "numeric";
+        ds = "numeric";
+    }
+
+    hc = hcycle;
+    if (h12_opt == 1) {
+        hc = (hc && !strcmp(hc, "h11")) ? "h11" : "h12";
+    } else if (h12_opt == 0) {
+        hc = (hc && !strcmp(hc, "h24")) ? "h24" : "h23";
+    } else if (!hc) {
+        int ext = -1;
+        char *ls = (char *)MBJS_ToCString(ctx, locale);
+        if (ls) {
+            ext = intl_dtf_hc_ext(ls);
+            MBJS_FreeCString(ctx, ls);
+        }
+        hc = ext >= 0 ? intl_dtf_hour_cycles[ext]
+                      : (ld->h12_default ? "h12" : "h23");
+    }
+    h12 = h12_opt >= 0 ? h12_opt
+        : (!strcmp(hc, "h11") || !strcmp(hc, "h12"));
+
+    obj = MBJS_NewObjectClass(ctx, intl_datetimeformat_class_id);
+    if (MBJS_IsException(obj))
+        goto fail;
+    if (intl_set_hidden_str(ctx, obj, "_locale", &locale) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_tz",
+                                    MBJS_NewString(ctx, tz_resolved),
+                                    MBJS_PROP_WRITABLE |
+                                    MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_zone",
+                                    MBJS_NewInt32(ctx, zone_idx),
+                                    MBJS_PROP_WRITABLE |
+                                    MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_fixed",
+                                    MBJS_NewInt32(ctx, fixed),
+                                    MBJS_PROP_WRITABLE |
+                                    MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_local",
+                                    MBJS_NewBool(ctx, use_local),
+                                    MBJS_PROP_WRITABLE |
+                                    MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_h12",
+                                    MBJS_NewBool(ctx, h12),
+                                    MBJS_PROP_WRITABLE |
+                                    MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_hc",
+                                    MBJS_NewString(ctx, hc),
+                                    MBJS_PROP_WRITABLE |
+                                    MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_frac",
+                                    MBJS_NewInt32(ctx, frac),
+                                    MBJS_PROP_WRITABLE |
+                                    MBJS_PROP_CONFIGURABLE) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_cal",
+                         !MBJS_IsUndefined(calv) ? (char *)MBJS_ToCString(ctx, calv)
+                                                : NULL) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_dstyle", dstyle) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_tstyle", tstyle) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_year", ys) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_month", ms) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_day", ds) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_wd", wds) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_hour", hs) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_minute", mins) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_second", secs) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        goto fail;
+    }
+    goto done;
+fail:
+    obj = MBJS_EXCEPTION;
+done:
+    MBJS_FreeValue(ctx, locale);
+    MBJS_FreeValue(ctx, tzv);
+    MBJS_FreeValue(ctx, calv);
+    MBJS_FreeValue(ctx, h12v);
+    MBJS_FreeValue(ctx, fracv);
+    return obj;
+}
+
+static MBJSValue intl_dtf_format(MBJSContext *ctx, MBJSValueConst this_val,
+                                int argc, MBJSValueConst *argv)
+{
+    MBJSValue parts, ret;
+
+    parts = intl_dtf_build_parts(ctx, this_val,
+                                 argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(parts))
+        return parts;
+    ret = intl_rtf_join_parts(ctx, parts);
+    MBJS_FreeValue(ctx, parts);
+    return ret;
+}
+
+static MBJSValue intl_dtf_format_getter(MBJSContext *ctx,
+                                        MBJSValueConst this_val)
+{
+    MBJSValue global, fn_ctor, fn_proto, bind, target, bound;
+
+    if (!intl_is_datetimeformat(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.DateTimeFormat method called on incompatible receiver");
+    global = MBJS_GetGlobalObject(ctx);
+    fn_ctor = MBJS_GetPropertyStr(ctx, global, "Function");
+    MBJS_FreeValue(ctx, global);
+    if (MBJS_IsException(fn_ctor))
+        return fn_ctor;
+    fn_proto = MBJS_GetPropertyStr(ctx, fn_ctor, "prototype");
+    MBJS_FreeValue(ctx, fn_ctor);
+    if (MBJS_IsException(fn_proto))
+        return fn_proto;
+    bind = MBJS_GetPropertyStr(ctx, fn_proto, "bind");
+    MBJS_FreeValue(ctx, fn_proto);
+    if (MBJS_IsException(bind))
+        return bind;
+    target = MBJS_NewCFunction(ctx, intl_dtf_format, "format", 1);
+    if (MBJS_IsException(target)) {
+        MBJS_FreeValue(ctx, bind);
+        return target;
+    }
+    bound = MBJS_Call(ctx, bind, target, 1, &this_val);
+    MBJS_FreeValue(ctx, bind);
+    MBJS_FreeValue(ctx, target);
+    return bound;
+}
+
+static MBJSValue intl_dtf_format_to_parts(MBJSContext *ctx,
+                                         MBJSValueConst this_val,
+                                         int argc, MBJSValueConst *argv)
+{
+    return intl_dtf_build_parts(ctx, this_val,
+                                argc > 0 ? argv[0] : MBJS_UNDEFINED);
+}
+
+static MBJSValue intl_dtf_format_range(MBJSContext *ctx,
+                                      MBJSValueConst this_val,
+                                      int argc, MBJSValueConst *argv)
+{
+    MBJSValueConst a = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValueConst b = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    MBJSValue pa, pb, sa, sb, ret = MBJS_EXCEPTION;
+    char *ca = NULL, *cb = NULL;
+    IntlBuf buf;
+
+    pa = intl_dtf_build_parts(ctx, this_val, a);
+    if (MBJS_IsException(pa))
+        return pa;
+    pb = intl_dtf_build_parts(ctx, this_val, b);
+    if (MBJS_IsException(pb)) {
+        MBJS_FreeValue(ctx, pa);
+        return pb;
+    }
+    sa = intl_rtf_join_parts(ctx, pa);
+    sb = intl_rtf_join_parts(ctx, pb);
+    MBJS_FreeValue(ctx, pa);
+    MBJS_FreeValue(ctx, pb);
+    if (MBJS_IsException(sa) || MBJS_IsException(sb)) {
+        MBJS_FreeValue(ctx, sa);
+        MBJS_FreeValue(ctx, sb);
+        return MBJS_EXCEPTION;
+    }
+    ca = (char *)MBJS_ToCString(ctx, sa);
+    cb = (char *)MBJS_ToCString(ctx, sb);
+    MBJS_FreeValue(ctx, sa);
+    MBJS_FreeValue(ctx, sb);
+    if (!ca || !cb)
+        goto done;
+    intl_buf_init(&buf, ctx);
+    if (intl_buf_append(&buf, ca) ||
+        intl_buf_append(&buf, "\342\200\211\342\200\223\342\200\211") ||
+        intl_buf_append(&buf, cb)) {
+        intl_buf_free(&buf);
+        goto done;
+    }
+    {
+        char *s = intl_buf_take(&buf);
+        if (s) {
+            ret = MBJS_NewString(ctx, s);
+            mbjs_free_rt(ctx->rt, s);
+        }
+    }
+done:
+    if (ca)
+        MBJS_FreeCString(ctx, ca);
+    if (cb)
+        MBJS_FreeCString(ctx, cb);
+    return ret;
+}
+
+static MBJSValue intl_dtf_resolved_options(MBJSContext *ctx,
+                                          MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    MBJSValue obj;
+    char *locale, *tz, *hc, *cal, *v;
+    int h12;
+
+    (void)argc;
+    (void)argv;
+    if (!intl_is_datetimeformat(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.DateTimeFormat method called on incompatible receiver");
+    locale = intl_dtf_opt_str(ctx, this_val, "_locale");
+    tz = intl_dtf_opt_str(ctx, this_val, "_tz");
+    hc = intl_dtf_opt_str(ctx, this_val, "_hc");
+    cal = intl_dtf_opt_str(ctx, this_val, "_cal");
+    h12 = intl_dtf_bool_prop(ctx, this_val, "_h12", 1);
+    if (!locale || !tz || !hc) {
+        if (locale)
+            MBJS_FreeCString(ctx, locale);
+        if (tz)
+            MBJS_FreeCString(ctx, tz);
+        if (hc)
+            MBJS_FreeCString(ctx, hc);
+        if (cal)
+            MBJS_FreeCString(ctx, cal);
+        return MBJS_EXCEPTION;
+    }
+    obj = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj))
+        goto fail;
+    if (MBJS_SetPropertyStr(ctx, obj, "locale", MBJS_NewString(ctx, locale)) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "calendar",
+                            MBJS_NewString(ctx, cal ? cal : "gregory")) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "numberingSystem",
+                            MBJS_NewString(ctx, "latn")) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "timeZone", MBJS_NewString(ctx, tz)) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        obj = MBJS_EXCEPTION;
+        goto fail;
+    }
+    {
+        char *hv = intl_dtf_opt_str(ctx, this_val, "_hour");
+        char *tv = intl_dtf_opt_str(ctx, this_val, "_tstyle");
+        int has_hour = hv != NULL || tv != NULL;
+        if (hv)
+            MBJS_FreeCString(ctx, hv);
+        if (tv)
+            MBJS_FreeCString(ctx, tv);
+        if (has_hour &&
+            (MBJS_SetPropertyStr(ctx, obj, "hour12",
+                                 MBJS_NewBool(ctx, h12)) < 0 ||
+             MBJS_SetPropertyStr(ctx, obj, "hourCycle",
+                                 MBJS_NewString(ctx, hc)) < 0)) {
+            MBJS_FreeValue(ctx, obj);
+            obj = MBJS_EXCEPTION;
+            goto fail;
+        }
+    }
+    {
+        static const char *const names[] = {
+            "_year", "_month", "_day", "_wd", "_hour", "_minute", "_second",
+            "_dstyle", "_tstyle",
+        };
+        static const char *const keys[] = {
+            "year", "month", "day", "weekday", "hour", "minute", "second",
+            "dateStyle", "timeStyle",
+        };
+        int i;
+        for (i = 0; i < (int)countof(names); i++) {
+            v = intl_dtf_opt_str(ctx, this_val, names[i]);
+            if (v) {
+                MBJS_SetPropertyStr(ctx, obj, keys[i], MBJS_NewString(ctx, v));
+                MBJS_FreeCString(ctx, v);
+            }
+        }
+    }
+fail:
+    MBJS_FreeCString(ctx, locale);
+    MBJS_FreeCString(ctx, tz);
+    MBJS_FreeCString(ctx, hc);
+    if (cal)
+        MBJS_FreeCString(ctx, cal);
+    return obj;
+}
+
+static MBJSValue intl_dtf_supported_locales_of(MBJSContext *ctx,
+                                              MBJSValueConst this_val,
+                                              int argc, MBJSValueConst *argv)
+{
+    (void)this_val;
+    return intl_filter_supported_locales(ctx,
+        argc > 0 ? argv[0] : MBJS_UNDEFINED, intl_dtf_lang_supported);
+}
+
+static const MBJSCFunctionListEntry intl_datetimeformat_proto_funcs[] = {
+    MBJS_CGETSET_DEF("format", intl_dtf_format_getter, NULL),
+    MBJS_CFUNC_DEF("formatToParts", 1, intl_dtf_format_to_parts),
+    MBJS_CFUNC_DEF("formatRange", 2, intl_dtf_format_range),
+    MBJS_CFUNC_DEF("resolvedOptions", 0, intl_dtf_resolved_options),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Intl.DateTimeFormat",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry intl_datetimeformat_funcs[] = {
+    MBJS_CFUNC_DEF("supportedLocalesOf", 1, intl_dtf_supported_locales_of),
+};
+
+/* ── DisplayNames ───────────────────────────────────────────── */
+
+static MBJSClassID intl_displaynames_class_id;
+
+static int intl_is_displaynames(MBJSContext *ctx, MBJSValueConst v)
+{
+    (void)ctx;
+    return MBJS_IsObject(v) && intl_displaynames_class_id != 0 &&
+        MBJS_GetClassID(v) == intl_displaynames_class_id;
+}
+
+static int intl_dn_lang_supported(const char *s)
+{
+    char lang[16];
+    int n = 0;
+    while (s[n] && s[n] != '-' && n < 15) {
+        lang[n] = (char)intl_lower_c((unsigned char)s[n]);
+        n++;
+    }
+    lang[n] = '\0';
+    return !strcmp(lang, "en") || !strcmp(lang, "id") || !strcmp(lang, "de");
+}
+
+static int intl_dn_is_alpha(const char *s, int n)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        if (!((s[i] >= 'a' && s[i] <= 'z') ||
+              (s[i] >= 'A' && s[i] <= 'Z')))
+            return 0;
+    return 1;
+}
+
+static int intl_dn_is_digit(const char *s, int n)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        if (s[i] < '0' || s[i] > '9')
+            return 0;
+    return 1;
+}
+
+static int intl_dn_is_alnum(const char *s)
+{
+    while (*s) {
+        if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') ||
+              (*s >= '0' && *s <= '9')))
+            return 0;
+        s++;
+    }
+    return 1;
+}
+
+static int intl_dn_valid_language(const char *s)
+{
+    int i = 0, sub;
+    while (s[i] && s[i] != '-') {
+        if (!((s[i] >= 'a' && s[i] <= 'z') ||
+              (s[i] >= 'A' && s[i] <= 'Z')))
+            return 0;
+        i++;
+    }
+    if (i < 2 || i > 8)
+        return 0;
+    while (s[i]) {
+        i++; /* skip '-' */
+        sub = 0;
+        while (s[i] && s[i] != '-') {
+            if (!((s[i] >= 'a' && s[i] <= 'z') ||
+                  (s[i] >= 'A' && s[i] <= 'Z') ||
+                  (s[i] >= '0' && s[i] <= '9')))
+                return 0;
+            sub++;
+            i++;
+        }
+        if (sub == 0 || sub > 8)
+            return 0;
+    }
+    return 1;
+}
+
+static MBJSValue intl_displaynames_ctor(MBJSContext *ctx,
+                                       MBJSValueConst new_target,
+                                       int argc, MBJSValueConst *argv)
+{
+    MBJSValueConst locales = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    MBJSValue locale = MBJS_UNDEFINED, obj = MBJS_UNDEFINED;
+    const char *type = NULL, *style = NULL, *fallback = NULL, *ldisp = NULL;
+    static const char *const types[] = {
+        "language", "region", "script", "currency", "calendar",
+        "dateTimeField",
+    };
+    static const char *const styles[] = { "narrow", "short", "long" };
+    static const char *const fallbacks[] = { "code", "none" };
+    static const char *const ldisps[] = { "dialect", "standard" };
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx,
+            "Constructor Intl.DisplayNames requires 'new'");
+    if (MBJS_IsNull(options)) {
+        MBJS_ThrowTypeError(ctx, "Intl.DisplayNames: options cannot be null");
+        return MBJS_EXCEPTION;
+    }
+    locale = intl_negotiate_locale(ctx, locales, intl_dn_lang_supported);
+    if (MBJS_IsException(locale))
+        return locale;
+    if (intl_read_enum_opt(ctx, options, "type", types, 6, NULL, &type) ||
+        intl_read_enum_opt(ctx, options, "style", styles, 3, "long",
+                           &style) ||
+        intl_read_enum_opt(ctx, options, "fallback", fallbacks, 2, "code",
+                           &fallback) ||
+        intl_read_enum_opt(ctx, options, "languageDisplay", ldisps, 2,
+                           "dialect", &ldisp))
+        goto fail;
+    if (!type) {
+        MBJS_ThrowTypeError(ctx,
+            "Intl.DisplayNames: type option is required");
+        goto fail;
+    }
+    obj = MBJS_NewObjectClass(ctx, intl_displaynames_class_id);
+    if (MBJS_IsException(obj))
+        goto fail;
+    if (intl_set_hidden_str(ctx, obj, "_locale", &locale) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_type", type) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_style", style) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_fallback", fallback) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_ldisp", ldisp) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        obj = MBJS_UNDEFINED;
+        goto fail;
+    }
+    goto done;
+fail:
+    obj = MBJS_EXCEPTION;
+done:
+    MBJS_FreeValue(ctx, locale);
+    return obj;
+}
+
+static MBJSValue intl_displaynames_of(MBJSContext *ctx,
+                                      MBJSValueConst this_val,
+                                      int argc, MBJSValueConst *argv)
+{
+    static const char *const fields[] = {
+        "era", "year", "quarter", "month", "weekOfYear", "weekday", "day",
+        "dayPeriod", "hour", "minute", "second", "timeZoneName",
+    };
+    char *code, *type, *fallback;
+    MBJSValue ret = MBJS_UNDEFINED;
+    int valid = 0, i;
+    size_t n;
+
+    if (!intl_is_displaynames(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.DisplayNames method called on incompatible receiver");
+    code = (char *)MBJS_ToCString(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (!code)
+        return MBJS_EXCEPTION;
+    type = intl_dtf_opt_str(ctx, this_val, "_type");
+    fallback = intl_dtf_opt_str(ctx, this_val, "_fallback");
+    if (!type || !fallback) {
+        if (type)
+            MBJS_FreeCString(ctx, type);
+        if (fallback)
+            MBJS_FreeCString(ctx, fallback);
+        MBJS_FreeCString(ctx, code);
+        return MBJS_EXCEPTION;
+    }
+    n = strlen(code);
+    if (!strcmp(type, "region")) {
+        valid = (n == 2 && intl_dn_is_alpha(code, 2)) ||
+            (n == 3 && intl_dn_is_digit(code, 3));
+    } else if (!strcmp(type, "script")) {
+        valid = n == 4 && intl_dn_is_alpha(code, 4);
+    } else if (!strcmp(type, "currency")) {
+        valid = n == 3 && intl_dn_is_alpha(code, 3);
+    } else if (!strcmp(type, "language")) {
+        valid = intl_dn_valid_language(code);
+    } else if (!strcmp(type, "calendar")) {
+        valid = n >= 3 && n <= 8 && intl_dn_is_alnum(code);
+    } else {
+        for (i = 0; i < (int)countof(fields); i++)
+            if (!strcmp(code, fields[i]))
+                valid = 1;
+    }
+    if (!valid) {
+        MBJS_ThrowRangeError(ctx,
+            "Invalid code %s for Intl.DisplayNames type %s", code, type);
+        MBJS_FreeCString(ctx, type);
+        MBJS_FreeCString(ctx, fallback);
+        MBJS_FreeCString(ctx, code);
+        return MBJS_EXCEPTION;
+    }
+    /* No CLDR display strings are bundled: fall back to the code itself. */
+    if (strcmp(fallback, "none"))
+        ret = MBJS_NewString(ctx, code);
+    MBJS_FreeCString(ctx, type);
+    MBJS_FreeCString(ctx, fallback);
+    MBJS_FreeCString(ctx, code);
+    return ret;
+}
+
+static MBJSValue intl_displaynames_resolved_options(MBJSContext *ctx,
+                                                    MBJSValueConst this_val,
+                                                    int argc,
+                                                    MBJSValueConst *argv)
+{
+    MBJSValue obj;
+    char *locale, *type, *style, *fallback, *ldisp;
+
+    (void)argc;
+    (void)argv;
+    if (!intl_is_displaynames(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx, "Intl.DisplayNames method called on incompatible receiver");
+    locale = intl_dtf_opt_str(ctx, this_val, "_locale");
+    type = intl_dtf_opt_str(ctx, this_val, "_type");
+    style = intl_dtf_opt_str(ctx, this_val, "_style");
+    fallback = intl_dtf_opt_str(ctx, this_val, "_fallback");
+    ldisp = intl_dtf_opt_str(ctx, this_val, "_ldisp");
+    if (!locale || !type || !style || !fallback) {
+        if (locale)
+            MBJS_FreeCString(ctx, locale);
+        if (type)
+            MBJS_FreeCString(ctx, type);
+        if (style)
+            MBJS_FreeCString(ctx, style);
+        if (fallback)
+            MBJS_FreeCString(ctx, fallback);
+        if (ldisp)
+            MBJS_FreeCString(ctx, ldisp);
+        return MBJS_EXCEPTION;
+    }
+    obj = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj))
+        goto done;
+    MBJS_SetPropertyStr(ctx, obj, "locale", MBJS_NewString(ctx, locale));
+    MBJS_SetPropertyStr(ctx, obj, "style", MBJS_NewString(ctx, style));
+    MBJS_SetPropertyStr(ctx, obj, "type", MBJS_NewString(ctx, type));
+    MBJS_SetPropertyStr(ctx, obj, "fallback", MBJS_NewString(ctx, fallback));
+    if (!strcmp(type, "language") && ldisp)
+        MBJS_SetPropertyStr(ctx, obj, "languageDisplay",
+                            MBJS_NewString(ctx, ldisp));
+done:
+    MBJS_FreeCString(ctx, locale);
+    MBJS_FreeCString(ctx, type);
+    MBJS_FreeCString(ctx, style);
+    MBJS_FreeCString(ctx, fallback);
+    if (ldisp)
+        MBJS_FreeCString(ctx, ldisp);
+    return obj;
+}
+
+static MBJSValue intl_dn_supported_locales_of(MBJSContext *ctx,
+                                              MBJSValueConst this_val,
+                                              int argc, MBJSValueConst *argv)
+{
+    (void)this_val;
+    return intl_filter_supported_locales(ctx,
+        argc > 0 ? argv[0] : MBJS_UNDEFINED, intl_dn_lang_supported);
+}
+
+static const MBJSCFunctionListEntry intl_displaynames_proto_funcs[] = {
+    MBJS_CFUNC_DEF("of", 1, intl_displaynames_of),
+    MBJS_CFUNC_DEF("resolvedOptions", 0, intl_displaynames_resolved_options),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Intl.DisplayNames",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry intl_displaynames_funcs[] = {
+    MBJS_CFUNC_DEF("supportedLocalesOf", 1, intl_dn_supported_locales_of),
+};
+
+static const MBJSCFunctionListEntry intl_locale_proto_funcs[] = {
+    MBJS_CGETSET_DEF("language", intl_locale_get_language, NULL),
+    MBJS_CGETSET_DEF("script", intl_locale_get_script, NULL),
+    MBJS_CGETSET_DEF("region", intl_locale_get_region, NULL),
+    MBJS_CGETSET_DEF("variants", intl_locale_get_variants, NULL),
+    MBJS_CGETSET_DEF("baseName", intl_locale_get_base_name, NULL),
+    MBJS_CGETSET_DEF("calendar", intl_locale_get_calendar, NULL),
+    MBJS_CGETSET_DEF("collation", intl_locale_get_collation, NULL),
+    MBJS_CGETSET_DEF("hourCycle", intl_locale_get_hour_cycle, NULL),
+    MBJS_CGETSET_DEF("caseFirst", intl_locale_get_case_first, NULL),
+    MBJS_CGETSET_DEF("numeric", intl_locale_get_numeric, NULL),
+    MBJS_CGETSET_DEF("numberingSystem", intl_locale_get_numbering_system, NULL),
+    MBJS_CGETSET_DEF("firstDayOfWeek", intl_locale_get_first_day, NULL),
+    MBJS_CFUNC_DEF("toString", 0, intl_locale_to_string),
+    MBJS_CFUNC_DEF("maximize", 0, intl_locale_maximize),
+    MBJS_CFUNC_DEF("minimize", 0, intl_locale_minimize),
+    MBJS_CFUNC_DEF("getCalendars", 0, intl_locale_get_calendars),
+    MBJS_CFUNC_DEF("getCollations", 0, intl_locale_get_collations),
+    MBJS_CFUNC_DEF("getHourCycles", 0, intl_locale_get_hour_cycles),
+    MBJS_CFUNC_DEF("getNumberingSystems", 0, intl_locale_get_numbering_systems),
+    MBJS_CFUNC_DEF("getTimeZones", 0, intl_locale_get_time_zones),
+    MBJS_CFUNC_DEF("getWeekInfo", 0, intl_locale_get_week_info),
+    MBJS_CFUNC_DEF("getTextInfo", 0, intl_locale_get_text_info),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Intl.Locale",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+/* Intl.Segmenter */
+static MBJSClassID intl_segmenter_class_id;
+static MBJSClassID intl_segments_class_id;
+static MBJSClassID intl_segment_iterator_class_id;
+
+typedef struct {
+    MBJSContext *ctx;
+    const uint8_t *s;
+    int n;
+    uint32_t *cp;
+    int *off;
+    int *w16;
+    int *pref;
+} IntlSegStr;
+
+typedef struct {
+    int a, b, word;
+} IntlSegPiece;
+
+static int intl_is_segmenter(MBJSContext *ctx, MBJSValueConst v)
+{
+    (void)ctx;
+    return MBJS_IsObject(v) && intl_segmenter_class_id != 0 &&
+        MBJS_GetClassID(v) == intl_segmenter_class_id;
+}
+
+static void *intl_seg_cr_realloc(void *opaque, void *ptr, size_t size)
+{
+    return mbjs_realloc_rt(((MBJSContext *)opaque)->rt, ptr, size);
+}
+
+static int intl_seg_range_has(const CharRange *cr, uint32_t c)
+{
+    int lo = 0, hi = cr->len / 2 - 1, idx = -1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        if (cr->points[mid * 2] <= c) {
+            idx = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return idx >= 0 && c < cr->points[idx * 2 + 1];
+}
+
+static uint32_t intl_seg_decode(const uint8_t *p, int *plen)
+{
+    uint32_t c = p[0];
+    if (c < 0x80) {
+        *plen = 1;
+    } else if ((c & 0xE0) == 0xC0) {
+        *plen = 2;
+        c = ((c & 0x1F) << 6) | (p[1] & 0x3F);
+    } else if ((c & 0xF0) == 0xE0) {
+        *plen = 3;
+        c = ((c & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+    } else {
+        *plen = 4;
+        c = ((c & 0x07) << 18) | ((p[1] & 0x3F) << 12) |
+            ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+    }
+    return c;
+}
+
+static int intl_seg_str_init(IntlSegStr *ss, MBJSContext *ctx, const char *s)
+{
+    int len = (int)strlen(s), i = 0, n = 0;
+    ss->ctx = ctx;
+    ss->s = (const uint8_t *)s;
+    ss->cp = mbjs_malloc_rt(ctx->rt, sizeof(uint32_t) * (len + 1));
+    ss->off = mbjs_malloc_rt(ctx->rt, sizeof(int) * (len + 1));
+    ss->w16 = mbjs_malloc_rt(ctx->rt, sizeof(int) * (len + 1));
+    ss->pref = mbjs_malloc_rt(ctx->rt, sizeof(int) * (len + 1));
+    if (!ss->cp || !ss->off || !ss->w16 || !ss->pref)
+        return -1;
+    while (i < len) {
+        int l;
+        uint32_t c = intl_seg_decode(ss->s + i, &l);
+        ss->cp[n] = c;
+        ss->off[n] = i;
+        ss->w16[n] = c > 0xFFFF ? 2 : 1;
+        i += l;
+        n++;
+    }
+    ss->off[n] = len;
+    ss->n = n;
+    ss->pref[0] = 0;
+    for (i = 0; i < n; i++)
+        ss->pref[i + 1] = ss->pref[i] + ss->w16[i];
+    return 0;
+}
+
+static void intl_seg_str_free(IntlSegStr *ss)
+{
+    MBJSRuntime *rt = ss->ctx->rt;
+    mbjs_free_rt(rt, ss->cp);
+    mbjs_free_rt(rt, ss->off);
+    mbjs_free_rt(rt, ss->w16);
+    mbjs_free_rt(rt, ss->pref);
+}
+
+static int intl_seg_is_ri(uint32_t c)
+{
+    return c >= 0x1F1E6 && c <= 0x1F1FF;
+}
+
+static int intl_seg_hangul_type(uint32_t c)
+{
+    if ((c >= 0x1100 && c <= 0x115F) || (c >= 0xA960 && c <= 0xA97C))
+        return 1;
+    if ((c >= 0x1160 && c <= 0x11A7) || (c >= 0xD7B0 && c <= 0xD7C6))
+        return 2;
+    if ((c >= 0x11A8 && c <= 0x11FF) || (c >= 0xD7CB && c <= 0xD7FB))
+        return 3;
+    if (c >= 0xAC00 && c <= 0xD7A3)
+        return ((c - 0xAC00) % 28 == 0) ? 4 : 5;
+    return 0;
+}
+
+static int intl_seg_hangul_join(int a, int b)
+{
+    if (a == 1 && (b == 1 || b == 2 || b == 4 || b == 5))
+        return 1;
+    if ((a == 4 || a == 2) && (b == 2 || b == 3))
+        return 1;
+    if ((a == 5 || a == 3) && b == 3)
+        return 1;
+    return 0;
+}
+
+static int intl_seg_is_extend(const CharRange *marks, uint32_t c)
+{
+    return intl_seg_range_has(marks, c) || c == 0x200C ||
+        (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0xE0020 && c <= 0xE007F) ||
+        (c >= 0x1F3FB && c <= 0x1F3FF);
+}
+
+static int intl_seg_cluster_starts(IntlSegStr *ss, const CharRange *marks,
+                                   int **pstarts, int *pncl)
+{
+    int n = ss->n, i = 0, k = 0;
+    int *starts = mbjs_malloc_rt(ss->ctx->rt, sizeof(int) * (n + 1));
+    if (!starts)
+        return -1;
+    starts[k++] = 0;
+    while (i < n) {
+        uint32_t prev = ss->cp[i];
+        int ri_run = intl_seg_is_ri(prev);
+        i++;
+        while (i < n) {
+            uint32_t c = ss->cp[i];
+            int joined = 0;
+            if (prev == 0x0D && c == 0x0A)
+                joined = 1;
+            else if (c == 0x200D || prev == 0x200D)
+                joined = 1;
+            else if (intl_seg_is_extend(marks, c))
+                joined = 1;
+            else if (intl_seg_is_ri(c) && (ri_run & 1))
+                joined = 1;
+            else if (intl_seg_hangul_join(intl_seg_hangul_type(prev),
+                                         intl_seg_hangul_type(c)))
+                joined = 1;
+            if (!joined)
+                break;
+            ri_run = intl_seg_is_ri(c) ? ri_run + 1 : 0;
+            prev = c;
+            i++;
+        }
+        starts[k++] = i;
+    }
+    *pstarts = starts;
+    *pncl = k - 1;
+    return 0;
+}
+
+static void intl_seg_push(IntlSegPiece *pcs, int *np, int a, int b, int word)
+{
+    pcs[*np].a = a;
+    pcs[*np].b = b;
+    pcs[*np].word = word;
+    (*np)++;
+}
+
+static int intl_seg_cluster_kind(IntlSegStr *ss, const CharRange *letters,
+                                 const CharRange *numbers, int a, int b)
+{
+    int i, all_space = 1, all_digit = 1, is_word = 0;
+    for (i = a; i < b; i++) {
+        uint32_t c = ss->cp[i];
+        if (c != 0x20)
+            all_space = 0;
+        if (c < '0' || c > '9')
+            all_digit = 0;
+        if (intl_seg_range_has(letters, c) || intl_seg_range_has(numbers, c) ||
+            c == '_')
+            is_word = 1;
+    }
+    if (all_space)
+        return 0;
+    if (all_digit)
+        return 1;
+    if (is_word)
+        return 2;
+    return 3;
+}
+
+static int intl_seg_cluster_is_midword(IntlSegStr *ss, int a, int b)
+{
+    return b - a == 1 &&
+        (ss->cp[a] == 0x27 || ss->cp[a] == 0x2019 || ss->cp[a] == '.');
+}
+
+static int intl_seg_cluster_is_numsep(IntlSegStr *ss, int a, int b)
+{
+    return b - a == 1 && (ss->cp[a] == '.' || ss->cp[a] == ',');
+}
+
+static int intl_seg_grapheme(IntlSegStr *ss, const int *starts, int ncl,
+                             IntlSegPiece *pcs)
+{
+    int i;
+    (void)ss;
+    for (i = 0; i < ncl; i++) {
+        pcs[i].a = starts[i];
+        pcs[i].b = starts[i + 1];
+        pcs[i].word = 0;
+    }
+    return ncl;
+}
+
+static int intl_seg_word(IntlSegStr *ss, const int *starts, int ncl,
+                         const CharRange *letters, const CharRange *numbers,
+                         IntlSegPiece *pcs)
+{
+    int *kind = mbjs_malloc_rt(ss->ctx->rt, sizeof(int) * (ncl + 1));
+    int i, np = 0;
+    if (!kind)
+        return -1;
+    for (i = 0; i < ncl; i++)
+        kind[i] = intl_seg_cluster_kind(ss, letters, numbers,
+                                       starts[i], starts[i + 1]);
+    i = 0;
+    while (i < ncl) {
+        int a = starts[i], b = starts[i + 1], k = kind[i];
+        if (k == 0) {
+            while (i + 1 < ncl && kind[i + 1] == 0) {
+                i++;
+                b = starts[i + 1];
+            }
+            intl_seg_push(pcs, &np, a, b, 0);
+        } else if (k == 1) {
+            while (i + 1 < ncl) {
+                if (kind[i + 1] == 1) {
+                    i++;
+                    b = starts[i + 1];
+                    continue;
+                }
+                if (i + 2 < ncl &&
+                    intl_seg_cluster_is_numsep(ss, starts[i + 1],
+                                               starts[i + 2]) &&
+                    kind[i + 2] == 1) {
+                    i++;
+                    b = starts[i + 1];
+                    continue;
+                }
+                if (kind[i + 1] == 2) {
+                    i++;
+                    b = starts[i + 1];
+                    continue;
+                }
+                break;
+            }
+            intl_seg_push(pcs, &np, a, b, 1);
+        } else if (k == 2) {
+            while (i + 1 < ncl) {
+                if (kind[i + 1] == 2 || kind[i + 1] == 1) {
+                    i++;
+                    b = starts[i + 1];
+                    continue;
+                }
+                if (i + 2 < ncl &&
+                    intl_seg_cluster_is_midword(ss, starts[i + 1],
+                                                starts[i + 2]) &&
+                    kind[i + 2] == 2) {
+                    i += 2;
+                    b = starts[i + 1];
+                    continue;
+                }
+                break;
+            }
+            intl_seg_push(pcs, &np, a, b, 1);
+        } else {
+            intl_seg_push(pcs, &np, a, b, 0);
+        }
+        i++;
+    }
+    mbjs_free_rt(ss->ctx->rt, kind);
+    return np;
+}
+
+static int intl_seg_sentence(IntlSegStr *ss, const CharRange *uppers,
+                             IntlSegPiece *pcs)
+{
+    int i = 0, start = 0, np = 0, n = ss->n;
+    while (i < n) {
+        uint32_t c = ss->cp[i];
+        if (c == 0x0A || c == 0x0D || c == 0x85 ||
+            c == 0x2028 || c == 0x2029) {
+            i++;
+            if (c == 0x0D && i < n && ss->cp[i] == 0x0A)
+                i++;
+            intl_seg_push(pcs, &np, start, i, 0);
+            start = i;
+            continue;
+        }
+        i++;
+        if (c == '.' || c == '!' || c == '?') {
+            int brk, has_sterm = (c == '!' || c == '?');
+            while (i < n && (ss->cp[i] == '.' || ss->cp[i] == '!' ||
+                             ss->cp[i] == '?')) {
+                if (ss->cp[i] == '!' || ss->cp[i] == '?')
+                    has_sterm = 1;
+                i++;
+            }
+            if (has_sterm) {
+                brk = 1;
+            } else {
+                int j = i, sp = 0;
+                while (j < n && lre_is_space(ss->cp[j])) {
+                    j++;
+                    sp = 1;
+                }
+                brk = (j == n) ||
+                    (sp && intl_seg_range_has(uppers, ss->cp[j]));
+            }
+            if (!brk)
+                continue;
+            while (i < n && lre_is_space(ss->cp[i]))
+                i++;
+            intl_seg_push(pcs, &np, start, i, 0);
+            start = i;
+        }
+    }
+    if (start < n)
+        intl_seg_push(pcs, &np, start, n, 0);
+    return np;
+}
+
+static MBJSValue intl_seg_pieces_to_array(MBJSContext *ctx, IntlSegStr *ss,
+                                          const IntlSegPiece *pcs, int npcs)
+{
+    MBJSValue arr = MBJS_NewArray(ctx);
+    int k;
+    if (MBJS_IsException(arr))
+        return arr;
+    for (k = 0; k < npcs; k++) {
+        MBJSValue el = MBJS_NewArray(ctx);
+        if (MBJS_IsException(el))
+            goto fail;
+        if (MBJS_SetPropertyUint32(ctx, el, 0,
+                MBJS_NewStringLen(ctx,
+                    (const char *)ss->s + ss->off[pcs[k].a],
+                    ss->off[pcs[k].b] - ss->off[pcs[k].a])) < 0 ||
+            MBJS_SetPropertyUint32(ctx, el, 1,
+                MBJS_NewInt32(ctx, ss->pref[pcs[k].a])) < 0 ||
+            MBJS_SetPropertyUint32(ctx, el, 2,
+                MBJS_NewBool(ctx, pcs[k].word)) < 0) {
+            MBJS_FreeValue(ctx, el);
+            goto fail;
+        }
+        if (MBJS_SetPropertyUint32(ctx, arr, k, el) < 0)
+            goto fail;
+    }
+    return arr;
+fail:
+    MBJS_FreeValue(ctx, arr);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue intl_seg_split(MBJSContext *ctx, const char *str,
+                                const char *gran)
+{
+    IntlSegStr ss;
+    CharRange marks, letters, numbers, uppers;
+    int *starts = NULL;
+    IntlSegPiece *pcs = NULL;
+    int ncl = 0, npcs = 0, ret = -1;
+    MBJSValue arr = MBJS_EXCEPTION;
+
+    memset(&ss, 0, sizeof(ss));
+    mbu_init(&marks, ctx, intl_seg_cr_realloc);
+    mbu_init(&letters, ctx, intl_seg_cr_realloc);
+    mbu_init(&numbers, ctx, intl_seg_cr_realloc);
+    mbu_init(&uppers, ctx, intl_seg_cr_realloc);
+    if (intl_seg_str_init(&ss, ctx, str))
+        goto done;
+    if (unicode_general_category(&marks, "M") ||
+        unicode_general_category(&letters, "L") ||
+        unicode_general_category(&numbers, "N") ||
+        unicode_general_category(&uppers, "Lu"))
+        goto done;
+    pcs = mbjs_malloc_rt(ctx->rt, sizeof(IntlSegPiece) * (ss.n + 1));
+    if (!pcs)
+        goto done;
+    if (!strcmp(gran, "sentence")) {
+        npcs = intl_seg_sentence(&ss, &uppers, pcs);
+    } else {
+        if (intl_seg_cluster_starts(&ss, &marks, &starts, &ncl))
+            goto done;
+        if (!strcmp(gran, "word"))
+            npcs = intl_seg_word(&ss, starts, ncl, &letters, &numbers, pcs);
+        else
+            npcs = intl_seg_grapheme(&ss, starts, ncl, pcs);
+        if (npcs < 0)
+            goto done;
+    }
+    arr = intl_seg_pieces_to_array(ctx, &ss, pcs, npcs);
+    if (MBJS_IsException(arr))
+        goto done;
+    ret = 0;
+done:
+    mbjs_free_rt(ctx->rt, starts);
+    mbjs_free_rt(ctx->rt, pcs);
+    mbu_free(&marks);
+    mbu_free(&letters);
+    mbu_free(&numbers);
+    mbu_free(&uppers);
+    intl_seg_str_free(&ss);
+    return ret ? MBJS_EXCEPTION : arr;
+}
+
+static int intl_seg_def(MBJSContext *ctx, MBJSValueConst obj,
+                        const char *name, MBJSValue val)
+{
+    return MBJS_DefinePropertyValueStr(ctx, obj, name, val,
+        MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE | MBJS_PROP_ENUMERABLE);
+}
+
+static MBJSValue intl_seg_result_object(MBJSContext *ctx, MBJSValueConst seg,
+                                        int index, MBJSValueConst input,
+                                        int word_like, int include_word)
+{
+    MBJSValue obj = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj))
+        return obj;
+    if (intl_seg_def(ctx, obj, "segment", MBJS_DupValue(ctx, seg)) < 0 ||
+        intl_seg_def(ctx, obj, "index", MBJS_NewInt32(ctx, index)) < 0 ||
+        intl_seg_def(ctx, obj, "input", MBJS_DupValue(ctx, input)) < 0 ||
+        (include_word &&
+         intl_seg_def(ctx, obj, "isWordLike",
+                      MBJS_NewBool(ctx, word_like)) < 0)) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
+    return obj;
+}
+
+static MBJSValue intl_segments_create(MBJSContext *ctx, MBJSValue pieces,
+                                      MBJSValue input, const char *gran)
+{
+    MBJSValue obj = MBJS_NewObjectClass(ctx, intl_segments_class_id);
+    MBJSValue granv;
+    if (MBJS_IsException(obj)) {
+        MBJS_FreeValue(ctx, pieces);
+        MBJS_FreeValue(ctx, input);
+        return obj;
+    }
+    granv = MBJS_NewString(ctx, gran);
+    if (MBJS_DefinePropertyValueStr(ctx, obj, "_pieces", pieces,
+            MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, input);
+        MBJS_FreeValue(ctx, granv);
+        goto fail;
+    }
+    if (MBJS_DefinePropertyValueStr(ctx, obj, "_input", input,
+            MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, granv);
+        goto fail;
+    }
+    if (MBJS_DefinePropertyValueStr(ctx, obj, "_granularity", granv,
+            MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0)
+        goto fail;
+    return obj;
+fail:
+    MBJS_FreeValue(ctx, obj);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue intl_segmenter_ctor(MBJSContext *ctx,
+                                    MBJSValueConst new_target,
+                                    int argc, MBJSValueConst *argv)
+{
+    MBJSValueConst locales = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    static const char *const grans[] = { "grapheme", "word", "sentence" };
+    static const char *const matchers[] = { "lookup", "best fit" };
+    const char *lm, *gran;
+    MBJSValue locale, obj;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx,
+            "Constructor Intl.Segmenter requires 'new'");
+    if (MBJS_IsNull(options)) {
+        MBJS_ThrowTypeError(ctx, "Intl.Segmenter: options cannot be null");
+        return MBJS_EXCEPTION;
+    }
+    locale = intl_negotiate_locale(ctx, locales, intl_dn_lang_supported);
+    if (MBJS_IsException(locale))
+        return locale;
+    if (intl_read_enum_opt(ctx, options, "localeMatcher", matchers, 2,
+                          "best fit", &lm) ||
+        intl_read_enum_opt(ctx, options, "granularity", grans, 3,
+                           "grapheme", &gran)) {
+        MBJS_FreeValue(ctx, locale);
+        return MBJS_EXCEPTION;
+    }
+    (void)lm;
+    obj = MBJS_NewObjectClass(ctx, intl_segmenter_class_id);
+    if (MBJS_IsException(obj)) {
+        MBJS_FreeValue(ctx, locale);
+        return obj;
+    }
+    if (intl_set_hidden_str(ctx, obj, "_locale", &locale) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_granularity", gran) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        MBJS_FreeValue(ctx, locale);
+        return MBJS_EXCEPTION;
+    }
+    return obj;
+}
+
+static MBJSValue intl_segmenter_segment(MBJSContext *ctx,
+                                       MBJSValueConst this_val,
+                                       int argc, MBJSValueConst *argv)
+{
+    MBJSValue input = MBJS_UNDEFINED, granv = MBJS_UNDEFINED;
+    MBJSValue pieces = MBJS_UNDEFINED, obj = MBJS_UNDEFINED;
+    char *gran = NULL, *str = NULL;
+
+    if (!intl_is_segmenter(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx,
+            "Intl.Segmenter.prototype.segment: incompatible receiver");
+    input = MBJS_ToString(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(input))
+        return input;
+    granv = MBJS_GetPropertyStr(ctx, this_val, "_granularity");
+    if (MBJS_IsException(granv))
+        goto fail;
+    gran = (char *)MBJS_ToCString(ctx, granv);
+    str = (char *)MBJS_ToCString(ctx, input);
+    if (!gran || !str)
+        goto fail;
+    pieces = intl_seg_split(ctx, str, gran);
+    if (MBJS_IsException(pieces))
+        goto fail;
+    obj = intl_segments_create(ctx, pieces, MBJS_DupValue(ctx, input), gran);
+    pieces = MBJS_UNDEFINED;
+    MBJS_FreeCString(ctx, gran);
+    MBJS_FreeCString(ctx, str);
+    MBJS_FreeValue(ctx, granv);
+    MBJS_FreeValue(ctx, input);
+    return obj;
+fail:
+    MBJS_FreeCString(ctx, gran);
+    MBJS_FreeCString(ctx, str);
+    MBJS_FreeValue(ctx, granv);
+    MBJS_FreeValue(ctx, input);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue intl_segmenter_resolved_options(MBJSContext *ctx,
+                                                MBJSValueConst this_val,
+                                                int argc,
+                                                MBJSValueConst *argv)
+{
+    MBJSValue obj, localev, granv;
+    (void)argc;
+    (void)argv;
+    if (!intl_is_segmenter(ctx, this_val))
+        return MBJS_ThrowTypeError(ctx,
+            "Intl.Segmenter.prototype.resolvedOptions: incompatible receiver");
+    obj = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj))
+        return obj;
+    localev = MBJS_GetPropertyStr(ctx, this_val, "_locale");
+    granv = MBJS_GetPropertyStr(ctx, this_val, "_granularity");
+    if (MBJS_IsException(localev) || MBJS_IsException(granv) ||
+        MBJS_SetPropertyStr(ctx, obj, "locale", localev) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "granularity", granv) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
+    return obj;
+}
+
+static MBJSValue intl_seg_supported_locales_of(MBJSContext *ctx,
+                                               MBJSValueConst this_val,
+                                               int argc, MBJSValueConst *argv)
+{
+    (void)this_val;
+    return intl_filter_supported_locales(ctx,
+        argc > 0 ? argv[0] : MBJS_UNDEFINED, intl_dn_lang_supported);
+}
+
+static MBJSValue intl_segments_containing(MBJSContext *ctx,
+                                          MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    MBJSValue inputv = MBJS_UNDEFINED, pieces = MBJS_UNDEFINED;
+    MBJSValue gran = MBJS_UNDEFINED, lenv = MBJS_UNDEFINED;
+    MBJSValue res = MBJS_UNDEFINED;
+    char *gs = NULL;
+    double n, dl;
+    int inlen, plen, q, word = 0;
+
+    if (intl_segments_class_id == 0 || !MBJS_IsObject(this_val) ||
+        MBJS_GetClassID(this_val) != intl_segments_class_id)
+        return MBJS_ThrowTypeError(ctx,
+            "Intl.Segmenter Segments: incompatible receiver");
+    if (MBJS_ToFloat64(ctx, &n, argc > 0 ? argv[0] : MBJS_UNDEFINED))
+        return MBJS_EXCEPTION;
+    if (isnan(n))
+        n = 0;
+    else
+        n = n < 0 ? ceil(n) : floor(n);
+    inputv = MBJS_GetPropertyStr(ctx, this_val, "_input");
+    pieces = MBJS_GetPropertyStr(ctx, this_val, "_pieces");
+    gran = MBJS_GetPropertyStr(ctx, this_val, "_granularity");
+    if (MBJS_IsException(inputv) || MBJS_IsException(pieces) ||
+        MBJS_IsException(gran))
+        goto fail;
+    gs = (char *)MBJS_ToCString(ctx, gran);
+    if (!gs)
+        goto fail;
+    word = !strcmp(gs, "word");
+    lenv = MBJS_GetPropertyStr(ctx, inputv, "length");
+    if (MBJS_IsException(lenv) || MBJS_ToFloat64(ctx, &dl, lenv)) {
+        MBJS_FreeValue(ctx, lenv);
+        lenv = MBJS_UNDEFINED;
+        goto fail;
+    }
+    MBJS_FreeValue(ctx, lenv);
+    inlen = (int)dl;
+    lenv = MBJS_GetPropertyStr(ctx, pieces, "length");
+    if (MBJS_IsException(lenv) || MBJS_ToFloat64(ctx, &dl, lenv)) {
+        MBJS_FreeValue(ctx, lenv);
+        lenv = MBJS_UNDEFINED;
+        goto fail;
+    }
+    MBJS_FreeValue(ctx, lenv);
+    lenv = MBJS_UNDEFINED;
+    plen = (int)dl;
+    if (n >= 0 && n < inlen) {
+        for (q = 0; q < plen; q++) {
+            MBJSValue el = MBJS_GetPropertyUint32(ctx, pieces, q);
+            MBJSValue segv, idxv, wlv, slenv;
+            double didx, dsl;
+            int start, end, wl;
+            if (MBJS_IsException(el))
+                goto fail;
+            segv = MBJS_GetPropertyUint32(ctx, el, 0);
+            idxv = MBJS_GetPropertyUint32(ctx, el, 1);
+            wlv = MBJS_GetPropertyUint32(ctx, el, 2);
+            MBJS_FreeValue(ctx, el);
+            if (MBJS_IsException(segv) || MBJS_IsException(idxv) ||
+                MBJS_IsException(wlv)) {
+                MBJS_FreeValue(ctx, segv);
+                MBJS_FreeValue(ctx, idxv);
+                MBJS_FreeValue(ctx, wlv);
+                goto fail;
+            }
+            slenv = MBJS_GetPropertyStr(ctx, segv, "length");
+            wl = MBJS_ToBool(ctx, wlv);
+            if (MBJS_IsException(slenv) || wl < 0 ||
+                MBJS_ToFloat64(ctx, &didx, idxv) ||
+                MBJS_ToFloat64(ctx, &dsl, slenv)) {
+                MBJS_FreeValue(ctx, segv);
+                MBJS_FreeValue(ctx, idxv);
+                MBJS_FreeValue(ctx, wlv);
+                MBJS_FreeValue(ctx, slenv);
+                goto fail;
+            }
+            MBJS_FreeValue(ctx, idxv);
+            MBJS_FreeValue(ctx, wlv);
+            MBJS_FreeValue(ctx, slenv);
+            start = (int)didx;
+            end = start + (int)dsl;
+            if (n >= start && n < end) {
+                res = intl_seg_result_object(ctx, segv, start, inputv,
+                                             wl, word);
+                MBJS_FreeValue(ctx, segv);
+                if (MBJS_IsException(res))
+                    goto fail;
+                goto done;
+            }
+            MBJS_FreeValue(ctx, segv);
+        }
+    }
+done:
+    MBJS_FreeCString(ctx, gs);
+    MBJS_FreeValue(ctx, inputv);
+    MBJS_FreeValue(ctx, pieces);
+    MBJS_FreeValue(ctx, gran);
+    return res;
+fail:
+    MBJS_FreeCString(ctx, gs);
+    MBJS_FreeValue(ctx, inputv);
+    MBJS_FreeValue(ctx, pieces);
+    MBJS_FreeValue(ctx, gran);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue intl_segment_iterator_next(MBJSContext *ctx,
+                                           MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv)
+{
+    MBJSValue seg = MBJS_UNDEFINED, pieces = MBJS_UNDEFINED;
+    MBJSValue gran = MBJS_UNDEFINED, inputv = MBJS_UNDEFINED;
+    MBJSValue posv = MBJS_UNDEFINED, lenv = MBJS_UNDEFINED;
+    MBJSValue el = MBJS_UNDEFINED, value = MBJS_UNDEFINED;
+    MBJSValue res = MBJS_UNDEFINED;
+    char *gs = NULL;
+    double dpos, dl;
+    int pos, len, word;
+
+    (void)argc;
+    (void)argv;
+    if (intl_segment_iterator_class_id == 0 || !MBJS_IsObject(this_val) ||
+        MBJS_GetClassID(this_val) != intl_segment_iterator_class_id)
+        return MBJS_ThrowTypeError(ctx,
+            "Intl.Segmenter iterator: incompatible receiver");
+    posv = MBJS_GetPropertyStr(ctx, this_val, "_pos");
+    seg = MBJS_GetPropertyStr(ctx, this_val, "_seg");
+    if (MBJS_IsException(posv) || MBJS_IsException(seg) ||
+        MBJS_ToFloat64(ctx, &dpos, posv))
+        goto fail;
+    pieces = MBJS_GetPropertyStr(ctx, seg, "_pieces");
+    gran = MBJS_GetPropertyStr(ctx, seg, "_granularity");
+    inputv = MBJS_GetPropertyStr(ctx, seg, "_input");
+    if (MBJS_IsException(pieces) || MBJS_IsException(gran) ||
+        MBJS_IsException(inputv))
+        goto fail;
+    gs = (char *)MBJS_ToCString(ctx, gran);
+    lenv = MBJS_GetPropertyStr(ctx, pieces, "length");
+    if (!gs || MBJS_IsException(lenv) || MBJS_ToFloat64(ctx, &dl, lenv))
+        goto fail;
+    word = !strcmp(gs, "word");
+    pos = (int)dpos;
+    len = (int)dl;
+    if (pos < len) {
+        MBJSValue segv, idxv, wlv;
+        double didx;
+        int wl;
+        el = MBJS_GetPropertyUint32(ctx, pieces, pos);
+        if (MBJS_IsException(el))
+            goto fail;
+        segv = MBJS_GetPropertyUint32(ctx, el, 0);
+        idxv = MBJS_GetPropertyUint32(ctx, el, 1);
+        wlv = MBJS_GetPropertyUint32(ctx, el, 2);
+        if (MBJS_IsException(segv) || MBJS_IsException(idxv) ||
+            MBJS_IsException(wlv) || MBJS_ToFloat64(ctx, &didx, idxv) ||
+            (wl = MBJS_ToBool(ctx, wlv)) < 0) {
+            MBJS_FreeValue(ctx, segv);
+            MBJS_FreeValue(ctx, idxv);
+            MBJS_FreeValue(ctx, wlv);
+            goto fail;
+        }
+        MBJS_FreeValue(ctx, idxv);
+        MBJS_FreeValue(ctx, wlv);
+        value = intl_seg_result_object(ctx, segv, (int)didx, inputv,
+                                       wl, word);
+        MBJS_FreeValue(ctx, segv);
+        if (MBJS_IsException(value))
+            goto fail;
+        if (MBJS_SetPropertyStr(ctx, this_val, "_pos",
+                                MBJS_NewInt32(ctx, pos + 1)) < 0)
+            goto fail;
+    }
+    res = MBJS_NewObject(ctx);
+    if (MBJS_IsException(res))
+        goto fail;
+    if (intl_seg_def(ctx, res, "value", MBJS_DupValue(ctx, value)) < 0 ||
+        intl_seg_def(ctx, res, "done", MBJS_NewBool(ctx, pos >= len)) < 0)
+        goto fail;
+    MBJS_FreeValue(ctx, value);
+    value = MBJS_UNDEFINED;
+    MBJS_FreeCString(ctx, gs);
+    MBJS_FreeValue(ctx, posv);
+    MBJS_FreeValue(ctx, seg);
+    MBJS_FreeValue(ctx, pieces);
+    MBJS_FreeValue(ctx, gran);
+    MBJS_FreeValue(ctx, inputv);
+    MBJS_FreeValue(ctx, lenv);
+    MBJS_FreeValue(ctx, el);
+    return res;
+fail:
+    MBJS_FreeCString(ctx, gs);
+    MBJS_FreeValue(ctx, posv);
+    MBJS_FreeValue(ctx, seg);
+    MBJS_FreeValue(ctx, pieces);
+    MBJS_FreeValue(ctx, gran);
+    MBJS_FreeValue(ctx, inputv);
+    MBJS_FreeValue(ctx, lenv);
+    MBJS_FreeValue(ctx, el);
+    MBJS_FreeValue(ctx, value);
+    MBJS_FreeValue(ctx, res);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue intl_segments_iterator_method(MBJSContext *ctx,
+                                               MBJSValueConst this_val,
+                                               int argc, MBJSValueConst *argv)
+{
+    MBJSValue it;
+    (void)argc;
+    (void)argv;
+    if (intl_segments_class_id == 0 || !MBJS_IsObject(this_val) ||
+        MBJS_GetClassID(this_val) != intl_segments_class_id)
+        return MBJS_ThrowTypeError(ctx,
+            "Intl.Segmenter Segments: incompatible receiver");
+    it = MBJS_NewObjectClass(ctx, intl_segment_iterator_class_id);
+    if (MBJS_IsException(it))
+        return it;
+    if (MBJS_DefinePropertyValueStr(ctx, it, "_seg",
+            MBJS_DupValue(ctx, this_val),
+            MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, it, "_pos", MBJS_NewInt32(ctx, 0),
+            MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, it);
+        return MBJS_EXCEPTION;
+    }
+    return it;
+}
+
+static MBJSValue intl_iterator_iterator_method(MBJSContext *ctx,
+                                               MBJSValueConst this_val,
+                                               int argc, MBJSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return MBJS_DupValue(ctx, this_val);
+}
+
+static const MBJSCFunctionListEntry intl_segmenter_proto_funcs[] = {
+    MBJS_CFUNC_DEF("segment", 1, intl_segmenter_segment),
+    MBJS_CFUNC_DEF("resolvedOptions", 0, intl_segmenter_resolved_options),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Intl.Segmenter",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry intl_segmenter_funcs[] = {
+    MBJS_CFUNC_DEF("supportedLocalesOf", 1, intl_seg_supported_locales_of),
+};
+
+/* Class ids are process-wide statics but classes are registered per
+   runtime (workers create their own runtime), so (re)register in every
+   runtime and keep that runtime's id allocator ahead of the forced id. */
+static int mbjs_register_class_once(MBJSRuntime *rt, MBJSClassID *pid,
+                                    const MBJSClassDef *def)
+{
+    MBJSClassID id = *pid;
+    if (id != 0 && MBJS_IsRegisteredClass(rt, id))
+        return 0;
+    id = MBJS_NewClassID(rt, pid);
+    if (MBJS_NewClass(rt, id, def))
+        return -1;
+    if (rt->mbjs_class_id_alloc <= id)
+        rt->mbjs_class_id_alloc = id + 1;
+    return 0;
+}
+
+static int intl_install(MBJSContext *ctx)
+{
+    MBJSRuntime *rt = ctx->rt;
+    MBJSValue intl_obj, ctor;
+    static const MBJSClassDef intl_locale_class_def = {
+        .class_name = "Intl.Locale",
+    };
+    static const MBJSClassDef intl_listformat_class_def = {
+        .class_name = "Intl.ListFormat",
+    };
+    static const MBJSClassDef intl_numberformat_class_def = {
+        .class_name = "Intl.NumberFormat",
+    };
+    static const MBJSClassDef intl_pluralrules_class_def = {
+        .class_name = "Intl.PluralRules",
+    };
+    static const MBJSClassDef intl_collator_class_def = {
+        .class_name = "Intl.Collator",
+    };
+    static const MBJSClassDef intl_relativetimeformat_class_def = {
+        .class_name = "Intl.RelativeTimeFormat",
+    };
+    static const MBJSClassDef intl_datetimeformat_class_def = {
+        .class_name = "Intl.DateTimeFormat",
+    };
+    static const MBJSClassDef intl_displaynames_class_def = {
+        .class_name = "Intl.DisplayNames",
+    };
+    static const MBJSClassDef intl_segmenter_class_def = {
+        .class_name = "Intl.Segmenter",
+    };
+    static const MBJSClassDef intl_segments_class_def = {
+        .class_name = "Intl.Segments",
+    };
+    static const MBJSClassDef intl_segment_iterator_class_def = {
+        .class_name = "Intl.SegmentIterator",
+    };
+
+    if (mbjs_register_class_once(rt, &intl_locale_class_id, &intl_locale_class_def))
+        return -1;
+    if (mbjs_register_class_once(rt, &intl_listformat_class_id, &intl_listformat_class_def))
+        return -1;
+    if (mbjs_register_class_once(rt, &intl_numberformat_class_id, &intl_numberformat_class_def))
+        return -1;
+    if (mbjs_register_class_once(rt, &intl_pluralrules_class_id, &intl_pluralrules_class_def))
+        return -1;
+    if (mbjs_register_class_once(rt, &intl_collator_class_id, &intl_collator_class_def))
+        return -1;
+    if (mbjs_register_class_once(rt, &intl_relativetimeformat_class_id, &intl_relativetimeformat_class_def))
+        return -1;
+    if (mbjs_register_class_once(rt, &intl_durationformat_class_id, &intl_durationformat_class_def))
+        return -1;
+    if (mbjs_register_class_once(rt, &intl_datetimeformat_class_id, &intl_datetimeformat_class_def))
+        return -1;
+    if (mbjs_register_class_once(rt, &intl_displaynames_class_id, &intl_displaynames_class_def))
+        return -1;
+    if (mbjs_register_class_once(rt, &intl_segmenter_class_id, &intl_segmenter_class_def))
+        return -1;
+    if (mbjs_register_class_once(rt, &intl_segments_class_id, &intl_segments_class_def))
+        return -1;
+    if (mbjs_register_class_once(rt, &intl_segment_iterator_class_id, &intl_segment_iterator_class_def))
+        return -1;
+    intl_obj = MBJS_NewObject(ctx);
+    if (MBJS_IsException(intl_obj))
+        return -1;
+    {
+        MBJSValue f = MBJS_NewCFunction(ctx, intl_get_canonical_locales,
+                                       "getCanonicalLocales", 1);
+        if (MBJS_IsException(f) ||
+            MBJS_DefinePropertyValueStr(ctx, intl_obj, "getCanonicalLocales",
+                                        f, MBJS_PROP_WRITABLE |
+                                        MBJS_PROP_CONFIGURABLE) < 0) {
+            MBJS_FreeValue(ctx, intl_obj);
+            return -1;
+        }
+    }
+    {
+        MBJSValue f = MBJS_GetPropertyStr(ctx, intl_obj, "supportedValuesOf");
+        if (MBJS_IsException(f)) {
+            MBJS_FreeValue(ctx, intl_obj);
+            return -1;
+        }
+        if (MBJS_IsUndefined(f)) {
+            MBJSValue svf = MBJS_NewCFunction(ctx, intl_supported_values_of,
+                                              "supportedValuesOf", 1);
+            MBJS_FreeValue(ctx, f);
+            if (MBJS_IsException(svf) ||
+                MBJS_DefinePropertyValueStr(ctx, intl_obj, "supportedValuesOf",
+                                            svf, MBJS_PROP_WRITABLE |
+                                            MBJS_PROP_CONFIGURABLE) < 0) {
+                MBJS_FreeValue(ctx, intl_obj);
+                return -1;
+            }
+        } else {
+            MBJS_FreeValue(ctx, f);
+        }
+    }
+    ctor = MBJS_NewCConstructor(ctx, intl_locale_class_id, "Locale",
+                                intl_locale_ctor, 1, MBJS_CFUNC_constructor, 0,
+                                MBJS_UNDEFINED, NULL, 0,
+                                intl_locale_proto_funcs,
+                                countof(intl_locale_proto_funcs),
+                                MBJS_NEW_CTOR_NO_GLOBAL);
+    if (MBJS_IsException(ctor)) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    if (MBJS_DefinePropertyValueStr(ctx, intl_obj, "Locale", ctor,
+                                   MBJS_PROP_WRITABLE |
+                                   MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    ctor = MBJS_NewCConstructor(ctx, intl_listformat_class_id, "ListFormat",
+                                intl_listformat_ctor, 0, MBJS_CFUNC_constructor,
+                                0, MBJS_UNDEFINED,
+                                intl_listformat_funcs,
+                                countof(intl_listformat_funcs),
+                                intl_listformat_proto_funcs,
+                                countof(intl_listformat_proto_funcs),
+                                MBJS_NEW_CTOR_NO_GLOBAL);
+    if (MBJS_IsException(ctor)) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    if (MBJS_DefinePropertyValueStr(ctx, intl_obj, "ListFormat", ctor,
+                                   MBJS_PROP_WRITABLE |
+                                   MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    ctor = MBJS_NewCConstructor(ctx, intl_numberformat_class_id, "NumberFormat",
+                                intl_numberformat_ctor, 0, MBJS_CFUNC_constructor_or_func,
+                                0, MBJS_UNDEFINED,
+                                intl_numberformat_funcs,
+                                countof(intl_numberformat_funcs),
+                                intl_numberformat_proto_funcs,
+                                countof(intl_numberformat_proto_funcs),
+                                MBJS_NEW_CTOR_NO_GLOBAL);
+    if (MBJS_IsException(ctor)) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    if (MBJS_DefinePropertyValueStr(ctx, intl_obj, "NumberFormat", ctor,
+                                   MBJS_PROP_WRITABLE |
+                                   MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    ctor = MBJS_NewCConstructor(ctx, intl_pluralrules_class_id, "PluralRules",
+                                intl_pluralrules_ctor, 0, MBJS_CFUNC_constructor,
+                                0, MBJS_UNDEFINED,
+                                intl_pluralrules_funcs,
+                                countof(intl_pluralrules_funcs),
+                                intl_pluralrules_proto_funcs,
+                                countof(intl_pluralrules_proto_funcs),
+                                MBJS_NEW_CTOR_NO_GLOBAL);
+    if (MBJS_IsException(ctor)) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    if (MBJS_DefinePropertyValueStr(ctx, intl_obj, "PluralRules", ctor,
+                                   MBJS_PROP_WRITABLE |
+                                   MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    ctor = MBJS_NewCConstructor(ctx, intl_collator_class_id, "Collator",
+                                intl_collator_ctor, 0, MBJS_CFUNC_constructor_or_func,
+                                0, MBJS_UNDEFINED,
+                                intl_collator_funcs,
+                                countof(intl_collator_funcs),
+                                intl_collator_proto_funcs,
+                                countof(intl_collator_proto_funcs),
+                                MBJS_NEW_CTOR_NO_GLOBAL);
+    if (MBJS_IsException(ctor)) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    if (MBJS_DefinePropertyValueStr(ctx, intl_obj, "Collator", ctor,
+                                   MBJS_PROP_WRITABLE |
+                                   MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    ctor = MBJS_NewCConstructor(ctx, intl_relativetimeformat_class_id,
+                                "RelativeTimeFormat",
+                                intl_relativetimeformat_ctor, 0,
+                                MBJS_CFUNC_constructor, 0, MBJS_UNDEFINED,
+                                intl_relativetimeformat_funcs,
+                                countof(intl_relativetimeformat_funcs),
+                                intl_relativetimeformat_proto_funcs,
+                                countof(intl_relativetimeformat_proto_funcs),
+                                MBJS_NEW_CTOR_NO_GLOBAL);
+    if (MBJS_IsException(ctor)) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    if (MBJS_DefinePropertyValueStr(ctx, intl_obj, "RelativeTimeFormat", ctor,
+                                   MBJS_PROP_WRITABLE |
+                                   MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    ctor = MBJS_NewCConstructor(ctx, intl_durationformat_class_id,
+                                "DurationFormat",
+                                intl_durationformat_ctor, 0,
+                                MBJS_CFUNC_constructor, 0, MBJS_UNDEFINED,
+                                intl_durationformat_funcs,
+                                countof(intl_durationformat_funcs),
+                                intl_durationformat_proto_funcs,
+                                countof(intl_durationformat_proto_funcs),
+                                MBJS_NEW_CTOR_NO_GLOBAL);
+    if (MBJS_IsException(ctor)) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    if (MBJS_DefinePropertyValueStr(ctx, intl_obj, "DurationFormat", ctor,
+                                   MBJS_PROP_WRITABLE |
+                                   MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    ctor = MBJS_NewCConstructor(ctx, intl_datetimeformat_class_id,
+                                "DateTimeFormat",
+                                intl_datetimeformat_ctor, 0,
+                                MBJS_CFUNC_constructor_or_func, 0, MBJS_UNDEFINED,
+                                intl_datetimeformat_funcs,
+                                countof(intl_datetimeformat_funcs),
+                                intl_datetimeformat_proto_funcs,
+                                countof(intl_datetimeformat_proto_funcs),
+                                MBJS_NEW_CTOR_NO_GLOBAL);
+    if (MBJS_IsException(ctor)) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    if (MBJS_DefinePropertyValueStr(ctx, intl_obj, "DateTimeFormat", ctor,
+                                   MBJS_PROP_WRITABLE |
+                                   MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    {
+        /* keep the native constructor reachable for native Temporal
+           toLocaleString even if the boot prelude replaces Intl.DateTimeFormat */
+        MBJSValue g = MBJS_GetGlobalObject(ctx);
+        if (MBJS_IsException(g))
+            return -1;
+        if (MBJS_DefinePropertyValueStr(ctx, g, "__mbjs_nativeDateTimeFormat",
+                                       MBJS_DupValue(ctx, ctor), 0) < 0) {
+            MBJS_FreeValue(ctx, g);
+            return -1;
+        }
+        MBJS_FreeValue(ctx, g);
+    }
+    ctor = MBJS_NewCConstructor(ctx, intl_displaynames_class_id,
+                                "DisplayNames",
+                                intl_displaynames_ctor, 2,
+                                MBJS_CFUNC_constructor, 0, MBJS_UNDEFINED,
+                                intl_displaynames_funcs,
+                                countof(intl_displaynames_funcs),
+                                intl_displaynames_proto_funcs,
+                                countof(intl_displaynames_proto_funcs),
+                                MBJS_NEW_CTOR_NO_GLOBAL);
+    if (MBJS_IsException(ctor)) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    if (MBJS_DefinePropertyValueStr(ctx, intl_obj, "DisplayNames", ctor,
+                                   MBJS_PROP_WRITABLE |
+                                   MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    {
+        MBJSValue proto, f;
+        proto = MBJS_NewObject(ctx);
+        if (MBJS_IsException(proto)) {
+            MBJS_FreeValue(ctx, intl_obj);
+            return -1;
+        }
+        f = MBJS_NewCFunction(ctx, intl_segments_containing, "containing", 1);
+        if (MBJS_IsException(f) ||
+            MBJS_DefinePropertyValueStr(ctx, proto, "containing", f,
+                MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+            MBJS_FreeValue(ctx, proto);
+            MBJS_FreeValue(ctx, intl_obj);
+            return -1;
+        }
+        f = MBJS_NewCFunction(ctx, intl_segments_iterator_method,
+                              "[Symbol.iterator]", 0);
+        if (MBJS_IsException(f) ||
+            MBJS_DefinePropertyValue(ctx, proto, MBJS_ATOM_Symbol_iterator, f,
+                MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+            MBJS_FreeValue(ctx, proto);
+            MBJS_FreeValue(ctx, intl_obj);
+            return -1;
+        }
+        MBJS_SetClassProto(ctx, intl_segments_class_id, proto);
+        proto = MBJS_NewObject(ctx);
+        if (MBJS_IsException(proto)) {
+            MBJS_FreeValue(ctx, intl_obj);
+            return -1;
+        }
+        f = MBJS_NewCFunction(ctx, intl_segment_iterator_next, "next", 0);
+        if (MBJS_IsException(f) ||
+            MBJS_DefinePropertyValueStr(ctx, proto, "next", f,
+                MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+            MBJS_FreeValue(ctx, proto);
+            MBJS_FreeValue(ctx, intl_obj);
+            return -1;
+        }
+        f = MBJS_NewCFunction(ctx, intl_iterator_iterator_method,
+                              "[Symbol.iterator]", 0);
+        if (MBJS_IsException(f) ||
+            MBJS_DefinePropertyValue(ctx, proto, MBJS_ATOM_Symbol_iterator, f,
+                MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+            MBJS_FreeValue(ctx, proto);
+            MBJS_FreeValue(ctx, intl_obj);
+            return -1;
+        }
+        MBJS_SetClassProto(ctx, intl_segment_iterator_class_id, proto);
+    }
+    ctor = MBJS_NewCConstructor(ctx, intl_segmenter_class_id, "Segmenter",
+                                intl_segmenter_ctor, 0, MBJS_CFUNC_constructor,
+                                0, MBJS_UNDEFINED,
+                                intl_segmenter_funcs,
+                                countof(intl_segmenter_funcs),
+                                intl_segmenter_proto_funcs,
+                                countof(intl_segmenter_proto_funcs),
+                                MBJS_NEW_CTOR_NO_GLOBAL);
+    if (MBJS_IsException(ctor)) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    if (MBJS_DefinePropertyValueStr(ctx, intl_obj, "Segmenter", ctor,
+                                   MBJS_PROP_WRITABLE |
+                                   MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
+    if (MBJS_SetPropertyStr(ctx, ctx->global_obj, "Intl", intl_obj) < 0)
+        return -1;
+    return 0;
+}
+
+/* Temporal.Instant: native replacement for the boot-prelude polyfill
+   (phase 1: Instant, Now.instant, time-part durations). */
+
+typedef struct {
+    int64_t sec;
+    int32_t ns;
+} TemporalInstantValue;
+
+typedef struct {
+    double v[10];
+} TemporalDurationFields;
+
+enum {
+    TD_YEARS, TD_MONTHS, TD_WEEKS, TD_DAYS, TD_HOURS, TD_MINUTES,
+    TD_SECONDS, TD_MS, TD_US, TD_NS,
+};
+
+enum {
+    TEMPORAL_ROUND_CEIL,
+    TEMPORAL_ROUND_FLOOR,
+    TEMPORAL_ROUND_EXPAND,
+    TEMPORAL_ROUND_TRUNC,
+    TEMPORAL_ROUND_HALF_CEIL,
+    TEMPORAL_ROUND_HALF_FLOOR,
+    TEMPORAL_ROUND_HALF_EXPAND,
+    TEMPORAL_ROUND_HALF_TRUNC,
+    TEMPORAL_ROUND_HALF_EVEN,
+};
+
+static MBJSClassID temporal_instant_class_id;
+static MBJSClassID temporal_duration_class_id;
+static MBJSClassID temporal_plaintime_class_id;
+
+#define TEMPORAL_NS_PER_SEC  1000000000LL
+#define TEMPORAL_NS_PER_DAY  86400000000000LL
+#define TEMPORAL_DAY_SEC     86400LL
+#define TEMPORAL_MAX_SEC     8640000000000LL
+#define TEMPORAL_MAX_DAYS    100000000LL
+
+static const char *const temporal_duration_field_names[10] = {
+    "years", "months", "weeks", "days", "hours", "minutes",
+    "seconds", "milliseconds", "microseconds", "nanoseconds",
+};
+
+static int64_t temporal_floor_div(int64_t a, int64_t b)
+{
+    int64_t q = a / b;
+    if ((a % b) != 0 && ((a < 0) != (b < 0)))
+        q--;
+    return q;
+}
+
+static void temporal_normalize(int64_t *sec, int64_t *ns)
+{
+    int64_t carry = temporal_floor_div(*ns, TEMPORAL_NS_PER_SEC);
+    *sec += carry;
+    *ns -= carry * TEMPORAL_NS_PER_SEC;
+}
+
+static bool temporal_in_range(int64_t sec, int32_t ns)
+{
+    if (sec > TEMPORAL_MAX_SEC || sec < -TEMPORAL_MAX_SEC)
+        return false;
+    if (sec == TEMPORAL_MAX_SEC && ns > 0)
+        return false;
+    return true;
+}
+
+static int64_t temporal_pow10(int n)
+{
+    int64_t v = 1;
+    while (n-- > 0)
+        v *= 10;
+    return v;
+}
+
+static int temporal_days_in_month(int y, int m)
+{
+    static const int days[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0))
+        return 29;
+    return days[m - 1];
+}
+
+static MBJSValue temporal_call_global_bigint(MBJSContext *ctx, MBJSValueConst arg)
+{
+    MBJSValue fn, res;
+    fn = MBJS_GetPropertyStr(ctx, ctx->global_obj, "BigInt");
+    if (MBJS_IsException(fn))
+        return fn;
+    res = MBJS_Call(ctx, fn, MBJS_UNDEFINED, 1, &arg);
+    MBJS_FreeValue(ctx, fn);
+    return res;
+}
+
+static int temporal_decimal_to_parts(MBJSContext *ctx, const char *str,
+                                    int64_t *psec, int32_t *pns)
+{
+    const char *p = str;
+    bool neg = false;
+    int64_t sec = 0, rem = 0;
+
+    if (*p == '-') {
+        neg = true;
+        p++;
+    } else if (*p == '+') {
+        p++;
+    }
+    if (*p == '\0') {
+        MBJS_ThrowTypeError(ctx, "cannot convert to BigInt");
+        return -1;
+    }
+    for (; *p; p++) {
+        int qd;
+        if (*p < '0' || *p > '9') {
+            MBJS_ThrowTypeError(ctx, "cannot convert to BigInt");
+            return -1;
+        }
+        rem = rem * 10 + (*p - '0');
+        qd = (int)(rem / TEMPORAL_NS_PER_SEC);
+        rem %= TEMPORAL_NS_PER_SEC;
+        if (sec > (INT64_MAX - qd) / 10) {
+            MBJS_ThrowRangeError(ctx, "epoch nanoseconds out of range");
+            return -1;
+        }
+        sec = sec * 10 + qd;
+    }
+    if (neg) {
+        sec = -sec;
+        rem = -rem;
+    }
+    temporal_normalize(&sec, &rem);
+    *psec = sec;
+    *pns = (int32_t)rem;
+    return 0;
+}
+
+static int temporal_to_bigint_parts(MBJSContext *ctx, MBJSValueConst val,
+                                    int64_t *psec, int32_t *pns)
+{
+    MBJSValue big, strv;
+    const char *str;
+    int ret;
+
+    if (MBJS_IsNumber(val)) {
+        MBJS_ThrowTypeError(ctx, "cannot convert Number to BigInt");
+        return -1;
+    }
+    big = temporal_call_global_bigint(ctx, val);
+    if (MBJS_IsException(big))
+        return -1;
+    strv = MBJS_ToString(ctx, big);
+    MBJS_FreeValue(ctx, big);
+    if (MBJS_IsException(strv))
+        return -1;
+    str = MBJS_ToCString(ctx, strv);
+    MBJS_FreeValue(ctx, strv);
+    if (!str)
+        return -1;
+    ret = temporal_decimal_to_parts(ctx, str, psec, pns);
+    MBJS_FreeCString(ctx, str);
+    return ret;
+}
+
+static MBJSValue temporal_parts_to_bigint(MBJSContext *ctx, int64_t sec, int32_t ns)
+{
+    char buf[48], tmp[48];
+    MBJSValue strv, res;
+
+    if (sec >= 0) {
+        snprintf(buf, sizeof(buf), "%lld%09d", (long long)sec, ns);
+    } else {
+        int64_t m = -(sec + 1);
+        if (ns == 0) {
+            snprintf(buf, sizeof(buf), "-%lld000000000", (long long)(m + 1));
+        } else {
+            int32_t r = (int32_t)(TEMPORAL_NS_PER_SEC - ns);
+            if (m == 0)
+                snprintf(tmp, sizeof(tmp), "%d", r);
+            else
+                snprintf(tmp, sizeof(tmp), "%lld%09d", (long long)m, r);
+            snprintf(buf, sizeof(buf), "-%s", tmp);
+        }
+    }
+    strv = MBJS_NewString(ctx, buf);
+    if (MBJS_IsException(strv))
+        return strv;
+    res = temporal_call_global_bigint(ctx, strv);
+    MBJS_FreeValue(ctx, strv);
+    return res;
+}
+
+static int temporal_call_global_number(MBJSContext *ctx, MBJSValueConst arg, double *pd)
+{
+    MBJSValue fn, res;
+    int ret = -1;
+
+    fn = MBJS_GetPropertyStr(ctx, ctx->global_obj, "Number");
+    if (MBJS_IsException(fn))
+        return -1;
+    res = MBJS_Call(ctx, fn, MBJS_UNDEFINED, 1, &arg);
+    MBJS_FreeValue(ctx, fn);
+    if (MBJS_IsException(res))
+        return -1;
+    if (MBJS_ToFloat64(ctx, pd, res) == 0)
+        ret = 0;
+    MBJS_FreeValue(ctx, res);
+    return ret;
+}
+
+static int temporal_field_from_parts(MBJSContext *ctx, int64_t whole,
+                                    int nfrac, int64_t frac, double *pd)
+{
+    char buf[48];
+    MBJSValue strv;
+    int ret;
+
+    snprintf(buf, sizeof(buf), "%lld%0*lld", (long long)whole, nfrac,
+             (long long)frac);
+    strv = MBJS_NewString(ctx, buf);
+    if (MBJS_IsException(strv))
+        return -1;
+    ret = temporal_call_global_number(ctx, strv, pd);
+    MBJS_FreeValue(ctx, strv);
+    return ret;
+}
+
+static int temporal_read_digits(const char **pp, int n, int *pval)
+{
+    const char *p = *pp;
+    int v = 0, i;
+
+    for (i = 0; i < n; i++) {
+        if (p[i] < '0' || p[i] > '9')
+            return -1;
+        v = v * 10 + (p[i] - '0');
+    }
+    *pp = p + n;
+    *pval = v;
+    return 0;
+}
+
+static int temporal_read_fraction(const char **pp, int64_t *pns, bool allow_empty)
+{
+    const char *p = *pp;
+    int64_t val = 0;
+    int n = 0;
+
+    if (*p != '.' && *p != ',')
+        return -1;
+    p++;
+    while (*p >= '0' && *p <= '9') {
+        if (n == 9)
+            return -1;
+        val = val * 10 + (*p - '0');
+        n++;
+        p++;
+    }
+    if (n == 0 && !allow_empty)
+        return -1;
+    while (n < 9) {
+        val *= 10;
+        n++;
+    }
+    *pp = p;
+    *pns = val;
+    return 0;
+}
+
+static int temporal_parse_iso(MBJSContext *ctx, const char *str,
+                              int64_t *psec, int32_t *pns)
+{
+    const char *p = str;
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    int64_t fraction_ns = 0, offset_ns = 0, time_ns, bal, sod;
+    int64_t days, sec, ddelta;
+    bool has_time = false, has_offset = false, yneg = false;
+
+    if (*p == '+' || *p == '-') {
+        yneg = *p == '-';
+        p++;
+        if (temporal_read_digits(&p, 6, &year))
+            goto error;
+        if (yneg)
+            year = -year;
+    } else {
+        if (temporal_read_digits(&p, 4, &year))
+            goto error;
+    }
+    if (yneg && year == 0)
+        goto error;
+    if (*p == '-') {
+        p++;
+        if (temporal_read_digits(&p, 2, &month))
+            goto error;
+        if (*p != '-')
+            goto error;
+        p++;
+        if (temporal_read_digits(&p, 2, &day))
+            goto error;
+    } else {
+        if (temporal_read_digits(&p, 2, &month))
+            goto error;
+        if (temporal_read_digits(&p, 2, &day))
+            goto error;
+    }
+    if (month < 1 || month > 12 || day < 1 || day > temporal_days_in_month(year, month))
+        goto error;
+    if (*p == 'T' || *p == 't' || *p == ' ' || *p == '\t' ||
+        *p == '\n' || *p == '\v' || *p == '\f' || *p == '\r') {
+        bool sep = false;
+        if (*p == 'T' || *p == 't') {
+            p++;
+        } else {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\v' ||
+                   *p == '\f' || *p == '\r')
+                p++;
+        }
+        has_time = true;
+        if (temporal_read_digits(&p, 2, &hour))
+            goto error;
+        if (*p == ':') {
+            sep = true;
+            p++;
+            if (temporal_read_digits(&p, 2, &minute))
+                goto error;
+        } else if (*p >= '0' && *p <= '9') {
+            if (temporal_read_digits(&p, 2, &minute))
+                goto error;
+        }
+        if (sep && *p == ':') {
+            p++;
+            if (temporal_read_digits(&p, 2, &second))
+                goto error;
+            if (*p == '.' || *p == ',') {
+                if (temporal_read_fraction(&p, &fraction_ns, false))
+                    goto error;
+            }
+        } else if (!sep && minute >= 0 && *p >= '0' && *p <= '9' && second == 0 &&
+                   (p[-1] >= '0' && p[-1] <= '9')) {
+            if (temporal_read_digits(&p, 2, &second))
+                goto error;
+            if (*p == '.' || *p == ',') {
+                if (temporal_read_fraction(&p, &fraction_ns, false))
+                    goto error;
+            }
+        }
+        if (hour > 23 || minute > 59 || second > 60)
+            goto error;
+        if (second == 60)
+            second = 59;
+        if (*p == 'Z' || *p == 'z') {
+            p++;
+            has_offset = true;
+        } else if (*p == '+' || *p == '-') {
+            int osign = *p == '-' ? -1 : 1, oh = 0, om = 0, os = 0;
+            int64_t ofrac = 0;
+            p++;
+            if (temporal_read_digits(&p, 2, &oh))
+                goto error;
+            if (oh > 23)
+                goto error;
+            if (*p == ':') {
+                p++;
+                if (temporal_read_digits(&p, 2, &om))
+                    goto error;
+                if (*p == ':') {
+                    p++;
+                    if (temporal_read_digits(&p, 2, &os))
+                        goto error;
+                    if (*p == '.' || *p == ',') {
+                        if (temporal_read_fraction(&p, &ofrac, true))
+                            goto error;
+                    }
+                }
+            } else if (*p >= '0' && *p <= '9') {
+                if (temporal_read_digits(&p, 2, &om))
+                    goto error;
+                if (*p >= '0' && *p <= '9') {
+                    if (temporal_read_digits(&p, 2, &os))
+                        goto error;
+                    if (*p == '.' || *p == ',') {
+                        if (temporal_read_fraction(&p, &ofrac, true))
+                            goto error;
+                    }
+                }
+            }
+            if (om > 59 || os > 59)
+                goto error;
+            offset_ns = ((int64_t)(oh * 3600 + om * 60 + os)) * TEMPORAL_NS_PER_SEC + ofrac;
+            if (osign < 0)
+                offset_ns = -offset_ns;
+            has_offset = true;
+        }
+        while (*p == '[') {
+            const char *q = strchr(p + 1, ']');
+            if (!q || q == p + 1)
+                goto error;
+            p = q + 1;
+        }
+    }
+    if (*p != '\0')
+        goto error;
+    if (!has_time || !has_offset)
+        goto error;
+    time_ns = (((int64_t)hour * 60 + minute) * 60 + second) * TEMPORAL_NS_PER_SEC + fraction_ns;
+    bal = time_ns - offset_ns;
+    ddelta = temporal_floor_div(bal, TEMPORAL_NS_PER_DAY);
+    sod = bal - ddelta * TEMPORAL_NS_PER_DAY;
+    days = intl_days_from_civil(year, month, day) + ddelta;
+    if (days > TEMPORAL_MAX_DAYS || days < -TEMPORAL_MAX_DAYS)
+        goto range_error;
+    sec = days * TEMPORAL_DAY_SEC + sod / TEMPORAL_NS_PER_SEC;
+    pns[0] = (int32_t)(sod % TEMPORAL_NS_PER_SEC);
+    if (!temporal_in_range(sec, pns[0]))
+        goto range_error;
+    *psec = sec;
+    return 0;
+error:
+    MBJS_ThrowRangeError(ctx, "invalid RFC 9557 string");
+    return -1;
+range_error:
+    MBJS_ThrowRangeError(ctx, "date/time value is outside the supported range");
+    return -1;
+}
+
+static void temporal_format_iso(char *buf, int64_t sec, int32_t ns, int precision)
+{
+    int64_t days = temporal_floor_div(sec, TEMPORAL_DAY_SEC);
+    int64_t sod = sec - days * TEMPORAL_DAY_SEC;
+    int h = (int)(sod / 3600), mi = (int)((sod / 60) % 60), s = (int)(sod % 60);
+    int y, mo, d;
+    char *q = buf;
+
+    intl_civil_from_days(days, &y, &mo, &d);
+    if (y >= 0 && y <= 9999)
+        q += sprintf(q, "%04d", y);
+    else
+        q += sprintf(q, "%+07d", y);
+    q += sprintf(q, "-%02d-%02dT%02d:%02d", mo, d, h, mi);
+    if (precision != -1) {
+        q += sprintf(q, ":%02d", s);
+        if (precision == -2) {
+            if (ns != 0) {
+                char frac[10];
+                int len = 9;
+                snprintf(frac, sizeof(frac), "%09d", ns);
+                while (len > 1 && frac[len - 1] == '0')
+                    len--;
+                frac[len] = '\0';
+                q += sprintf(q, ".%s", frac);
+            }
+        } else if (precision > 0) {
+            q += sprintf(q, ".%0*d", precision,
+                         (int)(ns / temporal_pow10(9 - precision)));
+        }
+    }
+    *q++ = 'Z';
+    *q = '\0';
+}
+
+static void temporal_round_parts_positive(int64_t *psec, int64_t *pns, int64_t inc, int mode)
+{
+    int64_t sec = *psec, ns = *pns, days, sod, q, rem, parity;
+    bool up;
+
+    if (inc <= 1)
+        return;
+    days = temporal_floor_div(sec, TEMPORAL_DAY_SEC);
+    sod = (sec - days * TEMPORAL_DAY_SEC) * TEMPORAL_NS_PER_SEC + ns;
+    rem = sod % inc;
+    if (rem == 0)
+        return;
+    switch (mode) {
+    case TEMPORAL_ROUND_CEIL:
+    case TEMPORAL_ROUND_EXPAND:
+        up = true;
+        break;
+    case TEMPORAL_ROUND_FLOOR:
+    case TEMPORAL_ROUND_TRUNC:
+        up = false;
+        break;
+    default: {
+        int64_t twice = rem * 2;
+        if (twice > inc) {
+            up = true;
+        } else if (twice < inc) {
+            up = false;
+        } else {
+            switch (mode) {
+            case TEMPORAL_ROUND_HALF_CEIL:
+            case TEMPORAL_ROUND_HALF_EXPAND:
+                up = true;
+                break;
+            case TEMPORAL_ROUND_HALF_FLOOR:
+            case TEMPORAL_ROUND_HALF_TRUNC:
+                up = false;
+                break;
+            default:
+                q = days * (TEMPORAL_NS_PER_DAY / inc) + sod / inc;
+                parity = q & 1;
+                up = parity != 0;
+                break;
+            }
+        }
+        break;
+    }
+    }
+    if (up)
+        sod += inc - rem;
+    else
+        sod -= rem;
+    days += temporal_floor_div(sod, TEMPORAL_NS_PER_DAY);
+    sod -= temporal_floor_div(sod, TEMPORAL_NS_PER_DAY) * TEMPORAL_NS_PER_DAY;
+    *psec = days * TEMPORAL_DAY_SEC + sod / TEMPORAL_NS_PER_SEC;
+    *pns = (int32_t)(sod % TEMPORAL_NS_PER_SEC);
+}
+
+static void temporal_round_parts(int64_t *psec, int64_t *pns, int64_t inc, int mode)
+{
+    int64_t sec = *psec, ns = *pns, asec, ans, days, sod, rem, qfloor, parity;
+    bool neg = sec < 0, m_up;
+
+    if (inc <= 1)
+        return;
+    asec = neg ? -sec - (ns != 0) : sec;
+    ans = (neg && ns != 0) ? TEMPORAL_NS_PER_SEC - ns : ns;
+    days = asec / TEMPORAL_DAY_SEC;
+    sod = (asec - days * TEMPORAL_DAY_SEC) * TEMPORAL_NS_PER_SEC + ans;
+    rem = sod % inc;
+    if (rem == 0)
+        return;
+    switch (mode) {
+    case TEMPORAL_ROUND_CEIL:
+        m_up = !neg;
+        break;
+    case TEMPORAL_ROUND_FLOOR:
+        m_up = neg;
+        break;
+    case TEMPORAL_ROUND_EXPAND:
+        m_up = true;
+        break;
+    case TEMPORAL_ROUND_TRUNC:
+        m_up = false;
+        break;
+    default: {
+        int64_t twice = rem * 2;
+        if (twice > inc) {
+            m_up = true;
+        } else if (twice < inc) {
+            m_up = false;
+        } else {
+            switch (mode) {
+            case TEMPORAL_ROUND_HALF_CEIL:
+                m_up = !neg;
+                break;
+            case TEMPORAL_ROUND_HALF_FLOOR:
+                m_up = neg;
+                break;
+            case TEMPORAL_ROUND_HALF_EXPAND:
+                m_up = true;
+                break;
+            case TEMPORAL_ROUND_HALF_TRUNC:
+                m_up = false;
+                break;
+            default:
+                qfloor = days * (TEMPORAL_NS_PER_DAY / inc) + sod / inc;
+                if (neg)
+                    qfloor = -qfloor - 1;
+                parity = qfloor & 1;
+                m_up = ((parity != 0) != neg);
+                break;
+            }
+        }
+        break;
+    }
+    }
+    sod = (sod / inc + (m_up ? 1 : 0)) * inc;
+    days += sod / TEMPORAL_NS_PER_DAY;
+    sod %= TEMPORAL_NS_PER_DAY;
+    if (!neg) {
+        *psec = days * TEMPORAL_DAY_SEC + sod / TEMPORAL_NS_PER_SEC;
+        *pns = (int32_t)(sod % TEMPORAL_NS_PER_SEC);
+    } else {
+        *psec = -(days * TEMPORAL_DAY_SEC + sod / TEMPORAL_NS_PER_SEC)
+                - (sod % TEMPORAL_NS_PER_SEC != 0);
+        *pns = (int32_t)((TEMPORAL_NS_PER_SEC - sod % TEMPORAL_NS_PER_SEC)
+                         % TEMPORAL_NS_PER_SEC);
+    }
+}
+
+static int temporal_negate_mode(int m)
+{
+    switch (m) {
+    case TEMPORAL_ROUND_CEIL: return TEMPORAL_ROUND_FLOOR;
+    case TEMPORAL_ROUND_FLOOR: return TEMPORAL_ROUND_CEIL;
+    case TEMPORAL_ROUND_HALF_CEIL: return TEMPORAL_ROUND_HALF_FLOOR;
+    case TEMPORAL_ROUND_HALF_FLOOR: return TEMPORAL_ROUND_HALF_CEIL;
+    default: return m;
+    }
+}
+
+static int temporal_mode_from_string(const char *s)
+{
+    static const char *const names[] = {
+        "ceil", "floor", "expand", "trunc", "halfCeil",
+        "halfFloor", "halfExpand", "halfTrunc", "halfEven",
+    };
+    int i;
+    for (i = 0; i < 9; i++)
+        if (strcmp(s, names[i]) == 0)
+            return i;
+    return -1;
+}
+
+static int temporal_unit_from_string(const char *s)
+{
+    static const char *const names[10] = {
+        "year", "month", "week", "day", "hour", "minute", "second",
+        "millisecond", "microsecond", "nanosecond",
+    };
+    int i;
+    for (i = 0; i < 10; i++) {
+        size_t len = strlen(names[i]);
+        if (strcmp(s, names[i]) == 0)
+            return i;
+        if (strlen(s) == len + 1 && strncmp(s, names[i], len) == 0 && s[len] == 's')
+            return i;
+    }
+    return -1;
+}
+
+static MBJSValue temporal_get_options(MBJSContext *ctx, MBJSValueConst v)
+{
+    if (MBJS_IsUndefined(v))
+        return MBJS_NewObject(ctx);
+    if (MBJS_IsObject(v))
+        return MBJS_DupValue(ctx, v);
+    MBJS_ThrowTypeError(ctx, "options must be an object");
+    return MBJS_EXCEPTION;
+}
+
+static int temporal_get_unit_option(MBJSContext *ctx, MBJSValueConst options,
+                                    const char *key, bool allow_auto, int *punit)
+{
+    MBJSValue v, s;
+    const char *str;
+    int unit;
+
+    v = MBJS_GetPropertyStr(ctx, options, key);
+    if (MBJS_IsException(v))
+        return -1;
+    if (MBJS_IsUndefined(v)) {
+        MBJS_FreeValue(ctx, v);
+        *punit = allow_auto ? -2 : -1;
+        return 0;
+    }
+    s = MBJS_ToString(ctx, v);
+    MBJS_FreeValue(ctx, v);
+    if (MBJS_IsException(s))
+        return -1;
+    str = MBJS_ToCString(ctx, s);
+    MBJS_FreeValue(ctx, s);
+    if (!str)
+        return -1;
+    if (allow_auto && strcmp(str, "auto") == 0)
+        unit = -2;
+    else
+        unit = temporal_unit_from_string(str);
+    MBJS_FreeCString(ctx, str);
+    if (unit == -1) {
+        MBJS_ThrowRangeError(ctx, "invalid unit for %s", key);
+        return -1;
+    }
+    *punit = unit;
+    return 0;
+}
+
+static int temporal_get_increment_option(MBJSContext *ctx, MBJSValueConst options,
+                                         int64_t *pinc)
+{
+    MBJSValue v;
+    double d;
+
+    v = MBJS_GetPropertyStr(ctx, options, "roundingIncrement");
+    if (MBJS_IsException(v))
+        return -1;
+    if (MBJS_IsUndefined(v)) {
+        MBJS_FreeValue(ctx, v);
+        *pinc = 1;
+        return 0;
+    }
+    if (MBJS_ToFloat64(ctx, &d, v)) {
+        MBJS_FreeValue(ctx, v);
+        return -1;
+    }
+    MBJS_FreeValue(ctx, v);
+    if (d != d) {
+        *pinc = 1;
+        return 0;
+    }
+    d = floor(d);
+    if (!isfinite(d) || d < 1 || d > 1e15) {
+        MBJS_ThrowRangeError(ctx, "roundingIncrement must be at least 1");
+        return -1;
+    }
+    *pinc = (int64_t)d;
+    return 0;
+}
+
+static int temporal_get_rounding_mode(MBJSContext *ctx, MBJSValueConst options,
+                                      int dflt, int *pmode)
+{
+    MBJSValue v, s;
+    const char *str;
+    int mode;
+
+    v = MBJS_GetPropertyStr(ctx, options, "roundingMode");
+    if (MBJS_IsException(v))
+        return -1;
+    if (MBJS_IsUndefined(v)) {
+        MBJS_FreeValue(ctx, v);
+        *pmode = dflt;
+        return 0;
+    }
+    s = MBJS_ToString(ctx, v);
+    MBJS_FreeValue(ctx, v);
+    if (MBJS_IsException(s))
+        return -1;
+    str = MBJS_ToCString(ctx, s);
+    MBJS_FreeValue(ctx, s);
+    if (!str)
+        return -1;
+    mode = temporal_mode_from_string(str);
+    MBJS_FreeCString(ctx, str);
+    if (mode < 0) {
+        MBJS_ThrowRangeError(ctx, "invalid roundingMode");
+        return -1;
+    }
+    *pmode = mode;
+    return 0;
+}
+
+static int temporal_get_fractional_digits(MBJSContext *ctx, MBJSValueConst options,
+                                          int *pfsd)
+{
+    MBJSValue v, s;
+    double d;
+    const char *str;
+    bool ok;
+
+    v = MBJS_GetPropertyStr(ctx, options, "fractionalSecondDigits");
+    if (MBJS_IsException(v))
+        return -1;
+    if (MBJS_IsUndefined(v)) {
+        MBJS_FreeValue(ctx, v);
+        *pfsd = -2;
+        return 0;
+    }
+    if (MBJS_IsNumber(v)) {
+        if (MBJS_ToFloat64(ctx, &d, v)) {
+            MBJS_FreeValue(ctx, v);
+            return -1;
+        }
+        MBJS_FreeValue(ctx, v);
+        d = floor(d);
+        if (!isfinite(d) || d < 0 || d > 9) {
+            MBJS_ThrowRangeError(ctx, "fractionalSecondDigits must be 0 through 9");
+            return -1;
+        }
+        *pfsd = (int)d;
+        return 0;
+    }
+    s = MBJS_ToString(ctx, v);
+    MBJS_FreeValue(ctx, v);
+    if (MBJS_IsException(s))
+        return -1;
+    str = MBJS_ToCString(ctx, s);
+    MBJS_FreeValue(ctx, s);
+    if (!str)
+        return -1;
+    ok = strcmp(str, "auto") == 0;
+    MBJS_FreeCString(ctx, str);
+    if (!ok) {
+        MBJS_ThrowRangeError(ctx, "fractionalSecondDigits must be 'auto' or 0 through 9");
+        return -1;
+    }
+    *pfsd = -2;
+    return 0;
+}
+
+static int temporal_validate_duration(MBJSContext *ctx, TemporalDurationFields *f)
+{
+    int sign = 0, i;
+    double total_sec;
+
+    for (i = 0; i < 10; i++) {
+        double x = f->v[i];
+        int s;
+        if (!isfinite(x)) {
+            MBJS_ThrowRangeError(ctx, "infinite values not allowed as duration fields");
+            return -1;
+        }
+        s = x > 0 ? 1 : (x < 0 ? -1 : 0);
+        if (s != 0) {
+            if (sign != 0 && s != sign) {
+                MBJS_ThrowRangeError(ctx, "mixed-sign values not allowed as duration fields");
+                return -1;
+            }
+            sign = s;
+        }
+    }
+    if (fabs(f->v[TD_YEARS]) >= 4294967296.0 ||
+        fabs(f->v[TD_MONTHS]) >= 4294967296.0 ||
+        fabs(f->v[TD_WEEKS]) >= 4294967296.0) {
+        MBJS_ThrowRangeError(ctx, "years, months, and weeks must be < 2^32");
+        return -1;
+    }
+    total_sec = f->v[TD_DAYS] * 86400 + f->v[TD_HOURS] * 3600 +
+        f->v[TD_MINUTES] * 60 + f->v[TD_SECONDS] +
+        f->v[TD_MS] / 1e3 + f->v[TD_US] / 1e6 + f->v[TD_NS] / 1e9;
+    if (!(fabs(total_sec) <= 9007199254740991.0)) {
+        MBJS_ThrowRangeError(ctx, "total of duration time units out of range");
+        return -1;
+    }
+    return 0;
+}
+
+static int temporal_duration_from_string(MBJSContext *ctx, const char *str,
+                                         TemporalDurationFields *f)
+{
+    const char *p = str;
+    int sign = 1;
+    bool any = false, frac_seen = false;
+    int last_date = -1, last_time = -1;
+    int64_t excess = 0;
+    int i;
+
+    for (i = 0; i < 10; i++)
+        f->v[i] = 0;
+    if (*p == '+' || *p == '-') {
+        if (*p == '-')
+            sign = -1;
+        p++;
+    }
+    if (*p != 'P' && *p != 'p')
+        goto error;
+    p++;
+    while (*p && *p != 'T' && *p != 't') {
+        const char *start = p;
+        char numbuf[64];
+        size_t nlen;
+        double val;
+        int unit;
+        while (*p >= '0' && *p <= '9')
+            p++;
+        if (p == start || *p == '.' || *p == ',')
+            goto error;
+        nlen = (size_t)(p - start);
+        if (nlen >= sizeof(numbuf))
+            nlen = sizeof(numbuf) - 1;
+        memcpy(numbuf, start, nlen);
+        numbuf[nlen] = '\0';
+        val = strtod(numbuf, NULL);
+        switch (*p) {
+        case 'Y': case 'y': unit = TD_YEARS; break;
+        case 'M': case 'm': unit = TD_MONTHS; break;
+        case 'W': case 'w': unit = TD_WEEKS; break;
+        case 'D': case 'd': unit = TD_DAYS; break;
+        default: goto error;
+        }
+        p++;
+        if (unit <= last_date)
+            goto error;
+        last_date = unit;
+        f->v[unit] = trunc(val);
+        any = true;
+    }
+    if (*p == 'T' || *p == 't') {
+        p++;
+        if (*p == '\0')
+            goto error;
+        while (*p) {
+            const char *start = p;
+            char numbuf[64];
+            size_t nlen;
+            double val;
+            int64_t frac_ns = 0;
+            bool has_frac = false;
+            int unit;
+            while (*p >= '0' && *p <= '9')
+                p++;
+            if (p == start)
+                goto error;
+            nlen = (size_t)(p - start);
+            if (nlen >= sizeof(numbuf))
+                nlen = sizeof(numbuf) - 1;
+            memcpy(numbuf, start, nlen);
+            numbuf[nlen] = '\0';
+            val = strtod(numbuf, NULL);
+            if (*p == '.' || *p == ',') {
+                has_frac = true;
+                if (temporal_read_fraction(&p, &frac_ns, false))
+                    goto error;
+            }
+            switch (*p) {
+            case 'H': case 'h': unit = TD_HOURS; break;
+            case 'M': case 'm': unit = TD_MINUTES; break;
+            case 'S': case 's': unit = TD_SECONDS; break;
+            default: goto error;
+            }
+            p++;
+            if (unit <= last_time || frac_seen)
+                goto error;
+            last_time = unit;
+            if (has_frac) {
+                frac_seen = true;
+                if (unit == TD_HOURS)
+                    excess += frac_ns * 3600;
+                else if (unit == TD_MINUTES)
+                    excess += frac_ns * 60;
+                else
+                    excess += frac_ns;
+            }
+            f->v[unit] = trunc(val);
+            any = true;
+        }
+    }
+    if (!any)
+        goto error;
+    f->v[TD_NS] += excess % 1000;
+    f->v[TD_US] += (excess / 1000) % 1000;
+    f->v[TD_MS] += (excess / 1000000) % 1000;
+    f->v[TD_SECONDS] += (excess / TEMPORAL_NS_PER_SEC) % 60;
+    f->v[TD_MINUTES] += excess / 60000000000LL;
+    for (i = 0; i < 10; i++)
+        f->v[i] *= sign;
+    return temporal_validate_duration(ctx, f);
+error:
+    MBJS_ThrowRangeError(ctx, "invalid duration");
+    return -1;
+}
+
+static int temporal_to_duration(MBJSContext *ctx, MBJSValueConst v,
+                                TemporalDurationFields *f)
+{
+    bool any = false;
+    int i;
+
+    if (MBJS_IsString(v)) {
+        const char *str = MBJS_ToCString(ctx, v);
+        int ret;
+        if (!str)
+            return -1;
+        ret = temporal_duration_from_string(ctx, str, f);
+        MBJS_FreeCString(ctx, str);
+        return ret;
+    }
+    if (!MBJS_IsObject(v)) {
+        MBJS_ThrowTypeError(ctx, "invalid duration-like");
+        return -1;
+    }
+    for (i = 0; i < 10; i++)
+        f->v[i] = 0;
+    for (i = 0; i < 10; i++) {
+        MBJSValue fv = MBJS_GetPropertyStr(ctx, v, temporal_duration_field_names[i]);
+        double d;
+        if (MBJS_IsException(fv))
+            return -1;
+        if (!MBJS_IsUndefined(fv)) {
+            any = true;
+            if (MBJS_ToFloat64(ctx, &d, fv)) {
+                MBJS_FreeValue(ctx, fv);
+                return -1;
+            }
+            if (!isfinite(d) || trunc(d) != d) {
+                MBJS_FreeValue(ctx, fv);
+                MBJS_ThrowRangeError(ctx, "duration field must be an integer");
+                return -1;
+            }
+            f->v[i] = d;
+        }
+        MBJS_FreeValue(ctx, fv);
+    }
+    if (!any) {
+        MBJS_ThrowTypeError(ctx, "invalid duration-like");
+        return -1;
+    }
+    return temporal_validate_duration(ctx, f);
+}
+
+static void temporal_duration_time_parts(const TemporalDurationFields *f, int sign,
+                                         int64_t *psec, int64_t *pns)
+{
+    int64_t sec = 0, ns = 0;
+    double q, r;
+
+    sec += (int64_t)f->v[TD_HOURS] * 3600;
+    sec += (int64_t)f->v[TD_MINUTES] * 60;
+    sec += (int64_t)f->v[TD_SECONDS];
+    q = trunc(f->v[TD_MS] / 1000.0);
+    r = f->v[TD_MS] - q * 1000.0;
+    sec += (int64_t)q;
+    ns += (int64_t)(r * 1e6);
+    q = trunc(f->v[TD_US] / 1e6);
+    r = f->v[TD_US] - q * 1e6;
+    sec += (int64_t)q;
+    ns += (int64_t)(r * 1e3);
+    q = trunc(f->v[TD_NS] / 1e9);
+    r = f->v[TD_NS] - q * 1e9;
+    sec += (int64_t)q;
+    ns += (int64_t)r;
+    if (sign < 0) {
+        sec = -sec;
+        ns = -ns;
+    }
+    temporal_normalize(&sec, &ns);
+    *psec = sec;
+    *pns = ns;
+}
+
+static MBJSValue temporal_duration_create(MBJSContext *ctx, const double *fields)
+{
+    MBJSValue temporal, ctor, res, argv[10];
+    int i;
+
+    temporal = MBJS_GetPropertyStr(ctx, ctx->global_obj, "Temporal");
+    if (MBJS_IsException(temporal))
+        return temporal;
+    ctor = MBJS_GetPropertyStr(ctx, temporal, "Duration");
+    MBJS_FreeValue(ctx, temporal);
+    if (MBJS_IsException(ctor))
+        return ctor;
+    for (i = 0; i < 10; i++)
+        argv[i] = MBJS_NewFloat64(ctx, fields[i]);
+    res = MBJS_CallConstructor(ctx, ctor, 10, argv);
+    for (i = 0; i < 10; i++)
+        MBJS_FreeValue(ctx, argv[i]);
+    MBJS_FreeValue(ctx, ctor);
+    return res;
+}
+
+static MBJSValue temporal_duration_from_diff(MBJSContext *ctx, int64_t sec,
+                                             int64_t ns, int largest)
+{
+    double fields[10];
+    int sign = sec < 0 ? -1 : 1;
+    int64_t asec = sec < 0 ? -sec - (ns != 0) : sec;
+    int64_t ans = (sec < 0 && ns != 0) ? TEMPORAL_NS_PER_SEC - ns : ns;
+    int i, ret = 0;
+
+    for (i = 0; i < 10; i++)
+        fields[i] = 0;
+    if (largest == TD_NS) {
+        ret = temporal_field_from_parts(ctx, asec, 9, ans, &fields[TD_NS]);
+    } else if (largest == TD_US) {
+        fields[TD_NS] = (double)(ans % 1000);
+        ret = temporal_field_from_parts(ctx, asec, 6, ans / 1000, &fields[TD_US]);
+    } else if (largest == TD_MS) {
+        fields[TD_US] = (double)((ans / 1000) % 1000);
+        fields[TD_NS] = (double)(ans % 1000);
+        ret = temporal_field_from_parts(ctx, asec, 3, ans / 1000000, &fields[TD_MS]);
+    } else {
+        fields[TD_MS] = (double)((ans / 1000000) % 1000);
+        fields[TD_US] = (double)((ans / 1000) % 1000);
+        fields[TD_NS] = (double)(ans % 1000);
+        if (largest == TD_SECONDS) {
+            fields[TD_SECONDS] = (double)asec;
+        } else if (largest == TD_MINUTES) {
+            fields[TD_MINUTES] = (double)(asec / 60);
+            fields[TD_SECONDS] = (double)(asec % 60);
+        } else {
+            int64_t rem = asec % 3600;
+            fields[TD_HOURS] = (double)(asec / 3600);
+            fields[TD_MINUTES] = (double)(rem / 60);
+            fields[TD_SECONDS] = (double)(rem % 60);
+        }
+    }
+    if (ret)
+        return MBJS_EXCEPTION;
+    if (sign < 0) {
+        for (i = 0; i < 10; i++)
+            if (fields[i] != 0)
+                fields[i] = -fields[i];
+    }
+    return temporal_duration_create(ctx, fields);
+}
+
+static int temporal_get_difference_settings(MBJSContext *ctx, MBJSValueConst options_v,
+                                            bool since, int *plargest, int *psmallest,
+                                            int64_t *pinc, int *pmode)
+{
+    static const int max_increments[10] = { 0, 0, 0, 0, 24, 60, 60, 1000, 1000, 1000 };
+    MBJSValue options;
+    int largest, smallest, mode, ret = -1;
+    int64_t inc;
+
+    options = temporal_get_options(ctx, options_v);
+    if (MBJS_IsException(options))
+        return -1;
+    if (temporal_get_unit_option(ctx, options, "largestUnit", true, &largest) ||
+        temporal_get_increment_option(ctx, options, &inc) ||
+        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_TRUNC, &mode) ||
+        temporal_get_unit_option(ctx, options, "smallestUnit", false, &smallest))
+        goto done;
+    if (since)
+        mode = temporal_negate_mode(mode);
+    if (smallest == -1)
+        smallest = TD_NS;
+    if (largest == -2)
+        largest = smallest < TD_SECONDS ? smallest : TD_SECONDS;
+    if (largest <= TD_DAYS || smallest <= TD_DAYS) {
+        MBJS_ThrowRangeError(ctx, "date units are not supported by Temporal.Instant");
+        goto done;
+    }
+    if (smallest < largest) {
+        MBJS_ThrowRangeError(ctx, "largestUnit cannot be smaller than smallestUnit");
+        goto done;
+    }
+    if (inc > max_increments[smallest] - 1 ||
+        max_increments[smallest] % inc != 0) {
+        MBJS_ThrowRangeError(ctx, "roundingIncrement out of range for smallestUnit");
+        goto done;
+    }
+    *plargest = largest;
+    *psmallest = smallest;
+    *pinc = inc;
+    *pmode = mode;
+    ret = 0;
+done:
+    MBJS_FreeValue(ctx, options);
+    return ret;
+}
+
+static MBJSValue temporal_instant_create(MBJSContext *ctx, int64_t sec, int32_t ns)
+{
+    MBJSValue obj;
+    TemporalInstantValue *d;
+
+    obj = MBJS_NewObjectClass(ctx, temporal_instant_class_id);
+    if (MBJS_IsException(obj))
+        return obj;
+    d = mbjs_malloc_rt(ctx->rt, sizeof(*d));
+    if (!d) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowOutOfMemory(ctx);
+    }
+    d->sec = sec;
+    d->ns = ns;
+    if (MBJS_SetOpaque(obj, d)) {
+        mbjs_free_rt(ctx->rt, d);
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowTypeError(ctx, "cannot set opaque data");
+    }
+    return obj;
+}
+
+static void temporal_instant_finalizer(MBJSRuntime *rt, MBJSValueConst val)
+{
+    TemporalInstantValue *d = MBJS_GetOpaque(val, temporal_instant_class_id);
+    if (d)
+        mbjs_free_rt(rt, d);
+}
+
+static int temporal_values_to_parts(MBJSContext *ctx, MBJSValueConst v,
+                                    int64_t *psec, int32_t *pns)
+{
+    TemporalInstantValue *d;
+
+    if (MBJS_IsObject(v)) {
+        d = MBJS_GetOpaque(v, temporal_instant_class_id);
+        if (d) {
+            *psec = d->sec;
+            *pns = d->ns;
+            return 0;
+        }
+        MBJSValue s = MBJS_ToString(ctx, v);
+        int ret;
+        const char *str;
+        if (MBJS_IsException(s))
+            return -1;
+        str = MBJS_ToCString(ctx, s);
+        MBJS_FreeValue(ctx, s);
+        if (!str)
+            return -1;
+        ret = temporal_parse_iso(ctx, str, psec, pns);
+        MBJS_FreeCString(ctx, str);
+        return ret;
+    }
+    if (!MBJS_IsString(v)) {
+        MBJS_ThrowTypeError(ctx, "invalid value for Temporal.Instant");
+        return -1;
+    }
+    {
+        const char *str = MBJS_ToCString(ctx, v);
+        int ret;
+        if (!str)
+            return -1;
+        ret = temporal_parse_iso(ctx, str, psec, pns);
+        MBJS_FreeCString(ctx, str);
+        return ret;
+    }
+}
+
+static MBJSValue temporal_instant_from_value(MBJSContext *ctx, MBJSValueConst v)
+{
+    int64_t sec;
+    int32_t ns;
+    if (temporal_values_to_parts(ctx, v, &sec, &ns))
+        return MBJS_EXCEPTION;
+    return temporal_instant_create(ctx, sec, ns);
+}
+
+static MBJSValue temporal_instant_ctor(MBJSContext *ctx, MBJSValueConst new_target,
+                                       int argc, MBJSValueConst *argv)
+{
+    int64_t sec;
+    int32_t ns;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx, "Constructor Temporal.Instant requires 'new'");
+    if (temporal_to_bigint_parts(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &sec, &ns))
+        return MBJS_EXCEPTION;
+    if (!temporal_in_range(sec, ns))
+        return MBJS_ThrowRangeError(ctx, "Temporal.Instant out of range");
+    return temporal_instant_create(ctx, sec, ns);
+}
+
+static MBJSValue temporal_instant_get_epoch_ms(MBJSContext *ctx, MBJSValueConst this_val)
+{
+    TemporalInstantValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_instant_class_id);
+    if (!d)
+        return MBJS_EXCEPTION;
+    return MBJS_NewFloat64(ctx, (double)(d->sec * 1000 + d->ns / 1000000));
+}
+
+static MBJSValue temporal_instant_get_epoch_ns(MBJSContext *ctx, MBJSValueConst this_val)
+{
+    TemporalInstantValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_instant_class_id);
+    if (!d)
+        return MBJS_EXCEPTION;
+    return temporal_parts_to_bigint(ctx, d->sec, d->ns);
+}
+
+static MBJSValue temporal_instant_from(MBJSContext *ctx, MBJSValueConst this_val,
+                                       int argc, MBJSValueConst *argv)
+{
+    (void)this_val;
+    return temporal_instant_from_value(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+}
+
+static MBJSValue temporal_instant_from_epoch_ms(MBJSContext *ctx, MBJSValueConst this_val,
+                                                int argc, MBJSValueConst *argv)
+{
+    double ms, rem, q;
+    int64_t sec;
+    int32_t ns;
+
+    (void)this_val;
+    if (MBJS_ToFloat64(ctx, &ms, argc > 0 ? argv[0] : MBJS_UNDEFINED))
+        return MBJS_EXCEPTION;
+    if (!isfinite(ms) || trunc(ms) != ms)
+        return MBJS_ThrowRangeError(ctx, "invalid epoch milliseconds");
+    rem = fmod(ms, 1000.0);
+    q = (ms - rem) / 1000.0;
+    if (rem < 0) {
+        q -= 1;
+        rem += 1000;
+    }
+    sec = (int64_t)q;
+    ns = (int32_t)(rem * 1e6);
+    if (!temporal_in_range(sec, ns))
+        return MBJS_ThrowRangeError(ctx, "Temporal.Instant out of range");
+    return temporal_instant_create(ctx, sec, ns);
+}
+
+static MBJSValue temporal_instant_from_epoch_ns(MBJSContext *ctx, MBJSValueConst this_val,
+                                                int argc, MBJSValueConst *argv)
+{
+    int64_t sec;
+    int32_t ns;
+
+    (void)this_val;
+    if (temporal_to_bigint_parts(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &sec, &ns))
+        return MBJS_EXCEPTION;
+    if (!temporal_in_range(sec, ns))
+        return MBJS_ThrowRangeError(ctx, "Temporal.Instant out of range");
+    return temporal_instant_create(ctx, sec, ns);
+}
+
+static MBJSValue temporal_instant_compare(MBJSContext *ctx, MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    int64_t sec1, sec2;
+    int32_t ns1, ns2;
+    int res;
+
+    (void)this_val;
+    if (temporal_values_to_parts(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &sec1, &ns1) ||
+        temporal_values_to_parts(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED, &sec2, &ns2))
+        return MBJS_EXCEPTION;
+    if (sec1 != sec2)
+        res = sec1 < sec2 ? -1 : 1;
+    else
+        res = ns1 < ns2 ? -1 : (ns1 > ns2 ? 1 : 0);
+    return MBJS_NewInt32(ctx, res);
+}
+
+static MBJSValue temporal_instant_equals(MBJSContext *ctx, MBJSValueConst this_val,
+                                         int argc, MBJSValueConst *argv)
+{
+    TemporalInstantValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_instant_class_id);
+    int64_t sec;
+    int32_t ns;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (temporal_values_to_parts(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &sec, &ns))
+        return MBJS_EXCEPTION;
+    return MBJS_NewBool(ctx, sec == d->sec && ns == d->ns);
+}
+
+static MBJSValue temporal_instant_add_common(MBJSContext *ctx, MBJSValueConst this_val,
+                                             int argc, MBJSValueConst *argv, int sign)
+{
+    TemporalInstantValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_instant_class_id);
+    TemporalDurationFields f;
+    int64_t dsec, dns, sec, ns;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (temporal_to_duration(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &f))
+        return MBJS_EXCEPTION;
+    if (f.v[TD_YEARS] != 0 || f.v[TD_MONTHS] != 0 ||
+        f.v[TD_WEEKS] != 0 || f.v[TD_DAYS] != 0)
+        return MBJS_ThrowRangeError(ctx,
+            "date duration fields are not supported by Temporal.Instant");
+    temporal_duration_time_parts(&f, sign, &dsec, &dns);
+    sec = d->sec + dsec;
+    ns = (int64_t)d->ns + dns;
+    temporal_normalize(&sec, &ns);
+    if (!temporal_in_range(sec, (int32_t)ns))
+        return MBJS_ThrowRangeError(ctx, "Temporal.Instant out of range");
+    return temporal_instant_create(ctx, sec, (int32_t)ns);
+}
+
+static MBJSValue temporal_instant_add(MBJSContext *ctx, MBJSValueConst this_val,
+                                      int argc, MBJSValueConst *argv)
+{
+    return temporal_instant_add_common(ctx, this_val, argc, argv, 1);
+}
+
+static MBJSValue temporal_instant_subtract(MBJSContext *ctx, MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv)
+{
+    return temporal_instant_add_common(ctx, this_val, argc, argv, -1);
+}
+
+static MBJSValue temporal_instant_until_since(MBJSContext *ctx, MBJSValueConst this_val,
+                                              int argc, MBJSValueConst *argv, bool since)
+{
+    TemporalInstantValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_instant_class_id);
+    int64_t osec, sec, ns;
+    int32_t ons;
+    int largest, smallest, mode;
+    int64_t inc;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (temporal_values_to_parts(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &osec, &ons))
+        return MBJS_EXCEPTION;
+    if (temporal_get_difference_settings(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED,
+                                        since, &largest, &smallest, &inc, &mode))
+        return MBJS_EXCEPTION;
+    sec = osec - d->sec;
+    ns = (int64_t)ons - d->ns;
+    temporal_normalize(&sec, &ns);
+    {
+        static const int64_t unit_ns[10] = { 0, 0, 0, 0,
+            3600000000000LL, 60000000000LL, 1000000000LL, 1000000, 1000, 1 };
+        temporal_round_parts(&sec, &ns, inc * unit_ns[smallest], mode);
+    }
+    if (since) {
+        sec = -sec;
+        ns = -ns;
+        temporal_normalize(&sec, &ns);
+    }
+    return temporal_duration_from_diff(ctx, sec, ns, largest);
+}
+
+static MBJSValue temporal_instant_until(MBJSContext *ctx, MBJSValueConst this_val,
+                                        int argc, MBJSValueConst *argv)
+{
+    return temporal_instant_until_since(ctx, this_val, argc, argv, false);
+}
+
+static MBJSValue temporal_instant_since(MBJSContext *ctx, MBJSValueConst this_val,
+                                        int argc, MBJSValueConst *argv)
+{
+    return temporal_instant_until_since(ctx, this_val, argc, argv, true);
+}
+
+typedef struct {
+    char id[64];
+    int std_off, dst_off;
+    char rule;
+} TemporalTimeZoneValue;
+
+static void temporal_format_offset(char *buf, int off)
+{
+    int a = off < 0 ? -off : off;
+    char sign = off < 0 ? '-' : '+';
+    if (a % 60)
+        sprintf(buf, "%c%02d:%02d:%02d", sign, a / 3600, (a / 60) % 60, a % 60);
+    else
+        sprintf(buf, "%c%02d:%02d", sign, a / 3600, (a / 60) % 60);
+}
+
+static int temporal_tz_parse_cstr(MBJSContext *ctx, const char *str,
+                                  TemporalTimeZoneValue *out)
+{
+    char lower[128];
+    int off = intl_dtf_fixed_offset(str);
+
+    if (off != -2147483647) {
+        out->std_off = out->dst_off = off;
+        out->rule = 0;
+        temporal_format_offset(out->id, off);
+    } else {
+        const IntlDtfZone *z;
+        intl_dtf_lower(str, lower, sizeof(lower));
+        z = intl_dtf_zone_find(lower);
+        if (!z) {
+            MBJS_ThrowRangeError(ctx, "unsupported time zone: %s", str);
+            return -1;
+        }
+        intl_dtf_canon_tz(lower, out->id, sizeof(out->id));
+        out->std_off = z->std_off;
+        out->dst_off = z->dst_off;
+        out->rule = z->rule;
+    }
+    return 0;
+}
+
+static int temporal_tz_parse(MBJSContext *ctx, MBJSValueConst v,
+                             TemporalTimeZoneValue *out)
+{
+    const char *str;
+    int ret;
+
+    if (!MBJS_IsString(v)) {
+        MBJS_ThrowTypeError(ctx, "time zone id must be a string");
+        return -1;
+    }
+    str = MBJS_ToCString(ctx, v);
+    if (!str)
+        return -1;
+    ret = temporal_tz_parse_cstr(ctx, str, out);
+    MBJS_FreeCString(ctx, str);
+    return ret;
+}
+
+static MBJSValue temporal_zdt_create(MBJSContext *ctx, int64_t sec, int32_t ns,
+                                     const TemporalTimeZoneValue *tzv);
+static int temporal_zdt_resolve(MBJSContext *ctx, const TemporalTimeZoneValue *tz,
+                                int64_t wall, int mode, int64_t *psec);
+static int temporal_zdt_disamb_mode(MBJSContext *ctx, MBJSValueConst options, int *pmode);
+static MBJSValue temporal_plaindate_new(MBJSContext *ctx, int64_t days);
+static MBJSValue temporal_plaintime_new(MBJSContext *ctx, const int64_t *fields);
+static MBJSValue temporal_plaindatetime_new(MBJSContext *ctx, int64_t days,
+                                            int64_t sec, int32_t ns);
+static MBJSValue temporal_zdt_create(MBJSContext *ctx, int64_t sec, int32_t ns,
+                                     const TemporalTimeZoneValue *tzv);
+static MBJSValue temporal_instant_to_locale_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                                   int argc, MBJSValueConst *argv);
+static MBJSValue temporal_duration_to_locale_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                                    int argc, MBJSValueConst *argv);
+static MBJSValue temporal_plaindate_to_locale_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                                     int argc, MBJSValueConst *argv);
+static MBJSValue temporal_plaintime_to_locale_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                                     int argc, MBJSValueConst *argv);
+static MBJSValue temporal_plaindatetime_to_locale_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                                         int argc, MBJSValueConst *argv);
+static MBJSValue temporal_plainyearmonth_to_locale_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                                          int argc, MBJSValueConst *argv);
+static MBJSValue temporal_plainmonthday_to_locale_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                                         int argc, MBJSValueConst *argv);
+static MBJSValue temporal_zdt_to_locale_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                               int argc, MBJSValueConst *argv);
+
+static int temporal_tz_offset_sec(const TemporalTimeZoneValue *tz, int64_t sec)
+{
+    IntlDtfZone z;
+    z.id = tz->id;
+    z.std_off = tz->std_off;
+    z.dst_off = tz->dst_off;
+    z.rule = tz->rule;
+    return intl_dtf_tz_offset(&z, (double)sec);
+}
+
+static MBJSValue temporal_instant_to_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv)
+{
+    TemporalInstantValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_instant_class_id);
+    MBJSValue options;
+    int fsd, mode, smallest, precision, ret = -1;
+    int64_t inc = 1, sec, ns;
+    char buf[64];
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_fractional_digits(ctx, options, &fsd) ||
+        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_TRUNC, &mode) ||
+        temporal_get_unit_option(ctx, options, "smallestUnit", false, &smallest))
+        goto done;
+    if (smallest != -1 && smallest <= TD_DAYS) {
+        MBJS_ThrowRangeError(ctx, "date units are not supported by Temporal.Instant");
+        goto done;
+    }
+    if (smallest == TD_HOURS) {
+        MBJS_ThrowRangeError(ctx, "smallestUnit must be a time unit other than \"hour\"");
+        goto done;
+    }
+    if (smallest == TD_MINUTES) {
+        precision = -1;
+        inc = 60000000000LL;
+    } else if (smallest == TD_SECONDS) {
+        precision = 0;
+        inc = TEMPORAL_NS_PER_SEC;
+    } else if (smallest == TD_MS) {
+        precision = 3;
+        inc = 1000000;
+    } else if (smallest == TD_US) {
+        precision = 6;
+        inc = 1000;
+    } else if (smallest == TD_NS) {
+        precision = 9;
+        inc = 1;
+    } else if (fsd == -2) {
+        precision = -2;
+        inc = 1;
+    } else if (fsd == 0) {
+        precision = 0;
+        inc = TEMPORAL_NS_PER_SEC;
+    } else {
+        precision = fsd;
+        inc = temporal_pow10(9 - fsd);
+    }
+    sec = d->sec;
+    ns = d->ns;
+    temporal_round_parts_positive(&sec, &ns, inc, mode);
+    temporal_format_iso(buf, sec, (int32_t)ns, precision);
+    {
+        MBJSValue tzv = MBJS_GetPropertyStr(ctx, options, "timeZone");
+        if (MBJS_IsException(tzv)) {
+            goto done;
+        }
+        if (!MBJS_IsUndefined(tzv)) {
+            TemporalTimeZoneValue tz;
+            if (temporal_tz_parse(ctx, tzv, &tz)) {
+                MBJS_FreeValue(ctx, tzv);
+                goto done;
+            }
+            {
+                int off = temporal_tz_offset_sec(&tz, sec);
+                char obuf[16];
+                size_t len;
+                temporal_format_iso(buf, sec + off, (int32_t)ns, precision);
+                temporal_format_offset(obuf, off);
+                len = strlen(buf);
+                if (len > 0 && buf[len - 1] == 'Z') {
+                    buf[len - 1] = '\0';
+                    strncat(buf, obuf, sizeof(buf) - len);
+                }
+            }
+            MBJS_FreeValue(ctx, tzv);
+        }
+    }
+    ret = 0;
+done:
+    MBJS_FreeValue(ctx, options);
+    if (ret)
+        return MBJS_EXCEPTION;
+    return MBJS_NewString(ctx, buf);
+}
+
+static MBJSValue temporal_instant_to_json(MBJSContext *ctx, MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    TemporalInstantValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_instant_class_id);
+    char buf[64];
+    (void)argc;
+    (void)argv;
+    if (!d)
+        return MBJS_EXCEPTION;
+    temporal_format_iso(buf, d->sec, d->ns, -2);
+    return MBJS_NewString(ctx, buf);
+}
+
+static MBJSValue temporal_instant_value_of(MBJSContext *ctx, MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return MBJS_ThrowTypeError(ctx,
+        "Temporal.Instant.prototype.valueOf must not be called");
+}
+
+static MBJSValue temporal_now_instant(MBJSContext *ctx, MBJSValueConst this_val,
+                                      int argc, MBJSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return temporal_instant_create(ctx, (int64_t)time(NULL), 0);
+}
+
+static void temporal_drop_exception(MBJSContext *ctx)
+{
+    MBJSValue e = MBJS_GetException(ctx);
+    MBJS_FreeValue(ctx, e);
+}
+
+/* System time zone for Temporal.Now: the Intl.DateTimeFormat resolved time
+   zone, falling back to UTC when the id is unknown to the embedded table. */
+static void temporal_system_time_zone(MBJSContext *ctx, TemporalTimeZoneValue *tz)
+{
+    MBJSValue global, ctor, fmt, fn, ro, tzv, utc;
+    TemporalTimeZoneValue t;
+
+    global = MBJS_GetGlobalObject(ctx);
+    if (!MBJS_IsException(global)) {
+        ctor = MBJS_GetPropertyStr(ctx, global, "__mbjs_nativeDateTimeFormat");
+        MBJS_FreeValue(ctx, global);
+        if (MBJS_IsException(ctor)) {
+            temporal_drop_exception(ctx);
+        } else if (MBJS_IsUndefined(ctor)) {
+            MBJS_FreeValue(ctx, ctor);
+        } else {
+            fmt = MBJS_CallConstructor(ctx, ctor, 0, NULL);
+            MBJS_FreeValue(ctx, ctor);
+            if (MBJS_IsException(fmt)) {
+                temporal_drop_exception(ctx);
+            } else {
+                fn = MBJS_GetPropertyStr(ctx, fmt, "resolvedOptions");
+                if (MBJS_IsException(fn)) {
+                    temporal_drop_exception(ctx);
+                } else {
+                    ro = MBJS_Call(ctx, fn, fmt, 0, NULL);
+                    MBJS_FreeValue(ctx, fn);
+                    if (MBJS_IsException(ro)) {
+                        temporal_drop_exception(ctx);
+                    } else {
+                        tzv = MBJS_GetPropertyStr(ctx, ro, "timeZone");
+                        MBJS_FreeValue(ctx, ro);
+                        if (MBJS_IsException(tzv)) {
+                            temporal_drop_exception(ctx);
+                        } else {
+                            int ok = MBJS_IsString(tzv) &&
+                                     !temporal_tz_parse(ctx, tzv, &t);
+                            MBJS_FreeValue(ctx, tzv);
+                            if (ok) {
+                                MBJS_FreeValue(ctx, fmt);
+                                *tz = t;
+                                return;
+                            }
+                            temporal_drop_exception(ctx);
+                        }
+                    }
+                }
+                MBJS_FreeValue(ctx, fmt);
+            }
+        }
+    }
+    utc = MBJS_NewString(ctx, "UTC");
+    if (!MBJS_IsException(utc)) {
+        if (!temporal_tz_parse(ctx, utc, &t)) {
+            MBJS_FreeValue(ctx, utc);
+            *tz = t;
+            return;
+        }
+        MBJS_FreeValue(ctx, utc);
+    }
+    temporal_drop_exception(ctx);
+    memset(tz, 0, sizeof(*tz));
+    memcpy(tz->id, "UTC", 4);
+}
+
+static MBJSValue temporal_now_plain_date_iso(MBJSContext *ctx, MBJSValueConst this_val,
+                                             int argc, MBJSValueConst *argv)
+{
+    TemporalTimeZoneValue tz;
+    int64_t sec = (int64_t)time(NULL), wall;
+
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    temporal_system_time_zone(ctx, &tz);
+    wall = sec + temporal_tz_offset_sec(&tz, sec);
+    return temporal_plaindate_new(ctx, temporal_floor_div(wall, TEMPORAL_DAY_SEC));
+}
+
+static MBJSValue temporal_now_plain_time_iso(MBJSContext *ctx, MBJSValueConst this_val,
+                                             int argc, MBJSValueConst *argv)
+{
+    TemporalTimeZoneValue tz;
+    int64_t sec = (int64_t)time(NULL), wall, days, sod, f[6];
+
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    temporal_system_time_zone(ctx, &tz);
+    wall = sec + temporal_tz_offset_sec(&tz, sec);
+    days = temporal_floor_div(wall, TEMPORAL_DAY_SEC);
+    sod = wall - days * TEMPORAL_DAY_SEC;
+    f[0] = sod / 3600;
+    f[1] = sod % 3600 / 60;
+    f[2] = sod % 60;
+    f[3] = f[4] = f[5] = 0;
+    return temporal_plaintime_new(ctx, f);
+}
+
+static MBJSValue temporal_now_plain_datetime_iso(MBJSContext *ctx, MBJSValueConst this_val,
+                                                 int argc, MBJSValueConst *argv)
+{
+    TemporalTimeZoneValue tz;
+    int64_t sec = (int64_t)time(NULL), wall, days;
+
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    temporal_system_time_zone(ctx, &tz);
+    wall = sec + temporal_tz_offset_sec(&tz, sec);
+    days = temporal_floor_div(wall, TEMPORAL_DAY_SEC);
+    return temporal_plaindatetime_new(ctx, days, wall - days * TEMPORAL_DAY_SEC, 0);
+}
+
+static MBJSValue temporal_now_zoned_datetime_iso(MBJSContext *ctx, MBJSValueConst this_val,
+                                                 int argc, MBJSValueConst *argv)
+{
+    TemporalTimeZoneValue tz;
+
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    temporal_system_time_zone(ctx, &tz);
+    return temporal_zdt_create(ctx, (int64_t)time(NULL), 0, &tz);
+}
+
+static MBJSValue temporal_now_time_zone_id(MBJSContext *ctx, MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv)
+{
+    TemporalTimeZoneValue tz;
+
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    temporal_system_time_zone(ctx, &tz);
+    return MBJS_NewString(ctx, tz.id);
+}
+
+static MBJSValue temporal_date_to_temporal_instant(MBJSContext *ctx, MBJSValueConst this_val,
+                                                   int argc, MBJSValueConst *argv)
+{
+    double ms;
+    int64_t sec;
+    int32_t ns;
+
+    (void)argc;
+    (void)argv;
+    if (!MBJS_IsObject(this_val) || MBJS_GetClassID(this_val) != MBJS_CLASS_DATE)
+        return MBJS_ThrowTypeError(ctx, "this is not a Date object");
+    if (intl_dtf_time_ms(ctx, this_val, &ms))
+        return MBJS_EXCEPTION;
+    if (ms != ms)
+        return MBJS_ThrowRangeError(ctx, "Invalid time value");
+    sec = temporal_floor_div((int64_t)ms, 1000);
+    ns = (int32_t)(((int64_t)ms - sec * 1000) * 1000000);
+    return temporal_instant_create(ctx, sec, ns);
+}
+
+/* installed from MBJS_AddIntrinsicDate: Date exists only after
+   MBJS_AddIntrinsicBaseObjects (which runs Temporal install) */
+static int temporal_install_date_bridge(MBJSContext *ctx)
+{
+    MBJSValue global, date_ctor, date_proto, fn;
+
+    global = MBJS_GetGlobalObject(ctx);
+    if (MBJS_IsException(global))
+        return -1;
+    date_ctor = MBJS_GetPropertyStr(ctx, global, "Date");
+    MBJS_FreeValue(ctx, global);
+    if (MBJS_IsException(date_ctor))
+        return -1;
+    date_proto = MBJS_GetPropertyStr(ctx, date_ctor, "prototype");
+    MBJS_FreeValue(ctx, date_ctor);
+    if (MBJS_IsException(date_proto)) {
+        MBJS_FreeValue(ctx, date_proto);
+        return -1;
+    }
+    fn = MBJS_NewCFunction(ctx, temporal_date_to_temporal_instant,
+                           "toTemporalInstant", 0);
+    if (MBJS_IsException(fn) ||
+        MBJS_DefinePropertyValueStr(ctx, date_proto, "toTemporalInstant", fn,
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, date_proto);
+        return -1;
+    }
+    MBJS_FreeValue(ctx, date_proto);
+    return 0;
+}
+
+
+static MBJSValue temporal_instant_to_zoned_iso(MBJSContext *ctx, MBJSValueConst this_val,
+                                               int argc, MBJSValueConst *argv)
+{
+    TemporalInstantValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_instant_class_id);
+    TemporalTimeZoneValue tz;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (temporal_tz_parse(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &tz))
+        return MBJS_EXCEPTION;
+    return temporal_zdt_create(ctx, d->sec, d->ns, &tz);
+}
+
+static const MBJSCFunctionListEntry temporal_instant_proto_funcs[] = {
+    MBJS_CGETSET_DEF("epochMilliseconds", temporal_instant_get_epoch_ms, NULL),
+    MBJS_CGETSET_DEF("epochNanoseconds", temporal_instant_get_epoch_ns, NULL),
+    MBJS_CFUNC_DEF("add", 1, temporal_instant_add),
+    MBJS_CFUNC_DEF("subtract", 1, temporal_instant_subtract),
+    MBJS_CFUNC_DEF("until", 1, temporal_instant_until),
+    MBJS_CFUNC_DEF("since", 1, temporal_instant_since),
+    MBJS_CFUNC_DEF("equals", 1, temporal_instant_equals),
+    MBJS_CFUNC_DEF("toString", 0, temporal_instant_to_string),
+    MBJS_CFUNC_DEF("toZonedDateTimeISO", 1, temporal_instant_to_zoned_iso),
+    MBJS_CFUNC_DEF("toLocaleString", 0, temporal_instant_to_locale_string),
+    MBJS_CFUNC_DEF("toJSON", 0, temporal_instant_to_json),
+    MBJS_CFUNC_DEF("valueOf", 0, temporal_instant_value_of),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Temporal.Instant",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry temporal_instant_funcs[] = {
+    MBJS_CFUNC_DEF("from", 1, temporal_instant_from),
+    MBJS_CFUNC_DEF("fromEpochMilliseconds", 1, temporal_instant_from_epoch_ms),
+    MBJS_CFUNC_DEF("fromEpochNanoseconds", 1, temporal_instant_from_epoch_ns),
+    MBJS_CFUNC_DEF("compare", 2, temporal_instant_compare),
+};
+
+/* Temporal.Duration: native replacement for the boot-prelude polyfill
+   (phase 2). Calendar-unit conversions (year/month/week) that need a
+   relativeTo date are not supported yet; time units and 24h days are. */
+
+static TemporalDurationFields *temporal_duration_opaque(MBJSContext *ctx,
+                                                        MBJSValueConst v)
+{
+    return MBJS_GetOpaque2(ctx, v, temporal_duration_class_id);
+}
+
+static int temporal_duration_sign(const TemporalDurationFields *f)
+{
+    int i;
+    for (i = 0; i < 10; i++) {
+        if (f->v[i] > 0)
+            return 1;
+        if (f->v[i] < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int64_t temporal_duration_abs_field(const TemporalDurationFields *f, int i)
+{
+    return (int64_t)(f->v[i] < 0 ? -f->v[i] : f->v[i]);
+}
+
+static MBJSValue temporal_duration_new(MBJSContext *ctx, const double *fields)
+{
+    MBJSValue obj = MBJS_NewObjectClass(ctx, temporal_duration_class_id);
+    TemporalDurationFields *d;
+
+    if (MBJS_IsException(obj))
+        return obj;
+    d = mbjs_malloc_rt(ctx->rt, sizeof(*d));
+    if (!d) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowOutOfMemory(ctx);
+    }
+    memcpy(d->v, fields, sizeof(d->v));
+    if (MBJS_SetOpaque(obj, d)) {
+        mbjs_free_rt(ctx->rt, d);
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowTypeError(ctx, "cannot set opaque data");
+    }
+    return obj;
+}
+
+static void temporal_duration_finalizer(MBJSRuntime *rt, MBJSValueConst val)
+{
+    TemporalDurationFields *d = MBJS_GetOpaque(val, temporal_duration_class_id);
+    if (d)
+        mbjs_free_rt(rt, d);
+}
+
+static int temporal_to_field_number(MBJSContext *ctx, MBJSValueConst v, double *pd)
+{
+    double d;
+
+    if (MBJS_ToFloat64(ctx, &d, v))
+        return -1;
+    if (!isfinite(d) || trunc(d) != d) {
+        MBJS_ThrowRangeError(ctx, "Expected finite integer");
+        return -1;
+    }
+    *pd = d;
+    return 0;
+}
+
+static MBJSValue temporal_duration_ctor(MBJSContext *ctx, MBJSValueConst new_target,
+                                        int argc, MBJSValueConst *argv)
+{
+    TemporalDurationFields f;
+    int i;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx, "Constructor Temporal.Duration requires 'new'");
+    for (i = 0; i < 10; i++) {
+        f.v[i] = 0;
+        if (i < argc && !MBJS_IsUndefined(argv[i]) &&
+            temporal_to_field_number(ctx, argv[i], &f.v[i]))
+            return MBJS_EXCEPTION;
+    }
+    if (temporal_validate_duration(ctx, &f))
+        return MBJS_EXCEPTION;
+    return temporal_duration_new(ctx, f.v);
+}
+
+static MBJSValue temporal_duration_get_field(MBJSContext *ctx,
+                                             MBJSValueConst this_val, int magic)
+{
+    TemporalDurationFields *d = temporal_duration_opaque(ctx, this_val);
+    if (!d)
+        return MBJS_EXCEPTION;
+    return MBJS_NewFloat64(ctx, d->v[magic]);
+}
+
+static MBJSValue temporal_duration_get_sign(MBJSContext *ctx, MBJSValueConst this_val)
+{
+    TemporalDurationFields *d = temporal_duration_opaque(ctx, this_val);
+    if (!d)
+        return MBJS_EXCEPTION;
+    return MBJS_NewInt32(ctx, temporal_duration_sign(d));
+}
+
+static MBJSValue temporal_duration_get_blank(MBJSContext *ctx, MBJSValueConst this_val)
+{
+    TemporalDurationFields *d = temporal_duration_opaque(ctx, this_val);
+    if (!d)
+        return MBJS_EXCEPTION;
+    return MBJS_NewBool(ctx, temporal_duration_sign(d) == 0);
+}
+
+static MBJSValue temporal_duration_from(MBJSContext *ctx, MBJSValueConst this_val,
+                                        int argc, MBJSValueConst *argv)
+{
+    TemporalDurationFields f;
+
+    (void)this_val;
+    if (!argc)
+        return MBJS_ThrowTypeError(ctx, "Must specify item");
+    if (temporal_to_duration(ctx, argv[0], &f))
+        return MBJS_EXCEPTION;
+    return temporal_duration_new(ctx, f.v);
+}
+
+static MBJSValue temporal_duration_with(MBJSContext *ctx, MBJSValueConst this_val,
+                                        int argc, MBJSValueConst *argv)
+{
+    TemporalDurationFields *d = temporal_duration_opaque(ctx, this_val), f;
+    bool any = false;
+    int i;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (!argc || !MBJS_IsObject(argv[0]))
+        return MBJS_ThrowTypeError(ctx, "Must provide a duration");
+    f = *d;
+    for (i = 0; i < 10; i++) {
+        MBJSValue fv = MBJS_GetPropertyStr(ctx, argv[0], temporal_duration_field_names[i]);
+        if (MBJS_IsException(fv))
+            return MBJS_EXCEPTION;
+        if (!MBJS_IsUndefined(fv)) {
+            any = true;
+            if (temporal_to_field_number(ctx, fv, &f.v[i])) {
+                MBJS_FreeValue(ctx, fv);
+                return MBJS_EXCEPTION;
+            }
+        }
+        MBJS_FreeValue(ctx, fv);
+    }
+    if (!any)
+        return MBJS_ThrowTypeError(ctx, "Did not provide any valid Duration fields.");
+    if (temporal_validate_duration(ctx, &f))
+        return MBJS_EXCEPTION;
+    return temporal_duration_new(ctx, f.v);
+}
+
+static MBJSValue temporal_duration_negate_abs(MBJSContext *ctx, MBJSValueConst this_val,
+                                              int magic)
+{
+    TemporalDurationFields *d = temporal_duration_opaque(ctx, this_val), f;
+    int i;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    f = *d;
+    if (magic || temporal_duration_sign(&f) < 0) {
+        for (i = 0; i < 10; i++)
+            f.v[i] = -f.v[i];
+    }
+    return temporal_duration_new(ctx, f.v);
+}
+
+static MBJSValue temporal_duration_negate(MBJSContext *ctx, MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return temporal_duration_negate_abs(ctx, this_val, 1);
+}
+
+static MBJSValue temporal_duration_abs(MBJSContext *ctx, MBJSValueConst this_val,
+                                       int argc, MBJSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return temporal_duration_negate_abs(ctx, this_val, 0);
+}
+
+static MBJSValue temporal_duration_equals(MBJSContext *ctx, MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    TemporalDurationFields *d = temporal_duration_opaque(ctx, this_val), f2;
+    int i;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (temporal_to_duration(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &f2))
+        return MBJS_EXCEPTION;
+    for (i = 0; i < 10; i++)
+        if (d->v[i] != f2.v[i])
+            return MBJS_NewBool(ctx, false);
+    return MBJS_NewBool(ctx, true);
+}
+
+static MBJSValue temporal_duration_value_of(MBJSContext *ctx, MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return MBJS_ThrowTypeError(ctx,
+        "Temporal.Duration.prototype.valueOf must not be called");
+}
+
+/* Fill days..nanoseconds (from largest down) from a normalized (sec, ns)
+   pair, negating the fields when sec is negative. Zeros all 10 fields. */
+static void temporal_duration_balance_time(int64_t sec, int64_t ns, int largest,
+                                           double *out)
+{
+    int sign = sec < 0 ? -1 : 1;
+    int64_t asec = sec < 0 ? -sec - (ns != 0) : sec;
+    int64_t ans = (sec < 0 && ns != 0) ? TEMPORAL_NS_PER_SEC - ns : ns;
+    int64_t s = asec;
+    int i;
+
+    for (i = 0; i < 10; i++)
+        out[i] = 0;
+    if (largest <= TD_DAYS) {
+        out[TD_DAYS] = (double)(s / 86400);
+        s %= 86400;
+    }
+    if (largest <= TD_HOURS) {
+        out[TD_HOURS] = (double)(s / 3600);
+        s %= 3600;
+    }
+    if (largest <= TD_MINUTES) {
+        out[TD_MINUTES] = (double)(s / 60);
+        s %= 60;
+    }
+    if (largest <= TD_SECONDS) {
+        out[TD_SECONDS] = (double)s;
+        out[TD_MS] = (double)(ans / 1000000);
+        out[TD_US] = (double)((ans / 1000) % 1000);
+        out[TD_NS] = (double)(ans % 1000);
+    } else {
+        double total = (double)asec * 1e9 + (double)ans;
+        if (largest == TD_MS) {
+            out[TD_MS] = trunc(total / 1e6);
+            total -= out[TD_MS] * 1e6;
+        }
+        if (largest <= TD_US) {
+            out[TD_US] = trunc(total / 1e3);
+            total -= out[TD_US] * 1e3;
+        }
+        out[TD_NS] = total;
+    }
+    if (sign < 0) {
+        for (i = 0; i < 10; i++)
+            if (out[i] != 0)
+                out[i] = -out[i];
+    }
+}
+
+/* (sec, ns) of the whole duration when it has no calendar fields,
+   treating days as 24 hours. */
+static void temporal_duration_time_sec_ns(const TemporalDurationFields *f,
+                                          int64_t *psec, int64_t *pns)
+{
+    int64_t sec;
+    int64_t ns;
+
+    temporal_duration_time_parts(f, 1, &sec, &ns);
+    sec += (int64_t)f->v[TD_DAYS] * 86400;
+    temporal_normalize(&sec, &ns);
+    *psec = sec;
+    *pns = ns;
+}
+
+static void temporal_duration_format(const TemporalDurationFields *f,
+                                     int precision, char *buf, size_t bufsize)
+{
+    char frac[10];
+    int64_t secs = temporal_duration_abs_field(f, TD_SECONDS);
+    int64_t frac_ns = temporal_duration_abs_field(f, TD_MS) * 1000000 +
+                      temporal_duration_abs_field(f, TD_US) * 1000 +
+                      temporal_duration_abs_field(f, TD_NS);
+    int sign = temporal_duration_sign(f);
+    int nd, n;
+
+    snprintf(frac, sizeof(frac), "%09lld", (long long)frac_ns);
+    if (precision == 0) {
+        nd = 0;
+    } else if (precision > 0) {
+        nd = precision;
+    } else {
+        nd = 9;
+        while (nd > 0 && frac[nd - 1] == '0')
+            nd--;
+    }
+    n = snprintf(buf, bufsize, "%sP", sign < 0 ? "-" : "");
+    if (temporal_duration_abs_field(f, TD_YEARS))
+        n += snprintf(buf + n, bufsize - n, "%lldY",
+                      (long long)temporal_duration_abs_field(f, TD_YEARS));
+    if (temporal_duration_abs_field(f, TD_MONTHS))
+        n += snprintf(buf + n, bufsize - n, "%lldM",
+                      (long long)temporal_duration_abs_field(f, TD_MONTHS));
+    if (temporal_duration_abs_field(f, TD_WEEKS))
+        n += snprintf(buf + n, bufsize - n, "%lldW",
+                      (long long)temporal_duration_abs_field(f, TD_WEEKS));
+    if (temporal_duration_abs_field(f, TD_DAYS))
+        n += snprintf(buf + n, bufsize - n, "%lldD",
+                      (long long)temporal_duration_abs_field(f, TD_DAYS));
+    if (temporal_duration_abs_field(f, TD_HOURS) ||
+        temporal_duration_abs_field(f, TD_MINUTES) || secs || frac_ns || sign == 0) {
+        n += snprintf(buf + n, bufsize - n, "T");
+        if (temporal_duration_abs_field(f, TD_HOURS))
+            n += snprintf(buf + n, bufsize - n, "%lldH",
+                          (long long)temporal_duration_abs_field(f, TD_HOURS));
+        if (temporal_duration_abs_field(f, TD_MINUTES))
+            n += snprintf(buf + n, bufsize - n, "%lldM",
+                          (long long)temporal_duration_abs_field(f, TD_MINUTES));
+        if (secs || frac_ns || precision != -2 ||
+            (!temporal_duration_abs_field(f, TD_HOURS) &&
+             !temporal_duration_abs_field(f, TD_MINUTES))) {
+            if (nd > 0)
+                n += snprintf(buf + n, bufsize - n, "%lld.%.*sS", (long long)secs, nd, frac);
+            else
+                n += snprintf(buf + n, bufsize - n, "%lldS", (long long)secs);
+        }
+    }
+    (void)n;
+}
+
+static MBJSValue temporal_duration_to_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                             int argc, MBJSValueConst *argv)
+{
+    TemporalDurationFields *d = temporal_duration_opaque(ctx, this_val), f;
+    MBJSValue options;
+    int fsd, unit, mode, precision;
+    char buf[128];
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    f = *d;
+    if (temporal_get_fractional_digits(ctx, options, &fsd) ||
+        temporal_get_unit_option(ctx, options, "smallestUnit", false, &unit) ||
+        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_TRUNC, &mode)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    if (unit != -1 && unit <= TD_MINUTES) {
+        return MBJS_ThrowRangeError(ctx,
+            "string rounding options cannot have hour or minute");
+    }
+    if (unit == TD_SECONDS)
+        precision = 0;
+    else if (unit == TD_MS)
+        precision = 3;
+    else if (unit == TD_US)
+        precision = 6;
+    else if (unit == TD_NS)
+        precision = 9;
+    else
+        precision = fsd;
+    if (precision != -2) {
+        int64_t inc, sec;
+        int64_t ns;
+        temporal_duration_time_sec_ns(&f, &sec, &ns);
+        inc = unit != -1 ? (unit == TD_SECONDS ? TEMPORAL_NS_PER_SEC :
+                            unit == TD_MS ? 1000000 :
+                            unit == TD_US ? 1000 : 1)
+                         : temporal_pow10(9 - (precision > 0 ? precision : 0));
+        temporal_round_parts(&sec, &ns, inc, mode);
+        temporal_duration_balance_time(sec, ns,
+                                       d->v[TD_DAYS] != 0 ? TD_DAYS : TD_HOURS,
+                                       f.v);
+        f.v[TD_YEARS] = d->v[TD_YEARS];
+        f.v[TD_MONTHS] = d->v[TD_MONTHS];
+        f.v[TD_WEEKS] = d->v[TD_WEEKS];
+    }
+    temporal_duration_format(&f, precision, buf, sizeof(buf));
+    return MBJS_NewString(ctx, buf);
+}
+
+static MBJSValue temporal_duration_to_json(MBJSContext *ctx, MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv)
+{
+    TemporalDurationFields *d = temporal_duration_opaque(ctx, this_val);
+    char buf[128];
+
+    (void)argc;
+    (void)argv;
+    if (!d)
+        return MBJS_EXCEPTION;
+    temporal_duration_format(d, -2, buf, sizeof(buf));
+    return MBJS_NewString(ctx, buf);
+}
+
+static MBJSValue temporal_duration_compare(MBJSContext *ctx, MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv)
+{
+    TemporalDurationFields f1, f2;
+    MBJSValue options;
+    int64_t sec1, sec2;
+    int64_t ns1, ns2;
+
+    (void)this_val;
+    if (argc < 2)
+        return MBJS_ThrowTypeError(ctx, "two arguments required");
+    options = temporal_get_options(ctx, argc > 2 ? argv[2] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    MBJS_FreeValue(ctx, options);
+    if (temporal_to_duration(ctx, argv[0], &f1) ||
+        temporal_to_duration(ctx, argv[1], &f2))
+        return MBJS_EXCEPTION;
+    if (f1.v[TD_YEARS] || f1.v[TD_MONTHS] || f1.v[TD_WEEKS] ||
+        f2.v[TD_YEARS] || f2.v[TD_MONTHS] || f2.v[TD_WEEKS])
+        return MBJS_ThrowRangeError(ctx,
+            "calendar units are not supported without a relativeTo date");
+    temporal_duration_time_sec_ns(&f1, &sec1, &ns1);
+    temporal_duration_time_sec_ns(&f2, &sec2, &ns2);
+    if (sec1 != sec2)
+        return MBJS_NewInt32(ctx, sec1 < sec2 ? -1 : 1);
+    if (ns1 != ns2)
+        return MBJS_NewInt32(ctx, ns1 < ns2 ? -1 : 1);
+    return MBJS_NewInt32(ctx, 0);
+}
+
+static MBJSValue temporal_duration_add(MBJSContext *ctx, MBJSValueConst this_val,
+                                       int argc, MBJSValueConst *argv);
+static MBJSValue temporal_duration_subtract(MBJSContext *ctx, MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv);
+static MBJSValue temporal_duration_round(MBJSContext *ctx, MBJSValueConst this_val,
+                                         int argc, MBJSValueConst *argv);
+static MBJSValue temporal_duration_total(MBJSContext *ctx, MBJSValueConst this_val,
+                                         int argc, MBJSValueConst *argv);
+
+static const MBJSCFunctionListEntry temporal_duration_proto_funcs[] = {
+    MBJS_CGETSET_MAGIC_DEF("years", temporal_duration_get_field, NULL, TD_YEARS),
+    MBJS_CGETSET_MAGIC_DEF("months", temporal_duration_get_field, NULL, TD_MONTHS),
+    MBJS_CGETSET_MAGIC_DEF("weeks", temporal_duration_get_field, NULL, TD_WEEKS),
+    MBJS_CGETSET_MAGIC_DEF("days", temporal_duration_get_field, NULL, TD_DAYS),
+    MBJS_CGETSET_MAGIC_DEF("hours", temporal_duration_get_field, NULL, TD_HOURS),
+    MBJS_CGETSET_MAGIC_DEF("minutes", temporal_duration_get_field, NULL, TD_MINUTES),
+    MBJS_CGETSET_MAGIC_DEF("seconds", temporal_duration_get_field, NULL, TD_SECONDS),
+    MBJS_CGETSET_MAGIC_DEF("milliseconds", temporal_duration_get_field, NULL, TD_MS),
+    MBJS_CGETSET_MAGIC_DEF("microseconds", temporal_duration_get_field, NULL, TD_US),
+    MBJS_CGETSET_MAGIC_DEF("nanoseconds", temporal_duration_get_field, NULL, TD_NS),
+    MBJS_CGETSET_DEF("sign", temporal_duration_get_sign, NULL),
+    MBJS_CGETSET_DEF("blank", temporal_duration_get_blank, NULL),
+    MBJS_CFUNC_DEF("with", 1, temporal_duration_with),
+    MBJS_CFUNC_DEF("negate", 0, temporal_duration_negate),
+    MBJS_CFUNC_DEF("abs", 0, temporal_duration_abs),
+    MBJS_CFUNC_DEF("equals", 1, temporal_duration_equals),
+    MBJS_CFUNC_DEF("add", 1, temporal_duration_add),
+    MBJS_CFUNC_DEF("subtract", 1, temporal_duration_subtract),
+    MBJS_CFUNC_DEF("round", 1, temporal_duration_round),
+    MBJS_CFUNC_DEF("total", 1, temporal_duration_total),
+    MBJS_CFUNC_DEF("toString", 0, temporal_duration_to_string),
+    MBJS_CFUNC_DEF("toLocaleString", 0, temporal_duration_to_locale_string),
+    MBJS_CFUNC_DEF("toJSON", 0, temporal_duration_to_json),
+    MBJS_CFUNC_DEF("valueOf", 0, temporal_duration_value_of),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Temporal.Duration",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry temporal_duration_funcs[] = {
+    MBJS_CFUNC_DEF("from", 1, temporal_duration_from),
+    MBJS_CFUNC_DEF("compare", 2, temporal_duration_compare),
+};
+
+static double temporal_unit_ns(int unit)
+{
+    switch (unit) {
+    case TD_DAYS: return 86400e9;
+    case TD_HOURS: return 3600e9;
+    case TD_MINUTES: return 60e9;
+    case TD_SECONDS: return 1e9;
+    case TD_MS: return 1e6;
+    case TD_US: return 1e3;
+    default: return 1;
+    }
+}
+
+static int temporal_validate_increment(MBJSContext *ctx, int unit, int64_t inc)
+{
+    int64_t max;
+
+    switch (unit) {
+    case TD_HOURS:
+        max = 24;
+        break;
+    case TD_MINUTES:
+    case TD_SECONDS:
+        max = 60;
+        break;
+    case TD_MS:
+    case TD_US:
+    case TD_NS:
+        max = 1000;
+        break;
+    default:
+        return 0;
+    }
+    if (inc < 1 || inc >= max || max % inc != 0) {
+        MBJS_ThrowRangeError(ctx, "roundingIncrement out of range");
+        return -1;
+    }
+    return 0;
+}
+
+static MBJSValue temporal_duration_add_subtract(MBJSContext *ctx, MBJSValueConst this_val,
+                                                int argc, MBJSValueConst *argv, int sign)
+{
+    TemporalDurationFields *d = temporal_duration_opaque(ctx, this_val), f2;
+    MBJSValue options;
+    double out[10];
+    int64_t sec, sec2;
+    int64_t ns, ns2;
+    int largest, chosen, i;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (temporal_to_duration(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &f2))
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_unit_option(ctx, options, "largestUnit", true, &largest)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    if (largest == -2)
+        largest = -1;
+    if (d->v[TD_YEARS] || d->v[TD_MONTHS] || d->v[TD_WEEKS] ||
+        f2.v[TD_YEARS] || f2.v[TD_MONTHS] || f2.v[TD_WEEKS])
+        return MBJS_ThrowRangeError(ctx,
+            "calendar units are not supported without a relativeTo date");
+    if (largest != -1 && largest <= TD_WEEKS)
+        return MBJS_ThrowRangeError(ctx,
+            "calendar units are not supported without a relativeTo date");
+    temporal_duration_time_sec_ns(d, &sec, &ns);
+    temporal_duration_time_sec_ns(&f2, &sec2, &ns2);
+    if (sign < 0) {
+        sec2 = -sec2;
+        ns2 = -ns2;
+        temporal_normalize(&sec2, &ns2);
+    }
+    sec += sec2;
+    ns += ns2;
+    temporal_normalize(&sec, &ns);
+    chosen = TD_SECONDS;
+    for (i = TD_DAYS; i <= TD_NS; i++) {
+        if (d->v[i] || f2.v[i]) {
+            chosen = i;
+            break;
+        }
+    }
+    if (largest != -1 && largest < chosen)
+        chosen = largest;
+    temporal_duration_balance_time(sec, ns, chosen, out);
+    return temporal_duration_new(ctx, out);
+}
+
+static MBJSValue temporal_duration_add(MBJSContext *ctx, MBJSValueConst this_val,
+                                       int argc, MBJSValueConst *argv)
+{
+    return temporal_duration_add_subtract(ctx, this_val, argc, argv, 1);
+}
+
+static MBJSValue temporal_duration_subtract(MBJSContext *ctx, MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv)
+{
+    return temporal_duration_add_subtract(ctx, this_val, argc, argv, -1);
+}
+
+static MBJSValue temporal_duration_round(MBJSContext *ctx, MBJSValueConst this_val,
+                                         int argc, MBJSValueConst *argv)
+{
+    TemporalDurationFields *d = temporal_duration_opaque(ctx, this_val), f;
+    MBJSValue options, rel;
+    double out[10];
+    int64_t inc, sec;
+    int64_t ns;
+    int smallest, largest, mode, chosen, i;
+    bool has_cal, has_rel;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (!argc)
+        return MBJS_ThrowTypeError(ctx, "options is required");
+    options = temporal_get_options(ctx, argv[0]);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &smallest) ||
+        temporal_get_unit_option(ctx, options, "largestUnit", true, &largest) ||
+        temporal_get_increment_option(ctx, options, &inc) ||
+        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_HALF_EXPAND, &mode)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    rel = MBJS_GetPropertyStr(ctx, options, "relativeTo");
+    MBJS_FreeValue(ctx, options);
+    if (MBJS_IsException(rel))
+        return rel;
+    has_rel = !MBJS_IsUndefined(rel);
+    MBJS_FreeValue(ctx, rel);
+    if (smallest == -1 && largest == -2)
+        return MBJS_ThrowRangeError(ctx, "no rounding or balancing requested");
+    if (smallest != -1 && largest != -2 && smallest < largest)
+        return MBJS_ThrowRangeError(ctx, "smallestUnit larger than largestUnit");
+    if (smallest != -1 && temporal_validate_increment(ctx, smallest, inc))
+        return MBJS_EXCEPTION;
+    f = *d;
+    has_cal = f.v[TD_YEARS] != 0 || f.v[TD_MONTHS] != 0 || f.v[TD_WEEKS] != 0;
+    if (has_cal && (has_rel ||
+                    (smallest != -1 && smallest >= TD_DAYS) ||
+                    (largest != -2 && largest != -1 && largest >= TD_DAYS)))
+        return MBJS_ThrowRangeError(ctx,
+            "calendar units are not supported without a relativeTo date");
+    if (!has_cal && largest != -2 && largest != -1 && largest <= TD_WEEKS)
+        return MBJS_ThrowRangeError(ctx,
+            "calendar units are not supported without a relativeTo date");
+    temporal_duration_time_sec_ns(&f, &sec, &ns);
+    if (smallest != -1 && smallest >= TD_DAYS) {
+        int64_t inc_ns = (int64_t)(temporal_unit_ns(smallest) * (double)inc);
+        temporal_round_parts(&sec, &ns, inc_ns, mode);
+    }
+    chosen = TD_SECONDS;
+    for (i = TD_DAYS; i <= TD_NS; i++) {
+        if (f.v[i]) {
+            chosen = i;
+            break;
+        }
+    }
+    if (smallest != -1 && smallest < chosen)
+        chosen = smallest;
+    if (largest != -2 && largest != -1)
+        chosen = largest;
+    temporal_duration_balance_time(sec, ns, chosen, out);
+    out[TD_YEARS] = f.v[TD_YEARS];
+    out[TD_MONTHS] = f.v[TD_MONTHS];
+    out[TD_WEEKS] = f.v[TD_WEEKS];
+    return temporal_duration_new(ctx, out);
+}
+
+static MBJSValue temporal_duration_total(MBJSContext *ctx, MBJSValueConst this_val,
+                                         int argc, MBJSValueConst *argv)
+{
+    TemporalDurationFields *d = temporal_duration_opaque(ctx, this_val);
+    MBJSValue options;
+    int64_t sec;
+    int64_t ns;
+    int unit;
+    double total_ns;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (!argc)
+        return MBJS_ThrowTypeError(ctx, "options is required");
+    options = temporal_get_options(ctx, argv[0]);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_unit_option(ctx, options, "unit", false, &unit)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    if (unit == -1)
+        return MBJS_ThrowTypeError(ctx, "unit is required");
+    if (unit <= TD_WEEKS)
+        return MBJS_ThrowRangeError(ctx,
+            "calendar units are not supported without a relativeTo date");
+    if (d->v[TD_YEARS] || d->v[TD_MONTHS] || d->v[TD_WEEKS])
+        return MBJS_ThrowRangeError(ctx,
+            "calendar units are not supported without a relativeTo date");
+    temporal_duration_time_sec_ns(d, &sec, &ns);
+    total_ns = (double)sec * 1e9 + (double)ns;
+    return MBJS_NewFloat64(ctx, total_ns / temporal_unit_ns(unit));
+}
+
+/* Temporal.PlainTime */
+
+enum {
+    TEMPORAL_OVERFLOW_CONSTRAIN,
+    TEMPORAL_OVERFLOW_REJECT,
+};
+
+static const char *const temporal_plaintime_field_names[6] = {
+    "hour", "minute", "second", "millisecond", "microsecond", "nanosecond",
+};
+
+static const int64_t temporal_plaintime_field_limits[6] = { 23, 59, 59, 999, 999, 999 };
+
+static int64_t *temporal_plaintime_opaque(MBJSContext *ctx, MBJSValueConst v)
+{
+    return MBJS_GetOpaque2(ctx, v, temporal_plaintime_class_id);
+}
+
+static MBJSValue temporal_plaintime_new(MBJSContext *ctx, const int64_t *fields)
+{
+    MBJSValue obj = MBJS_NewObjectClass(ctx, temporal_plaintime_class_id);
+    int64_t *f;
+
+    if (MBJS_IsException(obj))
+        return obj;
+    f = mbjs_malloc_rt(ctx->rt, 6 * sizeof(*f));
+    if (!f) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowOutOfMemory(ctx);
+    }
+    memcpy(f, fields, 6 * sizeof(*f));
+    if (MBJS_SetOpaque(obj, f)) {
+        mbjs_free_rt(ctx->rt, f);
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowTypeError(ctx, "cannot set opaque data");
+    }
+    return obj;
+}
+
+static void temporal_plaintime_finalizer(MBJSRuntime *rt, MBJSValueConst val)
+{
+    int64_t *f = MBJS_GetOpaque(val, temporal_plaintime_class_id);
+    if (f)
+        mbjs_free_rt(rt, f);
+}
+
+static void temporal_plaintime_sec_ns(const int64_t *f, int64_t *psec, int64_t *pns)
+{
+    *psec = f[0] * 3600 + f[1] * 60 + f[2];
+    *pns = f[3] * 1000000 + f[4] * 1000 + f[5];
+}
+
+static void temporal_plaintime_set_sec_ns(int64_t *f, int64_t sec, int64_t ns)
+{
+    sec = ((sec % TEMPORAL_DAY_SEC) + TEMPORAL_DAY_SEC) % TEMPORAL_DAY_SEC;
+    f[0] = sec / 3600;
+    f[1] = (sec / 60) % 60;
+    f[2] = sec % 60;
+    f[3] = ns / 1000000;
+    f[4] = (ns / 1000) % 1000;
+    f[5] = ns % 1000;
+}
+
+static int temporal_to_time_number(MBJSContext *ctx, MBJSValueConst v, double *pd)
+{
+    double d;
+
+    if (MBJS_ToFloat64(ctx, &d, v))
+        return -1;
+    if (!isfinite(d)) {
+        MBJS_ThrowRangeError(ctx, "time fields must be finite");
+        return -1;
+    }
+    *pd = trunc(d);
+    return 0;
+}
+
+static int temporal_get_overflow_option(MBJSContext *ctx, MBJSValueConst options,
+                                        int *poverflow)
+{
+    MBJSValue v, s;
+    const char *str;
+
+    v = MBJS_GetPropertyStr(ctx, options, "overflow");
+    if (MBJS_IsException(v))
+        return -1;
+    if (MBJS_IsUndefined(v)) {
+        MBJS_FreeValue(ctx, v);
+        *poverflow = TEMPORAL_OVERFLOW_CONSTRAIN;
+        return 0;
+    }
+    s = MBJS_ToString(ctx, v);
+    MBJS_FreeValue(ctx, v);
+    if (MBJS_IsException(s))
+        return -1;
+    str = MBJS_ToCString(ctx, s);
+    MBJS_FreeValue(ctx, s);
+    if (!str)
+        return -1;
+    if (strcmp(str, "constrain") == 0) {
+        *poverflow = TEMPORAL_OVERFLOW_CONSTRAIN;
+    } else if (strcmp(str, "reject") == 0) {
+        *poverflow = TEMPORAL_OVERFLOW_REJECT;
+    } else {
+        MBJS_FreeCString(ctx, str);
+        MBJS_ThrowRangeError(ctx, "overflow must be 'constrain' or 'reject'");
+        return -1;
+    }
+    MBJS_FreeCString(ctx, str);
+    return 0;
+}
+
+static int temporal_plaintime_record(MBJSContext *ctx, MBJSValueConst v,
+                                     const int64_t *defaults, int64_t *out,
+                                     int overflow, bool require_any)
+{
+    bool any = false;
+    int i;
+
+    for (i = 0; i < 6; i++)
+        out[i] = defaults ? defaults[i] : 0;
+    for (i = 0; i < 6; i++) {
+        MBJSValue prop = MBJS_GetPropertyStr(ctx, v, temporal_plaintime_field_names[i]);
+        double d;
+
+        if (MBJS_IsException(prop))
+            return -1;
+        if (MBJS_IsUndefined(prop)) {
+            MBJS_FreeValue(ctx, prop);
+            continue;
+        }
+        any = true;
+        if (temporal_to_time_number(ctx, prop, &d)) {
+            MBJS_FreeValue(ctx, prop);
+            return -1;
+        }
+        MBJS_FreeValue(ctx, prop);
+        if (overflow == TEMPORAL_OVERFLOW_CONSTRAIN) {
+            if (d < 0)
+                d = 0;
+            if (d > (double)temporal_plaintime_field_limits[i])
+                d = (double)temporal_plaintime_field_limits[i];
+        } else if (d < 0 || d > (double)temporal_plaintime_field_limits[i]) {
+            MBJS_ThrowRangeError(ctx, "time field value out of range");
+            return -1;
+        }
+        out[i] = (int64_t)d;
+    }
+    if (require_any && !any) {
+        MBJS_ThrowTypeError(ctx, "invalid time-like object");
+        return -1;
+    }
+    return 0;
+}
+
+static int temporal_plaintime_parse(MBJSContext *ctx, const char *str, int64_t *out)
+{
+    const char *p = str, *t;
+    int64_t h, m = 0, sec = 0, ms = 0, us = 0, ns = 0;
+    int i, digits;
+    char c;
+
+    t = strchr(p, 'T');
+    if (!t)
+        t = strchr(p, 't');
+    if (t)
+        p = t + 1;
+    if (!(p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9'))
+        goto invalid;
+    h = (p[0] - '0') * 10 + (p[1] - '0');
+    p += 2;
+    if (*p == ':') {
+        p++;
+        if (!(p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9'))
+            goto invalid;
+        m = (p[0] - '0') * 10 + (p[1] - '0');
+        p += 2;
+        if (*p == ':') {
+            p++;
+            if (!(p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9'))
+                goto invalid;
+            sec = (p[0] - '0') * 10 + (p[1] - '0');
+            p += 2;
+            if (*p == '.' || *p == ',') {
+                int64_t frac = 0;
+                p++;
+                digits = 0;
+                while (*p >= '0' && *p <= '9') {
+                    if (digits >= 9) {
+                        MBJS_ThrowRangeError(ctx,
+                            "fractional time exceeds 9 digits");
+                        return -1;
+                    }
+                    frac = frac * 10 + (*p - '0');
+                    digits++;
+                    p++;
+                }
+                if (digits == 0)
+                    goto invalid;
+                for (i = digits; i < 9; i++)
+                    frac *= 10;
+                ms = frac / 1000000;
+                us = (frac / 1000) % 1000;
+                ns = frac % 1000;
+            }
+        }
+    }
+    c = *p;
+    if (c == 'Z' || c == 'z') {
+        MBJS_ThrowRangeError(ctx, "UTC designator is not valid for Temporal.PlainTime");
+        return -1;
+    }
+    if (c == '+' || c == '-') {
+        p++;
+        if (!(p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9'))
+            goto invalid;
+        p += 2;
+        if (*p == ':') {
+            p++;
+            if (!(p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9'))
+                goto invalid;
+            p += 2;
+            if (*p == ':') {
+                p++;
+                if (!(p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9'))
+                    goto invalid;
+                p += 2;
+                if (*p == '.' || *p == ',') {
+                    p++;
+                    if (!(*p >= '0' && *p <= '9'))
+                        goto invalid;
+                    while (*p >= '0' && *p <= '9')
+                        p++;
+                }
+            }
+        }
+    }
+    if (*p != '\0')
+        goto invalid;
+    if (sec == 60)
+        sec = 59;
+    if (h > 23 || m > 59 || sec > 59)
+        goto invalid;
+    out[0] = h;
+    out[1] = m;
+    out[2] = sec;
+    out[3] = ms;
+    out[4] = us;
+    out[5] = ns;
+    return 0;
+invalid:
+    MBJS_ThrowRangeError(ctx, "invalid ISO string for Temporal.PlainTime");
+    return -1;
+}
+
+static int temporal_plaintime_from_value(MBJSContext *ctx, MBJSValueConst v,
+                                         int overflow, int64_t *out)
+{
+    if (MBJS_IsString(v)) {
+        const char *str = MBJS_ToCString(ctx, v);
+        int ret;
+
+        if (!str)
+            return -1;
+        ret = temporal_plaintime_parse(ctx, str, out);
+        MBJS_FreeCString(ctx, str);
+        return ret;
+    }
+    if (MBJS_IsObject(v))
+        return temporal_plaintime_record(ctx, v, NULL, out, overflow, true);
+    MBJS_ThrowTypeError(ctx, "invalid value for Temporal.PlainTime");
+    return -1;
+}
+
+static MBJSValue temporal_plaintime_ctor(MBJSContext *ctx, MBJSValueConst new_target,
+                                         int argc, MBJSValueConst *argv)
+{
+    int64_t f[6];
+    int i;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx, "Constructor Temporal.PlainTime requires 'new'");
+    for (i = 0; i < 6; i++) {
+        double d = 0;
+        if (i < argc && temporal_to_time_number(ctx, argv[i], &d))
+            return MBJS_EXCEPTION;
+        if (d < 0 || d > (double)temporal_plaintime_field_limits[i])
+            return MBJS_ThrowRangeError(ctx, "time field value out of range");
+        f[i] = (int64_t)d;
+    }
+    return temporal_plaintime_new(ctx, f);
+}
+
+static MBJSValue temporal_plaintime_get_field(MBJSContext *ctx,
+                                              MBJSValueConst this_val, int magic)
+{
+    int64_t *f = temporal_plaintime_opaque(ctx, this_val);
+    if (!f)
+        return MBJS_EXCEPTION;
+    return MBJS_NewFloat64(ctx, (double)f[magic]);
+}
+
+static MBJSValue temporal_plaintime_from(MBJSContext *ctx, MBJSValueConst this_val,
+                                         int argc, MBJSValueConst *argv)
+{
+    MBJSValue options;
+    int64_t f[6];
+    int overflow;
+
+    (void)this_val;
+    if (!argc)
+        return MBJS_ThrowTypeError(ctx, "Must specify item");
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_overflow_option(ctx, options, &overflow)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    if (temporal_plaintime_from_value(ctx, argv[0], overflow, f))
+        return MBJS_EXCEPTION;
+    return temporal_plaintime_new(ctx, f);
+}
+
+static MBJSValue temporal_plaintime_with(MBJSContext *ctx, MBJSValueConst this_val,
+                                         int argc, MBJSValueConst *argv)
+{
+    int64_t *cur = temporal_plaintime_opaque(ctx, this_val), f[6];
+    MBJSValue options;
+    int overflow;
+
+    if (!cur)
+        return MBJS_EXCEPTION;
+    if (!argc || !MBJS_IsObject(argv[0]))
+        return MBJS_ThrowTypeError(ctx, "Must provide a time-like object");
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_overflow_option(ctx, options, &overflow)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    if (temporal_plaintime_record(ctx, argv[0], cur, f, overflow, true))
+        return MBJS_EXCEPTION;
+    return temporal_plaintime_new(ctx, f);
+}
+
+static MBJSValue temporal_plaintime_add_subtract(MBJSContext *ctx, MBJSValueConst this_val,
+                                                 int argc, MBJSValueConst *argv, int sign)
+{
+    int64_t *cur = temporal_plaintime_opaque(ctx, this_val), f[6];
+    TemporalDurationFields dur;
+    int64_t sec, dsec;
+    int64_t ns, dns;
+
+    if (!cur)
+        return MBJS_EXCEPTION;
+    if (temporal_to_duration(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &dur))
+        return MBJS_EXCEPTION;
+    temporal_duration_time_parts(&dur, 1, &dsec, &dns);
+    if (sign < 0) {
+        dsec = -dsec;
+        dns = -dns;
+        temporal_normalize(&dsec, &dns);
+    }
+    temporal_plaintime_sec_ns(cur, &sec, &ns);
+    sec += dsec;
+    ns += dns;
+    temporal_normalize(&sec, &ns);
+    memcpy(f, cur, sizeof(f));
+    temporal_plaintime_set_sec_ns(f, sec, ns);
+    return temporal_plaintime_new(ctx, f);
+}
+
+static MBJSValue temporal_plaintime_add(MBJSContext *ctx, MBJSValueConst this_val,
+                                        int argc, MBJSValueConst *argv)
+{
+    return temporal_plaintime_add_subtract(ctx, this_val, argc, argv, 1);
+}
+
+static MBJSValue temporal_plaintime_subtract(MBJSContext *ctx, MBJSValueConst this_val,
+                                             int argc, MBJSValueConst *argv)
+{
+    return temporal_plaintime_add_subtract(ctx, this_val, argc, argv, -1);
+}
+
+static MBJSValue temporal_plaintime_until_since(MBJSContext *ctx, MBJSValueConst this_val,
+                                                int argc, MBJSValueConst *argv, bool since)
+{
+    int64_t *cur = temporal_plaintime_opaque(ctx, this_val), other[6];
+    MBJSValue options;
+    double out[10];
+    int64_t sec, sec2, dsec, inc_ns;
+    int64_t ns, ns2, dns;
+    int largest, smallest, mode, chosen;
+    int64_t inc;
+
+    if (!cur)
+        return MBJS_EXCEPTION;
+    if (temporal_plaintime_from_value(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED,
+                                      TEMPORAL_OVERFLOW_CONSTRAIN, other))
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_unit_option(ctx, options, "largestUnit", true, &largest) ||
+        temporal_get_unit_option(ctx, options, "smallestUnit", false, &smallest) ||
+        temporal_get_increment_option(ctx, options, &inc) ||
+        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_TRUNC, &mode)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    if (largest != -2 && largest < TD_HOURS)
+        return MBJS_ThrowRangeError(ctx, "invalid largestUnit for Temporal.PlainTime");
+    if (smallest != -1 && smallest < TD_HOURS)
+        return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for Temporal.PlainTime");
+    if (smallest != -1 && temporal_validate_increment(ctx, smallest, inc))
+        return MBJS_EXCEPTION;
+    temporal_plaintime_sec_ns(cur, &sec, &ns);
+    temporal_plaintime_sec_ns(other, &sec2, &ns2);
+    dsec = sec2 - sec;
+    dns = ns2 - ns;
+    temporal_normalize(&dsec, &dns);
+    if (since) {
+        dsec = -dsec;
+        dns = -dns;
+        temporal_normalize(&dsec, &dns);
+        mode = temporal_negate_mode(mode);
+    }
+    inc_ns = smallest != -1 ? (int64_t)(temporal_unit_ns(smallest) * (double)inc) : 1;
+    temporal_round_parts(&dsec, &dns, inc_ns, mode);
+    chosen = largest == -2 ? TD_HOURS : largest;
+    if (smallest != -1 && smallest > chosen)
+        chosen = smallest;
+    temporal_duration_balance_time(dsec, dns, chosen, out);
+    return temporal_duration_new(ctx, out);
+}
+
+static MBJSValue temporal_plaintime_until(MBJSContext *ctx, MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    return temporal_plaintime_until_since(ctx, this_val, argc, argv, false);
+}
+
+static MBJSValue temporal_plaintime_since(MBJSContext *ctx, MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    return temporal_plaintime_until_since(ctx, this_val, argc, argv, true);
+}
+
+static MBJSValue temporal_plaintime_round(MBJSContext *ctx, MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    int64_t *cur = temporal_plaintime_opaque(ctx, this_val), f[6], sec, inc_ns;
+    MBJSValue options;
+    int64_t ns;
+    int smallest, mode;
+    int64_t inc;
+
+    if (!cur)
+        return MBJS_EXCEPTION;
+    if (!argc)
+        return MBJS_ThrowTypeError(ctx, "options is required");
+    options = temporal_get_options(ctx, argv[0]);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &smallest) ||
+        temporal_get_increment_option(ctx, options, &inc) ||
+        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_HALF_EXPAND, &mode)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    if (smallest == -1)
+        return MBJS_ThrowRangeError(ctx, "smallestUnit is required");
+    if (smallest < TD_HOURS)
+        return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for Temporal.PlainTime");
+    if (temporal_validate_increment(ctx, smallest, inc))
+        return MBJS_EXCEPTION;
+    inc_ns = (int64_t)(temporal_unit_ns(smallest) * (double)inc);
+    temporal_plaintime_sec_ns(cur, &sec, &ns);
+    temporal_round_parts(&sec, &ns, inc_ns, mode);
+    memcpy(f, cur, sizeof(f));
+    temporal_plaintime_set_sec_ns(f, sec, ns);
+    return temporal_plaintime_new(ctx, f);
+}
+
+static MBJSValue temporal_plaintime_equals(MBJSContext *ctx, MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv)
+{
+    int64_t *cur = temporal_plaintime_opaque(ctx, this_val), other[6];
+    int64_t sec, sec2;
+    int64_t ns, ns2;
+
+    if (!cur)
+        return MBJS_EXCEPTION;
+    if (temporal_plaintime_from_value(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED,
+                                      TEMPORAL_OVERFLOW_CONSTRAIN, other))
+        return MBJS_EXCEPTION;
+    temporal_plaintime_sec_ns(cur, &sec, &ns);
+    temporal_plaintime_sec_ns(other, &sec2, &ns2);
+    return MBJS_NewBool(ctx, sec == sec2 && ns == ns2);
+}
+
+static MBJSValue temporal_plaintime_compare(MBJSContext *ctx, MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv)
+{
+    int64_t t1[6], t2[6], sec1, sec2;
+    int64_t ns1, ns2;
+
+    (void)this_val;
+    if (argc < 2)
+        return MBJS_ThrowTypeError(ctx, "two arguments required");
+    if (temporal_plaintime_from_value(ctx, argv[0], TEMPORAL_OVERFLOW_CONSTRAIN, t1) ||
+        temporal_plaintime_from_value(ctx, argv[1], TEMPORAL_OVERFLOW_CONSTRAIN, t2))
+        return MBJS_EXCEPTION;
+    temporal_plaintime_sec_ns(t1, &sec1, &ns1);
+    temporal_plaintime_sec_ns(t2, &sec2, &ns2);
+    if (sec1 != sec2)
+        return MBJS_NewInt32(ctx, sec1 < sec2 ? -1 : 1);
+    if (ns1 != ns2)
+        return MBJS_NewInt32(ctx, ns1 < ns2 ? -1 : 1);
+    return MBJS_NewInt32(ctx, 0);
+}
+
+static MBJSValue temporal_plaintime_value_of(MBJSContext *ctx, MBJSValueConst this_val,
+                                             int argc, MBJSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return MBJS_ThrowTypeError(ctx,
+        "Temporal.PlainTime.prototype.valueOf must not be called");
+}
+
+static void temporal_plaintime_format(const int64_t *f, int precision,
+                                      char *buf, size_t bufsize)
+{
+    int h = (int)f[0], mi = (int)f[1], s = (int)f[2];
+    int64_t frac = f[3] * 1000000 + f[4] * 1000 + f[5];
+    char fracbuf[10];
+    int nd;
+
+    snprintf(fracbuf, sizeof(fracbuf), "%09lld", (long long)frac);
+    if (precision == -3) {
+        snprintf(buf, bufsize, "%02d:%02d", h, mi);
+        return;
+    }
+    if (precision == -2) {
+        nd = 9;
+        while (nd > 0 && fracbuf[nd - 1] == '0')
+            nd--;
+        if (!nd)
+            snprintf(buf, bufsize, "%02d:%02d:%02d", h, mi, s);
+        else
+            snprintf(buf, bufsize, "%02d:%02d:%02d.%.*s", h, mi, s, nd, fracbuf);
+        return;
+    }
+    if (precision == 0)
+        snprintf(buf, bufsize, "%02d:%02d:%02d", h, mi, s);
+    else
+        snprintf(buf, bufsize, "%02d:%02d:%02d.%.*s", h, mi, s, precision, fracbuf);
+}
+
+static MBJSValue temporal_plaintime_to_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                              int argc, MBJSValueConst *argv)
+{
+    int64_t *cur = temporal_plaintime_opaque(ctx, this_val), f[6], sec;
+    MBJSValue options;
+    int64_t ns;
+    int fsd, unit, mode, precision;
+    char buf[64];
+
+    if (!cur)
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_fractional_digits(ctx, options, &fsd) ||
+        temporal_get_unit_option(ctx, options, "smallestUnit", false, &unit) ||
+        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_TRUNC, &mode)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    if (unit != -1 && unit < TD_MINUTES)
+        return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for Temporal.PlainTime");
+    if (unit == TD_MINUTES && fsd != -2)
+        return MBJS_ThrowRangeError(ctx,
+            "smallestUnit minute cannot be combined with fractionalSecondDigits");
+    if (unit == TD_MINUTES)
+        precision = -3;
+    else if (unit == TD_SECONDS)
+        precision = 0;
+    else if (unit == TD_MS)
+        precision = 3;
+    else if (unit == TD_US)
+        precision = 6;
+    else if (unit == TD_NS)
+        precision = 9;
+    else
+        precision = fsd;
+    memcpy(f, cur, sizeof(f));
+    if (precision != -2) {
+        int64_t inc_ns;
+        inc_ns = unit != -1 ? (int64_t)(temporal_unit_ns(unit) * 1.0)
+                            : temporal_pow10(9 - (precision > 0 ? precision : 0));
+        temporal_plaintime_sec_ns(f, &sec, &ns);
+        temporal_round_parts(&sec, &ns, inc_ns, mode);
+        temporal_plaintime_set_sec_ns(f, sec, ns);
+    }
+    temporal_plaintime_format(f, precision, buf, sizeof(buf));
+    return MBJS_NewString(ctx, buf);
+}
+
+static MBJSValue temporal_plaintime_to_json(MBJSContext *ctx, MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv)
+{
+    int64_t *cur = temporal_plaintime_opaque(ctx, this_val);
+    char buf[64];
+
+    (void)argc;
+    (void)argv;
+    if (!cur)
+        return MBJS_EXCEPTION;
+    temporal_plaintime_format(cur, -2, buf, sizeof(buf));
+    return MBJS_NewString(ctx, buf);
+}
+
+static const MBJSCFunctionListEntry temporal_plaintime_proto_funcs[] = {
+    MBJS_CGETSET_MAGIC_DEF("hour", temporal_plaintime_get_field, NULL, 0),
+    MBJS_CGETSET_MAGIC_DEF("minute", temporal_plaintime_get_field, NULL, 1),
+    MBJS_CGETSET_MAGIC_DEF("second", temporal_plaintime_get_field, NULL, 2),
+    MBJS_CGETSET_MAGIC_DEF("millisecond", temporal_plaintime_get_field, NULL, 3),
+    MBJS_CGETSET_MAGIC_DEF("microsecond", temporal_plaintime_get_field, NULL, 4),
+    MBJS_CGETSET_MAGIC_DEF("nanosecond", temporal_plaintime_get_field, NULL, 5),
+    MBJS_CFUNC_DEF("with", 1, temporal_plaintime_with),
+    MBJS_CFUNC_DEF("add", 1, temporal_plaintime_add),
+    MBJS_CFUNC_DEF("subtract", 1, temporal_plaintime_subtract),
+    MBJS_CFUNC_DEF("until", 1, temporal_plaintime_until),
+    MBJS_CFUNC_DEF("since", 1, temporal_plaintime_since),
+    MBJS_CFUNC_DEF("round", 1, temporal_plaintime_round),
+    MBJS_CFUNC_DEF("equals", 1, temporal_plaintime_equals),
+    MBJS_CFUNC_DEF("toString", 0, temporal_plaintime_to_string),
+    MBJS_CFUNC_DEF("toLocaleString", 0, temporal_plaintime_to_locale_string),
+    MBJS_CFUNC_DEF("toJSON", 0, temporal_plaintime_to_json),
+    MBJS_CFUNC_DEF("valueOf", 0, temporal_plaintime_value_of),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Temporal.PlainTime",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry temporal_plaintime_funcs[] = {
+    MBJS_CFUNC_DEF("from", 1, temporal_plaintime_from),
+    MBJS_CFUNC_DEF("compare", 2, temporal_plaintime_compare),
+};
+
+/* Temporal.PlainDate: native replacement for the boot-prelude polyfill
+   (phase 3, ISO calendar only). */
+
+typedef struct {
+    int64_t days;
+} TemporalPlainDateValue;
+
+static MBJSClassID temporal_plaindate_class_id;
+
+typedef struct {
+    int64_t year, month, day;
+    int64_t sec;
+    int64_t ns;
+    bool has_time, has_z, has_offset;
+    int offset_sec;
+} TemporalDateTimeFields;
+
+static int temporal_to_field_number_int(MBJSContext *ctx, MBJSValueConst v, int64_t *pval)
+{
+    double d;
+
+    if (MBJS_ToFloat64(ctx, &d, v))
+        return -1;
+    if (!isfinite(d)) {
+        MBJS_ThrowRangeError(ctx, "Expected finite number");
+        return -1;
+    }
+    *pval = (int64_t)trunc(d);
+    return 0;
+}
+
+static bool temporal_isleap(int64_t y)
+{
+    return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+}
+
+static void temporal_iso_date_string(char *buf, size_t bufsize,
+                                     int64_t y, int64_t mo, int64_t d)
+{
+    if (y >= 0 && y <= 9999)
+        snprintf(buf, bufsize, "%04lld-%02lld-%02lld", (long long)y,
+                 (long long)mo, (long long)d);
+    else
+        snprintf(buf, bufsize, "%+07lld-%02lld-%02lld", (long long)y,
+                 (long long)mo, (long long)d);
+}
+
+static int temporal_parse_date_time_fields(MBJSContext *ctx, const char *str,
+                                           TemporalDateTimeFields *out)
+{
+    const char *p = str;
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    int64_t fraction_ns = 0;
+    bool yneg = false, has_time = false, has_z = false;
+
+    if (*p == '+' || *p == '-') {
+        yneg = *p == '-';
+        p++;
+        if (temporal_read_digits(&p, 6, &year))
+            goto error;
+        if (yneg)
+            year = -year;
+    } else {
+        if (temporal_read_digits(&p, 4, &year))
+            goto error;
+    }
+    if (yneg && year == 0)
+        goto error;
+    if (*p == '-') {
+        p++;
+        if (temporal_read_digits(&p, 2, &month))
+            goto error;
+        if (*p != '-')
+            goto error;
+        p++;
+        if (temporal_read_digits(&p, 2, &day))
+            goto error;
+    } else {
+        if (temporal_read_digits(&p, 2, &month))
+            goto error;
+        if (temporal_read_digits(&p, 2, &day))
+            goto error;
+    }
+    if (month < 1 || month > 12 || day < 1 || day > temporal_days_in_month(year, month))
+        goto error;
+    if (*p == 'T' || *p == 't' || *p == ' ' || *p == '\t' ||
+        *p == '\n' || *p == '\v' || *p == '\f' || *p == '\r') {
+        bool sep = false;
+        if (*p == 'T' || *p == 't') {
+            p++;
+        } else {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\v' ||
+                   *p == '\f' || *p == '\r')
+                p++;
+        }
+        has_time = true;
+        if (temporal_read_digits(&p, 2, &hour))
+            goto error;
+        if (*p == ':') {
+            sep = true;
+            p++;
+            if (temporal_read_digits(&p, 2, &minute))
+                goto error;
+        } else if (*p >= '0' && *p <= '9') {
+            if (temporal_read_digits(&p, 2, &minute))
+                goto error;
+        }
+        if (sep && *p == ':') {
+            p++;
+            if (temporal_read_digits(&p, 2, &second))
+                goto error;
+            if (*p == '.' || *p == ',') {
+                if (temporal_read_fraction(&p, &fraction_ns, false))
+                    goto error;
+            }
+        } else if (!sep && *p >= '0' && *p <= '9' && second == 0 &&
+                   (p[-1] >= '0' && p[-1] <= '9')) {
+            if (temporal_read_digits(&p, 2, &second))
+                goto error;
+            if (*p == '.' || *p == ',') {
+                if (temporal_read_fraction(&p, &fraction_ns, false))
+                    goto error;
+            }
+        }
+        if (hour > 23 || minute > 59 || second > 60)
+            goto error;
+        if (second == 60)
+            second = 59;
+        if (*p == 'Z' || *p == 'z') {
+            p++;
+            has_z = true;
+        } else if (*p == '+' || *p == '-') {
+            int oh = 0, om = 0, os = 0;
+            int64_t ofrac = 0;
+            int osign = *p == '-' ? -1 : 1;
+            p++;
+            if (temporal_read_digits(&p, 2, &oh))
+                goto error;
+            if (oh > 23)
+                goto error;
+            if (*p == ':') {
+                p++;
+                if (temporal_read_digits(&p, 2, &om))
+                    goto error;
+                if (*p == ':') {
+                    p++;
+                    if (temporal_read_digits(&p, 2, &os))
+                        goto error;
+                    if (*p == '.' || *p == ',') {
+                        if (temporal_read_fraction(&p, &ofrac, true))
+                            goto error;
+                    }
+                }
+            } else if (*p >= '0' && *p <= '9') {
+                if (temporal_read_digits(&p, 2, &om))
+                    goto error;
+                if (*p >= '0' && *p <= '9') {
+                    if (temporal_read_digits(&p, 2, &os))
+                        goto error;
+                    if (*p == '.' || *p == ',') {
+                        if (temporal_read_fraction(&p, &ofrac, true))
+                            goto error;
+                    }
+                }
+            }
+            if (om > 59 || os > 59)
+                goto error;
+            out->has_offset = true;
+            out->offset_sec = osign * (oh * 3600 + om * 60 + os);
+        }
+    }
+    while (*p == '[') {
+        const char *q = strchr(p + 1, ']');
+        if (!q || q == p + 1)
+            goto error;
+        if (q - (p + 1) > 5 && memcmp(p + 1, "u-ca=", 5) == 0) {
+            if (!(q - (p + 6) == 7 && memcmp(p + 6, "iso8601", 7) == 0)) {
+                MBJS_ThrowRangeError(ctx, "only the iso8601 calendar is supported");
+                return -1;
+            }
+        }
+        p = q + 1;
+    }
+    if (*p != '\0')
+        goto error;
+    out->year = year;
+    out->month = month;
+    out->day = day;
+    out->sec = (int64_t)hour * 3600 + minute * 60 + second;
+    out->ns = fraction_ns;
+    out->has_time = has_time;
+    out->has_z = has_z;
+    return 0;
+error:
+    MBJS_ThrowRangeError(ctx, "invalid RFC 9557 string");
+    return -1;
+}
+
+static void temporal_date_fields_from_days(int64_t days,
+                                          int64_t *py, int64_t *pm, int64_t *pd)
+{
+    int y, m, d;
+    intl_civil_from_days((long long)days, &y, &m, &d);
+    *py = y;
+    *pm = m;
+    *pd = d;
+}
+
+static int temporal_date_days_from_fields(MBJSContext *ctx, int64_t y,
+                                          int64_t m, int64_t d, int64_t *pdays)
+{
+    long long days;
+
+    if (y < INT32_MIN || y > INT32_MAX) {
+        MBJS_ThrowRangeError(ctx, "date value is outside the supported range");
+        return -1;
+    }
+    days = intl_days_from_civil((int)y, (int)m, (int)d);
+    if (days > TEMPORAL_MAX_DAYS || days < -TEMPORAL_MAX_DAYS) {
+        MBJS_ThrowRangeError(ctx, "date value is outside the supported range");
+        return -1;
+    }
+    *pdays = days;
+    return 0;
+}
+
+static int temporal_check_calendar(MBJSContext *ctx, MBJSValueConst v)
+{
+    MBJSValue s;
+    const char *str;
+    bool ok;
+
+    if (MBJS_IsUndefined(v))
+        return 0;
+    s = MBJS_ToString(ctx, v);
+    if (MBJS_IsException(s))
+        return -1;
+    str = MBJS_ToCString(ctx, s);
+    MBJS_FreeValue(ctx, s);
+    if (!str)
+        return -1;
+    ok = strcmp(str, "iso8601") == 0;
+    MBJS_FreeCString(ctx, str);
+    if (!ok) {
+        MBJS_ThrowRangeError(ctx, "only the iso8601 calendar is supported");
+        return -1;
+    }
+    return 0;
+}
+
+static int temporal_month_code_to_month(MBJSContext *ctx, const char *s, int *pm)
+{
+    int m;
+
+    if (s[0] != 'M' || s[1] < '0' || s[1] > '9' || s[2] < '0' || s[2] > '9' || s[3] != '\0')
+        goto error;
+    m = (s[1] - '0') * 10 + (s[2] - '0');
+    if (m < 1 || m > 12)
+        goto error;
+    *pm = m;
+    return 0;
+error:
+    MBJS_ThrowRangeError(ctx, "invalid monthCode");
+    return -1;
+}
+
+/* Resolve year/month/monthCode/day from an object. When defaults is not
+   NULL (with()), undefined properties keep the default value. */
+static int temporal_resolve_date_fields(MBJSContext *ctx, MBJSValueConst v,
+                                        int overflow, const int64_t *defaults,
+                                        bool require_any, int64_t *py, int64_t *pm,
+                                        int64_t *pd)
+{
+    MBJSValue fv;
+    double d;
+    int64_t year, month, day;
+    bool has_month = false, has_month_code = false, any = false;
+
+    year = defaults ? defaults[0] : 0;
+    month = defaults ? defaults[1] : 0;
+    day = defaults ? defaults[2] : 0;
+
+    fv = MBJS_GetPropertyStr(ctx, v, "year");
+    if (MBJS_IsException(fv))
+        return -1;
+    if (!MBJS_IsUndefined(fv)) {
+        any = true;
+        if (temporal_to_field_number_int(ctx, fv, &year)) {
+            MBJS_FreeValue(ctx, fv);
+            return -1;
+        }
+    }
+    MBJS_FreeValue(ctx, fv);
+
+    fv = MBJS_GetPropertyStr(ctx, v, "month");
+    if (MBJS_IsException(fv))
+        return -1;
+    if (!MBJS_IsUndefined(fv)) {
+        any = true;
+        has_month = true;
+        if (temporal_to_field_number_int(ctx, fv, &month)) {
+            MBJS_FreeValue(ctx, fv);
+            return -1;
+        }
+        if (overflow == TEMPORAL_OVERFLOW_CONSTRAIN) {
+            if (month < 1)
+                month = 1;
+            if (month > 12)
+                month = 12;
+        } else if (month < 1 || month > 12) {
+            MBJS_FreeValue(ctx, fv);
+            MBJS_ThrowRangeError(ctx, "month value out of range");
+            return -1;
+        }
+    }
+    MBJS_FreeValue(ctx, fv);
+
+    fv = MBJS_GetPropertyStr(ctx, v, "monthCode");
+    if (MBJS_IsException(fv))
+        return -1;
+    if (!MBJS_IsUndefined(fv)) {
+        const char *str;
+        int m;
+        any = true;
+        has_month_code = true;
+        str = MBJS_ToCString(ctx, fv);
+        if (!str) {
+            MBJS_FreeValue(ctx, fv);
+            return -1;
+        }
+        if (temporal_month_code_to_month(ctx, str, &m)) {
+            MBJS_FreeCString(ctx, str);
+            MBJS_FreeValue(ctx, fv);
+            return -1;
+        }
+        MBJS_FreeCString(ctx, str);
+        if (has_month && month != m) {
+            MBJS_FreeValue(ctx, fv);
+            MBJS_ThrowRangeError(ctx, "month and monthCode could not be resolved");
+            return -1;
+        }
+        month = m;
+    }
+    MBJS_FreeValue(ctx, fv);
+
+    fv = MBJS_GetPropertyStr(ctx, v, "day");
+    if (MBJS_IsException(fv))
+        return -1;
+    if (!MBJS_IsUndefined(fv)) {
+        any = true;
+        if (temporal_to_field_number_int(ctx, fv, &day)) {
+            MBJS_FreeValue(ctx, fv);
+            return -1;
+        }
+    }
+    MBJS_FreeValue(ctx, fv);
+
+    fv = MBJS_GetPropertyStr(ctx, v, "calendar");
+    if (MBJS_IsException(fv))
+        return -1;
+    if (temporal_check_calendar(ctx, fv)) {
+        MBJS_FreeValue(ctx, fv);
+        return -1;
+    }
+    MBJS_FreeValue(ctx, fv);
+
+    if (defaults) {
+        if (require_any && !any) {
+            MBJS_ThrowTypeError(ctx, "Must specify at least one calendar field.");
+            return -1;
+        }
+    } else {
+        if (year == 0 && month == 0 && day == 0) {
+            MBJS_ThrowTypeError(ctx, "Required year, month, day properties missing");
+            return -1;
+        }
+        if (month == 0) {
+            MBJS_ThrowTypeError(ctx, "Required month or monthCode property missing");
+            return -1;
+        }
+        if (day == 0) {
+            MBJS_ThrowTypeError(ctx, "Required day property missing");
+            return -1;
+        }
+    }
+    {
+        int64_t maxday = temporal_days_in_month((int)year, (int)month);
+        if (overflow == TEMPORAL_OVERFLOW_CONSTRAIN) {
+            if (day < 1)
+                day = 1;
+            if (day > maxday)
+                day = maxday;
+        } else if (day < 1 || day > maxday) {
+            MBJS_ThrowRangeError(ctx, "day value out of range");
+            return -1;
+        }
+    }
+    *py = year;
+    *pm = month;
+    *pd = day;
+    (void)d;
+    return 0;
+}
+
+
+static MBJSValue temporal_plaindate_new(MBJSContext *ctx, int64_t days)
+{
+    MBJSValue obj = MBJS_NewObjectClass(ctx, temporal_plaindate_class_id);
+    TemporalPlainDateValue *d;
+
+    if (MBJS_IsException(obj))
+        return obj;
+    d = mbjs_malloc_rt(ctx->rt, sizeof(*d));
+    if (!d) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowOutOfMemory(ctx);
+    }
+    d->days = days;
+    if (MBJS_SetOpaque(obj, d)) {
+        mbjs_free_rt(ctx->rt, d);
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowTypeError(ctx, "cannot set opaque data");
+    }
+    return obj;
+}
+
+static TemporalPlainDateValue *temporal_plaindate_opaque(MBJSContext *ctx,
+                                                         MBJSValueConst v)
+{
+    return MBJS_GetOpaque2(ctx, v, temporal_plaindate_class_id);
+}
+
+static void temporal_plaindate_finalizer(MBJSRuntime *rt, MBJSValueConst val)
+{
+    TemporalPlainDateValue *d = MBJS_GetOpaque(val, temporal_plaindate_class_id);
+    if (d)
+        mbjs_free_rt(rt, d);
+}
+
+static MBJSValue temporal_plaindate_ctor(MBJSContext *ctx, MBJSValueConst new_target,
+                                         int argc, MBJSValueConst *argv)
+{
+    int64_t y = 2000, m = 1, d = 1, days;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx, "Constructor Temporal.PlainDate requires 'new'");
+    if (argc > 0 && temporal_to_field_number_int(ctx, argv[0], &y))
+        return MBJS_EXCEPTION;
+    if (argc > 1 && temporal_to_field_number_int(ctx, argv[1], &m))
+        return MBJS_EXCEPTION;
+    if (argc > 2 && temporal_to_field_number_int(ctx, argv[2], &d))
+        return MBJS_EXCEPTION;
+    if (argc > 3 && temporal_check_calendar(ctx, argv[3]))
+        return MBJS_EXCEPTION;
+    if (m < 1 || m > 12 || d < 1 || d > temporal_days_in_month((int)y, (int)m))
+        return MBJS_ThrowRangeError(ctx, "Invalid ISO date");
+    if (temporal_date_days_from_fields(ctx, y, m, d, &days))
+        return MBJS_EXCEPTION;
+    return temporal_plaindate_new(ctx, days);
+}
+
+static MBJSValue temporal_plaindate_from_value(MBJSContext *ctx, MBJSValueConst v,
+                                               int overflow, int64_t *pdays)
+{
+    if (MBJS_IsString(v)) {
+        const char *str = MBJS_ToCString(ctx, v);
+        TemporalDateTimeFields f;
+        int ret;
+
+        if (!str)
+            return MBJS_EXCEPTION;
+        ret = temporal_parse_date_time_fields(ctx, str, &f);
+        MBJS_FreeCString(ctx, str);
+        if (ret)
+            return MBJS_EXCEPTION;
+        if (f.has_z)
+            return MBJS_ThrowRangeError(ctx,
+                "UTC designator is not valid for Temporal.PlainDate");
+        if (temporal_date_days_from_fields(ctx, f.year, f.month, f.day, pdays))
+            return MBJS_EXCEPTION;
+        return MBJS_UNDEFINED;
+    }
+    if (MBJS_IsObject(v)) {
+        int64_t y, m, d;
+        if (temporal_resolve_date_fields(ctx, v, overflow, NULL, false, &y, &m, &d))
+            return MBJS_EXCEPTION;
+        if (temporal_date_days_from_fields(ctx, y, m, d, pdays))
+            return MBJS_EXCEPTION;
+        return MBJS_UNDEFINED;
+    }
+    MBJS_ThrowTypeError(ctx, "invalid value for Temporal.PlainDate");
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue temporal_plaindate_from(MBJSContext *ctx, MBJSValueConst this_val,
+                                         int argc, MBJSValueConst *argv)
+{
+    MBJSValue options, ret;
+    int overflow;
+    int64_t days;
+
+    (void)this_val;
+    if (!argc)
+        return MBJS_ThrowTypeError(ctx, "Must specify item");
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_overflow_option(ctx, options, &overflow)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    ret = temporal_plaindate_from_value(ctx, argv[0], overflow, &days);
+    if (MBJS_IsException(ret))
+        return ret;
+    return temporal_plaindate_new(ctx, days);
+}
+
+static void temporal_iso_week(int64_t days, int64_t *pyear, int64_t *pweek)
+{
+    int64_t y, m, d, jan4, w1, wd, year;
+
+    temporal_date_fields_from_days(days, &y, &m, &d);
+    jan4 = intl_days_from_civil((int)y, 1, 4);
+    w1 = jan4 - (((jan4 + 3) % 7 + 7) % 7);
+    if (days < w1) {
+        year = y - 1;
+        jan4 = intl_days_from_civil((int)year, 1, 4);
+        w1 = jan4 - (((jan4 + 3) % 7 + 7) % 7);
+    } else {
+        int64_t jan4next = intl_days_from_civil((int)y + 1, 1, 4);
+        int64_t w1next = jan4next - (((jan4next + 3) % 7 + 7) % 7);
+        year = y;
+        if (days >= w1next) {
+            year = y + 1;
+            w1 = w1next;
+        }
+    }
+    wd = (days - w1) / 7 + 1;
+    *pyear = year;
+    *pweek = wd;
+}
+
+static MBJSValue temporal_plaindate_get_field(MBJSContext *ctx,
+                                              MBJSValueConst this_val, int magic)
+{
+    TemporalPlainDateValue *d = temporal_plaindate_opaque(ctx, this_val);
+    int64_t y, m, dd, days;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    days = d->days;
+    temporal_date_fields_from_days(days, &y, &m, &dd);
+    switch (magic) {
+    case 0:
+        return MBJS_NewFloat64(ctx, (double)y);
+    case 1:
+        return MBJS_NewFloat64(ctx, (double)m);
+    case 2: {
+        char buf[4];
+        snprintf(buf, sizeof(buf), "M%02lld", (long long)m);
+        return MBJS_NewString(ctx, buf);
+    }
+    case 3:
+        return MBJS_NewFloat64(ctx, (double)dd);
+    case 4:
+        return MBJS_NewString(ctx, "iso8601");
+    case 5:
+        return MBJS_UNDEFINED;
+    case 6:
+        return MBJS_UNDEFINED;
+    case 7:
+        return MBJS_NewInt32(ctx, (int32_t)(((days + 3) % 7 + 7) % 7) + 1);
+    case 8: {
+        int64_t jan1 = intl_days_from_civil((int)y, 1, 1);
+        return MBJS_NewFloat64(ctx, (double)(days - jan1 + 1));
+    }
+    case 9: {
+        int64_t year, week;
+        temporal_iso_week(days, &year, &week);
+        return MBJS_NewInt32(ctx, (int32_t)week);
+    }
+    case 10: {
+        int64_t year, week;
+        temporal_iso_week(days, &year, &week);
+        return MBJS_NewFloat64(ctx, (double)year);
+    }
+    case 11:
+        return MBJS_NewFloat64(ctx, (double)temporal_days_in_month((int)y, (int)m));
+    case 12:
+        return MBJS_NewFloat64(ctx, (double)(temporal_isleap(y) ? 366 : 365));
+    case 13:
+        return MBJS_NewInt32(ctx, 12);
+    case 14:
+        return MBJS_NewBool(ctx, temporal_isleap(y));
+    }
+    return MBJS_UNDEFINED;
+}
+
+
+static MBJSValue temporal_plaindate_with(MBJSContext *ctx, MBJSValueConst this_val,
+                                         int argc, MBJSValueConst *argv)
+{
+    TemporalPlainDateValue *d = temporal_plaindate_opaque(ctx, this_val);
+    MBJSValue options;
+    int64_t cur[3], y, m, dd, days;
+    int overflow;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (!argc || !MBJS_IsObject(argv[0]))
+        return MBJS_ThrowTypeError(ctx, "Must provide a date-like object");
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_overflow_option(ctx, options, &overflow)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    temporal_date_fields_from_days(d->days, &cur[0], &cur[1], &cur[2]);
+    if (temporal_resolve_date_fields(ctx, argv[0], overflow, cur, true, &y, &m, &dd))
+        return MBJS_EXCEPTION;
+    if (temporal_date_days_from_fields(ctx, y, m, dd, &days))
+        return MBJS_EXCEPTION;
+    return temporal_plaindate_new(ctx, days);
+}
+
+static int64_t temporal_balance_year_month(int64_t *pyear, int64_t month)
+{
+    int64_t carry = temporal_floor_div(month - 1, 12);
+    *pyear += carry;
+    return month - carry * 12;
+}
+
+static MBJSValue temporal_plaindate_add_subtract(MBJSContext *ctx,
+                                                 MBJSValueConst this_val, int argc,
+                                                 MBJSValueConst *argv, int sign)
+{
+    TemporalPlainDateValue *d = temporal_plaindate_opaque(ctx, this_val);
+    TemporalDurationFields dur;
+    MBJSValue options;
+    int64_t y, m, dd, y2, m2, day2, days, time_sec;
+    int64_t day_delta;
+    int64_t time_ns;
+    int overflow;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (temporal_to_duration(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &dur))
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_overflow_option(ctx, options, &overflow)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    temporal_date_fields_from_days(d->days, &y, &m, &dd);
+    y2 = y + (int64_t)dur.v[TD_YEARS] * sign;
+    m2 = temporal_balance_year_month(&y2, m + (int64_t)dur.v[TD_MONTHS] * sign);
+    if (m2 < 1 || m2 > 12) {
+        if (overflow == TEMPORAL_OVERFLOW_REJECT)
+            return MBJS_ThrowRangeError(ctx, "date value is outside the supported range");
+        y2 += m2 <= 0 ? -1 : 1;
+        m2 = m2 <= 0 ? m2 + 12 : m2 - 12;
+    }
+    {
+        int64_t maxday = temporal_days_in_month((int)y2, (int)m2);
+        day2 = dd;
+        if (day2 > maxday) {
+            if (overflow == TEMPORAL_OVERFLOW_REJECT)
+                return MBJS_ThrowRangeError(ctx, "day value out of range");
+            day2 = maxday;
+        }
+    }
+    temporal_duration_time_parts(&dur, 1, &time_sec, &time_ns);
+    day_delta = (int64_t)trunc(((double)time_sec * 1e9 + (double)time_ns) /
+                              8.64e13) * sign;
+    days = intl_days_from_civil((int)y2, (int)m2, (int)day2) +
+           ((int64_t)dur.v[TD_WEEKS] * 7 + (int64_t)dur.v[TD_DAYS]) * sign +
+           day_delta;
+    if (days > TEMPORAL_MAX_DAYS || days < -TEMPORAL_MAX_DAYS)
+        return MBJS_ThrowRangeError(ctx, "date value is outside the supported range");
+    return temporal_plaindate_new(ctx, days);
+}
+
+static MBJSValue temporal_plaindate_add(MBJSContext *ctx, MBJSValueConst this_val,
+                                        int argc, MBJSValueConst *argv)
+{
+    return temporal_plaindate_add_subtract(ctx, this_val, argc, argv, 1);
+}
+
+static MBJSValue temporal_plaindate_subtract(MBJSContext *ctx, MBJSValueConst this_val,
+                                             int argc, MBJSValueConst *argv)
+{
+    return temporal_plaindate_add_subtract(ctx, this_val, argc, argv, -1);
+}
+
+static int64_t temporal_round_scalar(int64_t value, int64_t inc, int mode)
+{
+    int64_t rem, q, mag;
+    bool neg = value < 0, up;
+
+    if (inc <= 1)
+        return value;
+    mag = neg ? -value : value;
+    rem = mag % inc;
+    if (rem == 0)
+        return value;
+    switch (mode) {
+    case TEMPORAL_ROUND_CEIL:
+        up = !neg;
+        break;
+    case TEMPORAL_ROUND_FLOOR:
+        up = neg;
+        break;
+    case TEMPORAL_ROUND_EXPAND:
+        up = true;
+        break;
+    case TEMPORAL_ROUND_TRUNC:
+        up = false;
+        break;
+    default: {
+        int64_t twice = rem * 2;
+        if (twice > inc) {
+            up = true;
+        } else if (twice < inc) {
+            up = false;
+        } else {
+            switch (mode) {
+            case TEMPORAL_ROUND_HALF_CEIL:
+                up = !neg;
+                break;
+            case TEMPORAL_ROUND_HALF_FLOOR:
+                up = neg;
+                break;
+            case TEMPORAL_ROUND_HALF_EXPAND:
+                up = true;
+                break;
+            case TEMPORAL_ROUND_HALF_TRUNC:
+                up = false;
+                break;
+            default:
+                q = mag / inc;
+                up = (q & 1) != 0;
+                break;
+            }
+        }
+        break;
+    }
+    }
+    if (up)
+        mag += inc - rem;
+    else
+        mag -= rem;
+    return neg ? -mag : mag;
+}
+
+static int temporal_negate_rounding_mode(int mode)
+{
+    switch (mode) {
+    case TEMPORAL_ROUND_CEIL:
+        return TEMPORAL_ROUND_FLOOR;
+    case TEMPORAL_ROUND_FLOOR:
+        return TEMPORAL_ROUND_CEIL;
+    case TEMPORAL_ROUND_HALF_CEIL:
+        return TEMPORAL_ROUND_HALF_FLOOR;
+    case TEMPORAL_ROUND_HALF_FLOOR:
+        return TEMPORAL_ROUND_HALF_CEIL;
+    default:
+        return mode;
+    }
+}
+
+static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
+                                                MBJSValueConst this_val, int argc,
+                                                MBJSValueConst *argv, bool since)
+{
+    TemporalPlainDateValue *d = temporal_plaindate_opaque(ctx, this_val);
+    MBJSValue options, ret;
+    int64_t other_days, ay, am, ad, by, bm, bd;
+    int64_t years = 0, months = 0, weeks = 0, days = 0;
+    int64_t largest, smallest, inc, mode;
+    int overflow;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    ret = temporal_plaindate_from_value(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED,
+                                        TEMPORAL_OVERFLOW_CONSTRAIN, &other_days);
+    if (MBJS_IsException(ret))
+        return ret;
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    {
+        int u;
+        if (temporal_get_unit_option(ctx, options, "largestUnit", true, &u))
+            goto fail;
+        largest = u == -2 ? TD_DAYS : u;
+        if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &u))
+            goto fail;
+        smallest = u;
+        if (temporal_get_increment_option(ctx, options, &inc))
+            goto fail;
+        {
+            int md;
+            if (temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_TRUNC, &md))
+                goto fail;
+            mode = md;
+        }
+    }
+    MBJS_FreeValue(ctx, options);
+    (void)overflow;
+    if (largest > TD_DAYS || largest < TD_YEARS)
+        return MBJS_ThrowRangeError(ctx, "invalid largestUnit for Temporal.PlainDate");
+    if (smallest != -1 && (smallest > TD_DAYS || smallest < TD_YEARS))
+        return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for Temporal.PlainDate");
+    temporal_date_fields_from_days(d->days, &ay, &am, &ad);
+    temporal_date_fields_from_days(other_days, &by, &bm, &bd);
+    if (since) {
+        int64_t t;
+        t = ay; ay = by; by = t;
+        t = am; am = bm; bm = t;
+        t = ad; ad = bd; bd = t;
+        mode = temporal_negate_rounding_mode((int)mode);
+    }
+    {
+        int64_t a_days = d->days, b_days = other_days;
+        int dir = 1;
+        if (since) {
+            int64_t t = a_days;
+            a_days = b_days;
+            b_days = t;
+        }
+        if (a_days > b_days) {
+            int64_t t;
+            t = ay; ay = by; by = t;
+            t = am; am = bm; bm = t;
+            t = ad; ad = bd; bd = t;
+            t = a_days; a_days = b_days; b_days = t;
+            dir = -1;
+        }
+        if (largest == TD_DAYS || largest == TD_WEEKS) {
+            days = b_days - a_days;
+        } else {
+            years = by - ay;
+            months = bm - am;
+            {
+                int64_t cy = ay + years, cm = am + months, cdays, cd;
+                cm = temporal_balance_year_month(&cy, cm);
+                cd = ad;
+                if (cd > temporal_days_in_month((int)cy, (int)cm))
+                    cd = temporal_days_in_month((int)cy, (int)cm);
+                if (temporal_date_days_from_fields(ctx, cy, cm, cd, &cdays))
+                    return MBJS_EXCEPTION;
+                if (cdays > b_days) {
+                    months--;
+                    cm = temporal_balance_year_month(&cy, am + months);
+                    cd = ad;
+                    if (cd > temporal_days_in_month((int)cy, (int)cm))
+                        cd = temporal_days_in_month((int)cy, (int)cm);
+                    if (temporal_date_days_from_fields(ctx, cy, cm, cd, &cdays))
+                        return MBJS_EXCEPTION;
+                }
+                days = b_days - cdays;
+            }
+            if (months < 0) {
+                years--;
+                months += 12;
+            }
+        }
+        if (largest == TD_WEEKS) {
+            weeks = days / 7;
+            days %= 7;
+        }
+        if (smallest != -1) {
+            int64_t unit_days = smallest == TD_WEEKS ? 7 :
+                               smallest == TD_DAYS ? 1 : 0;
+            if (unit_days > 0) {
+                int64_t inc_days = unit_days * inc;
+                if (years == 0 && months == 0) {
+                    int64_t total = weeks * 7 + days;
+                    total = temporal_round_scalar(total, inc_days, (int)mode);
+                    weeks = total / 7;
+                    days = total % 7;
+                } else {
+                    days = temporal_round_scalar(days, inc_days, (int)mode);
+                }
+            } else if (smallest == TD_MONTHS || smallest == TD_YEARS) {
+                int64_t total_months = years * 12 + months;
+                int64_t inc_months = smallest == TD_YEARS ? 12 * inc : inc;
+                total_months = temporal_round_scalar(total_months, inc_months, (int)mode);
+                years = total_months / 12;
+                months = total_months % 12;
+            }
+        }
+        if (dir < 0) {
+            years = -years;
+            months = -months;
+            weeks = -weeks;
+            days = -days;
+        }
+    }
+    {
+        double out[10];
+        int i;
+        for (i = 0; i < 10; i++)
+            out[i] = 0;
+        out[TD_YEARS] = (double)years;
+        out[TD_MONTHS] = (double)months;
+        out[TD_WEEKS] = (double)weeks;
+        out[TD_DAYS] = (double)days;
+        return temporal_duration_new(ctx, out);
+    }
+fail:
+    MBJS_FreeValue(ctx, options);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue temporal_plaindate_until(MBJSContext *ctx, MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    return temporal_plaindate_until_since(ctx, this_val, argc, argv, false);
+}
+
+static MBJSValue temporal_plaindate_since(MBJSContext *ctx, MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    return temporal_plaindate_until_since(ctx, this_val, argc, argv, true);
+}
+
+static MBJSValue temporal_plaindate_equals(MBJSContext *ctx, MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv)
+{
+    TemporalPlainDateValue *d = temporal_plaindate_opaque(ctx, this_val);
+    MBJSValue ret;
+    int64_t other_days;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    ret = temporal_plaindate_from_value(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED,
+                                        TEMPORAL_OVERFLOW_CONSTRAIN, &other_days);
+    if (MBJS_IsException(ret))
+        return ret;
+    return MBJS_NewBool(ctx, d->days == other_days);
+}
+
+static MBJSValue temporal_plaindate_compare(MBJSContext *ctx, MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv)
+{
+    MBJSValue ret;
+    int64_t d1, d2;
+
+    (void)this_val;
+    if (argc < 2)
+        return MBJS_ThrowTypeError(ctx, "Date argument must be object or string.");
+    ret = temporal_plaindate_from_value(ctx, argv[0], TEMPORAL_OVERFLOW_CONSTRAIN, &d1);
+    if (MBJS_IsException(ret))
+        return ret;
+    ret = temporal_plaindate_from_value(ctx, argv[1], TEMPORAL_OVERFLOW_CONSTRAIN, &d2);
+    if (MBJS_IsException(ret))
+        return ret;
+    return MBJS_NewInt32(ctx, d1 < d2 ? -1 : d1 > d2 ? 1 : 0);
+}
+
+static int temporal_get_calendar_name_option(MBJSContext *ctx, MBJSValueConst options,
+                                             int *pval)
+{
+    MBJSValue v, s;
+    const char *str;
+    int val;
+
+    v = MBJS_GetPropertyStr(ctx, options, "calendarName");
+    if (MBJS_IsException(v))
+        return -1;
+    if (MBJS_IsUndefined(v)) {
+        MBJS_FreeValue(ctx, v);
+        *pval = 0;
+        return 0;
+    }
+    s = MBJS_ToString(ctx, v);
+    MBJS_FreeValue(ctx, v);
+    if (MBJS_IsException(s))
+        return -1;
+    str = MBJS_ToCString(ctx, s);
+    MBJS_FreeValue(ctx, s);
+    if (!str)
+        return -1;
+    if (strcmp(str, "auto") == 0)
+        val = 0;
+    else if (strcmp(str, "always") == 0)
+        val = 1;
+    else if (strcmp(str, "never") == 0)
+        val = 2;
+    else if (strcmp(str, "critical") == 0)
+        val = 3;
+    else
+        val = -1;
+    MBJS_FreeCString(ctx, str);
+    if (val < 0) {
+        MBJS_ThrowRangeError(ctx, "invalid calendarName");
+        return -1;
+    }
+    *pval = val;
+    return 0;
+}
+
+static MBJSValue temporal_plaindate_to_string(MBJSContext *ctx,
+                                              MBJSValueConst this_val, int argc,
+                                              MBJSValueConst *argv)
+{
+    TemporalPlainDateValue *d = temporal_plaindate_opaque(ctx, this_val);
+    MBJSValue options;
+    int64_t y, m, dd;
+    int cal;
+    char buf[48];
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_calendar_name_option(ctx, options, &cal)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    temporal_date_fields_from_days(d->days, &y, &m, &dd);
+    temporal_iso_date_string(buf, sizeof(buf), y, m, dd);
+    if (cal == 1)
+        strcat(buf, "[u-ca=iso8601]");
+    else if (cal == 3)
+        strcat(buf, "[!u-ca=iso8601]");
+    return MBJS_NewString(ctx, buf);
+}
+
+static MBJSValue temporal_plaindate_to_json(MBJSContext *ctx, MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return temporal_plaindate_to_string(ctx, this_val, 0, NULL);
+}
+
+static MBJSValue temporal_plaindate_value_of(MBJSContext *ctx, MBJSValueConst this_val,
+                                             int argc, MBJSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return MBJS_ThrowTypeError(ctx,
+        "Temporal.PlainDate.prototype.valueOf must not be called");
+}
+
+static MBJSValue temporal_plaindate_to_plain_datetime(MBJSContext *ctx,
+                                                      MBJSValueConst this_val,
+                                                      int argc,
+                                                      MBJSValueConst *argv);
+
+static const MBJSCFunctionListEntry temporal_plaindate_proto_funcs[] = {
+    MBJS_CGETSET_MAGIC_DEF("year", temporal_plaindate_get_field, NULL, 0),
+    MBJS_CGETSET_MAGIC_DEF("month", temporal_plaindate_get_field, NULL, 1),
+    MBJS_CGETSET_MAGIC_DEF("monthCode", temporal_plaindate_get_field, NULL, 2),
+    MBJS_CGETSET_MAGIC_DEF("day", temporal_plaindate_get_field, NULL, 3),
+    MBJS_CGETSET_MAGIC_DEF("calendarId", temporal_plaindate_get_field, NULL, 4),
+    MBJS_CGETSET_MAGIC_DEF("era", temporal_plaindate_get_field, NULL, 5),
+    MBJS_CGETSET_MAGIC_DEF("eraYear", temporal_plaindate_get_field, NULL, 6),
+    MBJS_CGETSET_MAGIC_DEF("dayOfWeek", temporal_plaindate_get_field, NULL, 7),
+    MBJS_CGETSET_MAGIC_DEF("dayOfYear", temporal_plaindate_get_field, NULL, 8),
+    MBJS_CGETSET_MAGIC_DEF("weekOfYear", temporal_plaindate_get_field, NULL, 9),
+    MBJS_CGETSET_MAGIC_DEF("yearOfWeek", temporal_plaindate_get_field, NULL, 10),
+    MBJS_CGETSET_MAGIC_DEF("daysInMonth", temporal_plaindate_get_field, NULL, 11),
+    MBJS_CGETSET_MAGIC_DEF("daysInYear", temporal_plaindate_get_field, NULL, 12),
+    MBJS_CGETSET_MAGIC_DEF("monthsInYear", temporal_plaindate_get_field, NULL, 13),
+    MBJS_CGETSET_MAGIC_DEF("inLeapYear", temporal_plaindate_get_field, NULL, 14),
+    MBJS_CFUNC_DEF("with", 1, temporal_plaindate_with),
+    MBJS_CFUNC_DEF("add", 1, temporal_plaindate_add),
+    MBJS_CFUNC_DEF("subtract", 1, temporal_plaindate_subtract),
+    MBJS_CFUNC_DEF("until", 1, temporal_plaindate_until),
+    MBJS_CFUNC_DEF("since", 1, temporal_plaindate_since),
+    MBJS_CFUNC_DEF("equals", 1, temporal_plaindate_equals),
+    MBJS_CFUNC_DEF("toString", 0, temporal_plaindate_to_string),
+    MBJS_CFUNC_DEF("toLocaleString", 0, temporal_plaindate_to_locale_string),
+    MBJS_CFUNC_DEF("toJSON", 0, temporal_plaindate_to_json),
+    MBJS_CFUNC_DEF("valueOf", 0, temporal_plaindate_value_of),
+    MBJS_CFUNC_DEF("toPlainDateTime", 0, temporal_plaindate_to_plain_datetime),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Temporal.PlainDate",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry temporal_plaindate_funcs[] = {
+    MBJS_CFUNC_DEF("from", 1, temporal_plaindate_from),
+    MBJS_CFUNC_DEF("compare", 2, temporal_plaindate_compare),
+};
+
+/* Temporal.PlainDateTime: native replacement for the boot-prelude polyfill
+   (phase 3, ISO calendar only). */
+
+typedef struct {
+    int64_t days;
+    int64_t sec;
+    int32_t ns;
+} TemporalPlainDateTimeValue;
+
+static MBJSClassID temporal_plaindatetime_class_id;
+
+static int temporal_has_any_field(MBJSContext *ctx, MBJSValueConst v,
+                                  const char *const *names, int n)
+{
+    int i;
+
+    for (i = 0; i < n; i++) {
+        MBJSAtom key = MBJS_NewAtom(ctx, names[i]);
+        int r;
+        if (key == MBJS_ATOM_NULL)
+            return -1;
+        r = MBJS_HasProperty(ctx, v, key);
+        MBJS_FreeAtom(ctx, key);
+        if (r < 0)
+            return -1;
+        if (r > 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int temporal_resolve_time_fields(MBJSContext *ctx, MBJSValueConst v,
+                                        int overflow, const int64_t *defaults,
+                                        int64_t *pout)
+{
+    static const char *const names[6] = { "hour", "minute", "second",
+                                         "millisecond", "microsecond",
+                                         "nanosecond" };
+    static const int64_t limits[6] = { 23, 59, 59, 999, 999, 999 };
+    int64_t f[6];
+    int i;
+
+    for (i = 0; i < 6; i++) {
+        MBJSValue fv;
+        f[i] = defaults ? defaults[i] : 0;
+        fv = MBJS_GetPropertyStr(ctx, v, names[i]);
+        if (MBJS_IsException(fv))
+            return -1;
+        if (!MBJS_IsUndefined(fv)) {
+            if (temporal_to_field_number_int(ctx, fv, &f[i])) {
+                MBJS_FreeValue(ctx, fv);
+                return -1;
+            }
+            if (overflow == TEMPORAL_OVERFLOW_CONSTRAIN) {
+                if (f[i] < 0)
+                    f[i] = 0;
+                if (f[i] > limits[i])
+                    f[i] = limits[i];
+            } else if (f[i] < 0 || f[i] > limits[i]) {
+                MBJS_FreeValue(ctx, fv);
+                MBJS_ThrowRangeError(ctx, "time field value out of range");
+                return -1;
+            }
+        }
+        MBJS_FreeValue(ctx, fv);
+    }
+    pout[0] = (int64_t)f[0];
+    pout[1] = (int64_t)f[1];
+    pout[2] = (int64_t)f[2];
+    pout[3] = (int64_t)f[3];
+    pout[4] = (int64_t)f[4];
+    pout[5] = (int64_t)f[5];
+    return 0;
+}
+
+static MBJSValue temporal_plaindatetime_new(MBJSContext *ctx, int64_t days,
+                                            int64_t sec, int32_t ns)
+{
+    MBJSValue obj = MBJS_NewObjectClass(ctx, temporal_plaindatetime_class_id);
+    TemporalPlainDateTimeValue *t;
+
+    if (MBJS_IsException(obj))
+        return obj;
+    t = mbjs_malloc_rt(ctx->rt, sizeof(*t));
+    if (!t) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowOutOfMemory(ctx);
+    }
+    t->days = days;
+    t->sec = sec;
+    t->ns = ns;
+    if (MBJS_SetOpaque(obj, t)) {
+        mbjs_free_rt(ctx->rt, t);
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowTypeError(ctx, "cannot set opaque data");
+    }
+    return obj;
+}
+
+static MBJSValue temporal_plaindate_to_plain_datetime(MBJSContext *ctx,
+                                                      MBJSValueConst this_val,
+                                                      int argc,
+                                                      MBJSValueConst *argv)
+{
+    TemporalPlainDateValue *d = temporal_plaindate_opaque(ctx, this_val);
+    int64_t f[6] = { 0, 0, 0, 0, 0, 0 };
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (argc > 0 && !MBJS_IsUndefined(argv[0])) {
+        if (temporal_plaintime_from_value(ctx, argv[0],
+                                          TEMPORAL_OVERFLOW_CONSTRAIN, f))
+            return MBJS_EXCEPTION;
+    }
+    return temporal_plaindatetime_new(ctx, d->days, f[0] * 3600 + f[1] * 60 + f[2],
+                                      (int32_t)(f[3] * 1000000 + f[4] * 1000 + f[5]));
+}
+
+static TemporalPlainDateTimeValue *temporal_plaindatetime_opaque(MBJSContext *ctx,
+                                                                  MBJSValueConst v)
+{
+    return MBJS_GetOpaque2(ctx, v, temporal_plaindatetime_class_id);
+}
+
+static void temporal_plaindatetime_finalizer(MBJSRuntime *rt, MBJSValueConst val)
+{
+    TemporalPlainDateTimeValue *t =
+        MBJS_GetOpaque(val, temporal_plaindatetime_class_id);
+    if (t)
+        mbjs_free_rt(rt, t);
+}
+
+static int temporal_plaindatetime_check(MBJSContext *ctx, int64_t days,
+                                         int64_t sec, int64_t ns)
+{
+    if (days > TEMPORAL_MAX_DAYS || days < -TEMPORAL_MAX_DAYS || sec < 0 ||
+        sec >= TEMPORAL_DAY_SEC || ns < 0 || ns >= TEMPORAL_NS_PER_SEC) {
+        MBJS_ThrowRangeError(ctx, "date/time value is outside the supported range");
+        return -1;
+    }
+    return 0;
+}
+
+static MBJSValue temporal_plaindatetime_ctor(MBJSContext *ctx,
+                                             MBJSValueConst new_target, int argc,
+                                             MBJSValueConst *argv)
+{
+    int64_t f[9] = { 2000, 1, 1, 0, 0, 0, 0, 0, 0 };
+    int64_t days, sec;
+    int i, ret;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx,
+            "Constructor Temporal.PlainDateTime requires 'new'");
+    for (i = 0; i < 9; i++) {
+        if (i < argc && temporal_to_field_number_int(ctx, argv[i], &f[i]))
+            return MBJS_EXCEPTION;
+    }
+    if (argc > 9 && temporal_check_calendar(ctx, argv[9]))
+        return MBJS_EXCEPTION;
+    if (f[1] < 1 || f[1] > 12 || f[2] < 1 ||
+        f[2] > temporal_days_in_month((int)f[0], (int)f[1]) ||
+        f[3] < 0 || f[3] > 23 || f[4] < 0 || f[4] > 59 || f[5] < 0 ||
+        f[5] > 59 || f[6] < 0 || f[6] > 999 || f[7] < 0 || f[7] > 999 ||
+        f[8] < 0 || f[8] > 999)
+        return MBJS_ThrowRangeError(ctx, "Invalid ISO date/time");
+    if (temporal_date_days_from_fields(ctx, f[0], f[1], f[2], &days))
+        return MBJS_EXCEPTION;
+    sec = f[3] * 3600 + f[4] * 60 + f[5];
+    ret = temporal_plaindatetime_check(ctx, days, sec, f[6] * 1000000 +
+                                        f[7] * 1000 + f[8]);
+    if (ret)
+        return MBJS_EXCEPTION;
+    return temporal_plaindatetime_new(ctx, days, sec,
+                                      (int32_t)(f[6] * 1000000 + f[7] * 1000 + f[8]));
+}
+
+static MBJSValue temporal_plaindatetime_from_value(MBJSContext *ctx,
+                                                    MBJSValueConst v, int overflow,
+                                                    int64_t *pdays, int64_t *psec,
+                                                    int32_t *pns)
+{
+    if (MBJS_IsString(v)) {
+        const char *str = MBJS_ToCString(ctx, v);
+        TemporalDateTimeFields f;
+        int ret;
+
+        if (!str)
+            return MBJS_EXCEPTION;
+        ret = temporal_parse_date_time_fields(ctx, str, &f);
+        MBJS_FreeCString(ctx, str);
+        if (ret)
+            return MBJS_EXCEPTION;
+        if (f.has_z)
+            return MBJS_ThrowRangeError(ctx,
+                "UTC designator is not valid for Temporal.PlainDateTime");
+        if (temporal_date_days_from_fields(ctx, f.year, f.month, f.day, pdays))
+            return MBJS_EXCEPTION;
+        *psec = f.sec;
+        *pns = (int32_t)f.ns;
+        return MBJS_UNDEFINED;
+    }
+    if (MBJS_IsObject(v)) {
+        int64_t y, m, d, tf[6];
+        if (temporal_resolve_date_fields(ctx, v, overflow, NULL, false, &y, &m, &d))
+            return MBJS_EXCEPTION;
+        if (temporal_resolve_time_fields(ctx, v, overflow, NULL, tf))
+            return MBJS_EXCEPTION;
+        if (temporal_date_days_from_fields(ctx, y, m, d, pdays))
+            return MBJS_EXCEPTION;
+        *psec = tf[0] * 3600 + tf[1] * 60 + tf[2];
+        *pns = (int32_t)(tf[3] * 1000000 + tf[4] * 1000 + tf[5]);
+        return MBJS_UNDEFINED;
+    }
+    MBJS_ThrowTypeError(ctx, "invalid value for Temporal.PlainDateTime");
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue temporal_plaindatetime_from(MBJSContext *ctx,
+                                              MBJSValueConst this_val, int argc,
+                                              MBJSValueConst *argv)
+{
+    MBJSValue options, ret;
+    int overflow;
+    int64_t days, sec;
+    int32_t ns;
+
+    (void)this_val;
+    if (!argc)
+        return MBJS_ThrowTypeError(ctx, "Must specify item");
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_overflow_option(ctx, options, &overflow)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    ret = temporal_plaindatetime_from_value(ctx, argv[0], overflow, &days, &sec,
+                                            &ns);
+    if (MBJS_IsException(ret))
+        return ret;
+    return temporal_plaindatetime_new(ctx, days, sec, ns);
+}
+
+static int temporal_date_diff_parts(MBJSContext *ctx, int64_t a_days,
+                                    int64_t b_days, int64_t largest,
+                                    int64_t *py, int64_t *pm, int64_t *pw,
+                                    int64_t *pd)
+{
+    int64_t ay, am, ad, by, bm, bd;
+    int64_t years = 0, months = 0, weeks = 0, days;
+    int dir = 1;
+
+    temporal_date_fields_from_days(a_days, &ay, &am, &ad);
+    temporal_date_fields_from_days(b_days, &by, &bm, &bd);
+    if (a_days > b_days) {
+        int64_t t;
+        t = ay; ay = by; by = t;
+        t = am; am = bm; bm = t;
+        t = ad; ad = bd; bd = t;
+        t = a_days; a_days = b_days; b_days = t;
+        dir = -1;
+    }
+    if (largest == TD_DAYS || largest == TD_WEEKS) {
+        days = b_days - a_days;
+    } else {
+        int64_t cy, cm, cdays;
+        years = by - ay;
+        months = bm - am;
+        cy = ay + years;
+        cm = temporal_balance_year_month(&cy, am + months);
+        if (temporal_date_days_from_fields(ctx, cy, cm, ad, &cdays))
+            return -1;
+        if (cdays > b_days) {
+            months--;
+            cy = ay + years;
+            cm = temporal_balance_year_month(&cy, am + months);
+            if (temporal_date_days_from_fields(ctx, cy, cm, ad, &cdays))
+                return -1;
+        }
+        days = b_days - cdays;
+        if (months < 0) {
+            years--;
+            months += 12;
+        }
+    }
+    if (largest == TD_WEEKS) {
+        weeks = days / 7;
+        days %= 7;
+    }
+    if (dir < 0) {
+        years = -years;
+        months = -months;
+        weeks = -weeks;
+        days = -days;
+    }
+    *py = years;
+    *pm = months;
+    *pw = weeks;
+    *pd = days;
+    return 0;
+}
+
+static MBJSValue temporal_plaindatetime_get_field(MBJSContext *ctx,
+                                                   MBJSValueConst this_val,
+                                                   int magic)
+{
+    TemporalPlainDateTimeValue *t = temporal_plaindatetime_opaque(ctx, this_val);
+    int64_t y, m, dd;
+
+    if (!t)
+        return MBJS_EXCEPTION;
+    temporal_date_fields_from_days(t->days, &y, &m, &dd);
+    switch (magic) {
+    case 0:
+        return MBJS_NewFloat64(ctx, (double)y);
+    case 1:
+        return MBJS_NewFloat64(ctx, (double)m);
+    case 2: {
+        char buf[4];
+        snprintf(buf, sizeof(buf), "M%02lld", (long long)m);
+        return MBJS_NewString(ctx, buf);
+    }
+    case 3:
+        return MBJS_NewFloat64(ctx, (double)dd);
+    case 4:
+        return MBJS_NewFloat64(ctx, (double)(t->sec / 3600));
+    case 5:
+        return MBJS_NewFloat64(ctx, (double)(t->sec % 3600 / 60));
+    case 6:
+        return MBJS_NewFloat64(ctx, (double)(t->sec % 60));
+    case 7:
+        return MBJS_NewFloat64(ctx, (double)(t->ns / 1000000));
+    case 8:
+        return MBJS_NewFloat64(ctx, (double)(t->ns % 1000000 / 1000));
+    case 9:
+        return MBJS_NewFloat64(ctx, (double)(t->ns % 1000));
+    case 10:
+        return MBJS_NewString(ctx, "iso8601");
+    case 11:
+        return MBJS_UNDEFINED;
+    case 12:
+        return MBJS_UNDEFINED;
+    case 13:
+        return MBJS_NewInt32(ctx, (int32_t)(((t->days + 3) % 7 + 7) % 7) + 1);
+    case 14: {
+        int64_t jan1 = intl_days_from_civil((int)y, 1, 1);
+        return MBJS_NewFloat64(ctx, (double)(t->days - jan1 + 1));
+    }
+    case 15: {
+        int64_t year, week;
+        temporal_iso_week(t->days, &year, &week);
+        return MBJS_NewInt32(ctx, (int32_t)week);
+    }
+    case 16: {
+        int64_t year, week;
+        temporal_iso_week(t->days, &year, &week);
+        return MBJS_NewFloat64(ctx, (double)year);
+    }
+    case 17:
+        return MBJS_NewFloat64(ctx, (double)temporal_days_in_month((int)y, (int)m));
+    case 18:
+        return MBJS_NewFloat64(ctx, (double)(temporal_isleap(y) ? 366 : 365));
+    case 19:
+        return MBJS_NewInt32(ctx, 12);
+    case 20:
+        return MBJS_NewBool(ctx, temporal_isleap(y));
+    }
+    return MBJS_UNDEFINED;
+}
+
+static MBJSValue temporal_plaindatetime_with(MBJSContext *ctx,
+                                              MBJSValueConst this_val, int argc,
+                                              MBJSValueConst *argv)
+{
+    static const char *const all_names[10] = {
+        "year", "month", "monthCode", "day", "hour", "minute", "second",
+        "millisecond", "microsecond", "nanosecond"
+    };
+    TemporalPlainDateTimeValue *t = temporal_plaindatetime_opaque(ctx, this_val);
+    MBJSValue options;
+    int64_t cur[3], tf[6], tfcur[6], y, m, dd, days;
+    int overflow, has;
+
+    if (!t)
+        return MBJS_EXCEPTION;
+    if (!argc || !MBJS_IsObject(argv[0]))
+        return MBJS_ThrowTypeError(ctx, "Must provide a date/time-like object");
+    has = temporal_has_any_field(ctx, argv[0], all_names, 10);
+    if (has < 0)
+        return MBJS_EXCEPTION;
+    if (has == 0)
+        return MBJS_ThrowTypeError(ctx,
+            "Must specify at least one calendar field.");
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_overflow_option(ctx, options, &overflow)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    temporal_date_fields_from_days(t->days, &cur[0], &cur[1], &cur[2]);
+    tfcur[0] = t->sec / 3600;
+    tfcur[1] = t->sec % 3600 / 60;
+    tfcur[2] = t->sec % 60;
+    tfcur[3] = t->ns / 1000000;
+    tfcur[4] = t->ns % 1000000 / 1000;
+    tfcur[5] = t->ns % 1000;
+    if (temporal_resolve_date_fields(ctx, argv[0], overflow, cur, false, &y, &m, &dd))
+        return MBJS_EXCEPTION;
+    if (temporal_resolve_time_fields(ctx, argv[0], overflow, tfcur, tf))
+        return MBJS_EXCEPTION;
+    if (temporal_date_days_from_fields(ctx, y, m, dd, &days))
+        return MBJS_EXCEPTION;
+    return temporal_plaindatetime_new(ctx, days, tf[0] * 3600 + tf[1] * 60 + tf[2],
+                                      (int32_t)(tf[3] * 1000000 + tf[4] * 1000 +
+                                                tf[5]));
+}
+
+static MBJSValue temporal_plaindatetime_with_plain_time(MBJSContext *ctx,
+                                                         MBJSValueConst this_val,
+                                                         int argc,
+                                                         MBJSValueConst *argv)
+{
+    TemporalPlainDateTimeValue *t = temporal_plaindatetime_opaque(ctx, this_val);
+    int64_t f[6] = { 0, 0, 0, 0, 0, 0 };
+
+    if (!t)
+        return MBJS_EXCEPTION;
+    if (argc > 0 && !MBJS_IsUndefined(argv[0])) {
+        if (temporal_plaintime_from_value(ctx, argv[0],
+                                          TEMPORAL_OVERFLOW_CONSTRAIN, f))
+            return MBJS_EXCEPTION;
+    }
+    return temporal_plaindatetime_new(ctx, t->days, f[0] * 3600 + f[1] * 60 + f[2],
+                                      (int32_t)(f[3] * 1000000 + f[4] * 1000 +
+                                                f[5]));
+}
+
+static MBJSValue temporal_plaindatetime_with_plain_date(MBJSContext *ctx,
+                                                         MBJSValueConst this_val,
+                                                         int argc,
+                                                         MBJSValueConst *argv)
+{
+    TemporalPlainDateTimeValue *t = temporal_plaindatetime_opaque(ctx, this_val);
+    MBJSValue ret;
+    int64_t days;
+
+    if (!t)
+        return MBJS_EXCEPTION;
+    if (!argc)
+        return MBJS_ThrowTypeError(ctx, "Must specify item");
+    ret = temporal_plaindate_from_value(ctx, argv[0],
+                                        TEMPORAL_OVERFLOW_CONSTRAIN, &days);
+    if (MBJS_IsException(ret))
+        return ret;
+    return temporal_plaindatetime_new(ctx, days, t->sec, t->ns);
+}
+
+static MBJSValue temporal_plaindatetime_to_plain_date(MBJSContext *ctx,
+                                                       MBJSValueConst this_val,
+                                                       int argc,
+                                                       MBJSValueConst *argv)
+{
+    TemporalPlainDateTimeValue *t = temporal_plaindatetime_opaque(ctx, this_val);
+
+    (void)argc;
+    (void)argv;
+    if (!t)
+        return MBJS_EXCEPTION;
+    return temporal_plaindate_new(ctx, t->days);
+}
+
+static MBJSValue temporal_plaindatetime_to_plain_time(MBJSContext *ctx,
+                                                       MBJSValueConst this_val,
+                                                       int argc,
+                                                       MBJSValueConst *argv)
+{
+    TemporalPlainDateTimeValue *t = temporal_plaindatetime_opaque(ctx, this_val);
+    int64_t f[6];
+
+    (void)argc;
+    (void)argv;
+    if (!t)
+        return MBJS_EXCEPTION;
+    f[0] = t->sec / 3600;
+    f[1] = t->sec % 3600 / 60;
+    f[2] = t->sec % 60;
+    f[3] = t->ns / 1000000;
+    f[4] = t->ns % 1000000 / 1000;
+    f[5] = t->ns % 1000;
+    return temporal_plaintime_new(ctx, f);
+}
+
+static MBJSValue temporal_plaindatetime_add_subtract(MBJSContext *ctx,
+                                                      MBJSValueConst this_val,
+                                                      int argc,
+                                                      MBJSValueConst *argv,
+                                                      int sign)
+{
+    TemporalPlainDateTimeValue *t = temporal_plaindatetime_opaque(ctx, this_val);
+    TemporalDurationFields dur;
+    MBJSValue options;
+    int64_t y, m, dd, y2, m2, day2, days;
+    int64_t dsec, day_carry, rem_sec, total_ns, new_sec;
+    int64_t dns; int32_t new_ns;
+    int overflow;
+
+    if (!t)
+        return MBJS_EXCEPTION;
+    if (temporal_to_duration(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &dur))
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_overflow_option(ctx, options, &overflow)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    temporal_date_fields_from_days(t->days, &y, &m, &dd);
+    y2 = y + (int64_t)dur.v[TD_YEARS] * sign;
+    m2 = temporal_balance_year_month(&y2, m + (int64_t)dur.v[TD_MONTHS] * sign);
+    {
+        int64_t maxday = temporal_days_in_month((int)y2, (int)m2);
+        day2 = dd;
+        if (day2 > maxday) {
+            if (overflow == TEMPORAL_OVERFLOW_REJECT)
+                return MBJS_ThrowRangeError(ctx, "day value out of range");
+            day2 = maxday;
+        }
+    }
+    days = intl_days_from_civil((int)y2, (int)m2, (int)day2) +
+           ((int64_t)dur.v[TD_WEEKS] * 7 + (int64_t)dur.v[TD_DAYS]) * sign;
+    temporal_duration_time_parts(&dur, 1, &dsec, &dns);
+    day_carry = temporal_floor_div(dsec, TEMPORAL_DAY_SEC);
+    rem_sec = dsec - day_carry * TEMPORAL_DAY_SEC;
+    total_ns = t->sec * TEMPORAL_NS_PER_SEC + t->ns +
+               sign * (rem_sec * TEMPORAL_NS_PER_SEC + dns);
+    days += day_carry * sign;
+    days += temporal_floor_div(total_ns, TEMPORAL_NS_PER_DAY);
+    total_ns -= temporal_floor_div(total_ns, TEMPORAL_NS_PER_DAY) * TEMPORAL_NS_PER_DAY;
+    new_sec = total_ns / TEMPORAL_NS_PER_SEC;
+    new_ns = (int32_t)(total_ns % TEMPORAL_NS_PER_SEC);
+    if (days > TEMPORAL_MAX_DAYS || days < -TEMPORAL_MAX_DAYS)
+        return MBJS_ThrowRangeError(ctx, "date/time value is outside the supported range");
+    return temporal_plaindatetime_new(ctx, days, new_sec, new_ns);
+}
+
+static MBJSValue temporal_plaindatetime_add(MBJSContext *ctx,
+                                            MBJSValueConst this_val, int argc,
+                                            MBJSValueConst *argv)
+{
+    return temporal_plaindatetime_add_subtract(ctx, this_val, argc, argv, 1);
+}
+
+static MBJSValue temporal_plaindatetime_subtract(MBJSContext *ctx,
+                                                 MBJSValueConst this_val, int argc,
+                                                 MBJSValueConst *argv)
+{
+    return temporal_plaindatetime_add_subtract(ctx, this_val, argc, argv, -1);
+}
+
+static MBJSValue temporal_plaindatetime_until_since(MBJSContext *ctx,
+                                                    MBJSValueConst this_val,
+                                                    int argc, MBJSValueConst *argv,
+                                                    bool since)
+{
+    TemporalPlainDateTimeValue *t = temporal_plaindatetime_opaque(ctx, this_val);
+    MBJSValue options;
+    int64_t b_days, b_sec, y = 0, mo = 0, w = 0, d = 0;
+    int32_t b_ns;
+    int64_t largest, smallest, inc, mode;
+    MBJSValue ret;
+
+    if (!t)
+        return MBJS_EXCEPTION;
+    ret = temporal_plaindatetime_from_value(ctx,
+                                            argc > 0 ? argv[0] : MBJS_UNDEFINED,
+                                            TEMPORAL_OVERFLOW_CONSTRAIN, &b_days,
+                                            &b_sec, &b_ns);
+    if (MBJS_IsException(ret))
+        return ret;
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    {
+        int u;
+        if (temporal_get_unit_option(ctx, options, "largestUnit", true, &u))
+            goto fail;
+        largest = u == -2 ? TD_DAYS : u;
+        if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &u))
+            goto fail;
+        smallest = u;
+        if (temporal_get_increment_option(ctx, options, &inc))
+            goto fail;
+        {
+            int md;
+            if (temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_TRUNC, &md))
+                goto fail;
+            mode = md;
+        }
+    }
+    MBJS_FreeValue(ctx, options);
+    if (largest > TD_NS || largest < TD_YEARS)
+        return MBJS_ThrowRangeError(ctx, "invalid largestUnit for Temporal.PlainDateTime");
+    if (smallest != -1 && (smallest > TD_NS || smallest < TD_YEARS))
+        return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for Temporal.PlainDateTime");
+    if (smallest != -1 && smallest < largest)
+        largest = smallest;
+    {
+        int64_t a_days = t->days, a_sec = t->sec;
+        int32_t a_ns = t->ns;
+
+        if (since) {
+            int64_t ts = a_days;
+            a_days = b_days;
+            b_days = ts;
+            ts = a_sec;
+            a_sec = b_sec;
+            b_sec = ts;
+            {
+                int32_t tn = a_ns;
+                a_ns = b_ns;
+                b_ns = tn;
+            }
+            mode = temporal_negate_rounding_mode((int)mode);
+        }
+        {
+            int64_t time_ns = (b_sec - a_sec) * TEMPORAL_NS_PER_SEC + (b_ns - a_ns);
+            int64_t bdays = b_days;
+
+            while (time_ns < 0) {
+                time_ns += TEMPORAL_NS_PER_DAY;
+                bdays--;
+            }
+            while (time_ns >= TEMPORAL_NS_PER_DAY) {
+                time_ns -= TEMPORAL_NS_PER_DAY;
+                bdays++;
+            }
+            if (largest >= TD_HOURS) {
+                int64_t total_sec = (bdays - a_days) * TEMPORAL_DAY_SEC +
+                                    time_ns / TEMPORAL_NS_PER_SEC;
+                int64_t total_ns = time_ns % TEMPORAL_NS_PER_SEC;
+                if (smallest != -1) {
+                    int64_t inc_ns = (int64_t)temporal_unit_ns(smallest) * inc;
+                    temporal_round_parts(&total_sec, &total_ns, inc_ns, (int)mode);
+                }
+                {
+                    int64_t h = total_sec / 3600;
+                    int64_t mi = total_sec % 3600 / 60;
+                    int64_t se = total_sec % 60;
+                    int64_t ms = total_ns / 1000000;
+                    int64_t us = total_ns % 1000000 / 1000;
+                    int64_t ns2 = total_ns % 1000;
+                    if (largest == TD_MINUTES) {
+                        mi += h * 60;
+                        h = 0;
+                    } else if (largest == TD_SECONDS) {
+                        se += (h * 60 + mi) * 60;
+                        h = 0;
+                        mi = 0;
+                    } else if (largest == TD_MS) {
+                        ms += se * 1000 + ((h * 60 + mi) * 60) * 1000;
+                        h = 0;
+                        mi = 0;
+                        se = 0;
+                    } else if (largest == TD_US) {
+                        us += ms * 1000 + (se + (h * 60 + mi) * 60) * 1000000;
+                        h = 0;
+                        mi = 0;
+                        se = 0;
+                        ms = 0;
+                    } else if (largest == TD_NS) {
+                        ns2 += us * 1000 + ms * 1000000 +
+                               (se + (h * 60 + mi) * 60) * TEMPORAL_NS_PER_SEC;
+                        h = 0;
+                        mi = 0;
+                        se = 0;
+                        ms = 0;
+                        us = 0;
+                    }
+                    {
+                        double out[10];
+                        int i;
+                        for (i = 0; i < 10; i++)
+                            out[i] = 0;
+                        out[TD_HOURS] = (double)h;
+                        out[TD_MINUTES] = (double)mi;
+                        out[TD_SECONDS] = (double)se;
+                        out[TD_MS] = (double)ms;
+                        out[TD_US] = (double)us;
+                        out[TD_NS] = (double)ns2;
+                        return temporal_duration_new(ctx, out);
+                    }
+                }
+            }
+            if (smallest != -1 && smallest >= TD_HOURS) {
+                int64_t inc_ns = (int64_t)temporal_unit_ns(smallest) * inc;
+                int64_t round_sec = time_ns / TEMPORAL_NS_PER_SEC;
+                int64_t round_ns = time_ns % TEMPORAL_NS_PER_SEC;
+                temporal_round_parts(&round_sec, &round_ns, inc_ns, (int)mode);
+                time_ns = round_sec * TEMPORAL_NS_PER_SEC + round_ns;
+                if (time_ns >= TEMPORAL_NS_PER_DAY) {
+                    time_ns -= TEMPORAL_NS_PER_DAY;
+                    bdays++;
+                }
+            }
+            if (temporal_date_diff_parts(ctx, a_days, bdays, largest, &y, &mo,
+                                         &w, &d))
+                return MBJS_EXCEPTION;
+            if (smallest != -1 && smallest <= TD_DAYS) {
+                int64_t unit_days = smallest == TD_WEEKS ? 7 :
+                                    smallest == TD_DAYS ? 1 : 0;
+                if (unit_days > 0 && y == 0 && mo == 0) {
+                    int64_t total = w * 7 + d;
+                    total = temporal_round_scalar(total, unit_days * inc,
+                                                  (int)mode);
+                    w = total / 7;
+                    d = total % 7;
+                    if (largest == TD_DAYS) {
+                        d = w * 7 + d;
+                        w = 0;
+                    }
+                } else if (unit_days == 0) {
+                    /* ponytail: month/year rounding of the day remainder is
+                       approximate; drop the remainder. */
+                    d = 0;
+                }
+            }
+            {
+                int64_t h = time_ns / 3600000000000LL;
+                int64_t mi = time_ns % 3600000000000LL / 60000000000LL;
+                int64_t se = time_ns % 60000000000LL / 1000000000LL;
+                int64_t ms = time_ns % 1000000000LL / 1000000;
+                int64_t us = time_ns % 1000000 / 1000;
+                int64_t ns2 = time_ns % 1000;
+                double out[10];
+                int i;
+                for (i = 0; i < 10; i++)
+                    out[i] = 0;
+                out[TD_YEARS] = (double)y;
+                out[TD_MONTHS] = (double)mo;
+                out[TD_WEEKS] = (double)w;
+                out[TD_DAYS] = (double)d;
+                out[TD_HOURS] = (double)h;
+                out[TD_MINUTES] = (double)mi;
+                out[TD_SECONDS] = (double)se;
+                out[TD_MS] = (double)ms;
+                out[TD_US] = (double)us;
+                out[TD_NS] = (double)ns2;
+                return temporal_duration_new(ctx, out);
+            }
+        }
+    }
+fail:
+    MBJS_FreeValue(ctx, options);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue temporal_plaindatetime_until(MBJSContext *ctx,
+                                              MBJSValueConst this_val, int argc,
+                                              MBJSValueConst *argv)
+{
+    return temporal_plaindatetime_until_since(ctx, this_val, argc, argv, false);
+}
+
+static MBJSValue temporal_plaindatetime_since(MBJSContext *ctx,
+                                              MBJSValueConst this_val, int argc,
+                                              MBJSValueConst *argv)
+{
+    return temporal_plaindatetime_until_since(ctx, this_val, argc, argv, true);
+}
+
+static MBJSValue temporal_plaindatetime_round(MBJSContext *ctx,
+                                              MBJSValueConst this_val, int argc,
+                                              MBJSValueConst *argv)
+{
+    TemporalPlainDateTimeValue *t = temporal_plaindatetime_opaque(ctx, this_val);
+    MBJSValue options;
+    int64_t smallest, inc, sec, ns;
+    int mode;
+
+    if (!t)
+        return MBJS_EXCEPTION;
+    if (!argc || !MBJS_IsObject(argv[0]))
+        return MBJS_ThrowTypeError(ctx,
+            "options is required for Temporal.PlainDateTime.prototype.round");
+    options = MBJS_DupValue(ctx, argv[0]);
+    {
+        int u;
+        if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &u)) {
+            MBJS_FreeValue(ctx, options);
+            return MBJS_EXCEPTION;
+        }
+        smallest = u;
+        if (temporal_get_increment_option(ctx, options, &inc) ||
+            temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_HALF_EXPAND,
+                                       &mode)) {
+            MBJS_FreeValue(ctx, options);
+            return MBJS_EXCEPTION;
+        }
+    }
+    MBJS_FreeValue(ctx, options);
+    if (smallest == -1)
+        return MBJS_ThrowRangeError(ctx, "smallestUnit is required");
+    if (smallest > TD_NS || smallest < TD_DAYS)
+        return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for round");
+    sec = t->days * TEMPORAL_DAY_SEC + t->sec;
+    ns = t->ns;
+    temporal_round_parts(&sec, &ns, (int64_t)temporal_unit_ns(smallest) * inc, mode);
+    {
+        int64_t days = temporal_floor_div(sec, TEMPORAL_DAY_SEC);
+        int64_t sod = sec - days * TEMPORAL_DAY_SEC;
+        if (temporal_plaindatetime_check(ctx, days, sod, ns))
+            return MBJS_EXCEPTION;
+        return temporal_plaindatetime_new(ctx, days, sod, (int32_t)ns);
+    }
+}
+
+static MBJSValue temporal_plaindatetime_equals(MBJSContext *ctx,
+                                               MBJSValueConst this_val, int argc,
+                                               MBJSValueConst *argv)
+{
+    TemporalPlainDateTimeValue *t = temporal_plaindatetime_opaque(ctx, this_val);
+    MBJSValue ret;
+    int64_t days, sec;
+    int32_t ns;
+
+    if (!t)
+        return MBJS_EXCEPTION;
+    ret = temporal_plaindatetime_from_value(ctx,
+                                            argc > 0 ? argv[0] : MBJS_UNDEFINED,
+                                            TEMPORAL_OVERFLOW_CONSTRAIN, &days,
+                                            &sec, &ns);
+    if (MBJS_IsException(ret))
+        return ret;
+    return MBJS_NewBool(ctx, t->days == days && t->sec == sec && t->ns == ns);
+}
+
+static MBJSValue temporal_plaindatetime_compare(MBJSContext *ctx,
+                                                MBJSValueConst this_val, int argc,
+                                                MBJSValueConst *argv)
+{
+    MBJSValue ret;
+    int64_t d1, s1, d2, s2;
+    int32_t n1, n2;
+
+    (void)this_val;
+    if (argc < 2)
+        return MBJS_ThrowTypeError(ctx, "DateTime argument must be object or string.");
+    ret = temporal_plaindatetime_from_value(ctx, argv[0],
+                                            TEMPORAL_OVERFLOW_CONSTRAIN, &d1, &s1,
+                                            &n1);
+    if (MBJS_IsException(ret))
+        return ret;
+    ret = temporal_plaindatetime_from_value(ctx, argv[1],
+                                            TEMPORAL_OVERFLOW_CONSTRAIN, &d2, &s2,
+                                            &n2);
+    if (MBJS_IsException(ret))
+        return ret;
+    if (d1 != d2)
+        return MBJS_NewInt32(ctx, d1 < d2 ? -1 : 1);
+    if (s1 != s2)
+        return MBJS_NewInt32(ctx, s1 < s2 ? -1 : 1);
+    return MBJS_NewInt32(ctx, n1 < n2 ? -1 : n1 > n2 ? 1 : 0);
+}
+
+static int temporal_get_fractional_second_digits(MBJSContext *ctx,
+                                                 MBJSValueConst options,
+                                                 int *pval)
+{
+    MBJSValue v;
+    const char *str;
+    int val = -1;
+
+    v = MBJS_GetPropertyStr(ctx, options, "fractionalSecondDigits");
+    if (MBJS_IsException(v))
+        return -1;
+    if (MBJS_IsUndefined(v)) {
+        MBJS_FreeValue(ctx, v);
+        *pval = -1;
+        return 0;
+    }
+    if (MBJS_IsString(v)) {
+        str = MBJS_ToCString(ctx, v);
+        if (!str) {
+            MBJS_FreeValue(ctx, v);
+            return -1;
+        }
+        if (strcmp(str, "auto") == 0)
+            val = -1;
+        else
+            val = -2;
+        MBJS_FreeCString(ctx, str);
+    } else {
+        double d;
+        if (MBJS_ToFloat64(ctx, &d, v)) {
+            MBJS_FreeValue(ctx, v);
+            return -1;
+        }
+        if (isfinite(d) && floor(d) == d && d >= 0 && d <= 9)
+            val = (int)d;
+        else
+            val = -2;
+    }
+    MBJS_FreeValue(ctx, v);
+    if (val == -2) {
+        MBJS_ThrowRangeError(ctx, "invalid fractionalSecondDigits");
+        return -1;
+    }
+    *pval = val;
+    return 0;
+}
+
+static MBJSValue temporal_plaindatetime_to_string(MBJSContext *ctx,
+                                                   MBJSValueConst this_val,
+                                                   int argc, MBJSValueConst *argv)
+{
+    TemporalPlainDateTimeValue *t = temporal_plaindatetime_opaque(ctx, this_val);
+    MBJSValue options;
+    int64_t y, m, dd;
+    int cal, digits;
+    char buf[80];
+    char frac[16];
+
+    if (!t)
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_calendar_name_option(ctx, options, &cal) ||
+        temporal_get_fractional_second_digits(ctx, options, &digits)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    temporal_date_fields_from_days(t->days, &y, &m, &dd);
+    if (digits == -1) {
+        if (t->ns == 0)
+            frac[0] = '\0';
+        else if (t->ns % 1000000 == 0)
+            snprintf(frac, sizeof(frac), ".%03d", (int)(t->ns / 1000000));
+        else if (t->ns % 1000 == 0)
+            snprintf(frac, sizeof(frac), ".%06d", (int)(t->ns / 1000));
+        else
+            snprintf(frac, sizeof(frac), ".%09d", (int)t->ns);
+    } else if (digits == 0) {
+        frac[0] = '\0';
+    } else {
+        int64_t div = 1;
+        int i;
+        for (i = digits; i < 9; i++)
+            div *= 10;
+        snprintf(frac, sizeof(frac), ".%0*d", digits, (int)(t->ns / div));
+    }
+    if (y >= 0 && y <= 9999) {
+        snprintf(buf, sizeof(buf), "%04lld-%02lld-%02lldT%02lld:%02lld:%02lld%s",
+                 (long long)y, (long long)m, (long long)dd,
+                 (long long)(t->sec / 3600), (long long)(t->sec % 3600 / 60),
+                 (long long)(t->sec % 60), frac);
+    } else {
+        snprintf(buf, sizeof(buf), "%+07lld-%02lld-%02lldT%02lld:%02lld:%02lld%s",
+                 (long long)y, (long long)m, (long long)dd,
+                 (long long)(t->sec / 3600), (long long)(t->sec % 3600 / 60),
+                 (long long)(t->sec % 60), frac);
+    }
+    if (cal == 1)
+        strcat(buf, "[u-ca=iso8601]");
+    else if (cal == 3)
+        strcat(buf, "[!u-ca=iso8601]");
+    return MBJS_NewString(ctx, buf);
+}
+
+static MBJSValue temporal_plaindatetime_to_json(MBJSContext *ctx,
+                                                MBJSValueConst this_val, int argc,
+                                                MBJSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return temporal_plaindatetime_to_string(ctx, this_val, 0, NULL);
+}
+
+static MBJSValue temporal_plaindatetime_value_of(MBJSContext *ctx,
+                                                 MBJSValueConst this_val, int argc,
+                                                 MBJSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return MBJS_ThrowTypeError(ctx,
+        "Temporal.PlainDateTime.prototype.valueOf must not be called");
+}
+
+static MBJSValue temporal_plaindatetime_to_zoned(MBJSContext *ctx, MBJSValueConst this_val,
+                                                 int argc, MBJSValueConst *argv)
+{
+    TemporalPlainDateTimeValue *d = MBJS_GetOpaque2(ctx, this_val,
+                                                     temporal_plaindatetime_class_id);
+    MBJSValue options;
+    TemporalTimeZoneValue tz;
+    int64_t wall, sec;
+    int mode = 0;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (temporal_tz_parse(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &tz))
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_zdt_disamb_mode(ctx, options, &mode)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    wall = d->days * TEMPORAL_DAY_SEC + d->sec;
+    if (temporal_zdt_resolve(ctx, &tz, wall, mode, &sec))
+        return MBJS_EXCEPTION;
+    if (!temporal_in_range(sec, d->ns))
+        return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
+    return temporal_zdt_create(ctx, sec, d->ns, &tz);
+}
+
+static const MBJSCFunctionListEntry temporal_plaindatetime_proto_funcs[] = {
+    MBJS_CGETSET_MAGIC_DEF("year", temporal_plaindatetime_get_field, NULL, 0),
+    MBJS_CGETSET_MAGIC_DEF("month", temporal_plaindatetime_get_field, NULL, 1),
+    MBJS_CGETSET_MAGIC_DEF("monthCode", temporal_plaindatetime_get_field, NULL, 2),
+    MBJS_CGETSET_MAGIC_DEF("day", temporal_plaindatetime_get_field, NULL, 3),
+    MBJS_CGETSET_MAGIC_DEF("hour", temporal_plaindatetime_get_field, NULL, 4),
+    MBJS_CGETSET_MAGIC_DEF("minute", temporal_plaindatetime_get_field, NULL, 5),
+    MBJS_CGETSET_MAGIC_DEF("second", temporal_plaindatetime_get_field, NULL, 6),
+    MBJS_CGETSET_MAGIC_DEF("millisecond", temporal_plaindatetime_get_field, NULL, 7),
+    MBJS_CGETSET_MAGIC_DEF("microsecond", temporal_plaindatetime_get_field, NULL, 8),
+    MBJS_CGETSET_MAGIC_DEF("nanosecond", temporal_plaindatetime_get_field, NULL, 9),
+    MBJS_CGETSET_MAGIC_DEF("calendarId", temporal_plaindatetime_get_field, NULL, 10),
+    MBJS_CGETSET_MAGIC_DEF("era", temporal_plaindatetime_get_field, NULL, 11),
+    MBJS_CGETSET_MAGIC_DEF("eraYear", temporal_plaindatetime_get_field, NULL, 12),
+    MBJS_CGETSET_MAGIC_DEF("dayOfWeek", temporal_plaindatetime_get_field, NULL, 13),
+    MBJS_CGETSET_MAGIC_DEF("dayOfYear", temporal_plaindatetime_get_field, NULL, 14),
+    MBJS_CGETSET_MAGIC_DEF("weekOfYear", temporal_plaindatetime_get_field, NULL, 15),
+    MBJS_CGETSET_MAGIC_DEF("yearOfWeek", temporal_plaindatetime_get_field, NULL, 16),
+    MBJS_CGETSET_MAGIC_DEF("daysInMonth", temporal_plaindatetime_get_field, NULL, 17),
+    MBJS_CGETSET_MAGIC_DEF("daysInYear", temporal_plaindatetime_get_field, NULL, 18),
+    MBJS_CGETSET_MAGIC_DEF("monthsInYear", temporal_plaindatetime_get_field, NULL, 19),
+    MBJS_CGETSET_MAGIC_DEF("inLeapYear", temporal_plaindatetime_get_field, NULL, 20),
+    MBJS_CFUNC_DEF("with", 1, temporal_plaindatetime_with),
+    MBJS_CFUNC_DEF("withPlainTime", 0, temporal_plaindatetime_with_plain_time),
+    MBJS_CFUNC_DEF("withPlainDate", 1, temporal_plaindatetime_with_plain_date),
+    MBJS_CFUNC_DEF("toZonedDateTime", 1, temporal_plaindatetime_to_zoned),
+    MBJS_CFUNC_DEF("toPlainDate", 0, temporal_plaindatetime_to_plain_date),
+    MBJS_CFUNC_DEF("toPlainTime", 0, temporal_plaindatetime_to_plain_time),
+    MBJS_CFUNC_DEF("add", 1, temporal_plaindatetime_add),
+    MBJS_CFUNC_DEF("subtract", 1, temporal_plaindatetime_subtract),
+    MBJS_CFUNC_DEF("until", 1, temporal_plaindatetime_until),
+    MBJS_CFUNC_DEF("since", 1, temporal_plaindatetime_since),
+    MBJS_CFUNC_DEF("round", 1, temporal_plaindatetime_round),
+    MBJS_CFUNC_DEF("equals", 1, temporal_plaindatetime_equals),
+    MBJS_CFUNC_DEF("toString", 0, temporal_plaindatetime_to_string),
+    MBJS_CFUNC_DEF("toLocaleString", 0, temporal_plaindatetime_to_locale_string),
+    MBJS_CFUNC_DEF("toJSON", 0, temporal_plaindatetime_to_json),
+    MBJS_CFUNC_DEF("valueOf", 0, temporal_plaindatetime_value_of),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Temporal.PlainDateTime",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry temporal_plaindatetime_funcs[] = {
+    MBJS_CFUNC_DEF("from", 1, temporal_plaindatetime_from),
+    MBJS_CFUNC_DEF("compare", 2, temporal_plaindatetime_compare),
+};
+
+/* Temporal.PlainYearMonth and Temporal.PlainMonthDay: native replacements
+   for the boot-prelude polyfill (phase 4, ISO calendar only). */
+
+typedef struct {
+    int64_t year, month, refday;
+} TemporalPlainYearMonthValue;
+
+typedef struct {
+    int64_t month, day, refyear;
+} TemporalPlainMonthDayValue;
+
+static MBJSClassID temporal_plainyearmonth_class_id;
+static MBJSClassID temporal_plainmonthday_class_id;
+
+static int temporal_check_calendar_annotation(MBJSContext *ctx, const char *p)
+{
+    while (*p == '[') {
+        const char *q = strchr(p + 1, ']');
+        if (!q || q == p + 1)
+            goto error;
+        if (q - (p + 1) > 5 && memcmp(p + 1, "u-ca=", 5) == 0) {
+            if (!(q - (p + 6) == 7 && memcmp(p + 6, "iso8601", 7) == 0)) {
+                MBJS_ThrowRangeError(ctx, "only the iso8601 calendar is supported");
+                return -1;
+            }
+        }
+        p = q + 1;
+    }
+    if (*p != '\0')
+        goto error;
+    return 0;
+error:
+    MBJS_ThrowRangeError(ctx, "invalid RFC 9557 string");
+    return -1;
+}
+
+static int temporal_parse_year_month(MBJSContext *ctx, const char *str,
+                                     int64_t *py, int64_t *pm, int64_t *pday)
+{
+    const char *p = str;
+    int year = 0, month = 0, day = -1;
+    bool yneg = false;
+
+    if (*p == '+' || *p == '-') {
+        yneg = *p == '-';
+        p++;
+        if (temporal_read_digits(&p, 6, &year))
+            goto error;
+        if (yneg)
+            year = -year;
+    } else {
+        if (temporal_read_digits(&p, 4, &year))
+            goto error;
+    }
+    if (yneg && year == 0)
+        goto error;
+    if (*p != '-')
+        goto error;
+    p++;
+    if (temporal_read_digits(&p, 2, &month))
+        goto error;
+    if (*p == '-') {
+        p++;
+        if (temporal_read_digits(&p, 2, &day))
+            goto error;
+    }
+    if (month < 1 || month > 12)
+        goto error;
+    if (day != -1 && (day < 1 || day > temporal_days_in_month(year, month)))
+        goto error;
+    if (*p == 'T' || *p == 't' || *p == ' ') {
+        char buf[256];
+        TemporalDateTimeFields f;
+        snprintf(buf, sizeof(buf), "2000-01-01%s", p);
+        if (temporal_parse_date_time_fields(ctx, buf, &f))
+            return -1;
+        if (f.has_z) {
+            MBJS_ThrowRangeError(ctx, "UTC designator is not valid here");
+            return -1;
+        }
+    } else if (temporal_check_calendar_annotation(ctx, p)) {
+        return -1;
+    }
+    *py = year;
+    *pm = month;
+    *pday = day;
+    return 0;
+error:
+    MBJS_ThrowRangeError(ctx, "invalid RFC 9557 string");
+    return -1;
+}
+
+static int temporal_parse_month_day(MBJSContext *ctx, const char *str,
+                                    int64_t *pm, int64_t *pd)
+{
+    const char *p = str;
+    int month = 0, day = 0;
+
+    if (((p[0] >= '0' && p[0] <= '9') && (p[1] >= '0' && p[1] <= '9') &&
+         p[2] == '-' && (p[3] >= '0' && p[3] <= '9') &&
+         (p[4] >= '0' && p[4] <= '9'))) {
+        if (temporal_read_digits(&p, 2, &month))
+            goto error;
+        if (*p != '-')
+            goto error;
+        p++;
+        if (temporal_read_digits(&p, 2, &day))
+            goto error;
+        if (month < 1 || month > 12 || day < 1 ||
+            day > temporal_days_in_month(1972, month))
+            goto error;
+        if (*p == 'T' || *p == 't' || *p == ' ') {
+            char buf[256];
+            TemporalDateTimeFields f;
+            snprintf(buf, sizeof(buf), "1972-%02d-%02d%s", month, day, p);
+            if (temporal_parse_date_time_fields(ctx, buf, &f))
+                return -1;
+            if (f.has_z) {
+                MBJS_ThrowRangeError(ctx, "UTC designator is not valid here");
+                return -1;
+            }
+        } else if (temporal_check_calendar_annotation(ctx, p)) {
+            return -1;
+        }
+        *pm = month;
+        *pd = day;
+        return 0;
+    }
+    {
+        TemporalDateTimeFields f;
+        if (temporal_parse_date_time_fields(ctx, str, &f))
+            return -1;
+        if (f.has_z) {
+            MBJS_ThrowRangeError(ctx, "UTC designator is not valid here");
+            return -1;
+        }
+        *pm = f.month;
+        *pd = f.day;
+        return 0;
+    }
+error:
+    MBJS_ThrowRangeError(ctx, "invalid RFC 9557 string");
+    return -1;
+}
+
+static int temporal_year_month_fields(MBJSContext *ctx, MBJSValueConst v,
+                                      int overflow, const int64_t *defaults,
+                                      bool require_any, int64_t *py, int64_t *pm)
+{
+    MBJSValue fv;
+    int64_t year, month;
+    bool has_year = false, has_month = false, has_month_code = false, any = false;
+
+    year = defaults ? defaults[0] : 0;
+    month = defaults ? defaults[1] : 0;
+
+    fv = MBJS_GetPropertyStr(ctx, v, "year");
+    if (MBJS_IsException(fv))
+        return -1;
+    if (!MBJS_IsUndefined(fv)) {
+        any = true;
+        has_year = true;
+        if (temporal_to_field_number_int(ctx, fv, &year)) {
+            MBJS_FreeValue(ctx, fv);
+            return -1;
+        }
+    }
+    MBJS_FreeValue(ctx, fv);
+
+    fv = MBJS_GetPropertyStr(ctx, v, "month");
+    if (MBJS_IsException(fv))
+        return -1;
+    if (!MBJS_IsUndefined(fv)) {
+        any = true;
+        has_month = true;
+        if (temporal_to_field_number_int(ctx, fv, &month)) {
+            MBJS_FreeValue(ctx, fv);
+            return -1;
+        }
+        if (month < 1) {
+            MBJS_FreeValue(ctx, fv);
+            MBJS_ThrowRangeError(ctx, "month value out of range");
+            return -1;
+        }
+        if (month > 12) {
+            if (overflow != TEMPORAL_OVERFLOW_CONSTRAIN) {
+                MBJS_FreeValue(ctx, fv);
+                MBJS_ThrowRangeError(ctx, "month value out of range");
+                return -1;
+            }
+            month = 12;
+        }
+    }
+    MBJS_FreeValue(ctx, fv);
+
+    fv = MBJS_GetPropertyStr(ctx, v, "monthCode");
+    if (MBJS_IsException(fv))
+        return -1;
+    if (!MBJS_IsUndefined(fv)) {
+        const char *str;
+        int m;
+        any = true;
+        has_month_code = true;
+        str = MBJS_ToCString(ctx, fv);
+        if (!str) {
+            MBJS_FreeValue(ctx, fv);
+            return -1;
+        }
+        if (temporal_month_code_to_month(ctx, str, &m)) {
+            MBJS_FreeCString(ctx, str);
+            MBJS_FreeValue(ctx, fv);
+            return -1;
+        }
+        MBJS_FreeCString(ctx, str);
+        if (has_month && month != m) {
+            MBJS_FreeValue(ctx, fv);
+            MBJS_ThrowRangeError(ctx, "month and monthCode could not be resolved");
+            return -1;
+        }
+        month = m;
+    }
+    MBJS_FreeValue(ctx, fv);
+
+    fv = MBJS_GetPropertyStr(ctx, v, "calendar");
+    if (MBJS_IsException(fv))
+        return -1;
+    if (temporal_check_calendar(ctx, fv)) {
+        MBJS_FreeValue(ctx, fv);
+        return -1;
+    }
+    MBJS_FreeValue(ctx, fv);
+
+    if (!defaults) {
+        if (!has_year) {
+            MBJS_ThrowTypeError(ctx, "Required year property missing");
+            return -1;
+        }
+        if (month == 0) {
+            MBJS_ThrowTypeError(ctx, "Month or monthCode must be provided.");
+            return -1;
+        }
+    } else if (require_any && !any) {
+        MBJS_ThrowTypeError(ctx, "Must specify at least one calendar field.");
+        return -1;
+    }
+    (void)has_month_code;
+    *py = year;
+    *pm = month;
+    return 0;
+}
+
+static int temporal_month_day_fields(MBJSContext *ctx, MBJSValueConst v,
+                                     int overflow, const int64_t *defaults,
+                                     bool require_any, int64_t *pm, int64_t *pd)
+{
+    MBJSValue fv;
+    int64_t year = 1972, month, day;
+    bool has_month = false, any = false;
+
+    month = defaults ? defaults[0] : 0;
+    day = defaults ? defaults[1] : 0;
+
+    fv = MBJS_GetPropertyStr(ctx, v, "year");
+    if (MBJS_IsException(fv))
+        return -1;
+    if (!MBJS_IsUndefined(fv)) {
+        any = true;
+        if (temporal_to_field_number_int(ctx, fv, &year)) {
+            MBJS_FreeValue(ctx, fv);
+            return -1;
+        }
+    }
+    MBJS_FreeValue(ctx, fv);
+
+    fv = MBJS_GetPropertyStr(ctx, v, "month");
+    if (MBJS_IsException(fv))
+        return -1;
+    if (!MBJS_IsUndefined(fv)) {
+        any = true;
+        has_month = true;
+        if (temporal_to_field_number_int(ctx, fv, &month)) {
+            MBJS_FreeValue(ctx, fv);
+            return -1;
+        }
+        if (month < 1) {
+            MBJS_FreeValue(ctx, fv);
+            MBJS_ThrowRangeError(ctx, "month value out of range");
+            return -1;
+        }
+        if (month > 12) {
+            if (overflow != TEMPORAL_OVERFLOW_CONSTRAIN) {
+                MBJS_FreeValue(ctx, fv);
+                MBJS_ThrowRangeError(ctx, "month value out of range");
+                return -1;
+            }
+            month = 12;
+        }
+    }
+    MBJS_FreeValue(ctx, fv);
+
+    fv = MBJS_GetPropertyStr(ctx, v, "monthCode");
+    if (MBJS_IsException(fv))
+        return -1;
+    if (!MBJS_IsUndefined(fv)) {
+        const char *str;
+        int m;
+        any = true;
+        str = MBJS_ToCString(ctx, fv);
+        if (!str) {
+            MBJS_FreeValue(ctx, fv);
+            return -1;
+        }
+        if (temporal_month_code_to_month(ctx, str, &m)) {
+            MBJS_FreeCString(ctx, str);
+            MBJS_FreeValue(ctx, fv);
+            return -1;
+        }
+        MBJS_FreeCString(ctx, str);
+        if (has_month && month != m) {
+            MBJS_FreeValue(ctx, fv);
+            MBJS_ThrowRangeError(ctx, "month and monthCode could not be resolved");
+            return -1;
+        }
+        month = m;
+    }
+    MBJS_FreeValue(ctx, fv);
+
+    fv = MBJS_GetPropertyStr(ctx, v, "day");
+    if (MBJS_IsException(fv))
+        return -1;
+    if (!MBJS_IsUndefined(fv)) {
+        any = true;
+        if (temporal_to_field_number_int(ctx, fv, &day)) {
+            MBJS_FreeValue(ctx, fv);
+            return -1;
+        }
+    }
+    MBJS_FreeValue(ctx, fv);
+
+    fv = MBJS_GetPropertyStr(ctx, v, "calendar");
+    if (MBJS_IsException(fv))
+        return -1;
+    if (temporal_check_calendar(ctx, fv)) {
+        MBJS_FreeValue(ctx, fv);
+        return -1;
+    }
+    MBJS_FreeValue(ctx, fv);
+
+    if (!defaults) {
+        if (month == 0) {
+            MBJS_ThrowTypeError(ctx, "Month or monthCode must be provided.");
+            return -1;
+        }
+        if (day == 0) {
+            MBJS_ThrowTypeError(ctx, "MonthDay must specify day");
+            return -1;
+        }
+    } else if (require_any && !any) {
+        MBJS_ThrowTypeError(ctx, "Must specify at least one calendar field.");
+        return -1;
+    }
+    {
+        int64_t maxday = temporal_days_in_month((int)year, (int)month);
+        if (day < 1) {
+            MBJS_ThrowRangeError(ctx, "day value out of range");
+            return -1;
+        }
+        if (day > maxday) {
+            if (overflow != TEMPORAL_OVERFLOW_CONSTRAIN) {
+                MBJS_ThrowRangeError(ctx, "day value out of range");
+                return -1;
+            }
+            day = maxday;
+        }
+    }
+    *pm = month;
+    *pd = day;
+    return 0;
+}
+
+/* ---- PlainYearMonth ---- */
+
+static MBJSValue temporal_plainyearmonth_new(MBJSContext *ctx, int64_t year,
+                                             int64_t month, int64_t refday)
+{
+    MBJSValue obj = MBJS_NewObjectClass(ctx, temporal_plainyearmonth_class_id);
+    TemporalPlainYearMonthValue *v;
+
+    if (MBJS_IsException(obj))
+        return obj;
+    v = mbjs_malloc_rt(ctx->rt, sizeof(*v));
+    if (!v) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowOutOfMemory(ctx);
+    }
+    v->year = year;
+    v->month = month;
+    v->refday = refday;
+    if (MBJS_SetOpaque(obj, v)) {
+        mbjs_free_rt(ctx->rt, v);
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowTypeError(ctx, "cannot set opaque data");
+    }
+    return obj;
+}
+
+static TemporalPlainYearMonthValue *temporal_plainyearmonth_opaque(MBJSContext *ctx,
+                                                                   MBJSValueConst v)
+{
+    return MBJS_GetOpaque2(ctx, v, temporal_plainyearmonth_class_id);
+}
+
+static void temporal_plainyearmonth_finalizer(MBJSRuntime *rt, MBJSValueConst val)
+{
+    TemporalPlainYearMonthValue *v =
+        MBJS_GetOpaque(val, temporal_plainyearmonth_class_id);
+    if (v)
+        mbjs_free_rt(rt, v);
+}
+
+static MBJSValue temporal_plainyearmonth_ctor(MBJSContext *ctx,
+                                              MBJSValueConst new_target, int argc,
+                                              MBJSValueConst *argv)
+{
+    int64_t y = 2000, m = 1, refday = 1;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx,
+            "Constructor Temporal.PlainYearMonth requires 'new'");
+    if (argc > 0 && temporal_to_field_number_int(ctx, argv[0], &y))
+        return MBJS_EXCEPTION;
+    if (argc > 1 && temporal_to_field_number_int(ctx, argv[1], &m))
+        return MBJS_EXCEPTION;
+    if (argc > 2 && temporal_check_calendar(ctx, argv[2]))
+        return MBJS_EXCEPTION;
+    if (argc > 3 && temporal_to_field_number_int(ctx, argv[3], &refday))
+        return MBJS_EXCEPTION;
+    if (m < 1 || m > 12 || refday < 1 ||
+        refday > temporal_days_in_month((int)y, (int)m))
+        return MBJS_ThrowRangeError(ctx, "Invalid ISO date");
+    return temporal_plainyearmonth_new(ctx, y, m, refday);
+}
+
+static MBJSValue temporal_plainyearmonth_from_value(MBJSContext *ctx,
+                                                    MBJSValueConst v, int overflow,
+                                                    int64_t *py, int64_t *pm,
+                                                    int64_t *prefday)
+{
+    TemporalPlainYearMonthValue *other = temporal_plainyearmonth_opaque(ctx, v);
+
+    if (other) {
+        *py = other->year;
+        *pm = other->month;
+        *prefday = other->refday;
+        return MBJS_UNDEFINED;
+    }
+    if (MBJS_IsString(v)) {
+        const char *str = MBJS_ToCString(ctx, v);
+        int64_t day;
+        int ret;
+
+        if (!str)
+            return MBJS_EXCEPTION;
+        ret = temporal_parse_year_month(ctx, str, py, pm, &day);
+        MBJS_FreeCString(ctx, str);
+        if (ret)
+            return MBJS_EXCEPTION;
+        *prefday = 1;
+        return MBJS_UNDEFINED;
+    }
+    if (MBJS_IsObject(v)) {
+        if (temporal_year_month_fields(ctx, v, overflow, NULL, false, py, pm))
+            return MBJS_EXCEPTION;
+        *prefday = 1;
+        return MBJS_UNDEFINED;
+    }
+    MBJS_ThrowTypeError(ctx, "invalid value for Temporal.PlainYearMonth");
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue temporal_plainyearmonth_from(MBJSContext *ctx,
+                                              MBJSValueConst this_val, int argc,
+                                              MBJSValueConst *argv)
+{
+    MBJSValue options;
+    int64_t y, m, refday;
+    int overflow;
+
+    (void)this_val;
+    if (!argc)
+        return MBJS_ThrowTypeError(ctx, "Must specify item");
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_overflow_option(ctx, options, &overflow)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    if (MBJS_IsException(temporal_plainyearmonth_from_value(ctx, argv[0], overflow,
+                                                             &y, &m, &refday)))
+        return MBJS_EXCEPTION;
+    return temporal_plainyearmonth_new(ctx, y, m, refday);
+}
+
+static MBJSValue temporal_plainyearmonth_get_field(MBJSContext *ctx,
+                                                   MBJSValueConst this_val,
+                                                   int magic)
+{
+    TemporalPlainYearMonthValue *v = temporal_plainyearmonth_opaque(ctx, this_val);
+
+    if (!v)
+        return MBJS_EXCEPTION;
+    switch (magic) {
+    case 0:
+        return MBJS_NewFloat64(ctx, (double)v->year);
+    case 1:
+        return MBJS_NewFloat64(ctx, (double)v->month);
+    case 2: {
+        char buf[4];
+        snprintf(buf, sizeof(buf), "M%02lld", (long long)v->month);
+        return MBJS_NewString(ctx, buf);
+    }
+    case 3:
+        return MBJS_NewString(ctx, "iso8601");
+    case 4:
+        return MBJS_NewFloat64(ctx, (double)temporal_days_in_month((int)v->year,
+                                                                   (int)v->month));
+    case 5:
+        return MBJS_NewFloat64(ctx, (double)(temporal_isleap(v->year) ? 366 : 365));
+    case 6:
+        return MBJS_NewInt32(ctx, 12);
+    case 7:
+        return MBJS_NewBool(ctx, temporal_isleap(v->year));
+    case 8:
+        return MBJS_UNDEFINED;
+    case 9:
+        return MBJS_UNDEFINED;
+    }
+    return MBJS_UNDEFINED;
+}
+
+static MBJSValue temporal_plainyearmonth_with(MBJSContext *ctx,
+                                              MBJSValueConst this_val, int argc,
+                                              MBJSValueConst *argv)
+{
+    TemporalPlainYearMonthValue *v = temporal_plainyearmonth_opaque(ctx, this_val);
+    MBJSValue options;
+    int64_t cur[2], y, m;
+    int overflow;
+
+    if (!v)
+        return MBJS_EXCEPTION;
+    if (!argc || !MBJS_IsObject(argv[0]))
+        return MBJS_ThrowTypeError(ctx, "Must provide a date-like object");
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_overflow_option(ctx, options, &overflow)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    cur[0] = v->year;
+    cur[1] = v->month;
+    if (temporal_year_month_fields(ctx, argv[0], overflow, cur, true, &y, &m))
+        return MBJS_EXCEPTION;
+    return temporal_plainyearmonth_new(ctx, y, m, 1);
+}
+
+static MBJSValue temporal_plainyearmonth_add_subtract(MBJSContext *ctx,
+                                                      MBJSValueConst this_val,
+                                                      int argc,
+                                                      MBJSValueConst *argv,
+                                                      int sign)
+{
+    TemporalPlainYearMonthValue *v = temporal_plainyearmonth_opaque(ctx, this_val);
+    TemporalDurationFields dur;
+    MBJSValue options;
+    int64_t months_total, y2, m2, start_day, maxday, days;
+    int64_t dsec, dns;
+    int overflow, dsign;
+
+    if (!v)
+        return MBJS_EXCEPTION;
+    if (temporal_to_duration(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &dur))
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_overflow_option(ctx, options, &overflow)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    dsign = temporal_duration_sign(&dur) * sign;
+    start_day = dsign < 0 ? temporal_days_in_month((int)v->year, (int)v->month) : 1;
+    months_total = ((int64_t)dur.v[TD_YEARS] * 12 + (int64_t)dur.v[TD_MONTHS]) * sign;
+    y2 = v->year + temporal_floor_div(v->month - 1 + months_total, 12);
+    m2 = v->month - 1 + months_total -
+         temporal_floor_div(v->month - 1 + months_total, 12) * 12 + 1;
+    maxday = temporal_days_in_month((int)y2, (int)m2);
+    if (start_day > maxday) {
+        if (overflow == TEMPORAL_OVERFLOW_REJECT)
+            return MBJS_ThrowRangeError(ctx, "date value is outside the supported range");
+        start_day = maxday;
+    }
+    temporal_duration_time_parts(&dur, sign, &dsec, &dns);
+    days = intl_days_from_civil((int)y2, (int)m2, (int)start_day) +
+           ((int64_t)dur.v[TD_WEEKS] * 7 + (int64_t)dur.v[TD_DAYS]) * sign +
+           dsec / TEMPORAL_DAY_SEC;
+    if (days > TEMPORAL_MAX_DAYS || days < -TEMPORAL_MAX_DAYS)
+        return MBJS_ThrowRangeError(ctx, "date value is outside the supported range");
+    {
+        int64_t ry, rm, rd;
+        temporal_date_fields_from_days(days, &ry, &rm, &rd);
+        return temporal_plainyearmonth_new(ctx, ry, rm, 1);
+    }
+}
+
+static MBJSValue temporal_plainyearmonth_add(MBJSContext *ctx,
+                                             MBJSValueConst this_val, int argc,
+                                             MBJSValueConst *argv)
+{
+    return temporal_plainyearmonth_add_subtract(ctx, this_val, argc, argv, 1);
+}
+
+static MBJSValue temporal_plainyearmonth_subtract(MBJSContext *ctx,
+                                                  MBJSValueConst this_val, int argc,
+                                                  MBJSValueConst *argv)
+{
+    return temporal_plainyearmonth_add_subtract(ctx, this_val, argc, argv, -1);
+}
+
+static MBJSValue temporal_plainyearmonth_until_since(MBJSContext *ctx,
+                                                     MBJSValueConst this_val,
+                                                     int argc,
+                                                     MBJSValueConst *argv,
+                                                     bool since)
+{
+    TemporalPlainYearMonthValue *v = temporal_plainyearmonth_opaque(ctx, this_val);
+    MBJSValue options;
+    int64_t by, bm, bref, total, largest, smallest, inc, mode;
+    int64_t years = 0, months = 0;
+
+    if (!v)
+        return MBJS_EXCEPTION;
+    if (MBJS_IsException(temporal_plainyearmonth_from_value(ctx,
+                                                            argc > 0 ? argv[0] : MBJS_UNDEFINED,
+                                                            TEMPORAL_OVERFLOW_CONSTRAIN, &by, &bm, &bref)))
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    {
+        int u;
+        if (temporal_get_unit_option(ctx, options, "largestUnit", true, &u))
+            goto fail;
+        largest = u == -2 ? TD_YEARS : u;
+        if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &u))
+            goto fail;
+        smallest = u;
+        if (temporal_get_increment_option(ctx, options, &inc))
+            goto fail;
+        {
+            int md;
+            if (temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_TRUNC, &md))
+                goto fail;
+            mode = md;
+        }
+    }
+    MBJS_FreeValue(ctx, options);
+    if (largest < TD_YEARS || largest > TD_MONTHS)
+        return MBJS_ThrowRangeError(ctx, "invalid largestUnit for Temporal.PlainYearMonth");
+    if (smallest != -1 && (smallest < TD_YEARS || smallest > TD_MONTHS))
+        return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for Temporal.PlainYearMonth");
+    total = (by - v->year) * 12 + (bm - v->month);
+    if (since) {
+        total = -total;
+        mode = temporal_negate_rounding_mode((int)mode);
+    }
+    if (smallest != -1) {
+        int64_t inc_m = inc * (smallest == TD_YEARS ? 12 : 1);
+        total = temporal_round_scalar(total, inc_m, (int)mode);
+    }
+    if (largest == TD_MONTHS) {
+        months = total;
+    } else {
+        years = total / 12;
+        months = total % 12;
+    }
+    {
+        double out[10];
+        int i;
+        for (i = 0; i < 10; i++)
+            out[i] = 0;
+        out[TD_YEARS] = (double)years;
+        out[TD_MONTHS] = (double)months;
+        return temporal_duration_new(ctx, out);
+    }
+fail:
+    MBJS_FreeValue(ctx, options);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue temporal_plainyearmonth_until(MBJSContext *ctx,
+                                               MBJSValueConst this_val, int argc,
+                                               MBJSValueConst *argv)
+{
+    return temporal_plainyearmonth_until_since(ctx, this_val, argc, argv, false);
+}
+
+static MBJSValue temporal_plainyearmonth_since(MBJSContext *ctx,
+                                               MBJSValueConst this_val, int argc,
+                                               MBJSValueConst *argv)
+{
+    return temporal_plainyearmonth_until_since(ctx, this_val, argc, argv, true);
+}
+
+static MBJSValue temporal_plainyearmonth_equals(MBJSContext *ctx,
+                                                MBJSValueConst this_val, int argc,
+                                                MBJSValueConst *argv)
+{
+    TemporalPlainYearMonthValue *v = temporal_plainyearmonth_opaque(ctx, this_val);
+    int64_t by, bm, bref;
+
+    if (!v)
+        return MBJS_EXCEPTION;
+    if (MBJS_IsException(temporal_plainyearmonth_from_value(ctx,
+                                                            argc > 0 ? argv[0] : MBJS_UNDEFINED,
+                                                            TEMPORAL_OVERFLOW_CONSTRAIN, &by, &bm, &bref)))
+        return MBJS_EXCEPTION;
+    return MBJS_NewBool(ctx, v->year == by && v->month == bm && v->refday == bref);
+}
+
+static MBJSValue temporal_plainyearmonth_compare(MBJSContext *ctx,
+                                                 MBJSValueConst this_val, int argc,
+                                                 MBJSValueConst *argv)
+{
+    int64_t ay, am, aref, by, bm, bref;
+    int64_t a, b;
+
+    (void)this_val;
+    if (argc < 2)
+        return MBJS_ThrowTypeError(ctx, "YearMonth argument must be object or string.");
+    if (MBJS_IsException(temporal_plainyearmonth_from_value(ctx, argv[0], TEMPORAL_OVERFLOW_CONSTRAIN, &ay, &am,
+                                                             &aref)))
+        return MBJS_EXCEPTION;
+    if (MBJS_IsException(temporal_plainyearmonth_from_value(ctx, argv[1], TEMPORAL_OVERFLOW_CONSTRAIN, &by, &bm,
+                                                             &bref)))
+        return MBJS_EXCEPTION;
+    a = intl_days_from_civil((int)ay, (int)am, (int)aref);
+    b = intl_days_from_civil((int)by, (int)bm, (int)bref);
+    return MBJS_NewInt32(ctx, a < b ? -1 : a > b ? 1 : 0);
+}
+
+static MBJSValue temporal_plainyearmonth_to_string(MBJSContext *ctx,
+                                                   MBJSValueConst this_val,
+                                                   int argc, MBJSValueConst *argv)
+{
+    TemporalPlainYearMonthValue *v = temporal_plainyearmonth_opaque(ctx, this_val);
+    MBJSValue options;
+    int cal;
+    char buf[48];
+
+    if (!v)
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_calendar_name_option(ctx, options, &cal)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    temporal_iso_date_string(buf, sizeof(buf), v->year, v->month, v->refday);
+    if (cal == 0 || cal == 2) {
+        char *q = strrchr(buf, '-');
+        if (q)
+            *q = '\0';
+    } else if (cal == 3) {
+        strcat(buf, "[!u-ca=iso8601]");
+    } else {
+        strcat(buf, "[u-ca=iso8601]");
+    }
+    return MBJS_NewString(ctx, buf);
+}
+
+static MBJSValue temporal_plainyearmonth_to_json(MBJSContext *ctx,
+                                                 MBJSValueConst this_val, int argc,
+                                                 MBJSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return temporal_plainyearmonth_to_string(ctx, this_val, 0, NULL);
+}
+
+static MBJSValue temporal_plainyearmonth_to_plain_date(MBJSContext *ctx,
+                                                       MBJSValueConst this_val,
+                                                       int argc,
+                                                       MBJSValueConst *argv)
+{
+    TemporalPlainYearMonthValue *v = temporal_plainyearmonth_opaque(ctx, this_val);
+    MBJSValue fv, ret;
+    int64_t day, days;
+
+    if (!v)
+        return MBJS_EXCEPTION;
+    if (!argc || !MBJS_IsObject(argv[0]))
+        return MBJS_ThrowTypeError(ctx, "Must provide a date-like object");
+    fv = MBJS_GetPropertyStr(ctx, argv[0], "day");
+    if (MBJS_IsException(fv))
+        return MBJS_EXCEPTION;
+    if (MBJS_IsUndefined(fv)) {
+        MBJS_FreeValue(ctx, fv);
+        return MBJS_ThrowTypeError(ctx,
+            "CalendarFields must contain a day field");
+    }
+    ret = MBJS_UNDEFINED;
+    if (temporal_to_field_number_int(ctx, fv, &day)) {
+        MBJS_FreeValue(ctx, fv);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, fv);
+    if (day < 1)
+        return MBJS_ThrowRangeError(ctx, "Expected positive integer.");
+    {
+        int64_t maxday = temporal_days_in_month((int)v->year, (int)v->month);
+        if (day > maxday)
+            day = maxday;
+    }
+    if (temporal_date_days_from_fields(ctx, v->year, v->month, day, &days))
+        return MBJS_EXCEPTION;
+    return temporal_plaindate_new(ctx, days);
+}
+
+static MBJSValue temporal_plainyearmonth_value_of(MBJSContext *ctx,
+                                                  MBJSValueConst this_val, int argc,
+                                                  MBJSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return MBJS_ThrowTypeError(ctx,
+        "Temporal.PlainYearMonth.prototype.valueOf must not be called");
+}
+
+static const MBJSCFunctionListEntry temporal_plainyearmonth_proto_funcs[] = {
+    MBJS_CGETSET_MAGIC_DEF("year", temporal_plainyearmonth_get_field, NULL, 0),
+    MBJS_CGETSET_MAGIC_DEF("month", temporal_plainyearmonth_get_field, NULL, 1),
+    MBJS_CGETSET_MAGIC_DEF("monthCode", temporal_plainyearmonth_get_field, NULL, 2),
+    MBJS_CGETSET_MAGIC_DEF("calendarId", temporal_plainyearmonth_get_field, NULL, 3),
+    MBJS_CGETSET_MAGIC_DEF("daysInMonth", temporal_plainyearmonth_get_field, NULL, 4),
+    MBJS_CGETSET_MAGIC_DEF("daysInYear", temporal_plainyearmonth_get_field, NULL, 5),
+    MBJS_CGETSET_MAGIC_DEF("monthsInYear", temporal_plainyearmonth_get_field, NULL, 6),
+    MBJS_CGETSET_MAGIC_DEF("inLeapYear", temporal_plainyearmonth_get_field, NULL, 7),
+    MBJS_CGETSET_MAGIC_DEF("era", temporal_plainyearmonth_get_field, NULL, 8),
+    MBJS_CGETSET_MAGIC_DEF("eraYear", temporal_plainyearmonth_get_field, NULL, 9),
+    MBJS_CFUNC_DEF("with", 1, temporal_plainyearmonth_with),
+    MBJS_CFUNC_DEF("add", 1, temporal_plainyearmonth_add),
+    MBJS_CFUNC_DEF("subtract", 1, temporal_plainyearmonth_subtract),
+    MBJS_CFUNC_DEF("until", 1, temporal_plainyearmonth_until),
+    MBJS_CFUNC_DEF("since", 1, temporal_plainyearmonth_since),
+    MBJS_CFUNC_DEF("equals", 1, temporal_plainyearmonth_equals),
+    MBJS_CFUNC_DEF("toString", 0, temporal_plainyearmonth_to_string),
+    MBJS_CFUNC_DEF("toLocaleString", 0, temporal_plainyearmonth_to_locale_string),
+    MBJS_CFUNC_DEF("toJSON", 0, temporal_plainyearmonth_to_json),
+    MBJS_CFUNC_DEF("toPlainDate", 1, temporal_plainyearmonth_to_plain_date),
+    MBJS_CFUNC_DEF("valueOf", 0, temporal_plainyearmonth_value_of),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Temporal.PlainYearMonth",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry temporal_plainyearmonth_funcs[] = {
+    MBJS_CFUNC_DEF("from", 1, temporal_plainyearmonth_from),
+    MBJS_CFUNC_DEF("compare", 2, temporal_plainyearmonth_compare),
+};
+
+/* ---- PlainMonthDay ---- */
+
+static MBJSValue temporal_plainmonthday_new(MBJSContext *ctx, int64_t month,
+                                            int64_t day, int64_t refyear)
+{
+    MBJSValue obj = MBJS_NewObjectClass(ctx, temporal_plainmonthday_class_id);
+    TemporalPlainMonthDayValue *v;
+
+    if (MBJS_IsException(obj))
+        return obj;
+    v = mbjs_malloc_rt(ctx->rt, sizeof(*v));
+    if (!v) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowOutOfMemory(ctx);
+    }
+    v->month = month;
+    v->day = day;
+    v->refyear = refyear;
+    if (MBJS_SetOpaque(obj, v)) {
+        mbjs_free_rt(ctx->rt, v);
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowTypeError(ctx, "cannot set opaque data");
+    }
+    return obj;
+}
+
+static TemporalPlainMonthDayValue *temporal_plainmonthday_opaque(MBJSContext *ctx,
+                                                                 MBJSValueConst v)
+{
+    return MBJS_GetOpaque2(ctx, v, temporal_plainmonthday_class_id);
+}
+
+static void temporal_plainmonthday_finalizer(MBJSRuntime *rt, MBJSValueConst val)
+{
+    TemporalPlainMonthDayValue *v =
+        MBJS_GetOpaque(val, temporal_plainmonthday_class_id);
+    if (v)
+        mbjs_free_rt(rt, v);
+}
+
+static MBJSValue temporal_plainmonthday_ctor(MBJSContext *ctx,
+                                             MBJSValueConst new_target, int argc,
+                                             MBJSValueConst *argv)
+{
+    int64_t m = 1, d = 1, refyear = 1972;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx,
+            "Constructor Temporal.PlainMonthDay requires 'new'");
+    if (argc > 0 && temporal_to_field_number_int(ctx, argv[0], &m))
+        return MBJS_EXCEPTION;
+    if (argc > 1 && temporal_to_field_number_int(ctx, argv[1], &d))
+        return MBJS_EXCEPTION;
+    if (argc > 2 && temporal_check_calendar(ctx, argv[2]))
+        return MBJS_EXCEPTION;
+    if (argc > 3 && temporal_to_field_number_int(ctx, argv[3], &refyear))
+        return MBJS_EXCEPTION;
+    if (m < 1 || m > 12 || d < 1 ||
+        d > temporal_days_in_month((int)refyear, (int)m))
+        return MBJS_ThrowRangeError(ctx, "Invalid ISO date");
+    return temporal_plainmonthday_new(ctx, m, d, refyear);
+}
+
+static MBJSValue temporal_plainmonthday_from_value(MBJSContext *ctx,
+                                                   MBJSValueConst v,
+                                                   int overflow, int64_t *pm,
+                                                   int64_t *pd, int64_t *prefyear)
+{
+    TemporalPlainMonthDayValue *other = temporal_plainmonthday_opaque(ctx, v);
+
+    if (other) {
+        *pm = other->month;
+        *pd = other->day;
+        *prefyear = other->refyear;
+        return MBJS_UNDEFINED;
+    }
+    if (MBJS_IsString(v)) {
+        const char *str = MBJS_ToCString(ctx, v);
+        int ret;
+
+        if (!str)
+            return MBJS_EXCEPTION;
+        ret = temporal_parse_month_day(ctx, str, pm, pd);
+        MBJS_FreeCString(ctx, str);
+        if (ret)
+            return MBJS_EXCEPTION;
+        *prefyear = 1972;
+        return MBJS_UNDEFINED;
+    }
+    if (MBJS_IsObject(v)) {
+        if (temporal_month_day_fields(ctx, v, overflow, NULL, false, pm, pd))
+            return MBJS_EXCEPTION;
+        *prefyear = 1972;
+        return MBJS_UNDEFINED;
+    }
+    MBJS_ThrowTypeError(ctx, "invalid value for Temporal.PlainMonthDay");
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue temporal_plainmonthday_from(MBJSContext *ctx,
+                                             MBJSValueConst this_val, int argc,
+                                             MBJSValueConst *argv)
+{
+    MBJSValue options, ret;
+    int overflow;
+    int64_t m, d, refyear;
+
+    (void)this_val;
+    if (!argc)
+        return MBJS_ThrowTypeError(ctx, "Must specify item");
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_overflow_option(ctx, options, &overflow)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    ret = temporal_plainmonthday_from_value(ctx, argv[0], overflow, &m, &d,
+                                            &refyear);
+    if (MBJS_IsException(ret))
+        return ret;
+    return temporal_plainmonthday_new(ctx, m, d, refyear);
+}
+
+static MBJSValue temporal_plainmonthday_get_field(MBJSContext *ctx,
+                                                  MBJSValueConst this_val,
+                                                  int magic)
+{
+    TemporalPlainMonthDayValue *v = temporal_plainmonthday_opaque(ctx, this_val);
+
+    if (!v)
+        return MBJS_EXCEPTION;
+    switch (magic) {
+    case 0: {
+        char buf[4];
+        snprintf(buf, sizeof(buf), "M%02lld", (long long)v->month);
+        return MBJS_NewString(ctx, buf);
+    }
+    case 1:
+        return MBJS_NewFloat64(ctx, (double)v->day);
+    case 2:
+        return MBJS_NewString(ctx, "iso8601");
+    case 3:
+        return MBJS_UNDEFINED;
+    case 4:
+        return MBJS_UNDEFINED;
+    }
+    return MBJS_UNDEFINED;
+}
+
+static MBJSValue temporal_plainmonthday_with(MBJSContext *ctx,
+                                             MBJSValueConst this_val, int argc,
+                                             MBJSValueConst *argv)
+{
+    TemporalPlainMonthDayValue *v = temporal_plainmonthday_opaque(ctx, this_val);
+    MBJSValue options;
+    int64_t cur[2], m, d;
+    int overflow;
+
+    if (!v)
+        return MBJS_EXCEPTION;
+    if (!argc || !MBJS_IsObject(argv[0]))
+        return MBJS_ThrowTypeError(ctx, "Must provide a date-like object");
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_overflow_option(ctx, options, &overflow)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    cur[0] = v->month;
+    cur[1] = v->day;
+    if (temporal_month_day_fields(ctx, argv[0], overflow, cur, true, &m, &d))
+        return MBJS_EXCEPTION;
+    return temporal_plainmonthday_new(ctx, m, d, 1972);
+}
+
+static MBJSValue temporal_plainmonthday_equals(MBJSContext *ctx,
+                                               MBJSValueConst this_val, int argc,
+                                               MBJSValueConst *argv)
+{
+    TemporalPlainMonthDayValue *v = temporal_plainmonthday_opaque(ctx, this_val);
+    int64_t m, d, refyear;
+
+    if (!v)
+        return MBJS_EXCEPTION;
+    if (MBJS_IsException(temporal_plainmonthday_from_value(ctx,
+                                                           argc > 0 ? argv[0] : MBJS_UNDEFINED,
+                                                           TEMPORAL_OVERFLOW_CONSTRAIN,
+                                                           &m, &d, &refyear)))
+        return MBJS_EXCEPTION;
+    return MBJS_NewBool(ctx, v->month == m && v->day == d && v->refyear == refyear);
+}
+
+static MBJSValue temporal_plainmonthday_to_string(MBJSContext *ctx,
+                                                  MBJSValueConst this_val,
+                                                  int argc, MBJSValueConst *argv)
+{
+    TemporalPlainMonthDayValue *v = temporal_plainmonthday_opaque(ctx, this_val);
+    MBJSValue options;
+    int cal;
+    char buf[48];
+
+    if (!v)
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_calendar_name_option(ctx, options, &cal)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    if (cal == 0 || cal == 2) {
+        snprintf(buf, sizeof(buf), "%02lld-%02lld", (long long)v->month,
+                 (long long)v->day);
+    } else {
+        temporal_iso_date_string(buf, sizeof(buf), v->refyear, v->month, v->day);
+        strcat(buf, cal == 3 ? "[!u-ca=iso8601]" : "[u-ca=iso8601]");
+    }
+    return MBJS_NewString(ctx, buf);
+}
+
+static MBJSValue temporal_plainmonthday_to_json(MBJSContext *ctx,
+                                                MBJSValueConst this_val, int argc,
+                                                MBJSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return temporal_plainmonthday_to_string(ctx, this_val, 0, NULL);
+}
+
+static MBJSValue temporal_plainmonthday_to_plain_date(MBJSContext *ctx,
+                                                      MBJSValueConst this_val,
+                                                      int argc,
+                                                      MBJSValueConst *argv)
+{
+    TemporalPlainMonthDayValue *v = temporal_plainmonthday_opaque(ctx, this_val);
+    MBJSValue fv;
+    int64_t year, days;
+
+    if (!v)
+        return MBJS_EXCEPTION;
+    if (!argc || !MBJS_IsObject(argv[0]))
+        return MBJS_ThrowTypeError(ctx, "Must provide a date-like object");
+    fv = MBJS_GetPropertyStr(ctx, argv[0], "year");
+    if (MBJS_IsException(fv))
+        return MBJS_EXCEPTION;
+    if (MBJS_IsUndefined(fv)) {
+        MBJS_FreeValue(ctx, fv);
+        return MBJS_ThrowTypeError(ctx,
+            "PartialDate must contain a year or era/era_year");
+    }
+    if (temporal_to_field_number_int(ctx, fv, &year)) {
+        MBJS_FreeValue(ctx, fv);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, fv);
+    {
+        int64_t maxday = temporal_days_in_month((int)year, (int)v->month);
+        int64_t day = v->day > maxday ? maxday : v->day;
+        if (temporal_date_days_from_fields(ctx, year, v->month, day, &days))
+            return MBJS_EXCEPTION;
+    }
+    return temporal_plaindate_new(ctx, days);
+}
+
+static MBJSValue temporal_plainmonthday_value_of(MBJSContext *ctx,
+                                                 MBJSValueConst this_val, int argc,
+                                                 MBJSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return MBJS_ThrowTypeError(ctx,
+        "Temporal.PlainMonthDay.prototype.valueOf must not be called");
+}
+
+static const MBJSCFunctionListEntry temporal_plainmonthday_proto_funcs[] = {
+    MBJS_CGETSET_MAGIC_DEF("monthCode", temporal_plainmonthday_get_field, NULL, 0),
+    MBJS_CGETSET_MAGIC_DEF("day", temporal_plainmonthday_get_field, NULL, 1),
+    MBJS_CGETSET_MAGIC_DEF("calendarId", temporal_plainmonthday_get_field, NULL, 2),
+    MBJS_CGETSET_MAGIC_DEF("era", temporal_plainmonthday_get_field, NULL, 3),
+    MBJS_CGETSET_MAGIC_DEF("eraYear", temporal_plainmonthday_get_field, NULL, 4),
+    MBJS_CFUNC_DEF("with", 1, temporal_plainmonthday_with),
+    MBJS_CFUNC_DEF("equals", 1, temporal_plainmonthday_equals),
+    MBJS_CFUNC_DEF("toString", 0, temporal_plainmonthday_to_string),
+    MBJS_CFUNC_DEF("toLocaleString", 0, temporal_plainmonthday_to_locale_string),
+    MBJS_CFUNC_DEF("toJSON", 0, temporal_plainmonthday_to_json),
+    MBJS_CFUNC_DEF("toPlainDate", 1, temporal_plainmonthday_to_plain_date),
+    MBJS_CFUNC_DEF("valueOf", 0, temporal_plainmonthday_value_of),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Temporal.PlainMonthDay",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry temporal_plainmonthday_funcs[] = {
+    MBJS_CFUNC_DEF("from", 1, temporal_plainmonthday_from),
+};
+
+static MBJSValue temporal_install_ctor(MBJSContext *ctx, MBJSValue temporal,
+                                       MBJSClassID *pclass_id,
+                                       const MBJSClassDef *class_def,
+                                       const char *name,
+                                       MBJSCFunction *ctor,
+                                       const MBJSCFunctionListEntry *funcs,
+                                       int nfuncs,
+                                       const MBJSCFunctionListEntry *proto_funcs,
+                                       int nproto_funcs)
+{
+    MBJSValue ctor_val, f;
+
+    if (mbjs_register_class_once(ctx->rt, pclass_id, class_def))
+        return MBJS_EXCEPTION;
+    ctor_val = MBJS_NewCConstructor(ctx, *pclass_id, name, ctor, 0,
+                                    MBJS_CFUNC_constructor, 0, MBJS_UNDEFINED,
+                                    funcs, nfuncs, proto_funcs, nproto_funcs,
+                                    MBJS_NEW_CTOR_NO_GLOBAL);
+    if (MBJS_IsException(ctor_val))
+        return ctor_val;
+    f = MBJS_GetPropertyStr(ctx, temporal, name);
+    if (MBJS_IsException(f)) {
+        MBJS_FreeValue(ctx, ctor_val);
+        return f;
+    }
+    if (!MBJS_IsUndefined(f)) {
+        MBJS_FreeValue(ctx, f);
+        MBJS_FreeValue(ctx, ctor_val);
+        return MBJS_UNDEFINED;
+    }
+    MBJS_FreeValue(ctx, f);
+    if (MBJS_DefinePropertyValueStr(ctx, temporal, name, ctor_val,
+            MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0)
+        return MBJS_EXCEPTION;
+    return MBJS_UNDEFINED;
+}
+
+/* ---- Temporal.TimeZone (mbjs extension: node v26 removed the class) ---- */
+
+static MBJSClassID temporal_timezone_class_id;
+
+static void temporal_timezone_finalizer(MBJSRuntime *rt, MBJSValueConst val)
+{
+    TemporalTimeZoneValue *t = MBJS_GetOpaque(val, temporal_timezone_class_id);
+    if (t)
+        mbjs_free_rt(rt, t);
+}
+
+static MBJSValue temporal_timezone_create(MBJSContext *ctx,
+                                          const TemporalTimeZoneValue *tzv)
+{
+    MBJSValue obj = MBJS_NewObjectClass(ctx, temporal_timezone_class_id);
+    TemporalTimeZoneValue *t;
+
+    if (MBJS_IsException(obj))
+        return obj;
+    t = mbjs_malloc_rt(ctx->rt, sizeof(*t));
+    if (!t) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowOutOfMemory(ctx);
+    }
+    *t = *tzv;
+    if (MBJS_SetOpaque(obj, t)) {
+        mbjs_free_rt(ctx->rt, t);
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowTypeError(ctx, "cannot set opaque data");
+    }
+    return obj;
+}
+
+static MBJSValue temporal_timezone_from_value(MBJSContext *ctx, MBJSValueConst v)
+{
+    TemporalTimeZoneValue tz;
+
+    if (MBJS_IsObject(v)) {
+        TemporalTimeZoneValue *d = MBJS_GetOpaque(v, temporal_timezone_class_id);
+        if (!d)
+            return MBJS_ThrowTypeError(ctx, "expected a Temporal.TimeZone");
+        return temporal_timezone_create(ctx, d);
+    }
+    if (temporal_tz_parse(ctx, v, &tz))
+        return MBJS_EXCEPTION;
+    return temporal_timezone_create(ctx, &tz);
+}
+
+static MBJSValue temporal_timezone_ctor(MBJSContext *ctx, MBJSValueConst new_target,
+                                        int argc, MBJSValueConst *argv)
+{
+    TemporalTimeZoneValue tz;
+
+    if (MBJS_IsUndefined(new_target))
+        return MBJS_ThrowTypeError(ctx, "Constructor Temporal.TimeZone requires 'new'");
+    if (temporal_tz_parse(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &tz))
+        return MBJS_EXCEPTION;
+    return temporal_timezone_create(ctx, &tz);
+}
+
+static MBJSValue temporal_timezone_from(MBJSContext *ctx, MBJSValueConst this_val,
+                                        int argc, MBJSValueConst *argv)
+{
+    (void)this_val;
+    return temporal_timezone_from_value(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+}
+
+static MBJSValue temporal_timezone_get_id(MBJSContext *ctx, MBJSValueConst this_val)
+{
+    TemporalTimeZoneValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_timezone_class_id);
+    if (!d)
+        return MBJS_EXCEPTION;
+    return MBJS_NewString(ctx, d->id);
+}
+
+static MBJSValue temporal_timezone_get_offset_ns(MBJSContext *ctx, MBJSValueConst this_val,
+                                                 int argc, MBJSValueConst *argv)
+{
+    TemporalTimeZoneValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_timezone_class_id);
+    int64_t sec;
+    int32_t ns;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (temporal_values_to_parts(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &sec, &ns))
+        return MBJS_EXCEPTION;
+    (void)ns;
+    return MBJS_NewInt64(ctx, (int64_t)temporal_tz_offset_sec(d, sec) * 1000000000LL);
+}
+
+static MBJSValue temporal_timezone_get_offset_str(MBJSContext *ctx, MBJSValueConst this_val,
+                                                  int argc, MBJSValueConst *argv)
+{
+    TemporalTimeZoneValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_timezone_class_id);
+    int64_t sec;
+    int32_t ns;
+    char buf[16];
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (temporal_values_to_parts(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &sec, &ns))
+        return MBJS_EXCEPTION;
+    (void)ns;
+    temporal_format_offset(buf, temporal_tz_offset_sec(d, sec));
+    return MBJS_NewString(ctx, buf);
+}
+
+static MBJSValue temporal_timezone_get_pdt(MBJSContext *ctx, MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv)
+{
+    TemporalTimeZoneValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_timezone_class_id);
+    int64_t sec, local, days, sod;
+    int32_t ns;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (argc > 1 && !MBJS_IsUndefined(argv[1])) {
+        const char *cal = MBJS_ToCString(ctx, argv[1]);
+        if (!cal)
+            return MBJS_EXCEPTION;
+        if (strcmp(cal, "iso8601")) {
+            MBJS_FreeCString(ctx, cal);
+            return MBJS_ThrowRangeError(ctx,
+                "only the iso8601 calendar is supported; use the PlainDateTime calendar methods");
+        }
+        MBJS_FreeCString(ctx, cal);
+    }
+    if (temporal_values_to_parts(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &sec, &ns))
+        return MBJS_EXCEPTION;
+    local = sec + temporal_tz_offset_sec(d, sec);
+    days = temporal_floor_div(local, TEMPORAL_DAY_SEC);
+    sod = local - days * TEMPORAL_DAY_SEC;
+    return temporal_plaindatetime_new(ctx, days, sod, ns);
+}
+
+static int temporal_tz_possible_instants(const TemporalTimeZoneValue *tz,
+                                         int64_t wall, int64_t out[2])
+{
+    int offs[2], n = 0, count = 0, i;
+
+    offs[n++] = tz->std_off;
+    if (tz->dst_off != tz->std_off)
+        offs[n++] = tz->dst_off;
+    for (i = 0; i < n; i++) {
+        int64_t u = wall - offs[i];
+        if (temporal_tz_offset_sec(tz, u) == offs[i])
+            out[count++] = u;
+    }
+    if (count == 2 && out[0] > out[1]) {
+        int64_t tmp = out[0];
+        out[0] = out[1];
+        out[1] = tmp;
+    }
+    return count;
+}
+
+static int temporal_tz_disambiguation(MBJSContext *ctx, MBJSValueConst options,
+                                      char *buf, int buflen)
+{
+    MBJSValue v;
+    const char *s;
+
+    snprintf(buf, buflen, "compatible");
+    if (MBJS_IsUndefined(options))
+        return 0;
+    v = MBJS_GetPropertyStr(ctx, options, "disambiguation");
+    if (MBJS_IsException(v))
+        return -1;
+    if (!MBJS_IsUndefined(v)) {
+        s = MBJS_ToCString(ctx, v);
+        if (!s) {
+            MBJS_FreeValue(ctx, v);
+            return -1;
+        }
+        snprintf(buf, buflen, "%s", s);
+        MBJS_FreeCString(ctx, s);
+    }
+    MBJS_FreeValue(ctx, v);
+    return 0;
+}
+
+static MBJSValue temporal_timezone_get_instant_for(MBJSContext *ctx,
+                                                  MBJSValueConst this_val,
+                                                  int argc, MBJSValueConst *argv)
+{
+    TemporalTimeZoneValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_timezone_class_id);
+    int64_t days, sec, wall, out[2];
+    int32_t ns;
+    int count;
+    char disamb[16];
+    MBJSValue options;
+    int ret = -1;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_tz_disambiguation(ctx, options, disamb, sizeof(disamb)))
+        goto done;
+    {
+        MBJSValue pdtv = temporal_plaindatetime_from_value(ctx,
+                                          argc > 0 ? argv[0] : MBJS_UNDEFINED,
+                                          TEMPORAL_OVERFLOW_CONSTRAIN, &days, &sec, &ns);
+        if (MBJS_IsException(pdtv))
+            goto done;
+        MBJS_FreeValue(ctx, pdtv);
+    }
+    (void)ns;
+    wall = days * TEMPORAL_DAY_SEC + sec;
+    count = temporal_tz_possible_instants(d, wall, out);
+    if (count == 1) {
+        ret = 0;
+    } else if (count == 2) {
+        if (!strcmp(disamb, "later"))
+            out[0] = out[1];
+        else if (strcmp(disamb, "earlier") && strcmp(disamb, "compatible")) {
+            MBJS_ThrowRangeError(ctx, "invalid disambiguation: %s", disamb);
+            goto done;
+        }
+        ret = 0;
+    } else {
+        int64_t c0 = wall - d->std_off, c1 = wall - d->dst_off, tmp;
+        if (c0 > c1) {
+            tmp = c0;
+            c0 = c1;
+            c1 = tmp;
+        }
+        if (!strcmp(disamb, "reject")) {
+            MBJS_ThrowRangeError(ctx, "wall time falls in a gap");
+            goto done;
+        } else if (!strcmp(disamb, "earlier")) {
+            out[0] = c0;
+        } else if (!strcmp(disamb, "later") || !strcmp(disamb, "compatible")) {
+            out[0] = c1;
+        } else {
+            MBJS_ThrowRangeError(ctx, "invalid disambiguation: %s", disamb);
+            goto done;
+        }
+        ret = 0;
+    }
+done:
+    MBJS_FreeValue(ctx, options);
+    if (ret)
+        return MBJS_EXCEPTION;
+    return temporal_instant_create(ctx, out[0], 0);
+}
+
+static MBJSValue temporal_timezone_get_possible(MBJSContext *ctx, MBJSValueConst this_val,
+                                                int argc, MBJSValueConst *argv)
+{
+    TemporalTimeZoneValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_timezone_class_id);
+    int64_t days, sec, wall, out[2];
+    int32_t ns;
+    int count, i;
+    MBJSValue arr;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    {
+        MBJSValue pdtv = temporal_plaindatetime_from_value(ctx,
+                                          argc > 0 ? argv[0] : MBJS_UNDEFINED,
+                                          TEMPORAL_OVERFLOW_CONSTRAIN, &days, &sec, &ns);
+        if (MBJS_IsException(pdtv))
+            return pdtv;
+        MBJS_FreeValue(ctx, pdtv);
+    }
+    (void)ns;
+    wall = days * TEMPORAL_DAY_SEC + sec;
+    count = temporal_tz_possible_instants(d, wall, out);
+    arr = MBJS_NewArray(ctx);
+    if (MBJS_IsException(arr))
+        return arr;
+    for (i = 0; i < count; i++) {
+        MBJSValue iv = temporal_instant_create(ctx, out[i], 0);
+        if (MBJS_IsException(iv) || MBJS_SetPropertyUint32(ctx, arr, i, iv) < 0) {
+            MBJS_FreeValue(ctx, arr);
+            return MBJS_EXCEPTION;
+        }
+    }
+    return arr;
+}
+
+static int64_t temporal_tz_find_transition(const TemporalTimeZoneValue *tz,
+                                           int64_t after, int dir)
+{
+    int y, mo, d, yy, k, found = 0;
+    long long t[2], best = 0;
+
+    if (tz->rule == 0 || tz->dst_off == tz->std_off)
+        return INT64_MIN;
+    intl_civil_from_days((long long)temporal_floor_div(after, TEMPORAL_DAY_SEC),
+                         &y, &mo, &d);
+    for (yy = y - 1; yy <= y + 1; yy++) {
+        intl_dtf_transitions(tz->rule, yy, tz->std_off, tz->dst_off, t);
+        for (k = 0; k < 2; k++) {
+            long long tt = t[k];
+            if (dir > 0 ? tt > after : tt < after) {
+                if (!found || (dir > 0 ? tt < best : tt > best)) {
+                    best = tt;
+                    found = 1;
+                }
+            }
+        }
+    }
+    return found ? (int64_t)best : INT64_MIN;
+}
+
+static MBJSValue temporal_timezone_get_next(MBJSContext *ctx, MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv)
+{
+    TemporalTimeZoneValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_timezone_class_id);
+    int64_t sec, tt;
+    int32_t ns;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (temporal_values_to_parts(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &sec, &ns))
+        return MBJS_EXCEPTION;
+    (void)ns;
+    tt = temporal_tz_find_transition(d, sec, 1);
+    if (tt == INT64_MIN)
+        return MBJS_NULL;
+    return temporal_instant_create(ctx, tt, 0);
+}
+
+static MBJSValue temporal_timezone_get_prev(MBJSContext *ctx, MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv)
+{
+    TemporalTimeZoneValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_timezone_class_id);
+    int64_t sec, tt;
+    int32_t ns;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (temporal_values_to_parts(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &sec, &ns))
+        return MBJS_EXCEPTION;
+    (void)ns;
+    tt = temporal_tz_find_transition(d, sec, -1);
+    if (tt == INT64_MIN)
+        return MBJS_NULL;
+    return temporal_instant_create(ctx, tt, 0);
+}
+
+static MBJSValue temporal_timezone_equals(MBJSContext *ctx, MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    TemporalTimeZoneValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_timezone_class_id);
+    MBJSValueConst other = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    TemporalTimeZoneValue tz;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (MBJS_IsObject(other)) {
+        TemporalTimeZoneValue *o = MBJS_GetOpaque(other, temporal_timezone_class_id);
+        if (!o)
+            return MBJS_ThrowTypeError(ctx, "expected a Temporal.TimeZone");
+        return MBJS_NewBool(ctx, !strcmp(d->id, o->id));
+    }
+    if (temporal_tz_parse(ctx, other, &tz))
+        return MBJS_EXCEPTION;
+    return MBJS_NewBool(ctx, !strcmp(d->id, tz.id));
+}
+
+static MBJSValue temporal_timezone_to_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                             int argc, MBJSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return temporal_timezone_get_id(ctx, this_val);
+}
+
+static MBJSValue temporal_timezone_value_of(MBJSContext *ctx, MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return MBJS_ThrowTypeError(ctx,
+        "Temporal.TimeZone.prototype.valueOf must not be called");
+}
+
+static const MBJSCFunctionListEntry temporal_timezone_funcs[] = {
+    MBJS_CFUNC_DEF("from", 1, temporal_timezone_from),
+};
+
+static const MBJSCFunctionListEntry temporal_timezone_proto_funcs[] = {
+    MBJS_CGETSET_DEF("id", temporal_timezone_get_id, NULL),
+    MBJS_CFUNC_DEF("getOffsetNanosecondsFor", 1, temporal_timezone_get_offset_ns),
+    MBJS_CFUNC_DEF("getOffsetStringFor", 1, temporal_timezone_get_offset_str),
+    MBJS_CFUNC_DEF("getPlainDateTimeFor", 1, temporal_timezone_get_pdt),
+    MBJS_CFUNC_DEF("getInstantFor", 1, temporal_timezone_get_instant_for),
+    MBJS_CFUNC_DEF("getPossibleInstantsFor", 1, temporal_timezone_get_possible),
+    MBJS_CFUNC_DEF("getNextTransition", 1, temporal_timezone_get_next),
+    MBJS_CFUNC_DEF("getPreviousTransition", 1, temporal_timezone_get_prev),
+    MBJS_CFUNC_DEF("equals", 1, temporal_timezone_equals),
+    MBJS_CFUNC_DEF("toString", 0, temporal_timezone_to_string),
+    MBJS_CFUNC_DEF("toJSON", 0, temporal_timezone_to_string),
+    MBJS_CFUNC_DEF("valueOf", 0, temporal_timezone_value_of),
+};
+
+/* ================= Temporal.ZonedDateTime ================= */
+
+typedef struct {
+    int64_t sec;
+    int32_t ns;
+    TemporalTimeZoneValue tz;
+} TemporalZonedDateTimeValue;
+
+enum {
+    ZDT_YEAR, ZDT_MONTH, ZDT_MONTH_CODE, ZDT_DAY,
+    ZDT_HOUR, ZDT_MINUTE, ZDT_SECOND,
+    ZDT_MILLISECOND, ZDT_MICROSECOND, ZDT_NANOSECOND,
+    ZDT_OFFSET_NANOSECONDS, ZDT_OFFSET,
+    ZDT_EPOCH_MS, ZDT_EPOCH_NS,
+    ZDT_CALENDAR_ID, ZDT_TIME_ZONE_ID,
+    ZDT_DAY_OF_WEEK, ZDT_DAY_OF_YEAR, ZDT_WEEK_OF_YEAR,
+    ZDT_YEAR_OF_WEEK, ZDT_DAYS_IN_MONTH, ZDT_DAYS_IN_YEAR,
+    ZDT_MONTHS_IN_YEAR, ZDT_IN_LEAP_YEAR, ZDT_HOURS_IN_DAY,
+    ZDT_ERA, ZDT_ERA_YEAR,
+};
+
+static int temporal_zoneddatetime_class_id;
+
+static int temporal_iso_weeks_in_year(int64_t y)
+{
+    int64_t f = temporal_floor_div(y, 4) - temporal_floor_div(y, 100) + temporal_floor_div(y, 400);
+    int p = (int)(((y + f) % 7 + 7) % 7);
+
+    return p == 4 || p == 3 ? 53 : 52;
+}
+
+static void temporal_iso_week_of_year(int64_t days, int *pweek, int *pyear)
+{
+    int y, m, dd, doy, dow, w, weeks;
+    int64_t year;
+
+    intl_civil_from_days((long long)days, &y, &m, &dd);
+    year = y;
+    doy = (int)(days - intl_days_from_civil(y, 1, 1) + 1);
+    dow = (int)(((days % 7) + 7 + 3) % 7) + 1;
+    w = (doy - dow + 10) / 7;
+    weeks = temporal_iso_weeks_in_year(year);
+    if (w < 1) {
+        year--;
+        w += temporal_iso_weeks_in_year(year);
+    } else if (w > weeks) {
+        year++;
+        w = 1;
+    }
+    *pweek = w;
+    *pyear = (int)year;
+}
+
+static void temporal_zdt_finalizer(MBJSRuntime *rt, MBJSValueConst val)
+{
+    TemporalZonedDateTimeValue *d = MBJS_GetOpaque(val, temporal_zoneddatetime_class_id);
+    if (d)
+        mbjs_free_rt(rt, d);
+}
+
+static MBJSValue temporal_zdt_create(MBJSContext *ctx, int64_t sec, int32_t ns,
+                                     const TemporalTimeZoneValue *tzv)
+{
+    MBJSValue obj = MBJS_NewObjectClass(ctx, temporal_zoneddatetime_class_id);
+    TemporalZonedDateTimeValue *t;
+
+    if (MBJS_IsException(obj))
+        return obj;
+    t = mbjs_malloc_rt(ctx->rt, sizeof(*t));
+    if (!t) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowOutOfMemory(ctx);
+    }
+    t->sec = sec;
+    t->ns = ns;
+    t->tz = *tzv;
+    if (MBJS_SetOpaque(obj, t)) {
+        mbjs_free_rt(ctx->rt, t);
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_ThrowTypeError(ctx, "cannot set opaque data");
+    }
+    return obj;
+}
+
+static TemporalZonedDateTimeValue *temporal_zdt_opaque(MBJSContext *ctx, MBJSValueConst v)
+{
+    return MBJS_GetOpaque2(ctx, v, temporal_zoneddatetime_class_id);
+}
+
+static int64_t temporal_zdt_local(const TemporalZonedDateTimeValue *d,
+                                  int64_t *pdays, int64_t *psod)
+{
+    int64_t wall = d->sec + temporal_tz_offset_sec(&d->tz, d->sec);
+
+    *pdays = temporal_floor_div(wall, TEMPORAL_DAY_SEC);
+    *psod = wall - *pdays * TEMPORAL_DAY_SEC;
+    return wall;
+}
+
+static int temporal_zdt_resolve(MBJSContext *ctx, const TemporalTimeZoneValue *tz,
+                                int64_t wall, int mode, int64_t *psec)
+{
+    int64_t out[2];
+    int count = temporal_tz_possible_instants(tz, wall, out);
+
+    if (count == 1) {
+        *psec = out[0];
+        return 0;
+    }
+    if (count == 2) {
+        if (mode == 2)
+            *psec = out[1];
+        else if (mode == 3) {
+            MBJS_ThrowRangeError(ctx, "ambiguous time in time zone %s", tz->id);
+            return -1;
+        } else
+            *psec = out[0];
+        return 0;
+    }
+    {
+        int64_t c0 = wall - tz->std_off, c1 = wall - tz->dst_off, tmp;
+        if (c0 > c1) {
+            tmp = c0;
+            c0 = c1;
+            c1 = tmp;
+        }
+        if (mode == 3) {
+            MBJS_ThrowRangeError(ctx, "wall time falls in a gap in time zone %s", tz->id);
+            return -1;
+        } else if (mode == 1) {
+            *psec = c0;
+        } else {
+            *psec = c1;
+        }
+        return 0;
+    }
+}
+
+static int temporal_zdt_match_offset(const TemporalTimeZoneValue *tz, int64_t wall,
+                                     int offset_sec, int64_t *psec)
+{
+    int64_t out[2];
+    int count = temporal_tz_possible_instants(tz, wall, out), i;
+
+    for (i = 0; i < count; i++) {
+        if (temporal_tz_offset_sec(tz, out[i]) == offset_sec) {
+            *psec = out[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int temporal_zdt_disamb_mode(MBJSContext *ctx, MBJSValueConst options, int *pmode)
+{
+    char disamb[16];
+
+    if (temporal_tz_disambiguation(ctx, options, disamb, sizeof(disamb)))
+        return -1;
+    if (!strcmp(disamb, "compatible"))
+        *pmode = 0;
+    else if (!strcmp(disamb, "earlier"))
+        *pmode = 1;
+    else if (!strcmp(disamb, "later"))
+        *pmode = 2;
+    else if (!strcmp(disamb, "reject"))
+        *pmode = 3;
+    else {
+        MBJS_ThrowRangeError(ctx, "invalid disambiguation: %s", disamb);
+        return -1;
+    }
+    return 0;
+}
+
+static int temporal_zdt_check_calendar(MBJSContext *ctx, MBJSValueConst v)
+{
+    const char *s;
+    int ret = 0;
+
+    if (MBJS_IsUndefined(v))
+        return 0;
+    s = MBJS_ToCString(ctx, v);
+    if (!s)
+        return -1;
+    if (strcmp(s, "iso8601")) {
+        MBJS_ThrowRangeError(ctx, "unsupported calendar: %s (only iso8601)", s);
+        ret = -1;
+    }
+    MBJS_FreeCString(ctx, s);
+    return ret;
+}
+
+static int temporal_get_string_option(MBJSContext *ctx, MBJSValueConst options,
+                                      const char *name, const char *dflt,
+                                      char *buf, int buflen)
+{
+    MBJSValue v;
+    const char *s;
+
+    snprintf(buf, buflen, "%s", dflt);
+    if (MBJS_IsUndefined(options))
+        return 0;
+    v = MBJS_GetPropertyStr(ctx, options, name);
+    if (MBJS_IsException(v))
+        return -1;
+    if (!MBJS_IsUndefined(v)) {
+        s = MBJS_ToCString(ctx, v);
+        if (!s) {
+            MBJS_FreeValue(ctx, v);
+            return -1;
+        }
+        snprintf(buf, buflen, "%s", s);
+        MBJS_FreeCString(ctx, s);
+    }
+    MBJS_FreeValue(ctx, v);
+    return 0;
+}
+
+static int temporal_zdt_split_zone(const char *str, char *zone, int zlen,
+                                       char *clean, int clen)
+{
+    const char *p = str;
+    const char *zb = NULL, *ze = NULL;
+    int n = 0, has = 0;
+
+    while ((p = strchr(p, '[')) != NULL) {
+        const char *q = strchr(p, ']');
+        if (!q)
+            break;
+        if (strncmp(p + 1, "u-ca=", 5)) {
+            zb = p;
+            ze = q;
+            has = 1;
+        }
+        p = q + 1;
+    }
+    if (!has) {
+        snprintf(clean, clen, "%s", str);
+        zone[0] = 0;
+        return 0;
+    }
+    {
+        const char *zs = zb + 1;
+        int zn = (int)(ze - zs);
+        if (zn > 0 && *zs == '!') {
+            zs++;
+            zn--;
+        }
+        if (zn >= zlen)
+            zn = zlen - 1;
+        memcpy(zone, zs, zn);
+        zone[zn] = 0;
+    }
+    {
+        const char *q = str;
+        while (*q) {
+            if (*q == '[') {
+                const char *e = strchr(q, ']');
+                if (!e)
+                    break;
+                q = e + 1;
+                continue;
+            }
+            if (n < clen - 1)
+                clean[n++] = *q;
+            q++;
+        }
+        clean[n] = 0;
+    }
+    return 1;
+}
+
+static MBJSValue temporal_zdt_parse_string(MBJSContext *ctx, const char *str)
+{
+    TemporalDateTimeFields f;
+    TemporalTimeZoneValue tz;
+    int64_t days, wall, sec;
+    int32_t ns;
+    char zone[128], clean[256];
+    int has_zone, has_offset, offset_sec;
+
+    has_zone = temporal_zdt_split_zone(str, zone, sizeof(zone), clean, sizeof(clean));
+    memset(&f, 0, sizeof(f));
+    if (temporal_parse_date_time_fields(ctx, clean, &f))
+        return MBJS_EXCEPTION;
+    if (!has_zone)
+        return MBJS_ThrowRangeError(ctx,
+            "ZonedDateTime string must include a bracketed time zone annotation");
+    if (temporal_tz_parse_cstr(ctx, zone, &tz))
+        return MBJS_EXCEPTION;
+    if (temporal_date_days_from_fields(ctx, f.year, f.month, f.day, &days))
+        return MBJS_EXCEPTION;
+    wall = days * TEMPORAL_DAY_SEC + f.sec;
+    ns = (int32_t)f.ns;
+    has_offset = f.has_offset;
+    offset_sec = f.offset_sec;
+    if (f.has_z) {
+        sec = wall;
+    } else if (has_offset) {
+        if (!temporal_zdt_match_offset(&tz, wall, offset_sec, &sec))
+            return MBJS_ThrowRangeError(ctx,
+                "offset %d does not match time zone %s",
+                offset_sec, tz.id);
+    } else {
+        if (temporal_zdt_resolve(ctx, &tz, wall, 0, &sec))
+            return MBJS_EXCEPTION;
+    }
+    if (!temporal_in_range(sec, ns))
+        return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
+    return temporal_zdt_create(ctx, sec, ns, &tz);
+}
+
+static MBJSValue temporal_zdt_from_bag(MBJSContext *ctx, MBJSValueConst v)
+{
+    MBJSValue tzv, offv, calv;
+    TemporalTimeZoneValue tz;
+    int64_t y, m, dd, days, tf[6], wall, sec;
+    int32_t ns;
+    int overflow = TEMPORAL_OVERFLOW_CONSTRAIN;
+
+    tzv = MBJS_GetPropertyStr(ctx, v, "timeZone");
+    if (MBJS_IsException(tzv))
+        return tzv;
+    if (MBJS_IsUndefined(tzv)) {
+        MBJS_FreeValue(ctx, tzv);
+        return MBJS_ThrowTypeError(ctx, "Must specify time zone.");
+    }
+    if (temporal_tz_parse(ctx, tzv, &tz)) {
+        MBJS_FreeValue(ctx, tzv);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, tzv);
+    calv = MBJS_GetPropertyStr(ctx, v, "calendar");
+    if (MBJS_IsException(calv))
+        return calv;
+    if (temporal_zdt_check_calendar(ctx, calv)) {
+        MBJS_FreeValue(ctx, calv);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, calv);
+    if (temporal_resolve_date_fields(ctx, v, overflow, NULL, true, &y, &m, &dd))
+        return MBJS_EXCEPTION;
+    if (temporal_resolve_time_fields(ctx, v, overflow, NULL, tf))
+        return MBJS_EXCEPTION;
+    if (temporal_date_days_from_fields(ctx, y, m, dd, &days))
+        return MBJS_EXCEPTION;
+    wall = days * TEMPORAL_DAY_SEC + tf[0] * 3600 + tf[1] * 60 + tf[2];
+    ns = (int32_t)(tf[3] * 1000000 + tf[4] * 1000 + tf[5]);
+    offv = MBJS_GetPropertyStr(ctx, v, "offset");
+    if (MBJS_IsException(offv))
+        return offv;
+    if (!MBJS_IsUndefined(offv)) {
+        const char *s;
+        int off;
+        s = MBJS_ToCString(ctx, offv);
+        if (!s) {
+            MBJS_FreeValue(ctx, offv);
+            return MBJS_EXCEPTION;
+        }
+        if (!strcmp(s, "Z") || !strcmp(s, "z"))
+            off = 0;
+        else
+            off = intl_dtf_fixed_offset(s);
+        if (off == -2147483647) {
+            MBJS_FreeCString(ctx, s);
+            MBJS_FreeValue(ctx, offv);
+            return MBJS_ThrowRangeError(ctx, "invalid offset string");
+        }
+        MBJS_FreeCString(ctx, s);
+        if (!temporal_zdt_match_offset(&tz, wall, off, &sec)) {
+            MBJS_FreeValue(ctx, offv);
+            return MBJS_ThrowRangeError(ctx,
+                "Offsets could not be determined without disambiguation");
+        }
+    } else {
+        if (temporal_zdt_resolve(ctx, &tz, wall, 0, &sec)) {
+            MBJS_FreeValue(ctx, offv);
+            return MBJS_EXCEPTION;
+        }
+    }
+    MBJS_FreeValue(ctx, offv);
+    if (!temporal_in_range(sec, ns))
+        return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
+    return temporal_zdt_create(ctx, sec, ns, &tz);
+}
+
+static MBJSValue temporal_zdt_from_value(MBJSContext *ctx, MBJSValueConst v)
+{
+    if (MBJS_IsObject(v)) {
+        TemporalZonedDateTimeValue *d = MBJS_GetOpaque(v, temporal_zoneddatetime_class_id);
+        if (d)
+            return temporal_zdt_create(ctx, d->sec, d->ns, &d->tz);
+    }
+    if (MBJS_IsString(v)) {
+        const char *s = MBJS_ToCString(ctx, v);
+        MBJSValue ret;
+        if (!s)
+            return MBJS_EXCEPTION;
+        ret = temporal_zdt_parse_string(ctx, s);
+        MBJS_FreeCString(ctx, s);
+        return ret;
+    }
+    if (MBJS_IsObject(v))
+        return temporal_zdt_from_bag(ctx, v);
+    return MBJS_ThrowTypeError(ctx, "invalid value for Temporal.ZonedDateTime");
+}
+
+static MBJSValue temporal_zdt_constructor(MBJSContext *ctx, MBJSValueConst new_target,
+                                          int argc, MBJSValueConst *argv)
+{
+    int64_t sec;
+    int32_t ns;
+    TemporalTimeZoneValue tz;
+    MBJSValue proto;
+
+    proto = MBJS_GetPropertyStr(ctx, new_target, "prototype");
+    if (MBJS_IsException(proto))
+        return proto;
+    if (!MBJS_IsObject(proto)) {
+        MBJS_FreeValue(ctx, proto);
+        return MBJS_ThrowTypeError(ctx, "not a constructor");
+    }
+    MBJS_FreeValue(ctx, proto);
+    if (temporal_to_bigint_parts(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &sec, &ns))
+        return MBJS_EXCEPTION;
+    if (!temporal_in_range(sec, ns))
+        return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
+    if (temporal_tz_parse(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED, &tz))
+        return MBJS_EXCEPTION;
+    if (temporal_zdt_check_calendar(ctx, argc > 2 ? argv[2] : MBJS_UNDEFINED))
+        return MBJS_EXCEPTION;
+    return temporal_zdt_create(ctx, sec, ns, &tz);
+}
+
+static MBJSValue temporal_zdt_from(MBJSContext *ctx, MBJSValueConst this_val,
+                                   int argc, MBJSValueConst *argv)
+{
+    (void)this_val;
+    return temporal_zdt_from_value(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+}
+
+static MBJSValue temporal_zdt_compare(MBJSContext *ctx, MBJSValueConst this_val,
+                                      int argc, MBJSValueConst *argv)
+{
+    MBJSValue a, b;
+    TemporalZonedDateTimeValue *da, *db;
+    int ret;
+
+    (void)this_val;
+    a = temporal_zdt_from_value(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(a))
+        return a;
+    b = temporal_zdt_from_value(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(b)) {
+        MBJS_FreeValue(ctx, a);
+        return b;
+    }
+    da = MBJS_GetOpaque(a, temporal_zoneddatetime_class_id);
+    db = MBJS_GetOpaque(b, temporal_zoneddatetime_class_id);
+    if (da->sec != db->sec)
+        ret = da->sec < db->sec ? -1 : 1;
+    else
+        ret = da->ns < db->ns ? -1 : da->ns > db->ns;
+    MBJS_FreeValue(ctx, a);
+    MBJS_FreeValue(ctx, b);
+    return MBJS_NewInt32(ctx, ret);
+}
+
+static MBJSValue temporal_zdt_getter(MBJSContext *ctx, MBJSValueConst this_val, int magic)
+{
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+    int64_t days, sod, off;
+    int y = 0, m = 0, dd = 0;
+    int32_t h, mi, s, ms, us, ns;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    temporal_zdt_local(d, &days, &sod);
+    intl_civil_from_days((long long)days, &y, &m, &dd);
+    h = (int32_t)(sod / 3600);
+    mi = (int32_t)(sod % 3600 / 60);
+    s = (int32_t)(sod % 60);
+    ms = d->ns / 1000000;
+    us = d->ns % 1000000 / 1000;
+    ns = d->ns % 1000;
+    off = temporal_tz_offset_sec(&d->tz, d->sec);
+    switch (magic) {
+    case ZDT_YEAR: return MBJS_NewInt64(ctx, y);
+    case ZDT_MONTH: return MBJS_NewInt64(ctx, m);
+    case ZDT_MONTH_CODE: {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "M%02d", m);
+        return MBJS_NewString(ctx, buf);
+    }
+    case ZDT_DAY: return MBJS_NewInt64(ctx, dd);
+    case ZDT_HOUR: return MBJS_NewInt32(ctx, h);
+    case ZDT_MINUTE: return MBJS_NewInt32(ctx, mi);
+    case ZDT_SECOND: return MBJS_NewInt32(ctx, s);
+    case ZDT_MILLISECOND: return MBJS_NewInt32(ctx, ms);
+    case ZDT_MICROSECOND: return MBJS_NewInt32(ctx, us);
+    case ZDT_NANOSECOND: return MBJS_NewInt32(ctx, ns);
+    case ZDT_OFFSET_NANOSECONDS: return MBJS_NewInt64(ctx, off * 1000000000LL);
+    case ZDT_OFFSET: {
+        char buf[16];
+        temporal_format_offset(buf, off);
+        return MBJS_NewString(ctx, buf);
+    }
+    case ZDT_EPOCH_MS: return MBJS_NewInt64(ctx, d->sec * 1000 + d->ns / 1000000);
+    case ZDT_EPOCH_NS: return temporal_parts_to_bigint(ctx, d->sec, d->ns);
+    case ZDT_CALENDAR_ID: return MBJS_NewString(ctx, "iso8601");
+    case ZDT_TIME_ZONE_ID: return MBJS_NewString(ctx, d->tz.id);
+    case ZDT_DAY_OF_WEEK: return MBJS_NewInt32(ctx, (int)(((days % 7) + 7 + 3) % 7) + 1);
+    case ZDT_DAY_OF_YEAR:
+        return MBJS_NewInt64(ctx, days - intl_days_from_civil(y, 1, 1) + 1);
+    case ZDT_WEEK_OF_YEAR: {
+        int week, wy;
+        temporal_iso_week_of_year(days, &week, &wy);
+        return MBJS_NewInt32(ctx, week);
+    }
+    case ZDT_YEAR_OF_WEEK: {
+        int week, wy;
+        temporal_iso_week_of_year(days, &week, &wy);
+        return MBJS_NewInt64(ctx, wy);
+    }
+    case ZDT_DAYS_IN_MONTH: return MBJS_NewInt32(ctx, temporal_days_in_month(y, m));
+    case ZDT_DAYS_IN_YEAR:
+        return MBJS_NewInt32(ctx, (int)(intl_days_from_civil(y + 1, 1, 1) -
+                                        intl_days_from_civil(y, 1, 1)));
+    case ZDT_MONTHS_IN_YEAR: return MBJS_NewInt32(ctx, 12);
+    case ZDT_IN_LEAP_YEAR: {
+        int dy = (int)(intl_days_from_civil(y + 1, 1, 1) - intl_days_from_civil(y, 1, 1));
+        return MBJS_NewBool(ctx, dy == 366);
+    }
+    case ZDT_HOURS_IN_DAY: {
+        int64_t o0 = temporal_tz_offset_sec(&d->tz, days * TEMPORAL_DAY_SEC);
+        int64_t o1 = temporal_tz_offset_sec(&d->tz, (days + 1) * TEMPORAL_DAY_SEC - 1);
+        return MBJS_NewFloat64(ctx, (double)(24 + (o0 - o1) / 3600));
+    }
+    case ZDT_ERA:
+    case ZDT_ERA_YEAR:
+        return MBJS_UNDEFINED;
+    }
+    return MBJS_UNDEFINED;
+}
+
+static MBJSValue temporal_zdt_to_plain_date(MBJSContext *ctx, MBJSValueConst this_val,
+                             int argc, MBJSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+    int64_t days, sod;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    temporal_zdt_local(d, &days, &sod);
+    return temporal_plaindate_new(ctx, days);
+}
+
+static MBJSValue temporal_zdt_to_plain_time(MBJSContext *ctx, MBJSValueConst this_val,
+                             int argc, MBJSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+    int64_t days, sod, f[6];
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    temporal_zdt_local(d, &days, &sod);
+    f[0] = sod / 3600;
+    f[1] = sod % 3600 / 60;
+    f[2] = sod % 60;
+    f[3] = d->ns / 1000000;
+    f[4] = d->ns % 1000000 / 1000;
+    f[5] = d->ns % 1000;
+    return temporal_plaintime_new(ctx, f);
+}
+
+static MBJSValue temporal_zdt_to_plain_datetime(MBJSContext *ctx, MBJSValueConst this_val,
+                             int argc, MBJSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+    int64_t days, sod;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    temporal_zdt_local(d, &days, &sod);
+    return temporal_plaindatetime_new(ctx, days, sod, d->ns);
+}
+
+static MBJSValue temporal_zdt_to_instant(MBJSContext *ctx, MBJSValueConst this_val,
+                             int argc, MBJSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    return temporal_instant_create(ctx, d->sec, d->ns);
+}
+
+static MBJSValue temporal_zdt_get_time_zone_transition(MBJSContext *ctx,
+                                                       MBJSValueConst this_val,
+                                                       int argc, MBJSValueConst *argv)
+{
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+    const char *s;
+    int64_t tt;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    s = MBJS_ToCString(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (!s)
+        return MBJS_EXCEPTION;
+    if (!strcmp(s, "next"))
+        tt = temporal_tz_find_transition(&d->tz, d->sec, 1);
+    else if (!strcmp(s, "previous"))
+        tt = temporal_tz_find_transition(&d->tz, d->sec, -1);
+    else {
+        MBJS_FreeCString(ctx, s);
+        return MBJS_ThrowRangeError(ctx, "direction must be \"next\" or \"previous\"");
+    }
+    MBJS_FreeCString(ctx, s);
+    if (tt == INT64_MIN)
+        return MBJS_NULL;
+    return temporal_zdt_create(ctx, tt, 0, &d->tz);
+}
+
+static MBJSValue temporal_zdt_with(MBJSContext *ctx, MBJSValueConst this_val,
+                                   int argc, MBJSValueConst *argv)
+{
+    static const char *const field_names[] = {
+        "year", "month", "monthCode", "day", "hour", "minute", "second",
+        "millisecond", "microsecond", "nanosecond",
+    };
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+    MBJSValue bag = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValue options;
+    int64_t days, sod, y, m, dd, ndays, tf[6], wall, sec;
+    int64_t ddef[3], tdef[6];
+    int32_t ns;
+    int overflow = TEMPORAL_OVERFLOW_CONSTRAIN, mode = 0, any = 0, i, y0, m0, d0;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (!MBJS_IsObject(bag))
+        return MBJS_ThrowTypeError(ctx, "argument must be an object");
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_overflow_option(ctx, options, &overflow) ||
+        temporal_zdt_disamb_mode(ctx, options, &mode)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    for (i = 0; i < (int)countof(field_names); i++) {
+        MBJSValue pv = MBJS_GetPropertyStr(ctx, bag, field_names[i]);
+        if (MBJS_IsException(pv))
+            return pv;
+        if (!MBJS_IsUndefined(pv))
+            any = 1;
+        MBJS_FreeValue(ctx, pv);
+    }
+    if (!any)
+        return MBJS_ThrowTypeError(ctx, "invalid bag: no supported fields");
+    temporal_zdt_local(d, &days, &sod);
+    intl_civil_from_days((long long)days, &y0, &m0, &d0);
+    ddef[0] = y0;
+    ddef[1] = m0;
+    ddef[2] = d0;
+    tdef[0] = sod / 3600;
+    tdef[1] = sod % 3600 / 60;
+    tdef[2] = sod % 60;
+    tdef[3] = d->ns / 1000000;
+    tdef[4] = d->ns % 1000000 / 1000;
+    tdef[5] = d->ns % 1000;
+    if (temporal_resolve_date_fields(ctx, bag, overflow, ddef, false, &y, &m, &dd))
+        return MBJS_EXCEPTION;
+    if (temporal_resolve_time_fields(ctx, bag, overflow, tdef, tf))
+        return MBJS_EXCEPTION;
+    if (temporal_date_days_from_fields(ctx, y, m, dd, &ndays))
+        return MBJS_EXCEPTION;
+    wall = ndays * TEMPORAL_DAY_SEC + tf[0] * 3600 + tf[1] * 60 + tf[2];
+    ns = (int32_t)(tf[3] * 1000000 + tf[4] * 1000 + tf[5]);
+    if (temporal_zdt_resolve(ctx, &d->tz, wall, mode, &sec))
+        return MBJS_EXCEPTION;
+    if (!temporal_in_range(sec, ns))
+        return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
+    return temporal_zdt_create(ctx, sec, ns, &d->tz);
+}
+
+static MBJSValue temporal_zdt_with_time_zone(MBJSContext *ctx, MBJSValueConst this_val,
+                                             int argc, MBJSValueConst *argv)
+{
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+    TemporalTimeZoneValue tz;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (temporal_tz_parse(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &tz))
+        return MBJS_EXCEPTION;
+    return temporal_zdt_create(ctx, d->sec, d->ns, &tz);
+}
+
+static MBJSValue temporal_zdt_with_calendar(MBJSContext *ctx, MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv)
+{
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (temporal_zdt_check_calendar(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED))
+        return MBJS_EXCEPTION;
+    return temporal_zdt_create(ctx, d->sec, d->ns, &d->tz);
+}
+
+static MBJSValue temporal_zdt_with_plain_time(MBJSContext *ctx, MBJSValueConst this_val,
+                                              int argc, MBJSValueConst *argv)
+{
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+    int64_t days, sod, pt[6], nsod, wall, sec;
+    int32_t ns;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    temporal_zdt_local(d, &days, &sod);
+    if (argc > 0 && !MBJS_IsUndefined(argv[0])) {
+        if (temporal_plaintime_from_value(ctx, argv[0], TEMPORAL_OVERFLOW_CONSTRAIN, pt))
+            return MBJS_EXCEPTION;
+        nsod = pt[0] * 3600 + pt[1] * 60 + pt[2];
+        ns = (int32_t)(pt[3] * 1000000 + pt[4] * 1000 + pt[5]);
+    } else {
+        nsod = 0;
+        ns = 0;
+    }
+    wall = days * TEMPORAL_DAY_SEC + nsod;
+    if (temporal_zdt_resolve(ctx, &d->tz, wall, 0, &sec))
+        return MBJS_EXCEPTION;
+    if (!temporal_in_range(sec, ns))
+        return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
+    return temporal_zdt_create(ctx, sec, ns, &d->tz);
+}
+
+static MBJSValue temporal_zdt_add_fields(MBJSContext *ctx, const TemporalZonedDateTimeValue *d,
+                                         const double *fv, int sign, int overflow)
+{
+    int64_t days, sod, ndays, wall, mid, sec, time_sec, time_ns, total_ns, carry;
+    int32_t ns;
+    TemporalDurationFields tmp;
+
+    temporal_zdt_local(d, &days, &sod);
+    if (fv[TD_YEARS] || fv[TD_MONTHS] || fv[TD_WEEKS] || fv[TD_DAYS]) {
+        double df[10] = { fv[TD_YEARS], fv[TD_MONTHS], fv[TD_WEEKS], fv[TD_DAYS],
+                          0, 0, 0, 0, 0, 0 };
+        MBJSValue date_dur, pd, opts, new_pd;
+        MBJSValueConst args[2];
+        TemporalPlainDateValue *pdv;
+
+        date_dur = temporal_duration_create(ctx, df);
+        if (MBJS_IsException(date_dur))
+            return date_dur;
+        pd = temporal_plaindate_new(ctx, days);
+        if (MBJS_IsException(pd)) {
+            MBJS_FreeValue(ctx, date_dur);
+            return pd;
+        }
+        opts = MBJS_NewObject(ctx);
+        if (MBJS_IsException(opts)) {
+            MBJS_FreeValue(ctx, date_dur);
+            MBJS_FreeValue(ctx, pd);
+            return opts;
+        }
+        MBJS_SetPropertyStr(ctx, opts, "overflow",
+                            MBJS_NewString(ctx,
+                                overflow == TEMPORAL_OVERFLOW_REJECT ? "reject" : "constrain"));
+        args[0] = date_dur;
+        args[1] = opts;
+        new_pd = temporal_plaindate_add_subtract(ctx, pd, 2, args, sign);
+        MBJS_FreeValue(ctx, date_dur);
+        MBJS_FreeValue(ctx, pd);
+        MBJS_FreeValue(ctx, opts);
+        if (MBJS_IsException(new_pd))
+            return new_pd;
+        pdv = temporal_plaindate_opaque(ctx, new_pd);
+        ndays = pdv->days;
+        MBJS_FreeValue(ctx, new_pd);
+    } else {
+        ndays = days;
+    }
+    memcpy(tmp.v, fv, sizeof(tmp.v));
+    temporal_duration_time_parts(&tmp, sign, &time_sec, &time_ns);
+    wall = ndays * TEMPORAL_DAY_SEC + sod;
+    if (temporal_zdt_resolve(ctx, &d->tz, wall, 0, &mid))
+        return MBJS_EXCEPTION;
+    total_ns = (int64_t)d->ns + time_ns;
+    carry = temporal_floor_div(total_ns, TEMPORAL_NS_PER_SEC);
+    sec = mid + time_sec + carry;
+    ns = (int32_t)(total_ns - carry * TEMPORAL_NS_PER_SEC);
+    if (!temporal_in_range(sec, ns))
+        return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
+    return temporal_zdt_create(ctx, sec, ns, &d->tz);
+}
+
+static MBJSValue temporal_zdt_add_subtract(MBJSContext *ctx, MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv, int sign)
+{
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+    TemporalDurationFields dur;
+    MBJSValue options;
+    int overflow = TEMPORAL_OVERFLOW_CONSTRAIN;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (temporal_to_duration(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &dur))
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_overflow_option(ctx, options, &overflow)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    return temporal_zdt_add_fields(ctx, d, dur.v, sign, overflow);
+}
+
+static MBJSValue temporal_zdt_add(MBJSContext *ctx, MBJSValueConst this_val,
+                                  int argc, MBJSValueConst *argv)
+{
+    return temporal_zdt_add_subtract(ctx, this_val, argc, argv, 1);
+}
+
+static MBJSValue temporal_zdt_subtract(MBJSContext *ctx, MBJSValueConst this_val,
+                                       int argc, MBJSValueConst *argv)
+{
+    return temporal_zdt_add_subtract(ctx, this_val, argc, argv, -1);
+}
+
+static MBJSValue temporal_zdt_until_since(MBJSContext *ctx, MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv, int since)
+{
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+    TemporalZonedDateTimeValue *b;
+    MBJSValue other, options, date_dur, mid;
+    int64_t largest = TD_HOURS;
+    int64_t adays, asod, bdays, bsod, dsec;
+    int32_t dns;
+    double fields[10] = { 0 };
+    int u;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    other = temporal_zdt_from_value(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(other))
+        return other;
+    b = MBJS_GetOpaque(other, temporal_zoneddatetime_class_id);
+    options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options)) {
+        MBJS_FreeValue(ctx, other);
+        return options;
+    }
+    if (temporal_get_unit_option(ctx, options, "largestUnit", true, &u)) {
+        MBJS_FreeValue(ctx, other);
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    if (u != -2)
+        largest = u;
+    MBJS_FreeValue(ctx, options);
+    if (since) {
+        TemporalZonedDateTimeValue *tmp = d;
+        d = b;
+        b = tmp;
+    }
+    if (largest == TD_YEARS || largest == TD_MONTHS || largest == TD_WEEKS || largest == TD_DAYS) {
+        const char *uname = largest == TD_YEARS ? "year" : largest == TD_MONTHS ? "month" :
+                            largest == TD_WEEKS ? "week" : "day";
+        MBJSValue pa, pb, popts;
+        MBJSValueConst args[2];
+
+        temporal_zdt_local(d, &adays, &asod);
+        temporal_zdt_local(b, &bdays, &bsod);
+        (void)asod;
+        (void)bsod;
+        pa = temporal_plaindate_new(ctx, adays);
+        if (MBJS_IsException(pa)) {
+            MBJS_FreeValue(ctx, other);
+            return pa;
+        }
+        pb = temporal_plaindate_new(ctx, bdays);
+        if (MBJS_IsException(pb)) {
+            MBJS_FreeValue(ctx, other);
+            MBJS_FreeValue(ctx, pa);
+            return pb;
+        }
+        popts = MBJS_NewObject(ctx);
+        if (MBJS_IsException(popts)) {
+            MBJS_FreeValue(ctx, other);
+            MBJS_FreeValue(ctx, pa);
+            MBJS_FreeValue(ctx, pb);
+            return popts;
+        }
+        MBJS_SetPropertyStr(ctx, popts, "largestUnit", MBJS_NewString(ctx, uname));
+        args[0] = pb;
+        args[1] = popts;
+        date_dur = temporal_plaindate_until_since(ctx, pa, 2, args, 0);
+        MBJS_FreeValue(ctx, pa);
+        MBJS_FreeValue(ctx, pb);
+        MBJS_FreeValue(ctx, popts);
+        if (MBJS_IsException(date_dur)) {
+            MBJS_FreeValue(ctx, other);
+            return date_dur;
+        }
+        {
+            TemporalDurationFields *df = temporal_duration_opaque(ctx, date_dur);
+            memcpy(fields, df->v, sizeof(fields));
+        }
+        MBJS_FreeValue(ctx, date_dur);
+        mid = temporal_zdt_add_fields(ctx, d, fields, 1, TEMPORAL_OVERFLOW_CONSTRAIN);
+        if (MBJS_IsException(mid)) {
+            MBJS_FreeValue(ctx, other);
+            return mid;
+        }
+        {
+            TemporalZonedDateTimeValue *md = MBJS_GetOpaque(mid, temporal_zoneddatetime_class_id);
+            int64_t mid_sec = md->sec;
+            int32_t mid_ns = md->ns;
+            MBJSValue rem;
+            TemporalDurationFields *rf;
+
+            MBJS_FreeValue(ctx, mid);
+            dsec = b->sec - mid_sec;
+            dns = b->ns - mid_ns;
+            {
+                int64_t carry = temporal_floor_div(dns, TEMPORAL_NS_PER_SEC);
+                dsec += carry;
+                dns = (int32_t)(dns - carry * TEMPORAL_NS_PER_SEC);
+            }
+            rem = temporal_duration_from_diff(ctx, dsec, dns, TD_HOURS);
+            if (MBJS_IsException(rem)) {
+                MBJS_FreeValue(ctx, other);
+                return rem;
+            }
+            rf = temporal_duration_opaque(ctx, rem);
+            {
+                int i;
+                for (i = 0; i < 10; i++)
+                    fields[i] += rf->v[i];
+            }
+            MBJS_FreeValue(ctx, rem);
+        }
+    } else {
+        MBJSValue rem;
+        dsec = b->sec - d->sec;
+        dns = b->ns - d->ns;
+        {
+            int64_t carry = temporal_floor_div(dns, TEMPORAL_NS_PER_SEC);
+            dsec += carry;
+            dns = (int32_t)(dns - carry * TEMPORAL_NS_PER_SEC);
+        }
+        rem = temporal_duration_from_diff(ctx, dsec, dns, largest);
+        MBJS_FreeValue(ctx, other);
+        return rem;
+    }
+    MBJS_FreeValue(ctx, other);
+    return temporal_duration_create(ctx, fields);
+}
+
+static MBJSValue temporal_zdt_until(MBJSContext *ctx, MBJSValueConst this_val,
+                                    int argc, MBJSValueConst *argv)
+{
+    return temporal_zdt_until_since(ctx, this_val, argc, argv, 0);
+}
+
+static MBJSValue temporal_zdt_since(MBJSContext *ctx, MBJSValueConst this_val,
+                                    int argc, MBJSValueConst *argv)
+{
+    return temporal_zdt_until_since(ctx, this_val, argc, argv, 1);
+}
+
+static MBJSValue temporal_zdt_round(MBJSContext *ctx, MBJSValueConst this_val,
+                                    int argc, MBJSValueConst *argv)
+{
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+    MBJSValue options;
+    int64_t inc = 1, sec, ns64, wall, mid;
+    int32_t ns;
+    int smallest = -1, mode = 0;
+    static const int64_t unit_ns[] = { 0, 0, 0, 0,
+        3600LL * 1000000000LL, 60000000000LL, TEMPORAL_NS_PER_SEC,
+        1000000, 1000, 1 };
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    options = temporal_get_options(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &smallest) ||
+        temporal_get_increment_option(ctx, options, &inc) ||
+        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_HALF_EXPAND, &mode)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    if (smallest == -1) {
+        MBJS_ThrowRangeError(ctx, "smallestUnit is required");
+        return MBJS_EXCEPTION;
+    }
+    if (smallest < TD_DAYS) {
+        MBJS_ThrowRangeError(ctx, "smallestUnit must be day or smaller for ZonedDateTime.round");
+        return MBJS_EXCEPTION;
+    }
+    if (smallest == TD_DAYS) {
+        int64_t ddays, dsod, o0, o1, day_len, rsec = 0, rns = 0, wall_d;
+        temporal_zdt_local(d, &ddays, &dsod);
+        o0 = temporal_tz_offset_sec(&d->tz, ddays * TEMPORAL_DAY_SEC);
+        o1 = temporal_tz_offset_sec(&d->tz, (ddays + 1) * TEMPORAL_DAY_SEC - 1);
+        day_len = TEMPORAL_DAY_SEC + (o0 - o1);
+        rsec = dsod;
+        rns = d->ns;
+        temporal_round_parts_positive(&rsec, &rns, day_len * TEMPORAL_NS_PER_SEC * inc, mode);
+        wall_d = ddays * TEMPORAL_DAY_SEC + rsec;
+        if (rns != 0)
+            wall_d += temporal_floor_div(rns, TEMPORAL_NS_PER_SEC);
+        if (temporal_zdt_resolve(ctx, &d->tz, wall_d, 0, &mid))
+            return MBJS_EXCEPTION;
+        if (!temporal_in_range(mid, 0))
+            return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
+        return temporal_zdt_create(ctx, mid, 0, &d->tz);
+    }
+    if (smallest == TD_HOURS && inc > 24)
+        inc = 24;
+    inc = inc * unit_ns[smallest];
+    sec = d->sec;
+    ns64 = d->ns;
+    temporal_round_parts_positive(&sec, &ns64, inc, mode);
+    ns = (int32_t)ns64;
+    wall = sec + temporal_tz_offset_sec(&d->tz, sec);
+    if (temporal_zdt_resolve(ctx, &d->tz, wall, 0, &mid))
+        return MBJS_EXCEPTION;
+    if (!temporal_in_range(mid, ns))
+        return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
+    return temporal_zdt_create(ctx, mid, ns, &d->tz);
+}
+
+static MBJSValue temporal_zdt_start_of_day(MBJSContext *ctx, MBJSValueConst this_val,
+                                      int argc, MBJSValueConst *argv)
+{
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+    int64_t days, sod, sec;
+
+    (void)argc;
+    (void)argv;
+    if (!d)
+        return MBJS_EXCEPTION;
+    temporal_zdt_local(d, &days, &sod);
+    if (temporal_zdt_resolve(ctx, &d->tz, days * TEMPORAL_DAY_SEC, 0, &sec))
+        return MBJS_EXCEPTION;
+    return temporal_zdt_create(ctx, sec, 0, &d->tz);
+}
+
+static MBJSValue temporal_zdt_equals(MBJSContext *ctx, MBJSValueConst this_val,
+                                     int argc, MBJSValueConst *argv)
+{
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+    MBJSValue other;
+    TemporalZonedDateTimeValue *o;
+    int eq;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    other = temporal_zdt_from_value(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(other))
+        return other;
+    o = MBJS_GetOpaque(other, temporal_zoneddatetime_class_id);
+    eq = d->sec == o->sec && d->ns == o->ns && !strcmp(d->tz.id, o->tz.id);
+    MBJS_FreeValue(ctx, other);
+    return MBJS_NewBool(ctx, eq);
+}
+
+static MBJSValue temporal_zdt_to_string_opts(MBJSContext *ctx, MBJSValueConst this_val,
+                                             int argc, MBJSValueConst *argv, int json)
+{
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+    MBJSValue options = MBJS_UNDEFINED;
+    char buf[160], off_opt[16] = "auto", tzn_opt[16] = "auto", cal_opt[16] = "auto";
+    int fsd = -2, mode = TEMPORAL_ROUND_TRUNC, smallest = -1, precision, ret = -1;
+    int64_t inc = 1, sec, ns;
+    int32_t off;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (!json) {
+        options = temporal_get_options(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+        if (MBJS_IsException(options))
+            return options;
+        if (temporal_get_fractional_digits(ctx, options, &fsd) ||
+            temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_TRUNC, &mode) ||
+            temporal_get_unit_option(ctx, options, "smallestUnit", false, &smallest) ||
+            temporal_get_string_option(ctx, options, "offset", "auto",
+                                       off_opt, sizeof(off_opt)) ||
+            temporal_get_string_option(ctx, options, "timeZoneName", "auto",
+                                       tzn_opt, sizeof(tzn_opt)) ||
+            temporal_get_string_option(ctx, options, "calendarName", "auto",
+                                       cal_opt, sizeof(cal_opt)))
+            goto done;
+    }
+    if (strcmp(off_opt, "auto") && strcmp(off_opt, "never")) {
+        MBJS_ThrowRangeError(ctx, "invalid offset option: %s", off_opt);
+        goto done;
+    }
+    if (strcmp(tzn_opt, "auto") && strcmp(tzn_opt, "never") && strcmp(tzn_opt, "critical")) {
+        MBJS_ThrowRangeError(ctx, "invalid timeZoneName option: %s", tzn_opt);
+        goto done;
+    }
+    if (strcmp(cal_opt, "auto") && strcmp(cal_opt, "always") &&
+        strcmp(cal_opt, "never") && strcmp(cal_opt, "critical")) {
+        MBJS_ThrowRangeError(ctx, "invalid calendarName option: %s", cal_opt);
+        goto done;
+    }
+    if (smallest != -1 && smallest <= TD_DAYS) {
+        MBJS_ThrowRangeError(ctx, "smallestUnit must be a time unit for ZonedDateTime.toString");
+        goto done;
+    }
+    if (smallest == TD_HOURS) {
+        MBJS_ThrowRangeError(ctx, "smallestUnit hour is not supported by ZonedDateTime.toString");
+        goto done;
+    }
+    if (smallest == TD_MINUTES) {
+        precision = -1;
+        inc = 60000000000LL;
+    } else if (smallest == TD_SECONDS) {
+        precision = 0;
+        inc = TEMPORAL_NS_PER_SEC;
+    } else if (smallest == TD_MS) {
+        precision = 3;
+        inc = 1000000;
+    } else if (smallest == TD_US) {
+        precision = 6;
+        inc = 1000;
+    } else if (smallest == TD_NS) {
+        precision = 9;
+        inc = 1;
+    } else if (fsd == -2) {
+        precision = -2;
+        inc = 1;
+    } else if (fsd == 0) {
+        precision = 0;
+        inc = TEMPORAL_NS_PER_SEC;
+    } else {
+        precision = fsd;
+        inc = temporal_pow10(9 - fsd);
+    }
+    sec = d->sec;
+    ns = d->ns;
+    temporal_round_parts_positive(&sec, &ns, inc, mode);
+    off = temporal_tz_offset_sec(&d->tz, sec);
+    temporal_format_iso(buf, sec + off, (int32_t)ns, precision);
+    {
+        size_t len = strlen(buf);
+        if (len > 0 && buf[len - 1] == 'Z')
+            buf[len - 1] = '\0';
+    }
+    if (!strcmp(off_opt, "auto")) {
+        char obuf[16];
+        temporal_format_offset(obuf, off);
+        strncat(buf, obuf, sizeof(buf) - strlen(buf) - 1);
+    }
+    if (strcmp(tzn_opt, "never")) {
+        strncat(buf, strcmp(tzn_opt, "critical") ? "[" : "[!", sizeof(buf) - strlen(buf) - 1);
+        strncat(buf, d->tz.id, sizeof(buf) - strlen(buf) - 1);
+        strncat(buf, "]", sizeof(buf) - strlen(buf) - 1);
+    }
+    if (!strcmp(cal_opt, "always") || !strcmp(cal_opt, "critical")) {
+        strncat(buf, strcmp(cal_opt, "critical") ? "[u-ca=iso8601]" : "[!u-ca=iso8601]",
+                sizeof(buf) - strlen(buf) - 1);
+    }
+    ret = 0;
+done:
+    MBJS_FreeValue(ctx, options);
+    if (ret)
+        return MBJS_EXCEPTION;
+    return MBJS_NewString(ctx, buf);
+}
+
+static MBJSValue temporal_zdt_to_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                        int argc, MBJSValueConst *argv)
+{
+    return temporal_zdt_to_string_opts(ctx, this_val, argc, argv, 0);
+}
+
+static MBJSValue temporal_zdt_to_json(MBJSContext *ctx, MBJSValueConst this_val,
+                                      int argc, MBJSValueConst *argv)
+{
+    return temporal_zdt_to_string_opts(ctx, this_val, argc, argv, 1);
+}
+
+static MBJSValue temporal_zdt_value_of(MBJSContext *ctx, MBJSValueConst this_val,
+                                       int argc, MBJSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return MBJS_ThrowTypeError(ctx,
+        "Do not use Temporal.ZonedDateTime.prototype.valueOf; use Temporal.ZonedDateTime.compare for comparison");
+}
+
+static const MBJSCFunctionListEntry temporal_zoneddatetime_proto_funcs[] = {
+    MBJS_CGETSET_MAGIC_DEF("year", temporal_zdt_getter, NULL, ZDT_YEAR),
+    MBJS_CGETSET_MAGIC_DEF("month", temporal_zdt_getter, NULL, ZDT_MONTH),
+    MBJS_CGETSET_MAGIC_DEF("monthCode", temporal_zdt_getter, NULL, ZDT_MONTH_CODE),
+    MBJS_CGETSET_MAGIC_DEF("day", temporal_zdt_getter, NULL, ZDT_DAY),
+    MBJS_CGETSET_MAGIC_DEF("hour", temporal_zdt_getter, NULL, ZDT_HOUR),
+    MBJS_CGETSET_MAGIC_DEF("minute", temporal_zdt_getter, NULL, ZDT_MINUTE),
+    MBJS_CGETSET_MAGIC_DEF("second", temporal_zdt_getter, NULL, ZDT_SECOND),
+    MBJS_CGETSET_MAGIC_DEF("millisecond", temporal_zdt_getter, NULL, ZDT_MILLISECOND),
+    MBJS_CGETSET_MAGIC_DEF("microsecond", temporal_zdt_getter, NULL, ZDT_MICROSECOND),
+    MBJS_CGETSET_MAGIC_DEF("nanosecond", temporal_zdt_getter, NULL, ZDT_NANOSECOND),
+    MBJS_CGETSET_MAGIC_DEF("offsetNanoseconds", temporal_zdt_getter, NULL, ZDT_OFFSET_NANOSECONDS),
+    MBJS_CGETSET_MAGIC_DEF("offset", temporal_zdt_getter, NULL, ZDT_OFFSET),
+    MBJS_CGETSET_MAGIC_DEF("epochMilliseconds", temporal_zdt_getter, NULL, ZDT_EPOCH_MS),
+    MBJS_CGETSET_MAGIC_DEF("epochNanoseconds", temporal_zdt_getter, NULL, ZDT_EPOCH_NS),
+    MBJS_CGETSET_MAGIC_DEF("calendarId", temporal_zdt_getter, NULL, ZDT_CALENDAR_ID),
+    MBJS_CGETSET_MAGIC_DEF("timeZoneId", temporal_zdt_getter, NULL, ZDT_TIME_ZONE_ID),
+    MBJS_CGETSET_MAGIC_DEF("dayOfWeek", temporal_zdt_getter, NULL, ZDT_DAY_OF_WEEK),
+    MBJS_CGETSET_MAGIC_DEF("dayOfYear", temporal_zdt_getter, NULL, ZDT_DAY_OF_YEAR),
+    MBJS_CGETSET_MAGIC_DEF("weekOfYear", temporal_zdt_getter, NULL, ZDT_WEEK_OF_YEAR),
+    MBJS_CGETSET_MAGIC_DEF("yearOfWeek", temporal_zdt_getter, NULL, ZDT_YEAR_OF_WEEK),
+    MBJS_CGETSET_MAGIC_DEF("daysInMonth", temporal_zdt_getter, NULL, ZDT_DAYS_IN_MONTH),
+    MBJS_CGETSET_MAGIC_DEF("daysInYear", temporal_zdt_getter, NULL, ZDT_DAYS_IN_YEAR),
+    MBJS_CGETSET_MAGIC_DEF("monthsInYear", temporal_zdt_getter, NULL, ZDT_MONTHS_IN_YEAR),
+    MBJS_CGETSET_MAGIC_DEF("inLeapYear", temporal_zdt_getter, NULL, ZDT_IN_LEAP_YEAR),
+    MBJS_CGETSET_MAGIC_DEF("hoursInDay", temporal_zdt_getter, NULL, ZDT_HOURS_IN_DAY),
+    MBJS_CGETSET_MAGIC_DEF("era", temporal_zdt_getter, NULL, ZDT_ERA),
+    MBJS_CGETSET_MAGIC_DEF("eraYear", temporal_zdt_getter, NULL, ZDT_ERA_YEAR),
+    MBJS_CFUNC_DEF("with", 1, temporal_zdt_with),
+    MBJS_CFUNC_DEF("withTimeZone", 1, temporal_zdt_with_time_zone),
+    MBJS_CFUNC_DEF("withCalendar", 1, temporal_zdt_with_calendar),
+    MBJS_CFUNC_DEF("withPlainTime", 0, temporal_zdt_with_plain_time),
+    MBJS_CFUNC_DEF("add", 1, temporal_zdt_add),
+    MBJS_CFUNC_DEF("subtract", 1, temporal_zdt_subtract),
+    MBJS_CFUNC_DEF("until", 1, temporal_zdt_until),
+    MBJS_CFUNC_DEF("since", 1, temporal_zdt_since),
+    MBJS_CFUNC_DEF("round", 1, temporal_zdt_round),
+    MBJS_CFUNC_DEF("equals", 1, temporal_zdt_equals),
+    MBJS_CFUNC_DEF("startOfDay", 0, temporal_zdt_start_of_day),
+    MBJS_CFUNC_DEF("toPlainDate", 0, temporal_zdt_to_plain_date),
+    MBJS_CFUNC_DEF("toPlainTime", 0, temporal_zdt_to_plain_time),
+    MBJS_CFUNC_DEF("toPlainDateTime", 0, temporal_zdt_to_plain_datetime),
+    MBJS_CFUNC_DEF("toInstant", 0, temporal_zdt_to_instant),
+    MBJS_CFUNC_DEF("getTimeZoneTransition", 1, temporal_zdt_get_time_zone_transition),
+    MBJS_CFUNC_DEF("toString", 0, temporal_zdt_to_string),
+    MBJS_CFUNC_DEF("toLocaleString", 0, temporal_zdt_to_locale_string),
+    MBJS_CFUNC_DEF("toJSON", 0, temporal_zdt_to_json),
+    MBJS_CFUNC_DEF("valueOf", 0, temporal_zdt_value_of),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Temporal.ZonedDateTime",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static const MBJSCFunctionListEntry temporal_zoneddatetime_funcs[] = {
+    MBJS_CFUNC_DEF("from", 1, temporal_zdt_from),
+    MBJS_CFUNC_DEF("compare", 2, temporal_zdt_compare),
+};
+
+static const MBJSClassDef temporal_zoneddatetime_class_def = {
+    .class_name = "Temporal.ZonedDateTime",
+    .finalizer = temporal_zdt_finalizer,
+};
+
+/* ================= Temporal toLocaleString =================
+   Routes through the native Intl.DateTimeFormat (Duration through
+   Intl.DurationFormat).
+
+   Calendars: only ISO 8601 ("iso8601") is supported by this Temporal
+   implementation. Non-ISO calendar ids are rejected with a RangeError, both
+   at construction (e.g. PlainDate.from("2020-01-01[u-ca=hebrew]")) and in
+   toLocaleString options ({ calendar: "hebrew" }). Intl.DateTimeFormat data
+   covers en/id/de only; other locales fall back to en. */
+
+#define TL_F_DATE    1
+#define TL_F_TIME    2
+#define TL_F_YEAR    4
+#define TL_F_MONTH   8
+#define TL_F_DAY     16
+#define TL_F_WEEKDAY 32
+
+enum {
+    TL_KIND_FULL,
+    TL_KIND_DATE,
+    TL_KIND_TIME,
+    TL_KIND_YM,
+    TL_KIND_MD,
+};
+
+static MBJSValue temporal_locale_dtf(MBJSContext *ctx, int argc, MBJSValueConst *argv,
+                                     int *phas_tz)
+{
+    MBJSValue global, intl, ctor, fmt;
+    MBJSValueConst args[2];
+
+    *phas_tz = 0;
+    global = MBJS_GetGlobalObject(ctx);
+    if (MBJS_IsException(global))
+        return global;
+    ctor = MBJS_GetPropertyStr(ctx, global, "__mbjs_nativeDateTimeFormat");
+    if (MBJS_IsException(ctor)) {
+        MBJS_FreeValue(ctx, global);
+        return ctor;
+    }
+    if (MBJS_IsUndefined(ctor)) {
+        MBJS_FreeValue(ctx, ctor);
+        intl = MBJS_GetPropertyStr(ctx, global, "Intl");
+        if (MBJS_IsException(intl)) {
+            MBJS_FreeValue(ctx, global);
+            return intl;
+        }
+        ctor = MBJS_GetPropertyStr(ctx, intl, "DateTimeFormat");
+        MBJS_FreeValue(ctx, intl);
+        if (MBJS_IsException(ctor)) {
+            MBJS_FreeValue(ctx, global);
+            return ctor;
+        }
+    }
+    MBJS_FreeValue(ctx, global);
+    args[0] = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    args[1] = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    fmt = MBJS_CallConstructor(ctx, ctor, 2, args);
+    MBJS_FreeValue(ctx, ctor);
+    if (MBJS_IsException(fmt))
+        return fmt;
+    if (!MBJS_IsUndefined(args[1])) {
+        MBJSValue v = MBJS_GetPropertyStr(ctx, args[1], "timeZone");
+        if (MBJS_IsException(v)) {
+            MBJS_FreeValue(ctx, fmt);
+            return v;
+        }
+        if (!MBJS_IsUndefined(v))
+            *phas_tz = 1;
+        MBJS_FreeValue(ctx, v);
+        v = MBJS_GetPropertyStr(ctx, args[1], "calendar");
+        if (MBJS_IsException(v)) {
+            MBJS_FreeValue(ctx, fmt);
+            return v;
+        }
+        if (!MBJS_IsUndefined(v)) {
+            const char *cs = MBJS_ToCString(ctx, v);
+            int bad = !cs || strcmp(cs, "iso8601");
+            if (cs)
+                MBJS_FreeCString(ctx, cs);
+            MBJS_FreeValue(ctx, v);
+            if (bad) {
+                MBJS_FreeValue(ctx, fmt);
+                return MBJS_ThrowRangeError(ctx, "only the iso8601 calendar is supported");
+            }
+        } else {
+            MBJS_FreeValue(ctx, v);
+        }
+    }
+    return fmt;
+}
+
+static int temporal_locale_set_prop(MBJSContext *ctx, MBJSValue fmt, const char *name,
+                                   MBJSValue v)
+{
+    return MBJS_DefinePropertyValueStr(ctx, fmt, name, v,
+                                       MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE);
+}
+
+static int temporal_locale_force_utc(MBJSContext *ctx, MBJSValue fmt)
+{
+    if (temporal_locale_set_prop(ctx, fmt, "_zone", MBJS_NewInt32(ctx, -1)) < 0 ||
+        temporal_locale_set_prop(ctx, fmt, "_fixed", MBJS_NewInt32(ctx, 0)) < 0 ||
+        temporal_locale_set_prop(ctx, fmt, "_local", MBJS_NewBool(ctx, 0)) < 0)
+        return -1;
+    return 0;
+}
+
+static int temporal_locale_force_tz(MBJSContext *ctx, MBJSValue fmt,
+                                    const TemporalTimeZoneValue *tz)
+{
+    char lower[128];
+    const IntlDtfZone *z;
+    int fixed = intl_dtf_fixed_offset(tz->id);
+
+    if (fixed != -2147483647) {
+        if (temporal_locale_set_prop(ctx, fmt, "_zone", MBJS_NewInt32(ctx, -1)) < 0 ||
+            temporal_locale_set_prop(ctx, fmt, "_fixed", MBJS_NewInt32(ctx, fixed)) < 0 ||
+            temporal_locale_set_prop(ctx, fmt, "_local", MBJS_NewBool(ctx, 0)) < 0)
+            return -1;
+    } else {
+        intl_dtf_lower(tz->id, lower, sizeof(lower));
+        z = intl_dtf_zone_find(lower);
+        if (!z) {
+            MBJS_ThrowRangeError(ctx, "unsupported time zone: %s", tz->id);
+            return -1;
+        }
+        if (temporal_locale_set_prop(ctx, fmt, "_zone",
+                                    MBJS_NewInt32(ctx, (int)(z - intl_dtf_zones))) < 0 ||
+            temporal_locale_set_prop(ctx, fmt, "_fixed", MBJS_NewInt32(ctx, -2147483647)) < 0 ||
+            temporal_locale_set_prop(ctx, fmt, "_local", MBJS_NewBool(ctx, 0)) < 0)
+            return -1;
+    }
+    if (temporal_locale_set_prop(ctx, fmt, "_tz", MBJS_NewString(ctx, tz->id)) < 0)
+        return -1;
+    return 0;
+}
+
+static MBJSValue temporal_locale_opt(MBJSContext *ctx, MBJSValueConst options,
+                                      const char *name)
+{
+    if (MBJS_IsUndefined(options) || MBJS_IsNull(options))
+        return MBJS_UNDEFINED;
+    return MBJS_GetPropertyStr(ctx, options, name);
+}
+
+static int temporal_locale_prepare(MBJSContext *ctx, MBJSValue fmt,
+                                     MBJSValueConst options, int kind)
+{
+    static const char *const names[] = { "dateStyle", "year", "month", "day",
+                                        "weekday", "timeStyle", "hour", "minute",
+                                        "second", "fractionalSecondDigits" };
+    static const char *const props[] = { "_dstyle", "_year", "_month", "_day",
+                                        "_wd", "_tstyle", "_hour", "_minute",
+                                        "_second", "_frac" };
+    static const int bits[] = { TL_F_DATE, TL_F_YEAR, TL_F_MONTH, TL_F_DAY,
+                                TL_F_WEEKDAY, TL_F_TIME, TL_F_TIME, TL_F_TIME,
+                                TL_F_TIME, TL_F_TIME };
+    int allow, i, any = 0;
+
+    switch (kind) {
+    case TL_KIND_FULL:
+        allow = TL_F_DATE | TL_F_TIME | TL_F_YEAR | TL_F_MONTH | TL_F_DAY | TL_F_WEEKDAY;
+        break;
+    case TL_KIND_DATE:
+        allow = TL_F_DATE | TL_F_YEAR | TL_F_MONTH | TL_F_DAY | TL_F_WEEKDAY;
+        break;
+    case TL_KIND_TIME:
+        allow = TL_F_TIME;
+        break;
+    case TL_KIND_YM:
+        allow = TL_F_DATE | TL_F_YEAR | TL_F_MONTH;
+        break;
+    default:
+        allow = TL_F_DATE | TL_F_MONTH | TL_F_DAY;
+        break;
+    }
+    for (i = 0; i < (int)countof(names); i++) {
+        MBJSValue v = temporal_locale_opt(ctx, options, names[i]);
+        int present;
+        if (MBJS_IsException(v))
+            return -1;
+        present = !MBJS_IsUndefined(v);
+        MBJS_FreeValue(ctx, v);
+        if (present && !(allow & bits[i])) {
+            MBJS_ThrowTypeError(ctx, "Invalid option : %s", names[i]);
+            return -1;
+        }
+    }
+    for (i = 0; i < (int)countof(props); i++) {
+        if (temporal_locale_set_prop(ctx, fmt, props[i], MBJS_UNDEFINED) < 0)
+            return -1;
+    }
+    for (i = 0; i < (int)countof(names); i++) {
+        MBJSValue v = temporal_locale_opt(ctx, options, names[i]);
+        if (MBJS_IsException(v))
+            return -1;
+        if (!MBJS_IsUndefined(v)) {
+            any = 1;
+            if (i == 9) {
+                double fv;
+                if (MBJS_IsNumber(v) && !MBJS_ToFloat64(ctx, &fv, v) && fv >= 0) {
+                    if (temporal_locale_set_prop(ctx, fmt, props[i],
+                                                MBJS_NewInt32(ctx, (int)fv)) < 0) {
+                        MBJS_FreeValue(ctx, v);
+                        return -1;
+                    }
+                }
+            } else if (temporal_locale_set_prop(ctx, fmt, props[i],
+                                               MBJS_DupValue(ctx, v)) < 0) {
+                MBJS_FreeValue(ctx, v);
+                return -1;
+            }
+        }
+        MBJS_FreeValue(ctx, v);
+    }
+    if (!any) {
+        if (kind == TL_KIND_FULL || kind == TL_KIND_DATE) {
+            if (temporal_locale_set_prop(ctx, fmt, "_year", MBJS_NewString(ctx, "numeric")) < 0 ||
+                temporal_locale_set_prop(ctx, fmt, "_month", MBJS_NewString(ctx, "numeric")) < 0 ||
+                temporal_locale_set_prop(ctx, fmt, "_day", MBJS_NewString(ctx, "numeric")) < 0)
+                return -1;
+        }
+        if (kind == TL_KIND_FULL || kind == TL_KIND_TIME) {
+            if (temporal_locale_set_prop(ctx, fmt, "_hour", MBJS_NewString(ctx, "numeric")) < 0 ||
+                temporal_locale_set_prop(ctx, fmt, "_minute", MBJS_NewString(ctx, "numeric")) < 0 ||
+                temporal_locale_set_prop(ctx, fmt, "_second", MBJS_NewString(ctx, "numeric")) < 0)
+                return -1;
+        }
+        if (kind == TL_KIND_YM) {
+            if (temporal_locale_set_prop(ctx, fmt, "_year", MBJS_NewString(ctx, "numeric")) < 0 ||
+                temporal_locale_set_prop(ctx, fmt, "_month", MBJS_NewString(ctx, "numeric")) < 0)
+                return -1;
+        }
+        if (kind == TL_KIND_MD) {
+            if (temporal_locale_set_prop(ctx, fmt, "_month", MBJS_NewString(ctx, "numeric")) < 0 ||
+                temporal_locale_set_prop(ctx, fmt, "_day", MBJS_NewString(ctx, "numeric")) < 0)
+                return -1;
+        }
+    }
+    if (kind == TL_KIND_YM) {
+        if (temporal_locale_set_prop(ctx, fmt, "_day", MBJS_UNDEFINED) < 0 ||
+            temporal_locale_set_prop(ctx, fmt, "_wd", MBJS_UNDEFINED) < 0)
+            return -1;
+    } else if (kind == TL_KIND_MD) {
+        if (temporal_locale_set_prop(ctx, fmt, "_year", MBJS_UNDEFINED) < 0 ||
+            temporal_locale_set_prop(ctx, fmt, "_wd", MBJS_UNDEFINED) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static MBJSValue temporal_locale_format_ms(MBJSContext *ctx, MBJSValue fmt, double ms)
+{
+    MBJSValue parts, ret;
+
+    parts = intl_dtf_build_parts(ctx, fmt, MBJS_NewFloat64(ctx, ms));
+    if (MBJS_IsException(parts))
+        return parts;
+    ret = intl_rtf_join_parts(ctx, parts);
+    MBJS_FreeValue(ctx, parts);
+    return ret;
+}
+
+static MBJSValue temporal_locale_common(MBJSContext *ctx, int argc, MBJSValueConst *argv,
+                                        int kind, double ms, int force_utc,
+                                        const TemporalTimeZoneValue *tz)
+{
+    MBJSValue fmt, ret;
+    int has_tz;
+
+    fmt = temporal_locale_dtf(ctx, argc, argv, &has_tz);
+    if (MBJS_IsException(fmt))
+        return fmt;
+    if (temporal_locale_prepare(ctx, fmt, argc > 1 ? argv[1] : MBJS_UNDEFINED, kind)) {
+        MBJS_FreeValue(ctx, fmt);
+        return MBJS_EXCEPTION;
+    }
+    if (tz) {
+        if (!has_tz && temporal_locale_force_tz(ctx, fmt, tz)) {
+            MBJS_FreeValue(ctx, fmt);
+            return MBJS_EXCEPTION;
+        }
+    } else if (force_utc) {
+        if (temporal_locale_force_utc(ctx, fmt)) {
+            MBJS_FreeValue(ctx, fmt);
+            return MBJS_EXCEPTION;
+        }
+    }
+    ret = temporal_locale_format_ms(ctx, fmt, ms);
+    MBJS_FreeValue(ctx, fmt);
+    return ret;
+}
+
+static MBJSValue temporal_instant_to_locale_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                                   int argc, MBJSValueConst *argv)
+{
+    TemporalInstantValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_instant_class_id);
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    return temporal_locale_common(ctx, argc, argv, TL_KIND_FULL,
+                                  (double)d->sec * 1000.0 + d->ns / 1e6, 0, NULL);
+}
+
+static MBJSValue temporal_zdt_to_locale_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                               int argc, MBJSValueConst *argv)
+{
+    TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    return temporal_locale_common(ctx, argc, argv, TL_KIND_FULL,
+                                  (double)d->sec * 1000.0 + d->ns / 1e6, 0, &d->tz);
+}
+
+static MBJSValue temporal_plaindatetime_to_locale_string(MBJSContext *ctx,
+                                                         MBJSValueConst this_val,
+                                                         int argc, MBJSValueConst *argv)
+{
+    TemporalPlainDateTimeValue *d = MBJS_GetOpaque2(ctx, this_val,
+                                                     temporal_plaindatetime_class_id);
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    return temporal_locale_common(ctx, argc, argv, TL_KIND_FULL,
+                                  ((double)d->days * TEMPORAL_DAY_SEC + (double)d->sec) * 1000.0 +
+                                  d->ns / 1e6, 1, NULL);
+}
+
+static MBJSValue temporal_plaindate_to_locale_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                                     int argc, MBJSValueConst *argv)
+{
+    TemporalPlainDateValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_plaindate_class_id);
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    return temporal_locale_common(ctx, argc, argv, TL_KIND_DATE,
+                                  (double)d->days * 86400000.0, 1, NULL);
+}
+
+static MBJSValue temporal_plaintime_to_locale_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                                     int argc, MBJSValueConst *argv)
+{
+    int64_t *d = temporal_plaintime_opaque(ctx, this_val);
+    double ms;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    ms = ((double)d[0] * 3600.0 + (double)d[1] * 60.0 + (double)d[2]) * 1000.0 +
+         (double)d[3] + (double)d[4] / 1e3 + (double)d[5] / 1e6;
+    return temporal_locale_common(ctx, argc, argv, TL_KIND_TIME, ms, 1, NULL);
+}
+
+static MBJSValue temporal_plainyearmonth_to_locale_string(MBJSContext *ctx,
+                                                          MBJSValueConst this_val,
+                                                          int argc, MBJSValueConst *argv)
+{
+    TemporalPlainYearMonthValue *d = MBJS_GetOpaque2(ctx, this_val,
+                                                     temporal_plainyearmonth_class_id);
+    double ms;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    ms = (double)intl_days_from_civil((int)d->year, (int)d->month, 1) * 86400000.0;
+    return temporal_locale_common(ctx, argc, argv, TL_KIND_YM, ms, 1, NULL);
+}
+
+static MBJSValue temporal_plainmonthday_to_locale_string(MBJSContext *ctx,
+                                                         MBJSValueConst this_val,
+                                                         int argc, MBJSValueConst *argv)
+{
+    TemporalPlainMonthDayValue *d = MBJS_GetOpaque2(ctx, this_val,
+                                                    temporal_plainmonthday_class_id);
+    double ms;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    ms = (double)intl_days_from_civil(1970, (int)d->month, (int)d->day) * 86400000.0;
+    return temporal_locale_common(ctx, argc, argv, TL_KIND_MD, ms, 1, NULL);
+}
+
+static MBJSValue temporal_duration_to_locale_string(MBJSContext *ctx, MBJSValueConst this_val,
+                                                    int argc, MBJSValueConst *argv)
+{
+    TemporalDurationFields *d = MBJS_GetOpaque2(ctx, this_val, temporal_duration_class_id);
+    MBJSValue global, intl, ctor, fmt, method, ret;
+    MBJSValueConst args[2];
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    global = MBJS_GetGlobalObject(ctx);
+    if (MBJS_IsException(global))
+        return global;
+    intl = MBJS_GetPropertyStr(ctx, global, "Intl");
+    MBJS_FreeValue(ctx, global);
+    if (MBJS_IsException(intl))
+        return intl;
+    ctor = MBJS_GetPropertyStr(ctx, intl, "DurationFormat");
+    MBJS_FreeValue(ctx, intl);
+    if (MBJS_IsException(ctor))
+        return ctor;
+    if (MBJS_IsUndefined(ctor)) {
+        MBJS_FreeValue(ctx, ctor);
+        return MBJS_ThrowRangeError(ctx, "Intl.DurationFormat is not available");
+    }
+    args[0] = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    args[1] = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    fmt = MBJS_CallConstructor(ctx, ctor, 2, args);
+    MBJS_FreeValue(ctx, ctor);
+    if (MBJS_IsException(fmt))
+        return fmt;
+    method = MBJS_GetPropertyStr(ctx, fmt, "format");
+    if (MBJS_IsException(method)) {
+        MBJS_FreeValue(ctx, fmt);
+        return method;
+    }
+    ret = MBJS_Call(ctx, method, fmt, 1, &this_val);
+    MBJS_FreeValue(ctx, method);
+    MBJS_FreeValue(ctx, fmt);
+    return ret;
+}
+
+static int temporal_install(MBJSContext *ctx)
+{
+    MBJSValue temporal, now, f, v;
+    static const MBJSClassDef instant_class_def = {
+        .class_name = "Temporal.Instant",
+        .finalizer = temporal_instant_finalizer,
+    };
+    static const MBJSClassDef duration_class_def = {
+        .class_name = "Temporal.Duration",
+        .finalizer = temporal_duration_finalizer,
+    };
+    static const MBJSClassDef plaintime_class_def = {
+        .class_name = "Temporal.PlainTime",
+        .finalizer = temporal_plaintime_finalizer,
+    };
+    static const MBJSClassDef plaindate_class_def = {
+        .class_name = "Temporal.PlainDate",
+        .finalizer = temporal_plaindate_finalizer,
+    };
+    static const MBJSClassDef plaindatetime_class_def = {
+        .class_name = "Temporal.PlainDateTime",
+        .finalizer = temporal_plaindatetime_finalizer,
+    };
+    static const MBJSClassDef plainyearmonth_class_def = {
+        .class_name = "Temporal.PlainYearMonth",
+        .finalizer = temporal_plainyearmonth_finalizer,
+    };
+    static const MBJSClassDef plainmonthday_class_def = {
+        .class_name = "Temporal.PlainMonthDay",
+        .finalizer = temporal_plainmonthday_finalizer,
+    };
+    static const MBJSClassDef timezone_class_def = {
+        .class_name = "Temporal.TimeZone",
+        .finalizer = temporal_timezone_finalizer,
+    };
+
+    temporal = MBJS_GetPropertyStr(ctx, ctx->global_obj, "Temporal");
+    if (MBJS_IsException(temporal))
+        return -1;
+    if (!MBJS_IsObject(temporal)) {
+        MBJS_FreeValue(ctx, temporal);
+        temporal = MBJS_NewObject(ctx);
+        if (MBJS_IsException(temporal))
+            return -1;
+        if (MBJS_SetPropertyStr(ctx, ctx->global_obj, "Temporal",
+                                MBJS_DupValue(ctx, temporal)) < 0) {
+            MBJS_FreeValue(ctx, temporal);
+            return -1;
+        }
+    }
+    v = temporal_install_ctor(ctx, temporal, &temporal_instant_class_id,
+                              &instant_class_def, "Instant",
+                              temporal_instant_ctor,
+                              temporal_instant_funcs,
+                              countof(temporal_instant_funcs),
+                              temporal_instant_proto_funcs,
+                              countof(temporal_instant_proto_funcs));
+    if (MBJS_IsException(v))
+        goto fail;
+    v = temporal_install_ctor(ctx, temporal, &temporal_duration_class_id,
+                              &duration_class_def, "Duration",
+                              temporal_duration_ctor,
+                              temporal_duration_funcs,
+                              countof(temporal_duration_funcs),
+                              temporal_duration_proto_funcs,
+                              countof(temporal_duration_proto_funcs));
+    if (MBJS_IsException(v))
+        goto fail;
+    v = temporal_install_ctor(ctx, temporal, &temporal_plaintime_class_id,
+                              &plaintime_class_def, "PlainTime",
+                              temporal_plaintime_ctor,
+                              temporal_plaintime_funcs,
+                              countof(temporal_plaintime_funcs),
+                              temporal_plaintime_proto_funcs,
+                              countof(temporal_plaintime_proto_funcs));
+    if (MBJS_IsException(v))
+        goto fail;
+    v = temporal_install_ctor(ctx, temporal, &temporal_plaindate_class_id,
+                              &plaindate_class_def, "PlainDate",
+                              temporal_plaindate_ctor,
+                              temporal_plaindate_funcs,
+                              countof(temporal_plaindate_funcs),
+                              temporal_plaindate_proto_funcs,
+                              countof(temporal_plaindate_proto_funcs));
+    if (MBJS_IsException(v))
+        goto fail;
+    v = temporal_install_ctor(ctx, temporal, &temporal_plaindatetime_class_id,
+                              &plaindatetime_class_def, "PlainDateTime",
+                              temporal_plaindatetime_ctor,
+                              temporal_plaindatetime_funcs,
+                              countof(temporal_plaindatetime_funcs),
+                              temporal_plaindatetime_proto_funcs,
+                              countof(temporal_plaindatetime_proto_funcs));
+    if (MBJS_IsException(v))
+        goto fail;
+    v = temporal_install_ctor(ctx, temporal, &temporal_plainyearmonth_class_id,
+                              &plainyearmonth_class_def, "PlainYearMonth",
+                              temporal_plainyearmonth_ctor,
+                              temporal_plainyearmonth_funcs,
+                              countof(temporal_plainyearmonth_funcs),
+                              temporal_plainyearmonth_proto_funcs,
+                              countof(temporal_plainyearmonth_proto_funcs));
+    if (MBJS_IsException(v))
+        goto fail;
+    v = temporal_install_ctor(ctx, temporal, &temporal_plainmonthday_class_id,
+                              &plainmonthday_class_def, "PlainMonthDay",
+                              temporal_plainmonthday_ctor,
+                              temporal_plainmonthday_funcs,
+                              countof(temporal_plainmonthday_funcs),
+                              temporal_plainmonthday_proto_funcs,
+                              countof(temporal_plainmonthday_proto_funcs));
+    if (MBJS_IsException(v))
+        goto fail;
+    v = temporal_install_ctor(ctx, temporal, &temporal_timezone_class_id,
+                              &timezone_class_def, "TimeZone",
+                              temporal_timezone_ctor,
+                              temporal_timezone_funcs,
+                              countof(temporal_timezone_funcs),
+                              temporal_timezone_proto_funcs,
+                              countof(temporal_timezone_proto_funcs));
+    if (MBJS_IsException(v))
+        goto fail;
+    {
+        MBJSValue tz_ctor = MBJS_GetPropertyStr(ctx, temporal, "TimeZone");
+        MBJSValue proto;
+        if (MBJS_IsException(tz_ctor))
+            goto fail;
+        proto = MBJS_GetPropertyStr(ctx, tz_ctor, "prototype");
+        MBJS_FreeValue(ctx, tz_ctor);
+        if (MBJS_IsException(proto))
+            goto fail;
+        if (MBJS_DefinePropertyValue(ctx, proto, MBJS_ATOM_Symbol_toStringTag,
+                                     MBJS_NewString(ctx, "Temporal.TimeZone"),
+                                     MBJS_PROP_CONFIGURABLE) < 0) {
+            MBJS_FreeValue(ctx, proto);
+            goto fail;
+        }
+        MBJS_FreeValue(ctx, proto);
+    }
+    v = temporal_install_ctor(ctx, temporal, &temporal_zoneddatetime_class_id,
+                              &temporal_zoneddatetime_class_def, "ZonedDateTime",
+                              temporal_zdt_constructor,
+                              temporal_zoneddatetime_funcs,
+                              countof(temporal_zoneddatetime_funcs),
+                              temporal_zoneddatetime_proto_funcs,
+                              countof(temporal_zoneddatetime_proto_funcs));
+    if (MBJS_IsException(v))
+        goto fail;
+    {
+        MBJSValue z_ctor = MBJS_GetPropertyStr(ctx, temporal, "ZonedDateTime");
+        MBJSValue zproto;
+        if (MBJS_IsException(z_ctor))
+            goto fail;
+        zproto = MBJS_GetPropertyStr(ctx, z_ctor, "prototype");
+        MBJS_FreeValue(ctx, z_ctor);
+        if (MBJS_IsException(zproto))
+            goto fail;
+        if (MBJS_DefinePropertyValue(ctx, zproto, MBJS_ATOM_Symbol_toStringTag,
+                                     MBJS_NewString(ctx, "Temporal.ZonedDateTime"),
+                                     MBJS_PROP_CONFIGURABLE) < 0) {
+            MBJS_FreeValue(ctx, zproto);
+            goto fail;
+        }
+        MBJS_FreeValue(ctx, zproto);
+    }
+    now = MBJS_GetPropertyStr(ctx, temporal, "Now");
+    if (MBJS_IsException(now))
+        goto fail;
+    if (!MBJS_IsObject(now)) {
+        MBJS_FreeValue(ctx, now);
+        now = MBJS_NewObject(ctx);
+        if (MBJS_IsException(now))
+            goto fail;
+        if (MBJS_SetPropertyStr(ctx, temporal, "Now",
+                                MBJS_DupValue(ctx, now)) < 0) {
+            MBJS_FreeValue(ctx, now);
+            goto fail;
+        }
+    }
+    f = MBJS_GetPropertyStr(ctx, now, "instant");
+    if (MBJS_IsException(f)) {
+        MBJS_FreeValue(ctx, now);
+        goto fail;
+    }
+    if (MBJS_IsUndefined(f)) {
+        MBJSValue fn = MBJS_NewCFunction(ctx, temporal_now_instant, "instant", 0);
+        if (MBJS_IsException(fn) ||
+            MBJS_DefinePropertyValueStr(ctx, now, "instant", fn,
+                MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+            MBJS_FreeValue(ctx, f);
+            MBJS_FreeValue(ctx, now);
+            goto fail;
+        }
+    }
+    MBJS_FreeValue(ctx, f);
+    {
+        static const char *const now_names[] = { "plainDateISO", "plainDateTimeISO",
+                                                 "plainTimeISO", "timeZoneId",
+                                                 "zonedDateTimeISO" };
+        static MBJSCFunction *const now_funcs[] = { temporal_now_plain_date_iso,
+                                                   temporal_now_plain_datetime_iso,
+                                                   temporal_now_plain_time_iso,
+                                                   temporal_now_time_zone_id,
+                                                   temporal_now_zoned_datetime_iso };
+        int ni;
+        for (ni = 0; ni < (int)countof(now_names); ni++) {
+            f = MBJS_GetPropertyStr(ctx, now, now_names[ni]);
+            if (MBJS_IsException(f)) {
+                MBJS_FreeValue(ctx, now);
+                goto fail;
+            }
+            if (MBJS_IsUndefined(f)) {
+                MBJSValue fn = MBJS_NewCFunction(ctx, now_funcs[ni], now_names[ni], 0);
+                if (MBJS_IsException(fn) ||
+                    MBJS_DefinePropertyValueStr(ctx, now, now_names[ni], fn,
+                        MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+                    MBJS_FreeValue(ctx, f);
+                    MBJS_FreeValue(ctx, now);
+                    goto fail;
+                }
+            }
+            MBJS_FreeValue(ctx, f);
+        }
+    }
+    MBJS_FreeValue(ctx, now);
+
+    MBJS_FreeValue(ctx, temporal);
+    return 0;
+fail:
+    MBJS_FreeValue(ctx, temporal);
+    return -1;
+}
+
 int MBJS_AddIntrinsicBaseObjects(MBJSContext *ctx)
 {
     MBJSValue obj1, obj2;
@@ -62086,6 +82423,101 @@ int MBJS_AddIntrinsicBaseObjects(MBJSContext *ctx)
     if (MBJS_AddIntrinsicBigInt(ctx))
         return -1;
 #endif
+    /* structuredClone: native replacement for patchess/patch_clone.js */
+    obj1 = MBJS_NewCFunction(ctx, mbjs_structured_clone, "structuredClone", 1);
+    if (MBJS_IsException(obj1))
+        return -1;
+    if (MBJS_DefinePropertyValueStr(ctx, ctx->global_obj, "structuredClone",
+                                    obj1, MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0)
+        return -1;
+
+    /* TextEncoder / TextDecoder: native replacement for patchess/patch_v8compat.js */
+    obj1 = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj1))
+        return -1;
+    MBJS_SetPropertyFunctionList(ctx, obj1, mbjs_textencoder_proto_funcs,
+                                 countof(mbjs_textencoder_proto_funcs));
+    MBJS_NewGlobalCConstructor(ctx, "TextEncoder", mbjs_textencoder_constructor, 0, obj1);
+    MBJS_FreeValue(ctx, obj1);
+
+    obj1 = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj1))
+        return -1;
+    MBJS_SetPropertyFunctionList(ctx, obj1, mbjs_textdecoder_proto_funcs,
+                                 countof(mbjs_textdecoder_proto_funcs));
+    MBJS_NewGlobalCConstructor(ctx, "TextDecoder", mbjs_textdecoder_constructor, 1, obj1);
+    MBJS_FreeValue(ctx, obj1);
+
+    obj1 = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj1))
+        return -1;
+    MBJS_SetPropertyFunctionList(ctx, obj1, mbjs_urlsp_proto_funcs,
+                                 countof(mbjs_urlsp_proto_funcs));
+    MBJS_DefinePropertyValue(ctx, obj1, MBJS_ATOM_Symbol_iterator,
+                             MBJS_NewCFunction(ctx, mbjs_urlsp_entries,
+                                               "[Symbol.iterator]", 0),
+                             MBJS_PROP_C_W_E);
+    MBJS_NewGlobalCConstructor(ctx, "URLSearchParams", mbjs_urlsp_constructor, 0, obj1);
+    MBJS_FreeValue(ctx, obj1);
+
+    /* crypto (non-secure PRNG, same generator as Math.random) */
+    obj1 = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj1))
+        return -1;
+    MBJS_SetPropertyStr(ctx, obj1, "getRandomValues",
+                        MBJS_NewCFunction(ctx, mbjs_crypto_get_random_values,
+                                          "getRandomValues", 1));
+    MBJS_SetPropertyStr(ctx, obj1, "randomUUID",
+                        MBJS_NewCFunction(ctx, mbjs_crypto_random_uuid,
+                                          "randomUUID", 0));
+    MBJS_SetPropertyStr(ctx, ctx->global_obj, "crypto", obj1);
+
+    /* AbortController / AbortSignal: native replacement for patchess/patch_v8compat.js */
+    obj1 = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj1))
+        return -1;
+    MBJS_SetPropertyFunctionList(ctx, obj1, mbjs_abortsignal_proto_funcs,
+                                 countof(mbjs_abortsignal_proto_funcs));
+    MBJS_NewGlobalCConstructor(ctx, "AbortSignal", mbjs_abortsignal_constructor, 0, obj1);
+    MBJS_FreeValue(ctx, obj1);
+
+    obj1 = MBJS_GetPropertyStr(ctx, ctx->global_obj, "AbortSignal");
+    if (MBJS_IsException(obj1))
+        return -1;
+    MBJS_SetPropertyFunctionList(ctx, obj1, mbjs_abortsignal_funcs,
+                                 countof(mbjs_abortsignal_funcs));
+    MBJS_FreeValue(ctx, obj1);
+
+    obj1 = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj1))
+        return -1;
+    MBJS_SetPropertyFunctionList(ctx, obj1, mbjs_abortcontroller_proto_funcs,
+                                 countof(mbjs_abortcontroller_proto_funcs));
+    MBJS_NewGlobalCConstructor(ctx, "AbortController", mbjs_abortcontroller_constructor, 0, obj1);
+    MBJS_FreeValue(ctx, obj1);
+
+    /* URL: native replacement for patchess/patch_v8compat.js */
+    obj1 = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj1))
+        return -1;
+    MBJS_SetPropertyFunctionList(ctx, obj1, mbjs_url_proto_funcs,
+                                 countof(mbjs_url_proto_funcs));
+    MBJS_NewGlobalCConstructor(ctx, "URL", mbjs_url_constructor, 1, obj1);
+    MBJS_FreeValue(ctx, obj1);
+
+    obj1 = MBJS_GetPropertyStr(ctx, ctx->global_obj, "URL");
+    if (MBJS_IsException(obj1))
+        return -1;
+    MBJS_SetPropertyFunctionList(ctx, obj1, mbjs_url_funcs,
+                                 countof(mbjs_url_funcs));
+    MBJS_FreeValue(ctx, obj1);
+
+    if (intl_install(ctx))
+        return -1;
+    if (temporal_install(ctx))
+        return -1;
+
+
     mbjs_apply_ecma_gates(ctx);
     return 0;
 }

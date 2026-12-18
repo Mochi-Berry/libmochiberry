@@ -27,4 +27,7 @@ function worker_main() {
     }
 }
 
-worker_main();
+/* This file is the worker child of test_worker.js; running it
+   standalone has no parent worker, so skip the worker loop. */
+if (parent)
+    worker_main();

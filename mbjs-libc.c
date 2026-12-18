@@ -26,6 +26,7 @@
 #include "mbts.h"
 
 #include "builtin-bootprelude.h"
+#include "builtin-bootprelude-bc.h"
 #include "builtin-mochievents.h"
 #include "builtin-mochipath.h"
 #include "builtin-mochiutil.h"
@@ -151,6 +152,8 @@ typedef struct {
     int64_t timeout;
     int64_t delay;
     MBJSValue func;
+    MBJSValue *args; /* argv[2..] of setTimeout/setInterval, passed to the callback */
+    int argc;
 } MBJSOSTimer;
 
 typedef struct {
@@ -1043,6 +1046,8 @@ static MBJSModuleDef *mbjs_module_load_cjs(MBJSContext *ctx,
     return m;
 }
 
+static int mbjs_name_is_path(const char *name);
+
 MBJSModuleDef *mbjs_module_load(MBJSContext *ctx, const char *module_name,
                             void *opaque, MBJSValueConst attributes,
                             MBJSLoadFileFunc *load_file)
@@ -1052,6 +1057,8 @@ MBJSModuleDef *mbjs_module_load(MBJSContext *ctx, const char *module_name,
     size_t buf_len;
     char *buf;
     int type;
+    char resolved_buf[4096];
+    int resolved = 0;
 
     type = mbjs_module_import_type(ctx, attributes);
     if (type < 0)
@@ -1062,6 +1069,30 @@ MBJSModuleDef *mbjs_module_load(MBJSContext *ctx, const char *module_name,
         if (mbjs__has_suffix(module_name, ".json"))
             type = MBJS_IMPORT_TYPE_JSON;
     buf = (char *)load_file(ctx, &buf_len, module_name);
+    if (!buf) {
+        /* Extensionless relative/absolute imports: resolve like Bun/Deno by
+           trying the TypeScript and JS suffixes.  Native ESM normally
+           requires the extension, but the TS superset runs .ts sources
+           directly, so `import "./x"` should find `./x.ts`.  The engine's
+           normalizer may already have stripped a leading `./`, so this runs
+           for any unresolved name (an existing suffix is skipped). */
+        static const char *const try_ext[] = {
+            ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", NULL
+        };
+        int ei;
+        for (ei = 0; try_ext[ei]; ei++) {
+            size_t nl = strlen(module_name), el = strlen(try_ext[ei]);
+            if (nl + el + 1 >= sizeof(resolved_buf))
+                continue;
+            if (nl >= el &&
+                memcmp(module_name + nl - el, try_ext[ei], el) == 0)
+                continue;
+            memcpy(resolved_buf, module_name, nl);
+            memcpy(resolved_buf + nl, try_ext[ei], el + 1);
+            buf = (char *)load_file(ctx, &buf_len, resolved_buf);
+            if (buf) { resolved = 1; break; }
+        }
+    }
     if (!buf) {
         MBJS_ThrowReferenceError(ctx, "could not load module filename '%s'",
                                module_name);
@@ -1086,12 +1117,13 @@ MBJSModuleDef *mbjs_module_load(MBJSContext *ctx, const char *module_name,
             const char *sbuf = (const char *)buf;
             size_t slen = buf_len;
             char *js = NULL;
+            const char *eff_name = resolved ? resolved_buf : module_name;
             if (buf_len > 0 &&
-                (mbts_superset || mbts_is_ts_filename(module_name))) {
+                (mbts_superset || mbts_is_ts_filename(eff_name))) {
                 const char *diag = NULL;
                 int dline = 0, dcol = 0;
                 size_t jslen = 0;
-                int is_tsx = (module_name && strstr(module_name, ".tsx")) ? 1 : 0;
+                int is_tsx = (eff_name && strstr(eff_name, ".tsx")) ? 1 : 0;
                 MBTSStatus st =
                     mbts_strip((const char *)buf, buf_len, is_tsx,
                                &diag, &dline, &dcol, &js, &jslen);
@@ -1099,7 +1131,7 @@ MBJSModuleDef *mbjs_module_load(MBJSContext *ctx, const char *module_name,
                     mbjs_free(ctx, buf);
                     MBJS_ThrowReferenceError(ctx,
                                            "%s:%d:%d: TypeScript: %s",
-                                           module_name ? module_name : "?",
+                                           eff_name ? eff_name : "?",
                                            dline, dcol,
                                            diag ? diag : "unsupported syntax");
                     return NULL;
@@ -1108,12 +1140,12 @@ MBJSModuleDef *mbjs_module_load(MBJSContext *ctx, const char *module_name,
                     sbuf = js;
                     slen = jslen;
                 }
-                val = MBJS_Eval(ctx, sbuf, (int)slen, module_name,
+                val = MBJS_Eval(ctx, sbuf, (int)slen, eff_name,
                               MBJS_EVAL_TYPE_MODULE | MBJS_EVAL_FLAG_COMPILE_ONLY);
                 if (getenv("MBJS_MODTS_TRACE") && js) {
                     MBJSValue ex;
                     fprintf(stderr, "[modts] %s in=%zu out=%zu exc=%d head=%.60s\n",
-                            module_name ? module_name : "?", buf_len, jslen,
+                            eff_name ? eff_name : "?", buf_len, jslen,
                             (int)MBJS_IsException(val), (const char *)js);
                     ex = MBJS_GetPropertyStr(ctx, val, "b");
                     fprintf(stderr, "[modts]   export b -> undefined=%d\n",
@@ -1123,7 +1155,7 @@ MBJSModuleDef *mbjs_module_load(MBJSContext *ctx, const char *module_name,
                 if (js)
                     MBTS_Free(js);
             } else {
-                val = MBJS_Eval(ctx, buf, buf_len, module_name,
+                val = MBJS_Eval(ctx, buf, buf_len, eff_name,
                               MBJS_EVAL_TYPE_MODULE | MBJS_EVAL_FLAG_COMPILE_ONLY);
             }
         }
@@ -3208,13 +3240,17 @@ static uint64_t mbjs__hrtime_ms(void)
 
 static void free_timer(MBJSRuntime *rt, MBJSOSTimer *th)
 {
+    int i;
     list_del(&th->link);
     MBJS_FreeValueRT(rt, th->func);
+    for (i = 0; i < th->argc; i++)
+        MBJS_FreeValueRT(rt, th->args[i]);
+    if (th->args)
+        mbjs_free_rt(rt, th->args);
     mbjs_free_rt(rt, th);
 }
 
 // TODO(bnoordhuis) accept string as first arg and eval at timer expiry
-// TODO(bnoordhuis) retain argv[2..] as args for callback if argc > 2
 static MBJSValue mbjs_os_setTimeout(MBJSContext *ctx, MBJSValueConst this_val,
                                 int argc, MBJSValueConst *argv, int magic)
 {
@@ -3223,6 +3259,7 @@ static MBJSValue mbjs_os_setTimeout(MBJSContext *ctx, MBJSValueConst this_val,
     int64_t delay;
     MBJSValueConst func;
     MBJSOSTimer *th;
+    int i;
 
     func = argv[0];
     if (!MBJS_IsFunction(ctx, func))
@@ -3241,6 +3278,18 @@ static MBJSValue mbjs_os_setTimeout(MBJSContext *ctx, MBJSValueConst this_val,
     th->timeout = mbjs__hrtime_ms() + delay;
     th->delay = delay;
     th->func = MBJS_DupValue(ctx, func);
+    /* Retain extra arguments (Node.js semantics): setTimeout(f, ms, a, b) */
+    if (argc > 2) {
+        th->argc = argc - 2;
+        th->args = mbjs_malloc(ctx, sizeof(MBJSValue) * th->argc);
+        if (!th->args) {
+            th->argc = 0;
+            free_timer(rt, th);
+            return MBJS_EXCEPTION;
+        }
+        for (i = 0; i < th->argc; i++)
+            th->args[i] = MBJS_DupValue(ctx, argv[i + 2]);
+    }
     list_add_tail(&th->link, &ts->os_timers);
     return MBJS_NewInt64(ctx, th->timer_id);
 }
@@ -3307,14 +3356,14 @@ static MBJSValue mbjs_os_sleepAsync(MBJSContext *ctx, MBJSValueConst this_val,
     return promise;
 }
 
-static int call_handler(MBJSContext *ctx, MBJSValue func)
+static int call_handler(MBJSContext *ctx, MBJSValue func, int argc, MBJSValue *argv)
 {
     int r;
     MBJSValue ret, func1;
     /* 'func' might be destroyed when calling itself (if it frees the
        handler), so must take extra care */
     func1 = MBJS_DupValue(ctx, func);
-    ret = MBJS_Call(ctx, func1, MBJS_UNDEFINED, 0, NULL);
+    ret = MBJS_Call(ctx, func1, MBJS_UNDEFINED, argc, argv);
     MBJS_FreeValue(ctx, func1);
     r = 0;
     if (MBJS_IsException(ret))
@@ -3345,14 +3394,31 @@ static int mbjs_os_run_timers(MBJSRuntime *rt, MBJSContext *ctx, MBJSThreadState
         if (delay > 0) {
             *min_delay = min_int(*min_delay, delay);
         } else {
+            int nargs, i;
+            MBJSValue *args = NULL;
             *min_delay = 0;
             func = MBJS_DupValueRT(rt, th->func);
+            /* Copy the callback arguments before the timer is freed. */
+            nargs = th->argc;
+            if (nargs > 0) {
+                args = mbjs_malloc(ctx, sizeof(MBJSValue) * nargs);
+                if (!args) {
+                    nargs = 0;
+                } else {
+                    for (i = 0; i < nargs; i++)
+                        args[i] = MBJS_DupValueRT(rt, th->args[i]);
+                }
+            }
             if (th->repeats)
                 th->timeout = cur_time + th->delay;
             else
                 free_timer(rt, th);
-            r = call_handler(ctx, func);
+            r = call_handler(ctx, func, nargs, args);
             MBJS_FreeValueRT(rt, func);
+            for (i = 0; i < nargs; i++)
+                MBJS_FreeValueRT(rt, args[i]);
+            if (args)
+                mbjs_free_rt(rt, args);
             return r;
         }
     }
@@ -3556,7 +3622,7 @@ static int mbjs_os_poll_internal(MBJSContext *ctx, int timeout_ms, int flags)
             list_for_each(el, &ts->os_rw_handlers) {
                 rh = list_entry(el, MBJSOSRWHandler, link);
                 if (rh->fd == 0 && !MBJS_IsNull(rh->rw_func[0])) {
-                    return call_handler(ctx, rh->rw_func[0]);
+                    return call_handler(ctx, rh->rw_func[0], 0, NULL);
                     /* must stop because the list may have been modified */
                 }
             }
@@ -3619,7 +3685,7 @@ static int mbjs_os_poll_internal(MBJSContext *ctx, int timeout_ms, int flags)
             mask = (uint64_t)1 << sh->sig_num;
             if (os_pending_signals & mask) {
                 os_pending_signals &= ~mask;
-                return call_handler(ctx, sh->func);
+                return call_handler(ctx, sh->func, 0, NULL);
             }
         }
     }
@@ -3705,12 +3771,12 @@ static int mbjs_os_poll_internal(MBJSContext *ctx, int timeout_ms, int flags)
             r = (POLLERR|POLLHUP|POLLNVAL|POLLIN) * !MBJS_IsNull(rh->rw_func[0]);
             w = (POLLERR|POLLHUP|POLLNVAL|POLLOUT) * !MBJS_IsNull(rh->rw_func[1]);
             if (r & pfd->revents) {
-                ret = call_handler(ctx, rh->rw_func[0]);
+                ret = call_handler(ctx, rh->rw_func[0], 0, NULL);
                 goto done;
                 /* must stop because the list may have been modified */
             }
             if (w & pfd->revents) {
-                ret = call_handler(ctx, rh->rw_func[1]);
+                ret = call_handler(ctx, rh->rw_func[1], 0, NULL);
                 goto done;
                 /* must stop because the list may have been modified */
             }
@@ -5702,6 +5768,13 @@ done:
 }
 
 
+const char *mbjs_boot_prelude_source(size_t *len)
+{
+    if (len)
+        *len = mbjs_builtin_bootprelude_len;
+    return (const char *)mbjs_builtin_bootprelude_src;
+}
+
 int mbjs_load_patches(MBJSContext *ctx, const char *dir)
 {
     MBJSValue val;
@@ -5709,13 +5782,16 @@ int mbjs_load_patches(MBJSContext *ctx, const char *dir)
     if (!ctx)
         return -1;
     /* Boot-time feature patches (Intl shim, ES2025/2026, await-dict,
-       structuredClone). Pure JS, embedded in the binary, self-skipping and
-       gated by the engine's __mbjsECMA version marker.
+       structuredClone). Precompiled bytecode (scripts/gen_boot_prelude_bc.sh)
+       embedded in the binary, self-skipping and gated by the engine's
+       __mbjsECMA version marker: the JS is not re-parsed on every start.
        Non-fatal by design: a broken patch must never block engine start, so
        failures are swallowed (trace them with MBJS_PATCH_TRACE=1). */
-    val = MBJS_Eval(ctx, (const char *)mbjs_builtin_bootprelude_src,
-                    (int)mbjs_builtin_bootprelude_len, "<mbjs-bootpatches>",
-                    MBJS_EVAL_TYPE_GLOBAL);
+    val = MBJS_ReadObject(ctx, mbjs_builtin_bootprelude_bc,
+                          mbjs_builtin_bootprelude_bc_len,
+                          MBJS_READ_OBJ_BYTECODE);
+    if (!MBJS_IsException(val))
+        val = MBJS_EvalFunction(ctx, val);
     if (MBJS_IsException(val)) {
         MBJSValue exc = MBJS_GetException(ctx);
         if (getenv("MBJS_PATCH_TRACE")) {
