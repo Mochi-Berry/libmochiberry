@@ -1265,7 +1265,7 @@ static MBJSModuleDef *mbjs_module_loader_mochi(MBJSContext *ctx, const char *mod
 static int mbjs_file_is_regular(const char *path)
 {
     struct stat st;
-    return stat(path, &st) == 0 && (st.st_mode & _S_IFREG);
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
 static int mbjs_name_is_path(const char *name)
