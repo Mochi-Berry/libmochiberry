@@ -369,6 +369,9 @@ typedef struct MBJSLLICacheEntry {
     void *cp_buf;
     size_t cp_size;
     int cp_state;
+    /* set after a MochiLLI bailout: this function stays on the stack
+     * interpreter (avoids paying the deopt tax on every call). */
+    int deopt_skip;
 } MBJSLLICacheEntry;
 
 typedef struct MBJSClass {
@@ -2954,7 +2957,7 @@ static const uint8_t *mbjs_lli_get_code(MBJSRuntime *rt,
         if (e->state == 0)
             continue;
         if (e->bc_ptr == b->byte_code_buf && e->bc_len == b->byte_code_len &&
-            e->arg_count == b->arg_count && e->hash == hash) {
+            e->arg_count == b->arg_count) {
             if (e->state != 1)
                 return NULL;
             *out_len = e->code_len;
@@ -2996,6 +2999,7 @@ static const uint8_t *mbjs_lli_get_code(MBJSRuntime *rt,
         e->cp_buf = NULL;
         e->cp_size = 0;
         e->cp_state = 0;
+        e->deopt_skip = 0;
         e->state = 2;
         if (!buf)
             return NULL;
@@ -3013,6 +3017,22 @@ static const uint8_t *mbjs_lli_get_code(MBJSRuntime *rt,
     }
 }
 
+static struct MBJSLLICacheEntry *mbjs_lli_entry(MBJSRuntime *rt,
+                                               MBJSFunctionBytecode *b)
+{
+    int nslot = (int)(sizeof(rt->lli_cache) / sizeof(rt->lli_cache[0]));
+    int i;
+    for (i = 0; i < nslot; i++) {
+        struct MBJSLLICacheEntry *e = &rt->lli_cache[i];
+        if (e->state == 0)
+            continue;
+        if (e->bc_ptr == b->byte_code_buf && e->bc_len == b->byte_code_len &&
+            e->arg_count == b->arg_count)
+            return e;
+    }
+    return NULL;
+}
+
 /* Tier 0b: lazily compile native copy-and-patch code for a translated
  * function and cache it next to the LLI IR. Returns NULL when the target has
  * no native backend or the program uses an opcode the native emitter does
@@ -3020,7 +3040,6 @@ static const uint8_t *mbjs_lli_get_code(MBJSRuntime *rt,
 static void *mbjs_lli_get_cp(MBJSRuntime *rt, MBJSFunctionBytecode *b,
                              const uint8_t *code, int code_len)
 {
-    uint32_t hash = mbjs_lli_hash(b->byte_code_buf, b->byte_code_len);
     int nslot = (int)(sizeof(rt->lli_cache) / sizeof(rt->lli_cache[0]));
     int i;
     {
@@ -3033,7 +3052,7 @@ static void *mbjs_lli_get_cp(MBJSRuntime *rt, MBJSFunctionBytecode *b,
         if (e->state != 1)
             continue;
         if (e->bc_ptr == b->byte_code_buf && e->bc_len == b->byte_code_len &&
-            e->arg_count == b->arg_count && e->hash == hash) {
+            e->arg_count == b->arg_count) {
             if (e->cp_state == 1)
                 return e->cp_fn;
             if (e->cp_state == 2)
@@ -3101,6 +3120,12 @@ static int mbjs_lli_try_call(MBJSContext *caller_ctx, MBJSFunctionBytecode *b,
     if (b->byte_code_len > MB_LLI_MAX_BC || b->var_ref_count != 0)
         return 0;
 
+    {
+        struct MBJSLLICacheEntry *ent = mbjs_lli_entry(rt, b);
+        if (ent && ent->deopt_skip)
+            return 0;
+    }
+
     code = mbjs_lli_get_code(rt, b, &code_len);
     if (!code)
         return 0;
@@ -3155,6 +3180,10 @@ static int mbjs_lli_try_call(MBJSContext *caller_ctx, MBJSFunctionBytecode *b,
         if (mbjs_mochilli_trace(rt))
             fprintf(stderr, "[mochilli] bailout deopt=%d err=%s halted=%d\n",
                     vm.deopt, vm.error ? vm.error : "-", vm.halted);
+        {
+            struct MBJSLLICacheEntry *ent = mbjs_lli_entry(rt, b);
+            if (ent) ent->deopt_skip = 1;   /* stay on the stack interpreter */
+        }
         return 0;
     }
 

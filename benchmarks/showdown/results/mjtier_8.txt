@@ -1,0 +1,4 @@
+block=1 tier=8 (MochiTurboJ(4)) fields=3 iterations=1000000 result=-3066700340676458226 startup=376.393 ms latency avg=0.205 ms min=0.203 ms max=0.213 ms budget=1.000 ms PASS
+  i=1000001
+  n=1000000
+  s=-3066700340676458226
