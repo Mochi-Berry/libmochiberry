@@ -1,32 +1,38 @@
 /*
- * mb-lli-cp.c - MochiLLI tier 0b: copy-and-patch stencils (x86-64).
+ * mb-lli-cp.c - MochiLLI tier 0b: native copy-and-patch codegen (x86-64).
  *
  * The threaded interpreter still pays one indirect branch per opcode. This
- * tier removes dispatch entirely: for a hot region it copies pre-assembled
- * machine-code templates (stencils) one after another into an executable
- * buffer and patches the holes - immediate constants and the relative jumps.
- * The result is called as an ordinary function, so there is no per-opcode
- * branch at all.
+ * tier removes dispatch entirely: a program is turned into native x86-64
+ * code (stencil-style emission with patchable immediates / rel32 branches)
+ * and called as an ordinary function.
  *
- * Honest scope
- * ------------
- * Machine-code stencils are inherently architecture specific. This file
- * implements x86-64 (Win64 / System V share the register use below) and
- * returns 0 on anything else, so the caller keeps the threaded interpreter.
- * That is why the PORTABLE tier stays 0a; this is an optional accelerator,
- * not a portability claim.
+ * Scope
+ * -----
+ *   - certified untyped opcodes 1..16 (trusted callers, benchmark programs)
+ *   - checked opcodes 17..57 (emitted by mb_lli_compile_mbjs for real engine
+ *     bytecode). Checked guards (tag checks, overflow, negative zero, TDZ,
+ *     checked truthiness) jump to a shared bailout stub that sets
+ *     vm->deopt = 1 and returns, so the engine reruns the function on the
+ *     portable stack interpreter. Tier 0b is therefore usable INSIDE the
+ *     interpreter, not only for hand-written benchmark bytecode.
+ *
+ * Value model (matches tier 0a exactly)
+ * -------------------------------------
+ *   rax = TOS payload (low 32 bits used by arithmetic), rdx = TOS tag
+ *   [rsi] = operand stack below TOS (16-byte slots, grows upward)
+ *   locals live in vm->locals[] (16 bytes each: u64 payload, i64 tag)
  *
  * Generated function contract
  * ---------------------------
  *   void (*)(MbLliVM *vm)
- *     rcx   = vm                 -> copied to rbx (callee-saved)
- *     rsp   = 4096-byte operand stack; rsi walks it upward, never restored
- *     rax   = top-of-stack payload, rdx = its tag
- * Writes vm->ret and vm->halted, exactly like tier 0a, so the two tiers are
- * interchangeable from the caller's point of view.
+ *     rcx (Win64) / rdi (SysV) = vm -> copied to rbx (callee-saved)
+ *   Writes vm->ret and vm->halted like tier 0a; sets vm->deopt on guard
+ *   failure. Backward branches poll the engine's interrupt handler through
+ *   mb_lli_cp_poll() so an interrupt / budget stop still deoptimizes.
  *
- * Every instruction encoding in here was checked by disassembling it with
- * objdump before it was used (see the notes on each stencil).
+ * Honest scope: x86-64 only. Anything else returns 0 from
+ * mb_lli_cp_compile() and the caller keeps tier 0a (threaded interpreter).
+ * Instruction budgets (vm->max_steps) are enforced by tier 0a only.
  *
  * Copyright (c) 2026 MochiBerry. MIT license.
  */
@@ -35,6 +41,7 @@
 #if defined(__x86_64__) || defined(_M_X64)
 
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 #if defined(_WIN32)
@@ -44,21 +51,32 @@
 #endif
 
 /* ------------------------------------------------------------------ */
-/* VM layout addressed directly by the stencils                       */
+/* VM layout addressed directly by generated code                     */
 /* ------------------------------------------------------------------ */
-#define CP_OFF_LOCALS    0
-#define CP_OFF_NLOCALS   1024
-#define CP_OFF_RET       1032
-#define CP_OFF_HALTED    1048
+#define CP_OFF_LOCALS      ((int32_t)offsetof(MbLliVM, locals))
+#define CP_OFF_NLOCALS     ((int32_t)offsetof(MbLliVM, nlocals))
+#define CP_OFF_RET         ((int32_t)offsetof(MbLliVM, ret))
+#define CP_OFF_HALTED      ((int32_t)offsetof(MbLliVM, halted))
+#define CP_OFF_DEOPT       ((int32_t)offsetof(MbLliVM, deopt))
+#define CP_OFF_POLL        ((int32_t)offsetof(MbLliVM, poll))
+#define CP_OFF_POLL_COUNTER ((int32_t)offsetof(MbLliVM, poll_counter))
 
-_Static_assert(offsetof(MbLliVM, locals) == CP_OFF_LOCALS, "cp: locals offset");
-_Static_assert(offsetof(MbLliVM, nlocals) == CP_OFF_NLOCALS, "cp: nlocals offset");
-_Static_assert(offsetof(MbLliVM, ret) == CP_OFF_RET, "cp: ret offset");
-_Static_assert(offsetof(MbLliVM, halted) == CP_OFF_HALTED, "cp: halted offset");
+_Static_assert(offsetof(MbLliVM, locals) == 0, "cp: locals offset");
 _Static_assert(sizeof(MbLliValue) == 16, "cp: value must be 16 bytes");
 
 #define CP_STACK_BYTES 4096
-#define CP_BUF_BYTES   (64 * 1024)
+#define CP_BUF_BYTES   (512 * 1024)
+
+enum {
+    RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7,
+    R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13, R14 = 14, R15 = 15
+};
+
+#if defined(_WIN32)
+#  define CP_ARGREG RCX
+#else
+#  define CP_ARGREG RDI
+#endif
 
 /* ------------------------------------------------------------------ */
 /* executable memory                                                  */
@@ -90,11 +108,16 @@ static void cp_free_mem(void *p, size_t n)
 /* emitter state                                                      */
 /* ------------------------------------------------------------------ */
 
-#define CP_MAX_INSN  1024
-#define CP_MAX_PATCH 1024
+#define CP_MAX_PATCH 8192
+#define CP_MAX_MARK  8192
 
 typedef struct { int32_t bc_off; uint32_t code_off; } CpMark;
-typedef struct { uint32_t rel_at; int32_t bc_target; } CpPatch;
+typedef struct {
+    uint32_t rel_at;
+    int32_t  bc_target;   /* kind 0: bytecode label */
+    int      kind;        /* 0 label, 1 absolute code offset, 2 bailout */
+    int32_t  abs_target;  /* kind 1: code offset (filled in later) */
+} CpPatch;
 
 typedef struct {
     uint8_t *buf;
@@ -102,18 +125,16 @@ typedef struct {
     size_t   cap;
     int      failed;
 
-    CpMark   marks[CP_MAX_INSN];
+    CpMark   marks[CP_MAX_MARK];
     int      nmarks;
 
     CpPatch  patches[CP_MAX_PATCH];
     int      npatches;
 
-    /* bytecode offsets that a branch jumps to; a peephole fusion must not
-     * swallow an instruction that can be entered from elsewhere */
-    int32_t  targets[CP_MAX_PATCH];
+    int32_t  target[CP_MAX_MARK];
     int      ntargets;
 
-    int32_t  exit_bc;      /* bytecode offset of the exit block */
+    int32_t  bail_off;
 } CpEmit;
 
 static int32_t cp_rd_i32(const uint8_t *p)
@@ -123,52 +144,22 @@ static int32_t cp_rd_i32(const uint8_t *p)
     return (int32_t)u;
 }
 
+static uint16_t cp_rd_u16(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+
 static int cp_is_target(const CpEmit *e, int32_t bc_off)
 {
     int i;
     for (i = 0; i < e->ntargets; i++)
-        if (e->targets[i] == bc_off) return 1;
+        if (e->target[i] == bc_off) return 1;
     return 0;
 }
 
-/*
- * Collect every branch destination in the bytecode before emitting. Only
- * goto/if_false branch in this instruction subset, and both carry their
- * target as a rel32 measured from the end of the instruction - exactly how
- * MochiBerry encodes them.
- */
-static void cp_scan_targets(CpEmit *e, const uint8_t *code)
+static void cp_add_target(CpEmit *e, int32_t off)
 {
-    const uint8_t *pc = code;
-
-    while (!e->failed) {
-        int32_t off = (int32_t)(pc - code);
-        switch (*pc) {
-        case MB_LLI_OP_push_i32: pc += 5; break;
-        case MB_LLI_OP_get_loc: case MB_LLI_OP_put_loc: pc += 3; break;
-        case MB_LLI_OP_inc_loc: pc += 2; break;
-        case MB_LLI_OP_goto:
-        case MB_LLI_OP_if_false: {
-            int32_t t = off + 5 + cp_rd_i32(pc + 1);
-            if (e->ntargets < CP_MAX_PATCH) e->targets[e->ntargets++] = t;
-            pc += 5;
-            break;
-        }
-        case MB_LLI_OP_add: case MB_LLI_OP_sub: case MB_LLI_OP_mul:
-        case MB_LLI_OP_mod: case MB_LLI_OP_lt: case MB_LLI_OP_drop:
-        case MB_LLI_OP_dup: case MB_LLI_OP_nop:
-            pc += 1;
-            break;
-        case MB_LLI_OP_undefined:
-            pc += 1;
-            break;
-        case MB_LLI_OP_return:
-            return;
-        default:
-            e->failed = 1;
-            return;
-        }
-    }
+    if (e->ntargets < CP_MAX_MARK) e->target[e->ntargets++] = off;
 }
 
 static void cp_put(CpEmit *e, const void *p, size_t n)
@@ -180,11 +171,13 @@ static void cp_put(CpEmit *e, const void *p, size_t n)
 }
 
 static void cp_u8(CpEmit *e, uint8_t v) { cp_put(e, &v, 1); }
+static void cp_u32(CpEmit *e, uint32_t v) { cp_put(e, &v, 4); }
 static void cp_i32(CpEmit *e, int32_t v) { cp_put(e, &v, 4); }
+static void cp_u64(CpEmit *e, uint64_t v) { cp_put(e, &v, 8); }
 
 static void cp_mark(CpEmit *e, int32_t bc_off)
 {
-    if (e->nmarks >= CP_MAX_INSN) { e->failed = 1; return; }
+    if (e->nmarks >= CP_MAX_MARK) { e->failed = 1; return; }
     e->marks[e->nmarks].bc_off = bc_off;
     e->marks[e->nmarks].code_off = (uint32_t)e->used;
     e->nmarks++;
@@ -198,100 +191,839 @@ static int32_t cp_lookup(const CpEmit *e, int32_t bc_off)
     return -1;
 }
 
-/* emit a rel32 jump that is resolved after the whole program is known */
-static void cp_jump(CpEmit *e, int32_t bc_target)
+static int cp_add_patch(CpEmit *e, uint32_t rel_at, int kind, int32_t target)
 {
-    if (e->npatches >= CP_MAX_PATCH) { e->failed = 1; return; }
-    cp_u8(e, 0xe9);
-    e->patches[e->npatches].rel_at = (uint32_t)e->used;
-    e->patches[e->npatches].bc_target = bc_target;
-    e->npatches++;
-    cp_i32(e, 0);
-}
-
-/* emit a jcc rel32 (0F 8x) resolved later */
-static void cp_jcc(CpEmit *e, uint8_t opcode2, int32_t bc_target)
-{
-    if (e->npatches >= CP_MAX_PATCH) { e->failed = 1; return; }
-    cp_u8(e, 0x0f);
-    cp_u8(e, opcode2);
-    e->patches[e->npatches].rel_at = (uint32_t)e->used;
-    e->patches[e->npatches].bc_target = bc_target;
-    e->npatches++;
-    cp_i32(e, 0);
+    if (e->npatches >= CP_MAX_PATCH) { e->failed = 1; return -1; }
+    e->patches[e->npatches].rel_at = rel_at;
+    e->patches[e->npatches].kind = kind;
+    e->patches[e->npatches].bc_target = (kind == 0) ? target : 0;
+    e->patches[e->npatches].abs_target = (kind == 1) ? target : 0;
+    return e->npatches++;
 }
 
 /* ------------------------------------------------------------------ */
-/* verified building blocks                                           */
+/* tiny encoders (only what the stencils need)                        */
 /* ------------------------------------------------------------------ */
 
-/* push the register TOS onto the operand stack   (objdump-verified) */
+static void cp_rex(CpEmit *e, int w, int reg, int rm)
+{
+    unsigned rex = 0x40;
+    if (w) rex |= 0x08;
+    if (reg >= 8) rex |= 0x04;
+    if (rm >= 8) rex |= 0x01;
+    if (rex != 0x40) cp_u8(e, (uint8_t)rex);
+}
+
+/* mov r/m, r (ModRM reg=src, rm=dst) */
+static void cp_mov_rr(CpEmit *e, int dst, int src, int wide)
+{
+    if (dst == src) return;
+    cp_rex(e, wide, src, dst);
+    cp_u8(e, 0x89);
+    cp_u8(e, (uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7)));
+}
+
+/* mov r32, r/m32 / mov r64, r/m64 from [base+disp32] */
+static void cp_ld(CpEmit *e, int dst, int base, int32_t disp, int wide)
+{
+    cp_rex(e, wide, dst, base);
+    cp_u8(e, 0x8B);
+    cp_u8(e, (uint8_t)(0x80 | ((dst & 7) << 3) | (base & 7)));
+    cp_u32(e, (uint32_t)disp);
+}
+
+/* mov [base+disp32], r */
+static void cp_st(CpEmit *e, int base, int32_t disp, int src, int wide)
+{
+    cp_rex(e, wide, src, base);
+    cp_u8(e, 0x89);
+    cp_u8(e, (uint8_t)(0x80 | ((src & 7) << 3) | (base & 7)));
+    cp_u32(e, (uint32_t)disp);
+}
+
+/* ALU r/m32, r32: opcodes add=01 or=09 and=21 sub=29 xor=31 cmp=39 test=85 */
+static void cp_alu_rr32(CpEmit *e, uint8_t opcode, int dst, int src)
+{
+    cp_rex(e, 0, src, dst);
+    cp_u8(e, opcode);
+    cp_u8(e, (uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7)));
+}
+
+/* ALU r32, r/m32: 03 add, 0B or, 23 and, 2B sub, 33 xor, 3B cmp */
+static void cp_alu_rm32(CpEmit *e, uint8_t opcode, int dst, int base,
+                        int32_t disp)
+{
+    cp_rex(e, 0, dst, base);
+    cp_u8(e, opcode);
+    cp_u8(e, (uint8_t)(0x80 | ((dst & 7) << 3) | (base & 7)));
+    cp_u32(e, (uint32_t)disp);
+}
+
+/* 81 /digit r32, imm32 (add=0 or=1 and=4 sub=5 xor=6 cmp=7) */
+static void cp_alu_imm32(CpEmit *e, int digit, int dst, uint32_t imm)
+{
+    cp_rex(e, 0, 0, dst);
+    cp_u8(e, 0x81);
+    cp_u8(e, (uint8_t)(0xC0 | ((digit & 7) << 3) | (dst & 7)));
+    cp_u32(e, imm);
+}
+
+/* 83 /digit r32, imm8 sign-extended */
+static void cp_alu_imm8(CpEmit *e, int digit, int dst, int8_t imm)
+{
+    cp_rex(e, 0, 0, dst);
+    cp_u8(e, 0x83);
+    cp_u8(e, (uint8_t)(0xC0 | ((digit & 7) << 3) | (dst & 7)));
+    cp_u8(e, (uint8_t)imm);
+}
+
+/* 83 /digit dword [base+disp32], imm8 (add=0 cmp=7) */
+static void cp_alu_mem32_imm8(CpEmit *e, int digit, int base, int32_t disp,
+                              int8_t imm)
+{
+    cp_rex(e, 0, 0, base);
+    cp_u8(e, 0x83);
+    cp_u8(e, (uint8_t)(0x80 | ((digit & 7) << 3) | (base & 7)));
+    cp_u32(e, (uint32_t)disp);
+    cp_u8(e, (uint8_t)imm);
+}
+
+static void cp_imul_rr32(CpEmit *e, int dst, int src)
+{
+    cp_rex(e, 0, dst, src);
+    cp_u8(e, 0x0F); cp_u8(e, 0xAF);
+    cp_u8(e, (uint8_t)(0xC0 | ((dst & 7) << 3) | (src & 7)));
+}
+
+static void cp_imul_rm32(CpEmit *e, int dst, int base, int32_t disp)
+{
+    cp_rex(e, 0, dst, base);
+    cp_u8(e, 0x0F); cp_u8(e, 0xAF);
+    cp_u8(e, (uint8_t)(0x80 | ((dst & 7) << 3) | (base & 7)));
+    cp_u32(e, (uint32_t)disp);
+}
+
+static void cp_setcc(CpEmit *e, int cc)
+{
+    /* setcc al */
+    cp_u8(e, 0x0F); cp_u8(e, (uint8_t)(0x90 + cc)); cp_u8(e, 0xC0);
+}
+
+static void cp_movzx_al_eax(CpEmit *e)
+{
+    /* movzbl %al, %eax */
+    cp_u8(e, 0x0F); cp_u8(e, 0xB6); cp_u8(e, 0xC0);
+}
+
+static void cp_zero32(CpEmit *e, int r)
+{
+    cp_rex(e, 0, r, r);
+    cp_u8(e, 0x31);
+    cp_u8(e, (uint8_t)(0xC0 | ((r & 7) << 3) | (r & 7)));
+}
+
+static void cp_mov_imm32(CpEmit *e, int dst, uint32_t v)
+{
+    cp_rex(e, 0, 0, dst);
+    cp_u8(e, (uint8_t)(0xB8 + (dst & 7)));
+    cp_u32(e, v);
+}
+
+static void cp_mov_imm64(CpEmit *e, int dst, uint64_t v)
+{
+    cp_rex(e, 1, 0, dst);
+    cp_u8(e, (uint8_t)(0xB8 + (dst & 7)));
+    cp_u64(e, v);
+}
+
+static void cp_push(CpEmit *e, int r)
+{
+    if (r >= 8) cp_u8(e, 0x41);
+    cp_u8(e, (uint8_t)(0x50 + (r & 7)));
+}
+
+static void cp_pop(CpEmit *e, int r)
+{
+    if (r >= 8) cp_u8(e, 0x41);
+    cp_u8(e, (uint8_t)(0x58 + (r & 7)));
+}
+
+static void cp_jmp_bc(CpEmit *e, int32_t bc_target)
+{
+    cp_u8(e, 0xE9);
+    cp_add_patch(e, (uint32_t)e->used, 0, bc_target);
+    cp_u32(e, 0);
+}
+
+static void cp_jcc_bc(CpEmit *e, int cc, int32_t bc_target)
+{
+    cp_u8(e, 0x0F); cp_u8(e, (uint8_t)(0x80 + cc));
+    cp_add_patch(e, (uint32_t)e->used, 0, bc_target);
+    cp_u32(e, 0);
+}
+
+/* jump to bailout stub */
+static void cp_jcc_bail(CpEmit *e, int cc)
+{
+    cp_u8(e, 0x0F); cp_u8(e, (uint8_t)(0x80 + cc));
+    cp_add_patch(e, (uint32_t)e->used, 2, 0);
+    cp_u32(e, 0);
+}
+
+static void cp_jmp_bail(CpEmit *e)
+{
+    cp_u8(e, 0xE9);
+    cp_add_patch(e, (uint32_t)e->used, 2, 0);
+    cp_u32(e, 0);
+}
+
+#define CC_E  0x4
+#define CC_NE 0x5
+#define CC_L  0xC
+#define CC_GE 0xD
+#define CC_LE 0xE
+#define CC_G  0xF
+#define CC_B  0x2
+#define CC_AE 0x3
+#define CC_A  0x7
+#define CC_BE 0x6
+#define CC_S  0x8
+#define CC_NS 0x9
+
+/* ------------------------------------------------------------------ */
+/* value helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+/* spill TOS (rax, rdx) to the operand stack at rsi, rsi += 16.
+ * rsi is a 64-bit pointer: the adjustment MUST be a 64-bit op (a 32-bit
+ * add would zero-extend esi and corrupt the stack pointer). */
 static void cp_spill(CpEmit *e)
 {
-    static const uint8_t s[] = {
-        0x48, 0x89, 0x06,        /* mov %rax,(%rsi)   */
-        0x48, 0x89, 0x56, 0x08,  /* mov %rdx,0x8(%rsi)*/
-        0x48, 0x83, 0xc6, 0x10   /* add $0x10,%rsi    */
-    };
-    cp_put(e, s, sizeof s);
+    cp_st(e, RSI, 0, RAX, 1);
+    cp_st(e, RSI, 8, RDX, 1);
+    cp_u8(e, 0x48); cp_u8(e, 0x83); cp_u8(e, 0xC6); cp_u8(e, 0x10); /* add rsi,16 */
 }
 
-/* pop the operand stack into the register TOS      (objdump-verified) */
+/* pop the operand stack into TOS: rsi -= 16; rax=[rsi]; rdx=[rsi+8] */
 static void cp_fill(CpEmit *e)
 {
-    static const uint8_t s[] = {
-        0x48, 0x83, 0xee, 0x10,  /* sub $0x10,%rsi    */
-        0x48, 0x8b, 0x06,        /* mov (%rsi),%rax   */
-        0x48, 0x8b, 0x56, 0x08   /* mov 0x8(%rsi),%rdx*/
-    };
-    cp_put(e, s, sizeof s);
+    cp_u8(e, 0x48); cp_u8(e, 0x83); cp_u8(e, 0xEE); cp_u8(e, 0x10); /* sub rsi,16 */
+    cp_ld(e, RAX, RSI, 0, 1);
+    cp_ld(e, RDX, RSI, 8, 1);
 }
 
 static void cp_prologue(CpEmit *e)
 {
-    /*
-     * rsi and rdi are CALLEE-SAVED on Win64/System V and the generated code
-     * uses rsi as the VM stack pointer, so they must be preserved. Skipping
-     * this corrupted the caller: the test's loop counter lived in rsi, the
-     * JIT clobbered it, and the loop never terminated (observed k2 reaching
-     * 6283536 instead of 5).
-     */
     static const uint8_t p[] = {
-        0x53,                                     /* push %rbx             */
-        0x56,                                     /* push %rsi             */
-        0x57,                                     /* push %rdi             */
+        0x53,                                     /* push rbx             */
+        0x56,                                     /* push rsi             */
+        0x57,                                     /* push rdi             */
         0x48, 0x81, 0xec,                         /* sub $imm32,%rsp       */
         0x00, 0x10, 0x00, 0x00,                   /*   4096                */
         0x48, 0x89, 0xcb,                         /* mov %rcx,%rbx         */
         0x48, 0x89, 0xe6,                         /* mov %rsp,%rsi         */
         0x31, 0xc0,                               /* xor %eax,%eax         */
-        0xba, 0x03, 0x00, 0x00, 0x00              /* mov $3,%edx  (undef)  */
+        0xba, 0x03, 0x00, 0x00, 0x00              /* mov $3,%edx (undef)   */
     };
     cp_put(e, p, sizeof p);
+#if !defined(_WIN32)
+    /* System V: the vm arrives in rdi, not rcx */
+    cp_mov_rr(e, RBX, RDI, 1);
+#endif
 }
 
 static void cp_epilogue(CpEmit *e)
 {
-    cp_u8(e, 0x48); cp_u8(e, 0x89); cp_u8(e, 0x83);
-    cp_i32(e, CP_OFF_RET);                    /* mov %rax,ret(%rbx)    */
-    cp_u8(e, 0x48); cp_u8(e, 0x89); cp_u8(e, 0x93);
-    cp_i32(e, CP_OFF_RET + 8);                /* mov %rdx,ret+8(%rbx)  */
-    cp_u8(e, 0xc7); cp_u8(e, 0x83);
-    cp_i32(e, CP_OFF_HALTED); cp_i32(e, 1);   /* movl $1,halted(%rbx)  */
-    cp_u8(e, 0x48); cp_u8(e, 0x81); cp_u8(e, 0xc4);
-    cp_i32(e, CP_STACK_BYTES);                /* add $4096,%rsp        */
-    cp_u8(e, 0x5f);                           /* pop %rdi (reverse)    */
-    cp_u8(e, 0x5e);                           /* pop %rsi              */
-    cp_u8(e, 0x5b);                           /* pop %rbx              */
-    cp_u8(e, 0xc3);                           /* ret                   */
+    cp_st(e, RBX, CP_OFF_RET, RAX, 1);
+    cp_st(e, RBX, CP_OFF_RET + 8, RDX, 1);
+    cp_u8(e, 0xC7); cp_u8(e, 0x83);
+    cp_u32(e, (uint32_t)CP_OFF_HALTED); cp_u32(e, 1);   /* mov dword [rbx+H],1 */
+    cp_u8(e, 0x48); cp_u8(e, 0x81); cp_u8(e, 0xC4);
+    cp_u32(e, CP_STACK_BYTES);                  /* add rsp, 4096 */
+    cp_u8(e, 0x5F);                             /* pop rdi */
+    cp_u8(e, 0x5E);                             /* pop rsi */
+    cp_u8(e, 0x5B);                             /* pop rbx */
+    cp_u8(e, 0xC3);                             /* ret      */
+}
+
+/* bailout: checked guard failed -> vm->deopt = 1, halted stays 0 */
+static void cp_bailout_stub(CpEmit *e)
+{
+    cp_u8(e, 0xC7); cp_u8(e, 0x83);
+    cp_u32(e, (uint32_t)CP_OFF_DEOPT); cp_u32(e, 1);
+    cp_u8(e, 0xC7); cp_u8(e, 0x83);
+    cp_u32(e, (uint32_t)CP_OFF_HALTED); cp_u32(e, 0);
+    cp_u8(e, 0x48); cp_u8(e, 0x81); cp_u8(e, 0xC4);
+    cp_u32(e, CP_STACK_BYTES);
+    cp_u8(e, 0x5F);
+    cp_u8(e, 0x5E);
+    cp_u8(e, 0x5B);
+    cp_u8(e, 0xC3);
+}
+
+/* Cooperative poll helper called from generated code on backward branches. */
+int mb_lli_cp_poll(MbLliVM *vm)
+{
+    int interval = vm->poll_interval > 0 ? vm->poll_interval : 4096;
+    vm->poll_counter = interval;
+    if (vm->poll)
+        return vm->poll(vm->poll_opaque);
+    return 0;
+}
+
+/* Emit the poll fast path (+ slow call) inline. Preserves rax/rdx (TOS). */
+static void cp_emit_poll(CpEmit *e)
+{
+    int idx[6];
+    int n = 0;
+    /* mov r10, [rbx+POLL] */
+    cp_ld(e, R10, RBX, CP_OFF_POLL, 1);
+    /* test r10, r10 */
+    cp_alu_rr32(e, 0x85, R10, R10);
+    /* je skip */
+    cp_u8(e, 0x0F); cp_u8(e, 0x84);
+    idx[n++] = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+    cp_u32(e, 0);
+    /* dec dword [rbx+POLL_COUNTER] : FF /1 */
+    cp_u8(e, 0xFF); cp_u8(e, 0x8B);
+    cp_u32(e, (uint32_t)CP_OFF_POLL_COUNTER);
+    /* jg skip */
+    cp_u8(e, 0x0F); cp_u8(e, 0x8F);
+    idx[n++] = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+    cp_u32(e, 0);
+    /* slow path: preserve TOS across the C call. Three pushes + an 8-byte
+     * pad keep rsp 16-byte aligned at the call site (Win64/SysV ABI). */
+    cp_push(e, R10);
+    cp_push(e, RAX);
+    cp_push(e, RDX);
+    cp_u8(e, 0x48); cp_u8(e, 0x83); cp_u8(e, 0xEC); cp_u8(e, 0x08); /* sub rsp,8 */
+    cp_mov_rr(e, CP_ARGREG, RBX, 1);
+    cp_mov_imm64(e, RAX, (uint64_t)(uintptr_t)&mb_lli_cp_poll);
+    cp_u8(e, 0xFF); cp_u8(e, 0xD0);             /* call rax */
+    cp_mov_rr(e, R11, RAX, 0);                  /* result in r11d (free scratch) */
+    cp_u8(e, 0x48); cp_u8(e, 0x83); cp_u8(e, 0xC4); cp_u8(e, 0x08); /* add rsp,8 */
+    cp_pop(e, RDX);
+    cp_pop(e, RAX);
+    cp_pop(e, R10);
+    cp_alu_rr32(e, 0x85, R11, R11);
+    cp_jcc_bail(e, CC_NE);
+    /* patch skips to here */
+    for (n--; n >= 0; n--) {
+        int32_t here = (int32_t)e->used;
+        int32_t rel = here - ((int32_t)e->patches[idx[n]].rel_at + 4);
+        memcpy(e->buf + e->patches[idx[n]].rel_at, &rel, 4);
+        e->patches[idx[n]].kind = -1;           /* already resolved */
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* local access helpers                                               */
+/* ------------------------------------------------------------------ */
+
+static int32_t cp_ldisp(int idx)
+{
+    return CP_OFF_LOCALS + 16 * idx;
+}
+
+/* load local idx into TOS: eax = payload (zero-extended), edx = tag */
+static void cp_local_get(CpEmit *e, int idx)
+{
+    cp_ld(e, RAX, RBX, cp_ldisp(idx), 0);
+    cp_ld(e, RDX, RBX, cp_ldisp(idx) + 8, 0);
+}
+
+/* store TOS into local idx */
+static void cp_local_put(CpEmit *e, int idx)
+{
+    cp_st(e, RBX, cp_ldisp(idx), RAX, 1);
+    cp_st(e, RBX, cp_ldisp(idx) + 8, RDX, 1);
+}
+
+/* store int32 immediate K (tag INT=0) into local idx */
+static void cp_local_put_const(CpEmit *e, int idx, int32_t k)
+{
+    cp_mov_imm32(e, R10, (uint32_t)k);
+    cp_st(e, RBX, cp_ldisp(idx), R10, 1);
+    cp_mov_imm32(e, R10, 0);
+    cp_st(e, RBX, cp_ldisp(idx) + 8, R10, 1);
+}
+
+/* bail out unless local tag == tag */
+static void cp_check_local_tag(CpEmit *e, int idx, uint32_t tag)
+{
+    if (tag <= 127) {
+        cp_alu_mem32_imm8(e, 7, RBX, cp_ldisp(idx) + 8, (int8_t)tag);
+    } else {
+        cp_alu_imm32(e, 7, R10, 0);
+        cp_ld(e, R10, RBX, cp_ldisp(idx) + 8, 0);
+        cp_alu_imm32(e, 7, R10, tag);
+    }
+    cp_jcc_bail(e, CC_NE);
+}
+
+/* bail out unless TOS tag == tag */
+static void cp_check_tos_tag(CpEmit *e, uint32_t tag)
+{
+    cp_alu_imm32(e, 7, RDX, tag);
+    cp_jcc_bail(e, CC_NE);
+}
+
+/* result of a comparison in TOS: bool flag in al -> packed BOOL */
+static void cp_tos_bool(CpEmit *e, int cc)
+{
+    cp_setcc(e, cc);
+    cp_movzx_al_eax(e);
+    cp_mov_imm32(e, RDX, MB_LLI_TAG_BOOL);
+}
+
+/* bail out on signed overflow (OF) */
+static void cp_jo_bail(CpEmit *e)
+{
+    cp_u8(e, 0x0F); cp_u8(e, 0x80);             /* jo rel32 */
+    cp_add_patch(e, (uint32_t)e->used, 2, 0);
+    cp_u32(e, 0);
+}
+
+/* mov dword [base+disp32], imm32 (C7 /0) */
+static void cp_st_mem32_imm(CpEmit *e, int base, int32_t disp, uint32_t imm)
+{
+    cp_rex(e, 0, 0, base);
+    cp_u8(e, 0xC7);
+    cp_u8(e, (uint8_t)(0x80 | (base & 7)));
+    cp_u32(e, (uint32_t)disp);
+    cp_u32(e, imm);
+}
+
+static void cp_store_local_i32(CpEmit *e, int idx, int src32)
+{
+    /* zero-extend payload into the u64 slot, tag = INT (0) */
+    cp_mov_rr(e, R10, src32, 0);
+    cp_st(e, RBX, cp_ldisp(idx), R10, 1);
+    cp_mov_imm32(e, R10, 0);
+    cp_st(e, RBX, cp_ldisp(idx) + 8, R10, 1);
+}
+
+static void cp_patch_here(CpEmit *e, int pidx)
+{
+    int32_t here = (int32_t)e->used;
+    int32_t rel;
+    if (pidx < 0 || pidx >= e->npatches) return;
+    rel = here - ((int32_t)e->patches[pidx].rel_at + 4);
+    memcpy(e->buf + e->patches[pidx].rel_at, &rel, 4);
+    e->patches[pidx].kind = -1;
+}
+
+/* idiv r32 for a register (r8/r10 etc.) */
+static void cp_idiv_reg(CpEmit *e, int r)
+{
+    cp_rex(e, 0, 0, r);
+    cp_u8(e, 0xF7);
+    cp_u8(e, (uint8_t)(0xC0 | (7 << 3) | (r & 7)));
+}
+
+/* ------------------------------------------------------------------ */
+/* instruction decoding (validation + branch targets)                 */
+/* ------------------------------------------------------------------ */
+
+static int cp_insn_size(uint8_t op)
+{
+    switch (op) {
+    case MB_LLI_OP_push_i32: return 5;
+    case MB_LLI_OP_get_loc: case MB_LLI_OP_put_loc: return 3;
+    case MB_LLI_OP_inc_loc: return 2;
+    case MB_LLI_OP_if_false: case MB_LLI_OP_goto: return 5;
+    case MB_LLI_OP_add: case MB_LLI_OP_mul: case MB_LLI_OP_mod:
+    case MB_LLI_OP_lt: case MB_LLI_OP_return: case MB_LLI_OP_drop:
+    case MB_LLI_OP_dup: case MB_LLI_OP_undefined: case MB_LLI_OP_sub:
+    case MB_LLI_OP_nop:
+        return 1;
+
+    case MB_LLI_OP_checked_nop: return 1;
+    case MB_LLI_OP_get_arg: case MB_LLI_OP_put_arg: case MB_LLI_OP_set_arg:
+    case MB_LLI_OP_set_loc: case MB_LLI_OP_get_loc_check:
+    case MB_LLI_OP_put_loc_check: case MB_LLI_OP_put_loc_check_init:
+    case MB_LLI_OP_set_loc_uninit:
+        return 3;
+    case MB_LLI_OP_dec_loc: case MB_LLI_OP_add_loc:
+    case MB_LLI_OP_checked_inc_loc: return 2;
+    case MB_LLI_OP_post_inc: case MB_LLI_OP_post_dec: return 1;
+    case MB_LLI_OP_lte: case MB_LLI_OP_gt: case MB_LLI_OP_gte:
+    case MB_LLI_OP_eq: case MB_LLI_OP_neq: case MB_LLI_OP_strict_eq:
+    case MB_LLI_OP_strict_neq: case MB_LLI_OP_shl: case MB_LLI_OP_sar:
+    case MB_LLI_OP_shr: case MB_LLI_OP_and: case MB_LLI_OP_xor:
+    case MB_LLI_OP_or: case MB_LLI_OP_neg: case MB_LLI_OP_bitnot:
+    case MB_LLI_OP_lnot: case MB_LLI_OP_true: case MB_LLI_OP_false:
+    case MB_LLI_OP_null: case MB_LLI_OP_checked_add:
+    case MB_LLI_OP_checked_sub: case MB_LLI_OP_checked_mul:
+    case MB_LLI_OP_checked_mod: case MB_LLI_OP_checked_lt:
+    case MB_LLI_OP_checked_return:
+        return 1;
+    case MB_LLI_OP_if_true: case MB_LLI_OP_checked_if_false: return 5;
+    default: return 0;
+    }
+}
+
+static int cp_op_branch(uint8_t op)
+{
+    return op == MB_LLI_OP_if_false || op == MB_LLI_OP_goto ||
+           op == MB_LLI_OP_if_true || op == MB_LLI_OP_checked_if_false;
+}
+
+/* Returns program length, or 0 on unsupported / malformed bytecode. */
+static size_t cp_scan(CpEmit *e, const uint8_t *code, size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        int sz = cp_insn_size(code[off]);
+        if (sz <= 0) return 0;
+        if (cp_op_branch(code[off])) {
+            int32_t t = (int32_t)off + 5 + cp_rd_i32(code + off + 1);
+            if (t < 0 || (size_t)t >= len) return 0;
+            cp_add_target(e, t);
+        }
+        off += (size_t)sz;
+    }
+    return off;
+}
+
+/* ------------------------------------------------------------------ */
+/* checked condition helper: truth value of TOS -> r10d (0/1)         */
+/* ------------------------------------------------------------------ */
+
+static void cp_tos_truth_r10(CpEmit *e)
+{
+    int skip;
+    cp_alu_imm32(e, 7, RDX, 3);                 /* cmp edx, 3 */
+    cp_jcc_bail(e, CC_A);                       /* tag > 3 -> deopt */
+    cp_zero32(e, R10);                 /* xor r10d, r10d */
+    cp_alu_imm32(e, 7, RDX, 2);                 /* cmp edx, 2 */
+    cp_u8(e, 0x0F); cp_u8(e, 0x83);             /* jae skip */
+    skip = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+    cp_u32(e, 0);
+    cp_alu_rr32(e, 0x85, RAX, RAX);             /* test eax, eax */
+    cp_setcc(e, CC_NE);
+    cp_movzx_al_eax(e);
+    cp_mov_rr(e, R10, RAX, 0);                  /* r10d = truth */
+    cp_patch_here(e, skip);
+}
+
+/* ------------------------------------------------------------------ */
+/* fusion helpers                                                     */
+/* ------------------------------------------------------------------ */
+
+static int cp_is_getloc(uint8_t op)
+{
+    return op == MB_LLI_OP_get_loc || op == MB_LLI_OP_get_arg;
+}
+
+static int cp_is_putloc(uint8_t op)
+{
+    return op == MB_LLI_OP_put_loc || op == MB_LLI_OP_put_arg ||
+           op == MB_LLI_OP_set_loc || op == MB_LLI_OP_set_arg ||
+           op == MB_LLI_OP_put_loc_check ||
+           op == MB_LLI_OP_put_loc_check_init;
+}
+
+/* emit an untyped binary op on TOS with local A and local B */
+static void cp_fused_ll_bin(CpEmit *e, uint8_t op, int a, int b)
+{
+    cp_spill(e);                                /* old TOS below result */
+    cp_ld(e, RAX, RBX, cp_ldisp(a), 0);
+    switch (op) {
+    case MB_LLI_OP_add:
+        cp_alu_rm32(e, 0x03, RAX, RBX, cp_ldisp(b));
+        cp_zero32(e, RDX);
+        break;
+    case MB_LLI_OP_sub:
+        cp_alu_rm32(e, 0x2B, RAX, RBX, cp_ldisp(b));
+        cp_zero32(e, RDX);
+        break;
+    case MB_LLI_OP_mul:
+        cp_imul_rm32(e, RAX, RBX, cp_ldisp(b));
+        cp_zero32(e, RDX);
+        break;
+    case MB_LLI_OP_mod: {
+        int p1, p2;
+        cp_mov_rr(e, R10, RAX, 0);              /* a */
+        cp_ld(e, R11, RBX, cp_ldisp(b), 0);     /* b */
+        cp_alu_rr32(e, 0x85, R11, R11);
+        cp_u8(e, 0x0F); cp_u8(e, 0x84);         /* je b==0 -> undef */
+        p1 = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+        cp_u32(e, 0);
+        cp_mov_rr(e, RAX, R10, 0);
+        cp_u8(e, 0x99);                          /* cdq */
+        cp_idiv_reg(e, R11);
+        cp_mov_rr(e, RAX, RDX, 0);              /* remainder */
+        cp_zero32(e, RDX);
+        cp_u8(e, 0xE9);
+        p2 = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+        cp_u32(e, 0);
+        cp_patch_here(e, p1);
+        cp_zero32(e, RAX);             /* eax = 0 */
+        cp_mov_imm32(e, RDX, MB_LLI_TAG_UNDEFINED);
+        cp_patch_here(e, p2);
+        break;
+    }
+    case MB_LLI_OP_lt: {
+        cp_ld(e, R10, RBX, cp_ldisp(b), 0);
+        cp_alu_rr32(e, 0x39, R10, RAX);         /* cmp r10d, eax = a - b */
+        cp_tos_bool(e, CC_L);
+        break;
+    }
+    default: e->failed = 1; break;
+    }
+}
+
+/* checked variant: get_loc A; get_loc B; checked_op */
+static void cp_fused_ll_cbin(CpEmit *e, uint8_t op, int a, int b)
+{
+    cp_spill(e);
+    cp_check_local_tag(e, a, MB_LLI_TAG_INT);
+    cp_check_local_tag(e, b, MB_LLI_TAG_INT);
+    cp_ld(e, RAX, RBX, cp_ldisp(a), 0);
+    cp_ld(e, R11, RBX, cp_ldisp(b), 0);
+    cp_mov_rr(e, R8, R11, 0);                   /* b payload in r8d */
+    switch (op) {
+    case MB_LLI_OP_checked_add:
+        cp_alu_rr32(e, 0x01, RAX, R8); cp_jo_bail(e); break;
+    case MB_LLI_OP_checked_sub:
+        cp_alu_rr32(e, 0x29, RAX, R8); cp_jo_bail(e); break;
+    case MB_LLI_OP_checked_mul: {
+        int ok;
+        cp_mov_rr(e, R10, RAX, 0);
+        cp_imul_rr32(e, RAX, R8);
+        cp_jo_bail(e);
+        cp_alu_rr32(e, 0x85, RAX, RAX);
+        cp_u8(e, 0x0F); cp_u8(e, 0x85);         /* jne ok */
+        ok = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+        cp_u32(e, 0);
+        cp_alu_rr32(e, 0x09, R10, R8);
+        cp_alu_rr32(e, 0x85, R10, R10);
+        cp_jcc_bail(e, CC_S);
+        cp_patch_here(e, ok);
+        break;
+    }
+    case MB_LLI_OP_checked_mod:
+        cp_alu_rr32(e, 0x85, R8, R8);
+        cp_jcc_bail(e, CC_LE);                  /* b <= 0 */
+        cp_alu_rr32(e, 0x85, RAX, RAX);
+        cp_jcc_bail(e, CC_S);                   /* a < 0 */
+        cp_u8(e, 0x99);                         /* cdq */
+        cp_idiv_reg(e, R8);
+        cp_mov_rr(e, RAX, RDX, 0);
+        break;
+    case MB_LLI_OP_checked_lt:
+        cp_alu_rr32(e, 0x39, RAX, R8);
+        cp_tos_bool(e, CC_L);
+        return;
+    default: e->failed = 1; return;
+    }
+    cp_zero32(e, RDX);                 /* tag = INT */
+}
+
+/* push_i32 K + binary: previous TOS (eax/edx) op K */
+static void cp_fused_imm_bin(CpEmit *e, uint8_t op, int32_t k)
+{
+    switch (op) {
+    case MB_LLI_OP_add:
+        cp_alu_imm32(e, 0, RAX, (uint32_t)k); cp_zero32(e, RDX); break;
+    case MB_LLI_OP_sub:
+        cp_alu_imm32(e, 5, RAX, (uint32_t)k); cp_zero32(e, RDX); break;
+    case MB_LLI_OP_mul:
+        cp_u8(e, 0x69); cp_u8(e, 0xC0); cp_i32(e, k);
+        cp_zero32(e, RDX); break;
+    case MB_LLI_OP_checked_add:
+        cp_check_tos_tag(e, MB_LLI_TAG_INT);
+        cp_alu_imm32(e, 0, RAX, (uint32_t)k); cp_jo_bail(e);
+        cp_zero32(e, RDX); break;
+    case MB_LLI_OP_checked_sub:
+        cp_check_tos_tag(e, MB_LLI_TAG_INT);
+        cp_alu_imm32(e, 5, RAX, (uint32_t)k); cp_jo_bail(e);
+        cp_zero32(e, RDX); break;
+    case MB_LLI_OP_checked_mul: {
+        int ok;
+        cp_check_tos_tag(e, MB_LLI_TAG_INT);
+        cp_mov_rr(e, R10, RAX, 0);
+        cp_u8(e, 0x69); cp_u8(e, 0xC0); cp_i32(e, k);
+        cp_jo_bail(e);
+        cp_alu_rr32(e, 0x85, RAX, RAX);
+        cp_u8(e, 0x0F); cp_u8(e, 0x85);
+        ok = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+        cp_u32(e, 0);
+        cp_mov_imm32(e, R11, (uint32_t)k);
+        cp_alu_rr32(e, 0x09, R10, R11);
+        cp_alu_rr32(e, 0x85, R10, R10);
+        cp_jcc_bail(e, CC_S);
+        cp_patch_here(e, ok);
+        cp_zero32(e, RDX); break;
+    }
+    case MB_LLI_OP_checked_mod: {
+        int ok;
+        cp_check_tos_tag(e, MB_LLI_TAG_INT);
+        if (k <= 0) { cp_jmp_bail(e); break; }
+        cp_alu_rr32(e, 0x85, RAX, RAX);
+        cp_jcc_bail(e, CC_S);
+        (void)ok;
+        cp_mov_imm32(e, R8, (uint32_t)k);
+        cp_u8(e, 0x99);
+        cp_idiv_reg(e, R8);
+        cp_mov_rr(e, RAX, RDX, 0);
+        cp_zero32(e, RDX);
+        break;
+    }
+    case MB_LLI_OP_checked_lt:
+        cp_check_tos_tag(e, MB_LLI_TAG_INT);
+        cp_alu_imm32(e, 7, RAX, (uint32_t)k);
+        cp_tos_bool(e, CC_L);
+        break;
+    default: e->failed = 1; break;
+    }
+}
+
+/* get_loc A; push_i32 K; op */
+static void cp_fused_local_imm(CpEmit *e, uint8_t op, int a, int32_t k)
+{
+    int checked = (op == MB_LLI_OP_checked_add || op == MB_LLI_OP_checked_sub ||
+                   op == MB_LLI_OP_checked_mul || op == MB_LLI_OP_checked_mod ||
+                   op == MB_LLI_OP_checked_lt);
+    cp_spill(e);
+    if (checked) cp_check_local_tag(e, a, MB_LLI_TAG_INT);
+    cp_ld(e, RAX, RBX, cp_ldisp(a), 0);
+    switch (op) {
+    case MB_LLI_OP_add: case MB_LLI_OP_checked_add:
+        cp_alu_imm32(e, 0, RAX, (uint32_t)k);
+        if (op == MB_LLI_OP_checked_add) cp_jo_bail(e);
+        cp_zero32(e, RDX); break;
+    case MB_LLI_OP_sub: case MB_LLI_OP_checked_sub:
+        cp_alu_imm32(e, 5, RAX, (uint32_t)k);
+        if (op == MB_LLI_OP_checked_sub) cp_jo_bail(e);
+        cp_zero32(e, RDX); break;
+    case MB_LLI_OP_mul: case MB_LLI_OP_checked_mul: {
+        int ok;
+        cp_mov_rr(e, R10, RAX, 0);
+        cp_u8(e, 0x69); cp_u8(e, 0xC0); cp_i32(e, k);
+        if (op == MB_LLI_OP_checked_mul) {
+            cp_jo_bail(e);
+            cp_alu_rr32(e, 0x85, RAX, RAX);
+            cp_u8(e, 0x0F); cp_u8(e, 0x85);
+            ok = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+            cp_u32(e, 0);
+            cp_mov_imm32(e, R11, (uint32_t)k);
+            cp_alu_rr32(e, 0x09, R10, R11);
+            cp_alu_rr32(e, 0x85, R10, R10);
+            cp_jcc_bail(e, CC_S);
+            cp_patch_here(e, ok);
+        }
+        cp_zero32(e, RDX); break;
+    }
+    case MB_LLI_OP_mod: case MB_LLI_OP_checked_mod: {
+        int p1, p2;
+        if (op == MB_LLI_OP_checked_mod && k <= 0) { cp_jmp_bail(e); break; }
+        cp_mov_rr(e, R10, RAX, 0);
+        if (op == MB_LLI_OP_checked_mod) {
+            cp_alu_rr32(e, 0x85, RAX, RAX);
+            cp_jcc_bail(e, CC_S);
+        }
+        cp_mov_rr(e, RAX, R10, 0);
+        cp_mov_imm32(e, R8, (uint32_t)k);
+        cp_u8(e, 0x99);
+        cp_idiv_reg(e, R8);
+        cp_mov_rr(e, RAX, RDX, 0);
+        cp_zero32(e, RDX);
+        (void)p1; (void)p2;
+        break;
+    }
+    case MB_LLI_OP_lt: case MB_LLI_OP_checked_lt:
+        cp_alu_imm32(e, 7, RAX, (uint32_t)k);
+        cp_tos_bool(e, CC_L);
+        break;
+    default: e->failed = 1; break;
+    }
+}
+
+
+/* get_loc A; <binop>  -> TOS = TOS op localA (stack depth unchanged) */
+static void cp_fused_tos_local(CpEmit *e, uint8_t op, int a)
+{
+    cp_ld(e, R11, RBX, cp_ldisp(a), 0);        /* b = local A payload */
+    switch (op) {
+    case MB_LLI_OP_add:
+        cp_alu_rr32(e, 0x01, RAX, R11); cp_zero32(e, RDX); break;
+    case MB_LLI_OP_sub:
+        cp_alu_rr32(e, 0x29, RAX, R11); cp_zero32(e, RDX); break;
+    case MB_LLI_OP_mul:
+        cp_imul_rr32(e, RAX, R11); cp_zero32(e, RDX); break;
+    case MB_LLI_OP_lt:
+        cp_alu_rr32(e, 0x39, RAX, R11); cp_tos_bool(e, CC_L); break;
+    case MB_LLI_OP_mod: {
+        int p1, p2;
+        cp_alu_rr32(e, 0x85, R11, R11);
+        cp_u8(e, 0x0F); cp_u8(e, 0x84);
+        p1 = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+        cp_u32(e, 0);
+        cp_u8(e, 0x99);
+        cp_idiv_reg(e, R11);
+        cp_mov_rr(e, RAX, RDX, 0);
+        cp_zero32(e, RDX);
+        cp_u8(e, 0xE9);
+        p2 = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+        cp_u32(e, 0);
+        cp_patch_here(e, p1);
+        cp_zero32(e, RAX);
+        cp_mov_imm32(e, RDX, MB_LLI_TAG_UNDEFINED);
+        cp_patch_here(e, p2);
+        break;
+    }
+    case MB_LLI_OP_checked_add:
+        cp_check_tos_tag(e, MB_LLI_TAG_INT);
+        cp_check_local_tag(e, a, MB_LLI_TAG_INT);
+        cp_alu_rr32(e, 0x01, RAX, R11); cp_jo_bail(e); cp_zero32(e, RDX); break;
+    case MB_LLI_OP_checked_sub:
+        cp_check_tos_tag(e, MB_LLI_TAG_INT);
+        cp_check_local_tag(e, a, MB_LLI_TAG_INT);
+        cp_alu_rr32(e, 0x29, RAX, R11); cp_jo_bail(e); cp_zero32(e, RDX); break;
+    case MB_LLI_OP_checked_mul: {
+        int ok;
+        cp_check_tos_tag(e, MB_LLI_TAG_INT);
+        cp_check_local_tag(e, a, MB_LLI_TAG_INT);
+        cp_mov_rr(e, R10, RAX, 0);
+        cp_imul_rr32(e, RAX, R11);
+        cp_jo_bail(e);
+        cp_alu_rr32(e, 0x85, RAX, RAX);
+        cp_u8(e, 0x0F); cp_u8(e, 0x85);
+        ok = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+        cp_u32(e, 0);
+        cp_alu_rr32(e, 0x09, R10, R11);
+        cp_alu_rr32(e, 0x85, R10, R10);
+        cp_jcc_bail(e, CC_S);
+        cp_patch_here(e, ok);
+        cp_zero32(e, RDX); break;
+    }
+    case MB_LLI_OP_checked_mod:
+        cp_check_tos_tag(e, MB_LLI_TAG_INT);
+        cp_check_local_tag(e, a, MB_LLI_TAG_INT);
+        cp_alu_rr32(e, 0x85, R11, R11);
+        cp_jcc_bail(e, CC_LE);
+        cp_alu_rr32(e, 0x85, RAX, RAX);
+        cp_jcc_bail(e, CC_S);
+        cp_u8(e, 0x99);
+        cp_idiv_reg(e, R11);
+        cp_mov_rr(e, RAX, RDX, 0);
+        cp_zero32(e, RDX); break;
+    case MB_LLI_OP_checked_lt:
+        cp_check_tos_tag(e, MB_LLI_TAG_INT);
+        cp_check_local_tag(e, a, MB_LLI_TAG_INT);
+        cp_alu_rr32(e, 0x39, RAX, R11); cp_tos_bool(e, CC_L); break;
+    default: e->failed = 1; break;
+    }
 }
 
 /* ------------------------------------------------------------------ */
 /* compile                                                            */
 /* ------------------------------------------------------------------ */
 
-int mb_lli_cp_compile(const uint8_t *code, void **out_fn, void **out_buf,
-                      size_t *out_size)
+int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
+                          void **out_buf, size_t *out_size)
 {
     CpEmit e;
     const uint8_t *pc;
@@ -306,246 +1038,572 @@ int mb_lli_cp_compile(const uint8_t *code, void **out_fn, void **out_buf,
     memset(&e, 0, sizeof e);
     e.buf = mem;
     e.cap = CP_BUF_BYTES;
-    e.exit_bc = -1;
+    e.bail_off = -1;
 
-    /* branch targets first: the peephole fusion below must know which
-     * instructions can be entered from elsewhere */
-    cp_scan_targets(&e, code);
+    if (!len || cp_scan(&e, code, len) != len) { cp_free_mem(mem, CP_BUF_BYTES); return 0; }
     if (e.failed) { cp_free_mem(mem, CP_BUF_BYTES); return 0; }
 
     cp_prologue(&e);
 
-    for (pc = code; !e.failed; ) {
+    for (pc = code; !e.failed && (size_t)(pc - code) < len; ) {
         int32_t off = (int32_t)(pc - code);
+        uint8_t op = *pc;
+        int sz = cp_insn_size(op);
         cp_mark(&e, off);
 
-        switch (*pc) {
-        case MB_LLI_OP_push_i32: {
-            int32_t k = cp_rd_i32(pc + 1);
-            uint8_t nxt = pc[5];
+        /* ---------------- fusions ---------------- */
+        if (cp_is_getloc(op) && off + sz < (int32_t)len) {
+            int idxA = cp_rd_u16(pc + 1);
+            int32_t off1 = off + sz;
+            uint8_t op1 = code[off1];
 
-            /*
-             * Fusion: `push_i32 K` immediately followed by add/sub/mul is an
-             * immediate operation on the register TOS (eax). The un-fused
-             * sequence spills TOS to memory, loads K into eax, then pops and
-             * adds - three memory touches for `eax + K`.
-             *
-             * Only safe when nothing branches to the second instruction:
-             * entering the fused code at its start would skip the constant
-             * push. That is why the branch targets are pre-scanned.
-             */
-            if ((nxt == MB_LLI_OP_add || nxt == MB_LLI_OP_sub ||
-                 nxt == MB_LLI_OP_mul) && !cp_is_target(&e, off + 5)) {
-                if (nxt == MB_LLI_OP_add) {
-                    cp_u8(&e, 0x05); cp_i32(&e, k);          /* add $k,%eax  */
-                } else if (nxt == MB_LLI_OP_sub) {
-                    cp_u8(&e, 0x2d); cp_i32(&e, k);          /* sub $k,%eax  */
-                } else {
-                    cp_u8(&e, 0x69); cp_u8(&e, 0xc0);
-                    cp_i32(&e, k);                           /* imul $k,%eax,%eax */
+            /* get_loc A; <binop> -> TOS op= local A */
+            if (!cp_is_target(&e, off1) && cp_insn_size(op1) == 1) {
+                int isbin = 0;
+                switch (op1) {
+                case MB_LLI_OP_add: case MB_LLI_OP_sub: case MB_LLI_OP_mul:
+                case MB_LLI_OP_mod: case MB_LLI_OP_lt:
+                case MB_LLI_OP_checked_add: case MB_LLI_OP_checked_sub:
+                case MB_LLI_OP_checked_mul: case MB_LLI_OP_checked_mod:
+                case MB_LLI_OP_checked_lt:
+                    isbin = 1; break;
+                default: break;
                 }
-                cp_u8(&e, 0x31); cp_u8(&e, 0xd2);            /* xor %edx,%edx */
-                pc += 6;                                     /* consumed both */
-                break;
+                if (isbin) {
+                    cp_fused_tos_local(&e, op1, idxA);
+                    pc = code + off1 + 1;
+                    continue;
+                }
             }
 
+            /* get_loc A; get_loc B; lt/checked_lt; if_false/checked_if_false */
+            if (cp_is_getloc(op1) && !cp_is_target(&e, off1) &&
+                off1 + 3 < (int32_t)len) {
+                int idxB = cp_rd_u16(code + off1 + 1);
+                int32_t off2 = off1 + 3;
+                uint8_t op2 = code[off2];
+                if ((op2 == MB_LLI_OP_lt || op2 == MB_LLI_OP_checked_lt) &&
+                    off2 + 1 + 5 <= (int32_t)len) {
+                    int32_t off3 = off2 + 1;
+                    uint8_t op3 = code[off3];
+                    if ((op2 == MB_LLI_OP_lt && op3 == MB_LLI_OP_if_false) ||
+                        (op2 == MB_LLI_OP_checked_lt && op3 == MB_LLI_OP_checked_if_false)) {
+                        int32_t tgt = off3 + 5 + cp_rd_i32(code + off3 + 1);
+                        if (tgt < off) cp_emit_poll(&e);
+                        if (op2 == MB_LLI_OP_checked_lt) {
+                            cp_check_local_tag(&e, idxA, MB_LLI_TAG_INT);
+                            cp_check_local_tag(&e, idxB, MB_LLI_TAG_INT);
+                        }
+                        cp_ld(&e, RAX, RBX, cp_ldisp(idxA), 0);
+                        cp_ld(&e, R10, RBX, cp_ldisp(idxB), 0);
+                        cp_alu_rr32(&e, 0x39, RAX, R10);
+                        cp_jcc_bc(&e, CC_GE, tgt);   /* both variants branch on falsy */
+                        pc = code + off3 + 5;
+                        continue;
+                    }
+                }
+                /* get_loc A; get_loc B; <binop> */
+                {
+                    uint8_t un = 0, chk = 0;
+                    switch (op2) {
+                    case MB_LLI_OP_add: un = op2; chk = MB_LLI_OP_checked_add; break;
+                    case MB_LLI_OP_sub: un = op2; chk = MB_LLI_OP_checked_sub; break;
+                    case MB_LLI_OP_mul: un = op2; chk = MB_LLI_OP_checked_mul; break;
+                    case MB_LLI_OP_mod: un = op2; chk = MB_LLI_OP_checked_mod; break;
+                    case MB_LLI_OP_lt: un = op2; chk = MB_LLI_OP_checked_lt; break;
+                    case MB_LLI_OP_checked_add: chk = op2; break;
+                    case MB_LLI_OP_checked_sub: chk = op2; break;
+                    case MB_LLI_OP_checked_mul: chk = op2; break;
+                    case MB_LLI_OP_checked_mod: chk = op2; break;
+                    case MB_LLI_OP_checked_lt: chk = op2; break;
+                    default: break;
+                    }
+                    if ((op2 == un || op2 == chk) && !cp_is_target(&e, off2) &&
+                        (un || chk) && off2 + 1 <= (int32_t)len) {
+                        if (op2 == chk && chk != un)
+                            cp_fused_ll_cbin(&e, op2, idxA, idxB);
+                        else
+                            cp_fused_ll_bin(&e, op2, idxA, idxB);
+                        pc = code + off2 + 1;
+                        continue;
+                    }
+                }
+            }
+
+            /* get_loc A; push_i32 K; <binop> */
+            if (op1 == MB_LLI_OP_push_i32 && !cp_is_target(&e, off1) &&
+                off1 + 5 < (int32_t)len) {
+                int32_t k = cp_rd_i32(code + off1 + 1);
+                int32_t off2 = off1 + 5;
+                uint8_t op2 = code[off2];
+                int isimm = 0;
+                switch (op2) {
+                case MB_LLI_OP_add: case MB_LLI_OP_sub: case MB_LLI_OP_mul:
+                case MB_LLI_OP_mod: case MB_LLI_OP_lt:
+                case MB_LLI_OP_checked_add: case MB_LLI_OP_checked_sub:
+                case MB_LLI_OP_checked_mul: case MB_LLI_OP_checked_mod:
+                case MB_LLI_OP_checked_lt:
+                    isimm = 1; break;
+                default: break;
+                }
+                if (isimm && !cp_is_target(&e, off2)) {
+                    cp_fused_local_imm(&e, op2, idxA, k);
+                    pc = code + off2 + 1;
+                    continue;
+                }
+            }
+
+            /* get_loc A; put_loc/set_loc B  -> local copy, TOS untouched */
+            if (cp_is_putloc(op1) && !cp_is_target(&e, off1) &&
+                off1 + 3 <= (int32_t)len) {
+                int idxB = cp_rd_u16(code + off1 + 1);
+                if (op1 == MB_LLI_OP_put_loc_check ||
+                    op1 == MB_LLI_OP_put_loc_check_init) {
+                    cp_alu_mem32_imm8(&e, 7, RBX, cp_ldisp(idxB) + 8,
+                                      (int8_t)MB_LLI_TAG_UNINITIALIZED);
+                    cp_jcc_bail(&e, op1 == MB_LLI_OP_put_loc_check_init ? CC_NE : CC_E);
+                }
+                cp_ld(&e, R10, RBX, cp_ldisp(idxA), 0);
+                cp_ld(&e, R11, RBX, cp_ldisp(idxA) + 8, 0);
+                cp_st(&e, RBX, cp_ldisp(idxB), R10, 1);
+                cp_st(&e, RBX, cp_ldisp(idxB) + 8, R11, 1);
+                pc = code + off1 + 3;
+                continue;
+            }
+        }
+
+        if (op == MB_LLI_OP_push_i32 && off + 5 < (int32_t)len) {
+            int32_t k = cp_rd_i32(pc + 1);
+            int32_t off1 = off + 5;
+            uint8_t op1 = code[off1];
+            if (!cp_is_target(&e, off1)) {
+                if (op1 == MB_LLI_OP_add || op1 == MB_LLI_OP_sub ||
+                    op1 == MB_LLI_OP_mul || op1 == MB_LLI_OP_checked_add ||
+                    op1 == MB_LLI_OP_checked_sub || op1 == MB_LLI_OP_checked_mul) {
+                    cp_fused_imm_bin(&e, op1, k);
+                    pc = code + off1 + 1;
+                    continue;
+                }
+                if (cp_is_putloc(op1) && off1 + 3 <= (int32_t)len) {
+                    int idxB = cp_rd_u16(code + off1 + 1);
+                    if (op1 == MB_LLI_OP_put_loc_check ||
+                        op1 == MB_LLI_OP_put_loc_check_init) {
+                        cp_alu_mem32_imm8(&e, 7, RBX, cp_ldisp(idxB) + 8,
+                                          (int8_t)MB_LLI_TAG_UNINITIALIZED);
+                        cp_jcc_bail(&e, op1 == MB_LLI_OP_put_loc_check_init ? CC_NE : CC_E);
+                    }
+                    cp_local_put_const(&e, idxB, k);
+                    pc = code + off1 + 3;
+                    continue;
+                }
+            }
+        }
+
+        /* ---------------- single instruction ---------------- */
+        switch (op) {
+        case MB_LLI_OP_nop:
+        case MB_LLI_OP_checked_nop:
+            break;
+
+        case MB_LLI_OP_push_i32: {
+            int32_t k = cp_rd_i32(pc + 1);
             cp_spill(&e);
-            cp_u8(&e, 0xb8);                     /* mov $imm32,%eax */
-            cp_i32(&e, k);
-            cp_u8(&e, 0x31); cp_u8(&e, 0xd2);    /* xor %edx,%edx   */
-            pc += 5;
+            cp_mov_imm32(&e, RAX, (uint32_t)k);
+            cp_zero32(&e, RDX);
             break;
         }
-
-        case MB_LLI_OP_get_loc: {
-            /* locals are inline in the VM struct: load straight from rbx */
-            int32_t disp = CP_OFF_LOCALS +
-                           16 * (int32_t)(uint16_t)(pc[1] | (pc[2] << 8));
+        case MB_LLI_OP_get_loc:
+        case MB_LLI_OP_get_arg: {
+            int idx = cp_rd_u16(pc + 1);
             cp_spill(&e);
-            cp_u8(&e, 0x48); cp_u8(&e, 0x8b); cp_u8(&e, 0x83);
-            cp_i32(&e, disp);                    /* mov disp(%rbx),%rax     */
-            cp_u8(&e, 0x48); cp_u8(&e, 0x8b); cp_u8(&e, 0x93);
-            cp_i32(&e, disp + 8);                /* mov disp+8(%rbx),%rdx   */
-            pc += 3;
+            cp_local_get(&e, idx);
             break;
         }
-
-        case MB_LLI_OP_put_loc: {
-            /* store FIRST, then pop: popping first would discard the value */
-            int32_t disp = CP_OFF_LOCALS +
-                           16 * (int32_t)(uint16_t)(pc[1] | (pc[2] << 8));
-            cp_u8(&e, 0x48); cp_u8(&e, 0x89); cp_u8(&e, 0x83);
-            cp_i32(&e, disp);
-            cp_u8(&e, 0x48); cp_u8(&e, 0x89); cp_u8(&e, 0x93);
-            cp_i32(&e, disp + 8);
-            cp_fill(&e);                         /* tos = *--sp             */
-            pc += 3;
+        case MB_LLI_OP_get_loc_check: {
+            int idx = cp_rd_u16(pc + 1);
+            cp_alu_mem32_imm8(&e, 7, RBX, cp_ldisp(idx) + 8,
+                              (int8_t)MB_LLI_TAG_UNINITIALIZED);
+            cp_jcc_bail(&e, CC_E);
+            cp_spill(&e);
+            cp_local_get(&e, idx);
             break;
         }
-
+        case MB_LLI_OP_put_loc:
+        case MB_LLI_OP_put_arg: {
+            int idx = cp_rd_u16(pc + 1);
+            cp_local_put(&e, idx);
+            cp_fill(&e);
+            break;
+        }
+        case MB_LLI_OP_set_loc:
+        case MB_LLI_OP_set_arg: {
+            int idx = cp_rd_u16(pc + 1);
+            cp_local_put(&e, idx);
+            break;
+        }
+        case MB_LLI_OP_put_loc_check:
+        case MB_LLI_OP_put_loc_check_init: {
+            int idx = cp_rd_u16(pc + 1);
+            cp_alu_mem32_imm8(&e, 7, RBX, cp_ldisp(idx) + 8,
+                              (int8_t)MB_LLI_TAG_UNINITIALIZED);
+            cp_jcc_bail(&e, op == MB_LLI_OP_put_loc_check_init ? CC_NE : CC_E);
+            cp_local_put(&e, idx);
+            cp_fill(&e);
+            break;
+        }
+        case MB_LLI_OP_set_loc_uninit: {
+            int idx = cp_rd_u16(pc + 1);
+            cp_mov_imm32(&e, R10, 0);
+            cp_st(&e, RBX, cp_ldisp(idx), R10, 1);
+            cp_mov_imm32(&e, R10, MB_LLI_TAG_UNINITIALIZED);
+            cp_st(&e, RBX, cp_ldisp(idx) + 8, R10, 1);
+            break;
+        }
         case MB_LLI_OP_inc_loc: {
-            int32_t disp = CP_OFF_LOCALS + 16 * (int32_t)pc[1];
-            cp_u8(&e, 0x8b); cp_u8(&e, 0x8b); cp_i32(&e, disp);
-            cp_u8(&e, 0x83); cp_u8(&e, 0xc1); cp_u8(&e, 0x01);
-            cp_u8(&e, 0x89); cp_u8(&e, 0x8b); cp_i32(&e, disp);
-            cp_u8(&e, 0xc7); cp_u8(&e, 0x83); cp_i32(&e, disp + 8);
-            cp_i32(&e, 0);
-            pc += 2;
+            int idx = pc[1];
+            cp_alu_mem32_imm8(&e, 0, RBX, cp_ldisp(idx), 1);
+            cp_st_mem32_imm(&e, RBX, cp_ldisp(idx) + 8, 0);
             break;
         }
-
-        case MB_LLI_OP_add: {
-            static const uint8_t s[] = {
-                0x48, 0x83, 0xee, 0x10,          /* sub $16,%rsi    */
-                0x03, 0x06,                      /* add (%rsi),%eax */
-                0x31, 0xd2                       /* xor %edx,%edx   */
-            };
-            cp_put(&e, s, sizeof s);
-            pc += 1;
+        case MB_LLI_OP_checked_inc_loc: {
+            int idx = pc[1];
+            cp_check_local_tag(&e, idx, MB_LLI_TAG_INT);
+            cp_u8(&e, 0x81); cp_u8(&e, 0xBB);
+            cp_u32(&e, (uint32_t)cp_ldisp(idx));
+            cp_u32(&e, 0x7fffffffu);
+            cp_jcc_bail(&e, CC_E);
+            cp_alu_mem32_imm8(&e, 0, RBX, cp_ldisp(idx), 1);
             break;
         }
-
-        case MB_LLI_OP_sub: {
-            static const uint8_t s[] = {
-                0x48, 0x83, 0xee, 0x10,          /* sub $16,%rsi    */
-                0x8b, 0x0e,                      /* mov (%rsi),%ecx */
-                0x29, 0xc1,                      /* sub %eax,%ecx   */
-                0x89, 0xc8,                      /* mov %ecx,%eax   */
-                0x31, 0xd2
-            };
-            cp_put(&e, s, sizeof s);
-            pc += 1;
+        case MB_LLI_OP_dec_loc: {
+            int idx = pc[1];
+            cp_check_local_tag(&e, idx, MB_LLI_TAG_INT);
+            cp_u8(&e, 0x81); cp_u8(&e, 0xBB);
+            cp_u32(&e, (uint32_t)cp_ldisp(idx));
+            cp_u32(&e, 0x80000000u);
+            cp_jcc_bail(&e, CC_E);
+            cp_alu_mem32_imm8(&e, 5, RBX, cp_ldisp(idx), 1);
+            cp_st_mem32_imm(&e, RBX, cp_ldisp(idx) + 8, 0);
             break;
         }
-
-        case MB_LLI_OP_mul: {
-            static const uint8_t s[] = {
-                0x48, 0x83, 0xee, 0x10,
-                0x0f, 0xaf, 0x06,                /* imul (%rsi),%eax */
-                0x31, 0xd2
-            };
-            cp_put(&e, s, sizeof s);
-            pc += 1;
+        case MB_LLI_OP_add_loc: {
+            int idx = pc[1];
+            cp_check_local_tag(&e, idx, MB_LLI_TAG_INT);
+            cp_check_tos_tag(&e, MB_LLI_TAG_INT);
+            cp_ld(&e, R10, RBX, cp_ldisp(idx), 0);
+            cp_alu_rr32(&e, 0x01, R10, RAX);
+            cp_jo_bail(&e);
+            cp_store_local_i32(&e, idx, R10);
+            cp_fill(&e);
             break;
         }
-
-        case MB_LLI_OP_mod: {
-            static const uint8_t s[] = {
-                0x48, 0x83, 0xee, 0x10,          /* sub $16,%rsi    */
-                0x8b, 0x0e,                      /* mov (%rsi),%ecx */
-                0x41, 0x89, 0xc0,                /* mov %eax,%r8d   */
-                0x89, 0xc8,                      /* mov %ecx,%eax   */
-                0x99,                            /* cltd            */
-                0x41, 0xf7, 0xf8,                /* idiv %r8d       */
-                0x89, 0xd0,                      /* mov %edx,%eax   */
-                0x31, 0xd2
-            };
-            cp_put(&e, s, sizeof s);
-            pc += 1;
+        case MB_LLI_OP_post_inc:
+        case MB_LLI_OP_post_dec: {
+            cp_check_tos_tag(&e, MB_LLI_TAG_INT);
+            cp_mov_rr(&e, R10, RAX, 0);
+            if (op == MB_LLI_OP_post_inc) {
+                cp_alu_imm32(&e, 7, RAX, 0x7fffffffu);
+                cp_jcc_bail(&e, CC_E);
+                cp_spill(&e);
+                cp_alu_imm32(&e, 0, RAX, 1);
+            } else {
+                cp_alu_imm32(&e, 7, RAX, 0x80000000u);
+                cp_jcc_bail(&e, CC_E);
+                cp_spill(&e);
+                cp_alu_imm32(&e, 5, RAX, 1);
+            }
+            cp_zero32(&e, RDX);
             break;
         }
-
-        case MB_LLI_OP_lt: {
-            static const uint8_t s[] = {
-                0x48, 0x83, 0xee, 0x10,
-                0x39, 0x06,                      /* cmp %eax,(%rsi): flags = op1-op2 */
-                0x0f, 0x9c, 0xc0,                /* setl %al                          */
-                0x0f, 0xb6, 0xc0,                /* movzbl %al,%eax                   */
-                0xba, 0x01, 0x00, 0x00, 0x00     /* mov $1,%edx (BOOL tag)            */
-            };
-            cp_put(&e, s, sizeof s);
-            pc += 1;
+        case MB_LLI_OP_goto: {
+            int32_t tgt = off + 5 + cp_rd_i32(pc + 1);
+            if (tgt < off) cp_emit_poll(&e);
+            cp_jmp_bc(&e, tgt);
             break;
         }
-
+        case MB_LLI_OP_if_false: {
+            int32_t tgt = off + 5 + cp_rd_i32(pc + 1);
+            cp_alu_imm32(&e, 7, RDX, 2);
+            cp_jcc_bc(&e, CC_E, tgt);
+            cp_alu_imm32(&e, 7, RDX, 3);
+            cp_jcc_bc(&e, CC_E, tgt);
+            cp_alu_rr32(&e, 0x85, RAX, RAX);
+            cp_jcc_bc(&e, CC_E, tgt);
+            cp_fill(&e);
+            break;
+        }
+        case MB_LLI_OP_checked_if_false:
+        case MB_LLI_OP_if_true: {
+            int32_t tgt = off + 5 + cp_rd_i32(pc + 1);
+            if (tgt < off) cp_emit_poll(&e);
+            cp_tos_truth_r10(&e);
+            cp_fill(&e);
+            cp_alu_rr32(&e, 0x85, R10, R10);
+            cp_jcc_bc(&e, op == MB_LLI_OP_checked_if_false ? CC_E : CC_NE, tgt);
+            break;
+        }
         case MB_LLI_OP_drop:
             cp_fill(&e);
-            pc += 1;
             break;
-
         case MB_LLI_OP_dup:
             cp_spill(&e);
-            pc += 1;
+            break;
+        case MB_LLI_OP_undefined:
+            cp_spill(&e);
+            cp_zero32(&e, RAX);
+            cp_mov_imm32(&e, RDX, MB_LLI_TAG_UNDEFINED);
+            break;
+        case MB_LLI_OP_true:
+            cp_spill(&e);
+            cp_mov_imm32(&e, RAX, 1);
+            cp_mov_imm32(&e, RDX, MB_LLI_TAG_BOOL);
+            break;
+        case MB_LLI_OP_false:
+            cp_spill(&e);
+            cp_zero32(&e, RAX);
+            cp_mov_imm32(&e, RDX, MB_LLI_TAG_BOOL);
+            break;
+        case MB_LLI_OP_null:
+            cp_spill(&e);
+            cp_zero32(&e, RAX);
+            cp_mov_imm32(&e, RDX, MB_LLI_TAG_NULL);
             break;
 
-        case MB_LLI_OP_nop:
-            pc += 1;
+        /* ---------------- untyped binary ---------------- */
+        case MB_LLI_OP_add: {
+            cp_u8(&e, 0x48); cp_u8(&e, 0x83); cp_u8(&e, 0xEE); cp_u8(&e, 0x10);
+            cp_alu_rm32(&e, 0x03, RAX, RSI, 0);
+            cp_zero32(&e, RDX);
+            break;
+        }
+        case MB_LLI_OP_sub: {
+            cp_u8(&e, 0x48); cp_u8(&e, 0x83); cp_u8(&e, 0xEE); cp_u8(&e, 0x10);
+            cp_mov_rr(&e, R10, RAX, 0);
+            cp_ld(&e, RAX, RSI, 0, 0);
+            cp_alu_rr32(&e, 0x29, RAX, R10);
+            cp_zero32(&e, RDX);
+            break;
+        }
+        case MB_LLI_OP_mul: {
+            cp_u8(&e, 0x48); cp_u8(&e, 0x83); cp_u8(&e, 0xEE); cp_u8(&e, 0x10);
+            cp_imul_rm32(&e, RAX, RSI, 0);
+            cp_zero32(&e, RDX);
+            break;
+        }
+        case MB_LLI_OP_mod: {
+            int p1, p2;
+            cp_u8(&e, 0x48); cp_u8(&e, 0x83); cp_u8(&e, 0xEE); cp_u8(&e, 0x10);
+            cp_mov_rr(&e, R10, RAX, 0);         /* b */
+            cp_ld(&e, RAX, RSI, 0, 0);          /* a */
+            cp_alu_rr32(&e, 0x85, R10, R10);
+            cp_u8(&e, 0x0F); cp_u8(&e, 0x84);
+            p1 = cp_add_patch(&e, (uint32_t)e.used, 1, 0);
+            cp_u32(&e, 0);
+            cp_u8(&e, 0x99);
+            cp_idiv_reg(&e, R10);
+            cp_mov_rr(&e, RAX, RDX, 0);
+            cp_zero32(&e, RDX);
+            cp_u8(&e, 0xE9);
+            p2 = cp_add_patch(&e, (uint32_t)e.used, 1, 0);
+            cp_u32(&e, 0);
+            cp_patch_here(&e, p1);
+            cp_zero32(&e, RAX);
+            cp_mov_imm32(&e, RDX, MB_LLI_TAG_UNDEFINED);
+            cp_patch_here(&e, p2);
+            break;
+        }
+        case MB_LLI_OP_lt: {
+            cp_u8(&e, 0x48); cp_u8(&e, 0x83); cp_u8(&e, 0xEE); cp_u8(&e, 0x10);
+            cp_ld(&e, R10, RSI, 0, 0);
+            cp_alu_rr32(&e, 0x39, R10, RAX);
+            cp_tos_bool(&e, CC_L);
+            break;
+        }
+
+        /* ---------------- unary checked ---------------- */
+        case MB_LLI_OP_neg: {
+            cp_check_tos_tag(&e, MB_LLI_TAG_INT);
+            cp_alu_rr32(&e, 0x85, RAX, RAX);
+            cp_jcc_bail(&e, CC_E);
+            cp_alu_imm32(&e, 7, RAX, 0x80000000u);
+            cp_jcc_bail(&e, CC_E);
+            cp_u8(&e, 0xF7); cp_u8(&e, 0xD8);   /* neg eax */
+            cp_zero32(&e, RDX);
+            break;
+        }
+        case MB_LLI_OP_bitnot:
+            cp_check_tos_tag(&e, MB_LLI_TAG_INT);
+            cp_u8(&e, 0xF7); cp_u8(&e, 0xD0);   /* not eax */
+            cp_zero32(&e, RDX);
+            break;
+        case MB_LLI_OP_lnot:
+            cp_tos_truth_r10(&e);
+            cp_alu_imm32(&e, 6, R10, 1);
+            cp_mov_rr(&e, RAX, R10, 0);
+            cp_mov_imm32(&e, RDX, MB_LLI_TAG_BOOL);
             break;
 
-        case MB_LLI_OP_goto:
-            cp_jump(&e, off + 5 + cp_rd_i32(pc + 1));
-            pc += 5;
-            break;
-
-        case MB_LLI_OP_if_false: {
-            /*
-             * Truthy falls through to the next stencil (no jump needed), so
-             * only the falsy edge is emitted: pop, test, je exit.
-             */
-            int32_t target = off + 5 + cp_rd_i32(pc + 1);
-            /*
-             * The condition is in the TOS *register* (eax), not on the
-             * stack. Testing after a pop-and-reload read a stale slot and
-             * made every loop exit on its first iteration (measured: the
-             * program returned 0 instead of 256782). Test the register
-             * first; only the falling-through path needs to pop it.
-             */
-            cp_u8(&e, 0x85); cp_u8(&e, 0xc0);    /* test %eax,%eax */
-            cp_jcc(&e, 0x84, target);            /* je exit        */
-            cp_fill(&e);                         /* truthy: pop    */
-            pc += 5;
+        /* ---------------- checked binary ---------------- */
+        case MB_LLI_OP_lte: case MB_LLI_OP_gt: case MB_LLI_OP_gte:
+        case MB_LLI_OP_eq: case MB_LLI_OP_neq: case MB_LLI_OP_strict_eq:
+        case MB_LLI_OP_strict_neq: case MB_LLI_OP_and: case MB_LLI_OP_xor:
+        case MB_LLI_OP_or: case MB_LLI_OP_shl: case MB_LLI_OP_sar:
+        case MB_LLI_OP_shr: case MB_LLI_OP_checked_add:
+        case MB_LLI_OP_checked_sub: case MB_LLI_OP_checked_mul:
+        case MB_LLI_OP_checked_mod: case MB_LLI_OP_checked_lt: {
+            cp_check_tos_tag(&e, MB_LLI_TAG_INT);
+            cp_mov_rr(&e, R8, RAX, 0);          /* b payload */
+            cp_fill(&e);                        /* a -> rax/rdx */
+            cp_check_tos_tag(&e, MB_LLI_TAG_INT);
+            switch (op) {
+            case MB_LLI_OP_lte: cp_alu_rr32(&e, 0x39, RAX, R8); cp_tos_bool(&e, CC_LE); break;
+            case MB_LLI_OP_gt:  cp_alu_rr32(&e, 0x39, RAX, R8); cp_tos_bool(&e, CC_G); break;
+            case MB_LLI_OP_gte: cp_alu_rr32(&e, 0x39, RAX, R8); cp_tos_bool(&e, CC_GE); break;
+            case MB_LLI_OP_eq: case MB_LLI_OP_strict_eq:
+                cp_alu_rr32(&e, 0x39, RAX, R8); cp_tos_bool(&e, CC_E); break;
+            case MB_LLI_OP_neq: case MB_LLI_OP_strict_neq:
+                cp_alu_rr32(&e, 0x39, RAX, R8); cp_tos_bool(&e, CC_NE); break;
+            case MB_LLI_OP_and:
+                cp_alu_rr32(&e, 0x21, RAX, R8); cp_zero32(&e, RDX); break;
+            case MB_LLI_OP_xor:
+                cp_alu_rr32(&e, 0x31, RAX, R8); cp_zero32(&e, RDX); break;
+            case MB_LLI_OP_or:
+                cp_alu_rr32(&e, 0x09, RAX, R8); cp_zero32(&e, RDX); break;
+            case MB_LLI_OP_shl:
+                cp_mov_rr(&e, RCX, R8, 0);
+                cp_u8(&e, 0xD3); cp_u8(&e, 0xE0);
+                cp_zero32(&e, RDX); break;
+            case MB_LLI_OP_sar:
+                cp_mov_rr(&e, RCX, R8, 0);
+                cp_u8(&e, 0xD3); cp_u8(&e, 0xF8);
+                cp_zero32(&e, RDX); break;
+            case MB_LLI_OP_shr:
+                cp_mov_rr(&e, RCX, R8, 0);
+                cp_u8(&e, 0xD3); cp_u8(&e, 0xE8);
+                cp_jcc_bail(&e, CC_S);      /* result > INT32_MAX */
+                cp_zero32(&e, RDX); break;
+            case MB_LLI_OP_checked_add:
+                cp_alu_rr32(&e, 0x01, RAX, R8); cp_jo_bail(&e);
+                cp_zero32(&e, RDX); break;
+            case MB_LLI_OP_checked_sub:
+                cp_alu_rr32(&e, 0x29, RAX, R8); cp_jo_bail(&e);
+                cp_zero32(&e, RDX); break;
+            case MB_LLI_OP_checked_mul: {
+                int ok;
+                cp_mov_rr(&e, R10, RAX, 0);
+                cp_imul_rr32(&e, RAX, R8);
+                cp_jo_bail(&e);
+                cp_alu_rr32(&e, 0x85, RAX, RAX);
+                cp_u8(&e, 0x0F); cp_u8(&e, 0x85);
+                ok = cp_add_patch(&e, (uint32_t)e.used, 1, 0);
+                cp_u32(&e, 0);
+                cp_alu_rr32(&e, 0x09, R10, R8);
+                cp_alu_rr32(&e, 0x85, R10, R10);
+                cp_jcc_bail(&e, CC_S);
+                cp_patch_here(&e, ok);
+                cp_zero32(&e, RDX); break;
+            }
+            case MB_LLI_OP_checked_mod:
+                cp_alu_rr32(&e, 0x85, R8, R8);
+                cp_jcc_bail(&e, CC_LE);
+                cp_alu_rr32(&e, 0x85, RAX, RAX);
+                cp_jcc_bail(&e, CC_S);
+                cp_u8(&e, 0x99);
+                cp_idiv_reg(&e, R8);
+                cp_mov_rr(&e, RAX, RDX, 0);
+                cp_zero32(&e, RDX); break;
+            case MB_LLI_OP_checked_lt:
+                cp_alu_rr32(&e, 0x39, RAX, R8); cp_tos_bool(&e, CC_L); break;
+            default: e.failed = 1; break;
+            }
             break;
         }
 
         case MB_LLI_OP_return:
-            e.exit_bc = off;
             cp_epilogue(&e);
-            e.failed = e.failed ? 1 : 2;         /* 2 = reached the end */
+            if (off + 1 < (int32_t)len) { /* keep emitting later blocks */ }
+            break;
+        case MB_LLI_OP_checked_return:
+            cp_alu_imm32(&e, 7, RDX, 3);
+            cp_jcc_bail(&e, CC_A);
+            cp_epilogue(&e);
             break;
 
         default:
             e.failed = 1;
             break;
         }
-
         if (e.failed) break;
+        pc += sz;
     }
 
-    if (e.failed != 2) {           /* must have hit OP_return */
-        cp_free_mem(mem, CP_BUF_BYTES);
-        return 0;
-    }
+    if (e.failed) { cp_free_mem(mem, CP_BUF_BYTES); return 0; }
 
-    /* resolve every recorded branch now that all offsets are final */
-    for (i = 0; i < e.npatches; i++) {
-        int32_t tgt = cp_lookup(&e, e.patches[i].bc_target);
-        int32_t rel;
-        if (tgt < 0) {             /* unresolved target: refuse to emit */
+    /* require the last instruction to terminate control flow */
+    {
+        uint8_t last_op = code[len - 1];
+        if (last_op != MB_LLI_OP_return && last_op != MB_LLI_OP_checked_return) {
             cp_free_mem(mem, CP_BUF_BYTES);
             return 0;
         }
-        rel = tgt - (int32_t)(e.patches[i].rel_at + 4);
-        memcpy(mem + e.patches[i].rel_at, &rel, 4);
     }
 
-    *out_fn = mem;
-    *out_buf = mem;
-    *out_size = CP_BUF_BYTES;
+    /* bailout stub after the main body */
+    e.bail_off = (int32_t)e.used;
+    cp_bailout_stub(&e);
+    if (e.failed) { cp_free_mem(mem, CP_BUF_BYTES); return 0; }
+
+    /* resolve all patches */
+    for (i = 0; i < e.npatches; i++) {
+        CpPatch *p = &e.patches[i];
+        int32_t target;
+        int32_t rel;
+        if (p->kind == -1) continue;
+        if (p->kind == 2) target = e.bail_off;
+        else if (p->kind == 1) target = p->abs_target;
+        else {
+            target = cp_lookup(&e, p->bc_target);
+            if (target < 0) { cp_free_mem(mem, CP_BUF_BYTES); return 0; }
+        }
+        rel = target - ((int32_t)p->rel_at + 4);
+        memcpy(e.buf + p->rel_at, &rel, 4);
+    }
+
+    *out_fn = (void *)e.buf;
+    *out_buf = (void *)e.buf;
+    *out_size = e.cap;
     return 1;
+}
+
+int mb_lli_cp_compile(const uint8_t *code, void **out_fn, void **out_buf,
+                      size_t *out_size)
+{
+    size_t off = 0;
+    if (!code) return 0;
+    while (off < MB_LLI_MAX_BC * 4) {
+        int sz = cp_insn_size(code[off]);
+        if (sz <= 0) return 0;
+        if (code[off] == MB_LLI_OP_return ||
+            code[off] == MB_LLI_OP_checked_return)
+            return mb_lli_cp_compile_len(code, off + 1, out_fn, out_buf,
+                                         out_size);
+        off += (size_t)sz;
+    }
+    return 0;
 }
 
 void mb_lli_cp_free(void *buf, size_t size)
 {
-    cp_free_mem(buf, size);
+    if (buf) cp_free_mem(buf, size);
 }
 
-#else /* not x86-64 */
+#else /* !x86-64 */
 
 int mb_lli_cp_compile(const uint8_t *code, void **out_fn, void **out_buf,
                       size_t *out_size)
 {
     (void)code; (void)out_fn; (void)out_buf; (void)out_size;
-    return 0;   /* no stencils for this target: caller keeps tier 0a */
+    return 0;
 }
 
 void mb_lli_cp_free(void *buf, size_t size)
@@ -554,3 +1612,4 @@ void mb_lli_cp_free(void *buf, size_t size)
 }
 
 #endif
+

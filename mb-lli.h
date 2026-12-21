@@ -209,6 +209,8 @@ size_t mb_lli_compile_mbjs(const uint8_t *bc, size_t bc_len, int arg_count,
  */
 int  mb_lli_cp_compile(const uint8_t *code, void **out_fn, void **out_buf,
                        size_t *out_size);
+int  mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
+                           void **out_buf, size_t *out_size);
 void mb_lli_cp_free(void *buf, size_t size);
 
 #ifdef __cplusplus

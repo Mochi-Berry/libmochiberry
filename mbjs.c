@@ -363,6 +363,12 @@ typedef struct MBJSLLICacheEntry {
     uint8_t *code;
     int code_len;
     int state;
+    /* Tier 0b: native copy-and-patch code for this function (nullable).
+     * cp_state: 0 = not tried, 1 = cp_fn usable, 2 = unavailable. */
+    void *cp_fn;
+    void *cp_buf;
+    size_t cp_size;
+    int cp_state;
 } MBJSLLICacheEntry;
 
 typedef struct MBJSClass {
@@ -2921,6 +2927,13 @@ static void mbjs_lli_cache_free_all(MBJSRuntime *rt)
             rt->lli_cache[i].code_len = 0;
             rt->lli_cache[i].state = 0;
         }
+        if (rt->lli_cache[i].cp_buf) {
+            mb_lli_cp_free(rt->lli_cache[i].cp_buf, rt->lli_cache[i].cp_size);
+            rt->lli_cache[i].cp_buf = NULL;
+            rt->lli_cache[i].cp_fn = NULL;
+            rt->lli_cache[i].cp_size = 0;
+            rt->lli_cache[i].cp_state = 0;
+        }
     }
     rt->lli_cache_next = 0;
 }
@@ -2957,6 +2970,14 @@ static const uint8_t *mbjs_lli_get_code(MBJSRuntime *rt,
         rt->lli_cache_next = (rt->lli_cache_next + 1) % nslot;
         if (rt->lli_cache[slot].code)
             mbjs_free_rt(rt, rt->lli_cache[slot].code);
+        if (rt->lli_cache[slot].cp_buf) {
+            mb_lli_cp_free(rt->lli_cache[slot].cp_buf,
+                           rt->lli_cache[slot].cp_size);
+            rt->lli_cache[slot].cp_buf = NULL;
+            rt->lli_cache[slot].cp_fn = NULL;
+            rt->lli_cache[slot].cp_size = 0;
+            rt->lli_cache[slot].cp_state = 0;
+        }
     }
 
     {
@@ -2971,6 +2992,10 @@ static const uint8_t *mbjs_lli_get_code(MBJSRuntime *rt,
         e->hash = hash;
         e->code = NULL;
         e->code_len = 0;
+        e->cp_fn = NULL;
+        e->cp_buf = NULL;
+        e->cp_size = 0;
+        e->cp_state = 0;
         e->state = 2;
         if (!buf)
             return NULL;
@@ -2986,6 +3011,50 @@ static const uint8_t *mbjs_lli_get_code(MBJSRuntime *rt,
         *out_len = e->code_len;
         return e->code;
     }
+}
+
+/* Tier 0b: lazily compile native copy-and-patch code for a translated
+ * function and cache it next to the LLI IR. Returns NULL when the target has
+ * no native backend or the program uses an opcode the native emitter does
+ * not support; the caller then keeps tier 0a (threaded interpreter). */
+static void *mbjs_lli_get_cp(MBJSRuntime *rt, MBJSFunctionBytecode *b,
+                             const uint8_t *code, int code_len)
+{
+    uint32_t hash = mbjs_lli_hash(b->byte_code_buf, b->byte_code_len);
+    int nslot = (int)(sizeof(rt->lli_cache) / sizeof(rt->lli_cache[0]));
+    int i;
+    {
+        const char *cp_env = getenv("MBJS_MOCHILLI_CP");
+        if (cp_env && cp_env[0] == '0')
+            return NULL;                /* force tier 0a for A/B testing */
+    }
+    for (i = 0; i < nslot; i++) {
+        struct MBJSLLICacheEntry *e = &rt->lli_cache[i];
+        if (e->state != 1)
+            continue;
+        if (e->bc_ptr == b->byte_code_buf && e->bc_len == b->byte_code_len &&
+            e->arg_count == b->arg_count && e->hash == hash) {
+            if (e->cp_state == 1)
+                return e->cp_fn;
+            if (e->cp_state == 2)
+                return NULL;
+            e->cp_state = 2;
+            {
+                void *fn = NULL, *buf = NULL;
+                size_t sz = 0;
+                if (mb_lli_cp_compile_len(code, (size_t)code_len, &fn, &buf,
+                                          &sz)) {
+                    e->cp_fn = fn;
+                    e->cp_buf = buf;
+                    e->cp_size = sz;
+                    e->cp_state = 1;
+                    return fn;
+                }
+            }
+            return NULL;
+        }
+    }
+    return NULL;
 }
 
 /* Interrupt poll invoked by MochiLLI on backward branches. The engine's own
@@ -3067,10 +3136,27 @@ static int mbjs_lli_try_call(MBJSContext *caller_ctx, MBJSFunctionBytecode *b,
     vm.poll_interval = 4096;
     vm.poll_counter = 4096;
 
-    mb_lli_exec_threaded(&vm, code);
+    {
+        void *cp_fn = mbjs_lli_get_cp(rt, b, code, code_len);
+        if (mbjs_mochilli_trace(rt) && getenv("MBJS_MOCHILLI_DUMP")) {
+            int di;
+            fprintf(stderr, "[mochilli] path=%s lli_len=%d raw=",
+                    cp_fn ? "cp" : "threaded", code_len);
+            for (di = 0; di < code_len; di++) fprintf(stderr, "%02x", code[di]);
+            fprintf(stderr, "\n");
+        }
+        if (cp_fn)
+            ((void (*)(MbLliVM *))(uintptr_t)cp_fn)(&vm);
+        else
+            mb_lli_exec_threaded(&vm, code);
+    }
 
-    if (vm.deopt || vm.error || !vm.halted)
+    if (vm.deopt || vm.error || !vm.halted) {
+        if (mbjs_mochilli_trace(rt))
+            fprintf(stderr, "[mochilli] bailout deopt=%d err=%s halted=%d\n",
+                    vm.deopt, vm.error ? vm.error : "-", vm.halted);
         return 0;
+    }
 
     switch (vm.ret.tag) {
     case MB_LLI_TAG_INT:
