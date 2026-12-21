@@ -345,6 +345,8 @@ MBJSContext *MBJS_NewCustomContext(MBJSRuntime *rt)
     mbjs_init_module_dynalib(ctx, "mbjs:mochinode_dynalib");
     mbjs_init_module_net(ctx, "mbjs:mochinode_net");
     mbjs_init_module_sqlite(ctx, "mbjs:mochinode_sqlite");
+    /* MBABI1 addon bridge (dinac-built .dll/.so) + global dynalib() backend. */
+    mbjs_init_module_mochiaddon(ctx, "mbjs:mochinode_mochiaddon");
 #endif
 
     MBJSValue global = MBJS_GetGlobalObject(ctx);

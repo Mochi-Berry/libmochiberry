@@ -323,6 +323,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/libmochiberry/mochinode/moc
         mochi_modules/libmochiberry/libdynalib/dynalib.c
         mochi_modules/libmochiberry/libdynalib/dynalib_abi.c
         mochi_modules/libmochiberry/libdynalib/dynalib_trampoline.c
+        mochi_modules/libmochiberry/libdynalib/mochi_ffi.c
+        mochi_modules/libmochiberry/libdynalib/mochi_loader.c
+        mochi_modules/libmochiberry/mochinode/mochinode_mochiaddon.c
     )
     # Global so mbjs-cli.c enables the registration calls and finds the header.
     list(APPEND mbjs_defines MBJS_BUILD_MOCHINODE)
@@ -332,12 +335,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/libmochiberry/mochinode/moc
         mochi_modules/libmochiberry/mochinode/mochinode_dynalib.c
         mochi_modules/libmochiberry/mochinode/mochinode_net.c
         mochi_modules/libmochiberry/mochinode/mochinode_sqlite.c
+        mochi_modules/libmochiberry/mochinode/mochinode_mochiaddon.c
         PROPERTIES COMPILE_DEFINITIONS "MBJS_RUNTIME_EMBEDDED")
     if(WIN32)
         list(APPEND mbjs_libs ws2_32)
     endif()
     message(STATUS "mochiberry: fusing libmochiberry bridges into the engine "
-                   "(dynalib + net + sqlite)")
+                   "(dynalib + mochiaddon + net + sqlite)")
 endif()
 list(APPEND mbjs_defines _GNU_SOURCE)
 if(WIN32)

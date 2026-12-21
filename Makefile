@@ -160,6 +160,39 @@ MBJS_ENGINE_CANDIDATES = dtoa.c libregexp.c libunicode.c mbjs.c \
 MBJS_ENGINE_SRC = $(foreach f,$(MBJS_ENGINE_CANDIDATES),$(if $(wildcard $(f)),$(f)))
 MBJS_ENGINE_MISSING = $(filter-out $(MBJS_ENGINE_SRC),$(MBJS_ENGINE_CANDIDATES))
 
+# libmochiberry bridges fused into the engine (dynalib + net + sqlite), the
+# same layer CMakeLists.txt appends when mochinode_fused.h is present.
+# Without these the Makefile build has no mbjs:mochinode_* modules and no
+# global dynalib() bridge.
+MOCHINODE_DIR = mochi_modules/libmochiberry
+MOCHINODE_CANDIDATES = $(MOCHINODE_DIR)/mochinode/mochinode_dynalib.c \
+                       $(MOCHINODE_DIR)/mochinode/mochinode_net.c \
+                       $(MOCHINODE_DIR)/mochinode/mochinode_sqlite.c \
+                       $(MOCHINODE_DIR)/mochinode/mochinode_mochiaddon.c \
+                       $(MOCHINODE_DIR)/libdynalib/dynalib.c \
+                       $(MOCHINODE_DIR)/libdynalib/dynalib_abi.c \
+                       $(MOCHINODE_DIR)/libdynalib/dynalib_trampoline.c \
+                       $(MOCHINODE_DIR)/libdynalib/mochi_ffi.c \
+                       $(MOCHINODE_DIR)/libdynalib/mochi_loader.c
+MOCHINODE_SRC = $(foreach f,$(MOCHINODE_CANDIDATES),$(if $(wildcard $(f)),$(f)))
+ifeq ($(wildcard $(MOCHINODE_DIR)/mochinode/mochinode_fused.h),)
+MOCHINODE_DEFS =
+MOCHINODE_LIBS =
+else
+MOCHINODE_DEFS = -DMBJS_BUILD_MOCHINODE -DMBJS_RUNTIME_EMBEDDED -I$(MOCHINODE_DIR)/mochinode -I$(MOCHINODE_DIR)/libdynalib
+MOCHINODE_LIBS = $(if $(filter Windows_NT,$(OS)),-lws2_32)
+MBJS_ENGINE_SRC += $(MOCHINODE_SRC)
+endif
+
+# Native modules (mochinode_dynalib.dll and other plugins) resolve MBJS_*
+# symbols from the host image; PE needs -Wl,--export-all-symbols to mirror
+# CMake's WINDOWS_EXPORT_ALL_SYMBOLS on mbjs_exe.
+ifeq ($(OS),Windows_NT)
+MBJS_EXPORT_LDFLAGS = -Wl,--export-all-symbols
+else
+MBJS_EXPORT_LDFLAGS =
+endif
+
 # CMake's mbjsc target is mbjsc.c PLUS the five split TUs below; leaving them
 # out left namelist_add / get_c_name / jsc_module_loader / compile_file
 # undefined at link time.
@@ -176,10 +209,10 @@ mbjsc: mbjsc_src_check $(MBJSC_SRC) $(MBJS_ENGINE_SRC) mbjsc.ico mbjsc.rc
 	  mkdir -p $(BUILD_DIR) && \
 	  echo "  windres mbjsc.rc -> $(BUILD_DIR)/icon.o"; \
 	  windres -i mbjsc.rc -o $(BUILD_DIR)/icon.o && \
-	  $(CC) $(CFLAGS) -o mbjsc.exe $(MBJSC_SRC) $(MBJS_ENGINE_SRC) $(BUILD_DIR)/icon.o -lm; \
+	  $(CC) $(CFLAGS) $(MOCHINODE_DEFS) -o mbjsc.exe $(MBJSC_SRC) $(MBJS_ENGINE_SRC) $(BUILD_DIR)/icon.o -lm $(MOCHINODE_LIBS); \
 	else \
 	  echo "  (no windres: mbjsc.exe built without the embedded icon)"; \
-	  $(CC) $(CFLAGS) -o mbjsc.exe $(MBJSC_SRC) $(MBJS_ENGINE_SRC) -lm; \
+	  $(CC) $(CFLAGS) $(MOCHINODE_DEFS) -o mbjsc.exe $(MBJSC_SRC) $(MBJS_ENGINE_SRC) -lm $(MOCHINODE_LIBS); \
 	fi
 
 # The engine CLI ('mbjs' executable, i.e. mbjs.exe) gets the same icon.
@@ -191,10 +224,10 @@ mbjs: mbjsc_src_check $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) mbjsc.ico mbjsc.rc
 	  mkdir -p $(BUILD_DIR) && \
 	  echo "  windres mbjsc.rc -> $(BUILD_DIR)/icon.o"; \
 	  windres -i mbjsc.rc -o $(BUILD_DIR)/icon.o && \
-	  $(CC) $(CFLAGS) -o mbjs.exe $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) $(BUILD_DIR)/icon.o -lm; \
+	  $(CC) $(CFLAGS) $(MOCHINODE_DEFS) -o mbjs.exe $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) $(BUILD_DIR)/icon.o $(MBJS_EXPORT_LDFLAGS) -lm $(MOCHINODE_LIBS); \
 	else \
 	  echo "  (no windres: mbjs.exe built without the embedded icon)"; \
-	  $(CC) $(CFLAGS) -o mbjs.exe $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) -lm; \
+	  $(CC) $(CFLAGS) $(MOCHINODE_DEFS) -o mbjs.exe $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) $(MBJS_EXPORT_LDFLAGS) -lm $(MOCHINODE_LIBS); \
 	fi
 
 # MochiLLI: the low-level interpreter (Tier 0). It is an internal part of the

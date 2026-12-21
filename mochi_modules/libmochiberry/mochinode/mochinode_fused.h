@@ -15,5 +15,6 @@
 MBJSModuleDef *mbjs_init_module_dynalib(MBJSContext *ctx, const char *name);
 MBJSModuleDef *mbjs_init_module_net(MBJSContext *ctx, const char *name);
 MBJSModuleDef *mbjs_init_module_sqlite(MBJSContext *ctx, const char *name);
+MBJSModuleDef *mbjs_init_module_mochiaddon(MBJSContext *ctx, const char *name);
 
 #endif /* MOCHINODE_FUSED_H */
