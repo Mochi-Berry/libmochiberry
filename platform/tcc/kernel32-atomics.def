@@ -1,0 +1,11 @@
+; Extra kernel32 imports that tcc's bundled kernel32.def does not list.
+; They are exported by kernel32.dll on every supported Windows version and
+; are needed by the thread/condition-variable layer (cutils.h) and by
+; Atomics.wait/notify once CONFIG_ATOMICS is enabled for TinyCC.
+LIBRARY kernel32.dll
+EXPORTS
+InitOnceExecuteOnce
+InitializeConditionVariable
+SleepConditionVariableCS
+WakeConditionVariable
+WakeAllConditionVariable

@@ -1,0 +1,19 @@
+# t262 expected-failure / skip list - every line needs a reason.
+#
+# Syntax:  xfail <selector> : <reason>
+#          skip  <selector> : <reason>
+#   selector = feature:<name>   or   flag:<name>   or   path:<glob>
+#
+# xfail = the test still runs; a failure is expected and counted as xfail.
+#         If it passes you get an "xpass", which means this line is stale.
+# skip  = the test does not run at all; the reason is printed in the per-test
+#         JSON and in the summary. Nothing else is ever skipped: a test needing
+#         a feature the engine does not claim is counted as a failure instead.
+#
+# NOTE: unimplemented proposals (decorators, `using`, duplicate named groups)
+# are deliberately NOT xfailed here. Their directories contain parse-negative
+# tests that "pass" only because the syntax is missing, so a feature-level
+# xfail produced ~78 xpass - noise. They stay counted as real failures so the
+# conformance number keeps showing the gap.
+
+skip flag:agent : needs a $262.agent host hook that mbjs does not provide (harness limit, not a language gap)

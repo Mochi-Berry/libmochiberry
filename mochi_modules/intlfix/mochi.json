@@ -1,0 +1,9 @@
+{
+  "name": "intlfix",
+  "version": "0.1.0",
+  "kind": "shim",
+  "entry_point": "./index.js",
+  "status": "experimental",
+  "description": "Runtime fixes for shimmed Intl APIs (DurationFormat.format/formatToParts).",
+  "exports": ["installed", "formatToParts"]
+}
