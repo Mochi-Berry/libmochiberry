@@ -1,4 +1,0 @@
-block=1 tier=2 (VectorJet(1)) fields=3 iterations=1000000 result=-3066700340676458226 startup=428.210 ms latency avg=0.896 ms min=0.209 ms max=3.382 ms budget=1.000 ms PASS
-  i=1000001
-  n=1000000
-  s=-3066700340676458226

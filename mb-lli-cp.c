@@ -1076,31 +1076,43 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
                 }
             }
 
-            /* get_loc A; get_loc B; lt/checked_lt; if_false/checked_if_false */
+            /* get_loc A; get_loc B; <compare>; if_false/checked_if_false */
             if (cp_is_getloc(op1) && !cp_is_target(&e, off1) &&
                 off1 + 3 < (int32_t)len) {
                 int idxB = cp_rd_u16(code + off1 + 1);
                 int32_t off2 = off1 + 3;
                 uint8_t op2 = code[off2];
-                if ((op2 == MB_LLI_OP_lt || op2 == MB_LLI_OP_checked_lt) &&
-                    off2 + 1 + 5 <= (int32_t)len) {
+                /* Compare+branch fusion. Untyped lt pairs with if_false;
+                 * checked_lt/lte/gt/gte pair with checked_if_false. The
+                 * branch condition is the FALSY side of `a op b`. */
+                int cmpi = -1, needs_check = 0;
+                uint8_t want_if = 0;
+                if (op2 == MB_LLI_OP_lt) {
+                    cmpi = CC_GE; needs_check = 0; want_if = MB_LLI_OP_if_false;
+                } else if (op2 == MB_LLI_OP_checked_lt) {
+                    cmpi = CC_GE; needs_check = 1; want_if = MB_LLI_OP_checked_if_false;
+                } else if (op2 == MB_LLI_OP_lte) {
+                    cmpi = CC_G; needs_check = 1; want_if = MB_LLI_OP_checked_if_false;
+                } else if (op2 == MB_LLI_OP_gt) {
+                    cmpi = CC_LE; needs_check = 1; want_if = MB_LLI_OP_checked_if_false;
+                } else if (op2 == MB_LLI_OP_gte) {
+                    cmpi = CC_L; needs_check = 1; want_if = MB_LLI_OP_checked_if_false;
+                }
+                if (cmpi >= 0 && off2 + 1 + 5 <= (int32_t)len &&
+                    code[off2 + 1] == want_if) {
                     int32_t off3 = off2 + 1;
-                    uint8_t op3 = code[off3];
-                    if ((op2 == MB_LLI_OP_lt && op3 == MB_LLI_OP_if_false) ||
-                        (op2 == MB_LLI_OP_checked_lt && op3 == MB_LLI_OP_checked_if_false)) {
-                        int32_t tgt = off3 + 5 + cp_rd_i32(code + off3 + 1);
-                        if (tgt < off) cp_emit_poll(&e);
-                        if (op2 == MB_LLI_OP_checked_lt) {
-                            cp_check_local_tag(&e, idxA, MB_LLI_TAG_INT);
-                            cp_check_local_tag(&e, idxB, MB_LLI_TAG_INT);
-                        }
-                        cp_ld(&e, RAX, RBX, cp_ldisp(idxA), 0);
-                        cp_ld(&e, R10, RBX, cp_ldisp(idxB), 0);
-                        cp_alu_rr32(&e, 0x39, RAX, R10);
-                        cp_jcc_bc(&e, CC_GE, tgt);   /* both variants branch on falsy */
-                        pc = code + off3 + 5;
-                        continue;
+                    int32_t tgt = off3 + 5 + cp_rd_i32(code + off3 + 1);
+                    if (tgt < off) cp_emit_poll(&e);
+                    if (needs_check) {
+                        cp_check_local_tag(&e, idxA, MB_LLI_TAG_INT);
+                        cp_check_local_tag(&e, idxB, MB_LLI_TAG_INT);
                     }
+                    cp_ld(&e, RAX, RBX, cp_ldisp(idxA), 0);
+                    cp_ld(&e, R10, RBX, cp_ldisp(idxB), 0);
+                    cp_alu_rr32(&e, 0x39, RAX, R10);
+                    cp_jcc_bc(&e, cmpi, tgt);
+                    pc = code + off3 + 5;
+                    continue;
                 }
                 /* get_loc A; get_loc B; <binop> */
                 {

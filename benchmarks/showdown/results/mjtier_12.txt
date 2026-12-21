@@ -1,4 +1,0 @@
-block=1 tier=12 (MochiTurboJ-PGO(6)) fields=3 iterations=1000000 result=-3066700340676458226 startup=397.261 ms latency avg=0.226 ms min=0.208 ms max=0.289 ms budget=1.000 ms PASS
-  i=1000001
-  n=1000000
-  s=-3066700340676458226

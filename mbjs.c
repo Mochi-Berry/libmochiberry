@@ -49,6 +49,7 @@
 #include "libregexp.h"
 #include "dtoa.h"
 #include "mbjs-superset.h"
+#include "mbts.h"
 #include "mbjs-profile.h"
 #include "mb-lli.h"
 
@@ -952,7 +953,13 @@ typedef struct MBJSFunctionBytecode {
     uint8_t super_allowed : 1;
     uint8_t arguments_allowed : 1;
     uint8_t backtrace_barrier : 1; /* stop backtrace on this function */
-    /* XXX: 5 bits available */
+    uint8_t hide_source : 1; /* "hide implementation"/"sensitive" directive */
+    /* Cached negative tier decisions (bit flags below), zero-initialised by
+     * mbjs_mallocz: avoids re-probing TurboJet/MochiLLI on every call of a
+     * function they already rejected. */
+    uint8_t jit_skip;
+#define MBJS_JIT_SKIP_LLI 0x01
+#define MBJS_JIT_SKIP_TJ  0x02
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
     MBJSAtom func_name;
@@ -2941,27 +2948,32 @@ static void mbjs_lli_cache_free_all(MBJSRuntime *rt)
     rt->lli_cache_next = 0;
 }
 
-/* Return the cached IR for this function, translating on first use. Returns
- * NULL when the function is outside the checked subset (cached as rejected,
- * so the decision is made once per byte_code_buf). */
-static const uint8_t *mbjs_lli_get_code(MBJSRuntime *rt,
-                                        MBJSFunctionBytecode *b,
-                                        int *out_len)
+/* Prepare tier 0 for one function in a single cache pass: returns 1 with
+ * the LLI IR and (when the host supports it) the native copy-and-patch entry.
+ * A function outside the checked subset is cached as rejected; the caller
+ * marks b->jit_skip so later calls pay only one branch. */
+static int mbjs_lli_prepare(MBJSRuntime *rt, MBJSFunctionBytecode *b,
+                            const uint8_t **out_code, int *out_len,
+                            void **out_cp)
 {
     uint32_t hash = mbjs_lli_hash(b->byte_code_buf, b->byte_code_len);
     int nslot = (int)(sizeof(rt->lli_cache) / sizeof(rt->lli_cache[0]));
     int i, slot = -1;
+    struct MBJSLLICacheEntry *e = NULL;
+
+    *out_code = NULL;
+    *out_len = 0;
+    *out_cp = NULL;
 
     for (i = 0; i < nslot; i++) {
-        struct MBJSLLICacheEntry *e = &rt->lli_cache[i];
+        e = &rt->lli_cache[i];
         if (e->state == 0)
             continue;
         if (e->bc_ptr == b->byte_code_buf && e->bc_len == b->byte_code_len &&
             e->arg_count == b->arg_count) {
             if (e->state != 1)
-                return NULL;
-            *out_len = e->code_len;
-            return e->code;
+                return 0;
+            goto have_entry;
         }
     }
 
@@ -2982,13 +2994,11 @@ static const uint8_t *mbjs_lli_get_code(MBJSRuntime *rt,
             rt->lli_cache[slot].cp_state = 0;
         }
     }
-
+    e = &rt->lli_cache[slot];
     {
-        struct MBJSLLICacheEntry *e = &rt->lli_cache[slot];
         size_t cap = (size_t)b->byte_code_len * 6 + 16;
         uint8_t *buf = (uint8_t *)mbjs_malloc_rt(rt, cap);
         size_t len;
-
         e->bc_ptr = b->byte_code_buf;
         e->bc_len = b->byte_code_len;
         e->arg_count = b->arg_count;
@@ -3002,78 +3012,43 @@ static const uint8_t *mbjs_lli_get_code(MBJSRuntime *rt,
         e->deopt_skip = 0;
         e->state = 2;
         if (!buf)
-            return NULL;
+            return 0;
         len = mb_lli_compile_mbjs(b->byte_code_buf, b->byte_code_len,
                                   b->arg_count, buf, cap);
         if (len == 0) {
             mbjs_free_rt(rt, buf);
-            return NULL;
+            return 0;
         }
         e->code = buf;
         e->code_len = (int)len;
         e->state = 1;
-        *out_len = e->code_len;
-        return e->code;
     }
-}
 
-static struct MBJSLLICacheEntry *mbjs_lli_entry(MBJSRuntime *rt,
-                                               MBJSFunctionBytecode *b)
-{
-    int nslot = (int)(sizeof(rt->lli_cache) / sizeof(rt->lli_cache[0]));
-    int i;
-    for (i = 0; i < nslot; i++) {
-        struct MBJSLLICacheEntry *e = &rt->lli_cache[i];
-        if (e->state == 0)
-            continue;
-        if (e->bc_ptr == b->byte_code_buf && e->bc_len == b->byte_code_len &&
-            e->arg_count == b->arg_count)
-            return e;
-    }
-    return NULL;
-}
-
-/* Tier 0b: lazily compile native copy-and-patch code for a translated
- * function and cache it next to the LLI IR. Returns NULL when the target has
- * no native backend or the program uses an opcode the native emitter does
- * not support; the caller then keeps tier 0a (threaded interpreter). */
-static void *mbjs_lli_get_cp(MBJSRuntime *rt, MBJSFunctionBytecode *b,
-                             const uint8_t *code, int code_len)
-{
-    int nslot = (int)(sizeof(rt->lli_cache) / sizeof(rt->lli_cache[0]));
-    int i;
-    {
-        const char *cp_env = getenv("MBJS_MOCHILLI_CP");
-        if (cp_env && cp_env[0] == '0')
-            return NULL;                /* force tier 0a for A/B testing */
-    }
-    for (i = 0; i < nslot; i++) {
-        struct MBJSLLICacheEntry *e = &rt->lli_cache[i];
-        if (e->state != 1)
-            continue;
-        if (e->bc_ptr == b->byte_code_buf && e->bc_len == b->byte_code_len &&
-            e->arg_count == b->arg_count) {
-            if (e->cp_state == 1)
-                return e->cp_fn;
-            if (e->cp_state == 2)
-                return NULL;
-            e->cp_state = 2;
-            {
-                void *fn = NULL, *buf = NULL;
-                size_t sz = 0;
-                if (mb_lli_cp_compile_len(code, (size_t)code_len, &fn, &buf,
-                                          &sz)) {
-                    e->cp_fn = fn;
-                    e->cp_buf = buf;
-                    e->cp_size = sz;
-                    e->cp_state = 1;
-                    return fn;
-                }
-            }
-            return NULL;
+have_entry:
+    if (e->deopt_skip)
+        return 0;
+    if (e->cp_state == 0) {
+        static int cp_env = -1;
+        void *fn = NULL, *buf = NULL;
+        size_t sz = 0;
+        if (cp_env < 0) {
+            const char *cp = getenv("MBJS_MOCHILLI_CP");
+            cp_env = (cp && cp[0] == '0') ? 1 : 0;
+        }
+        e->cp_state = 2;
+        if (!cp_env &&
+            mb_lli_cp_compile_len(e->code, (size_t)e->code_len, &fn, &buf,
+                                  &sz)) {
+            e->cp_fn = fn;
+            e->cp_buf = buf;
+            e->cp_size = sz;
+            e->cp_state = 1;
         }
     }
-    return NULL;
+    *out_code = e->code;
+    *out_len = e->code_len;
+    *out_cp = (e->cp_state == 1) ? e->cp_fn : NULL;
+    return 1;
 }
 
 /* Interrupt poll invoked by MochiLLI on backward branches. The engine's own
@@ -3104,12 +3079,15 @@ static int mbjs_lli_try_call(MBJSContext *caller_ctx, MBJSFunctionBytecode *b,
     MBJSRuntime *rt = caller_ctx->rt;
     MbLliVM vm;
     const uint8_t *code;
+    void *cp_fn = NULL;
     int code_len = 0;
     int i, nargs;
 
     (void)this_obj;
     (void)flags;
 
+    if (b->jit_skip & MBJS_JIT_SKIP_LLI)
+        return 0;
     if (b->func_kind != MBJS_FUNC_NORMAL || !b->has_simple_parameter_list ||
         (flags & MBJS_CALL_FLAG_CONSTRUCTOR))
         return 0;
@@ -3120,22 +3098,28 @@ static int mbjs_lli_try_call(MBJSContext *caller_ctx, MBJSFunctionBytecode *b,
     if (b->byte_code_len > MB_LLI_MAX_BC || b->var_ref_count != 0)
         return 0;
 
-    {
-        struct MBJSLLICacheEntry *ent = mbjs_lli_entry(rt, b);
-        if (ent && ent->deopt_skip)
-            return 0;
+    if (!mbjs_lli_prepare(rt, b, &code, &code_len, &cp_fn)) {
+        /* deterministic translation rejection: never try this function again */
+        b->jit_skip |= MBJS_JIT_SKIP_LLI;
+        return 0;
     }
 
-    code = mbjs_lli_get_code(rt, b, &code_len);
-    if (!code)
-        return 0;
-
-    memset(&vm, 0, sizeof(vm));
+    /* Targeted init instead of memset(&vm, 0, ~1 KB): call-heavy workloads
+     * (1M calls) would otherwise write ~1 GB of zeroes per run. Only the
+     * used locals and the control fields are touched. */
     vm.nlocals = b->arg_count + b->var_count;
+    vm.ret.u = 0;
+    vm.ret.tag = MB_LLI_TAG_UNDEFINED;
+    vm.halted = 0;
+    vm.steps = 0;
+    vm.max_steps = 0;
+    vm.deopt = 0;
+    vm.error = NULL;
     nargs = argc < (int)b->arg_count ? argc : (int)b->arg_count;
     for (i = 0; i < nargs; i++) {
         MBJSValue v = argv[i];
         int tag = MBJS_VALUE_GET_TAG(v);
+        vm.locals[i].u = 0;
         if (tag == MBJS_TAG_INT) {
             vm.locals[i].u = (uint64_t)(uint32_t)MBJS_VALUE_GET_INT(v);
             vm.locals[i].tag = MB_LLI_TAG_INT;
@@ -3162,7 +3146,6 @@ static int mbjs_lli_try_call(MBJSContext *caller_ctx, MBJSFunctionBytecode *b,
     vm.poll_counter = 4096;
 
     {
-        void *cp_fn = mbjs_lli_get_cp(rt, b, code, code_len);
         if (mbjs_mochilli_trace(rt) && getenv("MBJS_MOCHILLI_DUMP")) {
             int di;
             fprintf(stderr, "[mochilli] path=%s lli_len=%d raw=",
@@ -3180,10 +3163,7 @@ static int mbjs_lli_try_call(MBJSContext *caller_ctx, MBJSFunctionBytecode *b,
         if (mbjs_mochilli_trace(rt))
             fprintf(stderr, "[mochilli] bailout deopt=%d err=%s halted=%d\n",
                     vm.deopt, vm.error ? vm.error : "-", vm.halted);
-        {
-            struct MBJSLLICacheEntry *ent = mbjs_lli_entry(rt, b);
-            if (ent) ent->deopt_skip = 1;   /* stay on the stack interpreter */
-        }
+        b->jit_skip |= MBJS_JIT_SKIP_LLI;  /* stay on stack interp/TurboJet */
         return 0;
     }
 
@@ -19177,30 +19157,38 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
     b = p->u.func.function_bytecode;
 
     /* Per-runtime tier order, resolved once (CLI flag or MBJS_MOCHILLI env):
-     *   AUTO - TurboJet whole call, then MochiLLI, then stack interpreter.
+     *   AUTO - MochiLLI (native 0b / threaded 0a) first, then TurboJet whole
+     *          call, then stack interpreter. MochiLLI wins arithmetic loops;
+     *          TurboJet catches loops that outgrow int32 (e.g. big sumTo).
      *   FULL - MochiLLI first; unsupported functions go straight to the
      *          stack interpreter (TurboJet whole is suppressed).
-     *   OFF  - 100% pure stack interpreter (both fast tiers suppressed). */
+     *   OFF  - 100% pure stack interpreter (both fast tiers suppressed).
+     * Negative decisions are cached on the bytecode function (jit_skip) so
+     * rejected functions cost one branch per call, not a re-probe. */
     {
         int lli_mode = MBJS_GetMochiLLI(rt);
 
+        if (lli_mode != MBJS_MOCHILLI_OFF && !(b->jit_skip & MBJS_JIT_SKIP_LLI)) {
+            MBJSValue lli_ret;
+            if (mbjs_lli_try_call(caller_ctx, b, this_obj, argc, argv, flags,
+                                  &lli_ret))
+                return lli_ret;
+        }
+
         if (lli_mode == MBJS_MOCHILLI_AUTO && mbjs_turbo_try_whole_call != NULL &&
+            !(b->jit_skip & MBJS_JIT_SKIP_TJ) &&
             b->source != NULL && b->source_len > 0 &&
             b->func_kind == MBJS_FUNC_NORMAL &&
             b->has_simple_parameter_list && b->arg_count <= 4 &&
             !(flags & (MBJS_CALL_FLAG_CONSTRUCTOR | MBJS_CALL_FLAG_GENERATOR))) {
             MBJSValue tj_ret;
-            if (mbjs_turbo_try_whole_call(caller_ctx, b->source, b->source_len,
-                                          b->arg_count, this_obj, argc,
-                                          argv, &tj_ret))
+            int tr = mbjs_turbo_try_whole_call(caller_ctx, b->source,
+                                               b->source_len, b->arg_count,
+                                               this_obj, argc, argv, &tj_ret);
+            if (tr == 1)
                 return tj_ret;
-        }
-
-        if (lli_mode != MBJS_MOCHILLI_OFF) {
-            MBJSValue lli_ret;
-            if (mbjs_lli_try_call(caller_ctx, b, this_obj, argc, argv, flags,
-                                  &lli_ret))
-                return lli_ret;
+            if (tr == 2)
+                b->jit_skip |= MBJS_JIT_SKIP_TJ;
         }
     }
 
@@ -23435,6 +23423,7 @@ typedef struct MBJSFunctionDef {
     bool has_simple_parameter_list : 1;
     bool has_parameter_expressions : 1; /* if true, an argument scope is created */
     bool has_use_strict : 1; /* to reject directive in special cases */
+    bool hide_source : 1; /* function implementation hiding directive */
     bool has_eval_call : 1; /* true if the function contains a call to eval() */
     bool has_arguments_binding : 1; /* true if the 'arguments' binding is
                                    available in the function */
@@ -28116,6 +28105,81 @@ static int mbjs_parse_destructuring_element(MBJSParseState *s, int tok,
                 emit_u8(s, 0 | ((depth_lvalue + 1) << 2) | ((depth_lvalue + 2) << 5));
                 goto set_val;
             }
+            if (s->token.val == TOK_PRIVATE_NAME) {
+                /* Destructuring private fields (stage 2): { #x: target } */
+                MBJSAtom priv_name = MBJS_DupAtom(s->ctx, s->token.u.ident.atom);
+                if (next_token(s)) {
+                    MBJS_FreeAtom(s->ctx, priv_name);
+                    return -1;
+                }
+                if (mbjs_parse_expect(s, ':')) {
+                    MBJS_FreeAtom(s->ctx, priv_name);
+                    return -1;
+                }
+                prop_name = MBJS_ATOM_NULL;
+                var_name = MBJS_ATOM_NULL;
+                opcode = OP_scope_get_var;
+                scope = s->cur_func->scope_level;
+                label_lvalue = -1;
+                depth_lvalue = 0;
+                if (tok) {
+                    var_name = mbjs_parse_destructuring_var(s, tok, is_arg);
+                    if (var_name == MBJS_ATOM_NULL) {
+                        MBJS_FreeAtom(s->ctx, priv_name);
+                        return -1;
+                    }
+                    emit_op(s, OP_scope_get_var);
+                    emit_atom(s, var_name);
+                    emit_u16(s, s->cur_func->scope_level);
+                } else {
+                    if (mbjs_parse_left_hand_side_expr(s)) {
+                        MBJS_FreeAtom(s->ctx, priv_name);
+                        return -1;
+                    }
+                }
+                if (get_lvalue(s, &opcode, &scope, &var_name,
+                               &label_lvalue, &depth_lvalue, false, '{')) {
+                    MBJS_FreeAtom(s->ctx, priv_name);
+                    return -1;
+                }
+                switch(depth_lvalue) {
+                case 0:
+                    break;
+                case 1:
+                    emit_op(s, OP_swap);
+                    break;
+                case 2:
+                    emit_op(s, OP_rot3l);
+                    break;
+                case 3:
+                    emit_op(s, OP_rot4l);
+                    break;
+                default:
+                    abort();
+                }
+                /* keep source object, read the private field */
+                emit_op(s, OP_dup);
+                emit_op(s, OP_scope_get_private_field);
+                emit_atom(s, priv_name);
+                emit_u16(s, s->cur_func->scope_level);
+                MBJS_FreeAtom(s->ctx, priv_name);
+                switch(depth_lvalue) {
+                case 0:
+                    break;
+                case 1:
+                    emit_op(s, OP_perm3);
+                    break;
+                case 2:
+                    emit_op(s, OP_perm4);
+                    break;
+                case 3:
+                    emit_op(s, OP_perm5);
+                    break;
+                default:
+                    abort();
+                }
+                goto set_val;
+            }
             prop_type = mbjs_parse_property_name(s, &prop_name, false, true, false);
             if (prop_type < 0)
                 return -1;
@@ -28884,17 +28948,54 @@ static __exception int mbjs_parse_match_expr(MBJSParseState *s)
         int arm_scope = push_scope(s);
         emit_op(s, OP_get_loc);
         emit_u16(s, subj_idx);
-        if (mbjs_parse_match_pattern(s, fail_label))
-            return -1;
+        if (mbjs_ident_is(s, "when") && peek_token(s, true) != TOK_ARROW) {
+            /* TC39 proposal shape: when pattern => body / when (pattern): body */
+            if (next_token(s))
+                return -1;
+            if (s->token.val == '(') {
+                if (next_token(s))
+                    return -1;
+                if (mbjs_parse_match_pattern(s, fail_label))
+                    return -1;
+                if (mbjs_parse_expect(s, ')'))
+                    return -1;
+            } else {
+                if (mbjs_parse_match_pattern(s, fail_label))
+                    return -1;
+            }
+        } else if (s->token.val == TOK_DEFAULT || s->token.val == TOK_ELSE || mbjs_ident_is(s, "else")) {
+            if (next_token(s))
+                return -1;
+            emit_op(s, OP_drop); /* wildcard: discard subject */
+        } else {
+            if (mbjs_parse_match_pattern(s, fail_label))
+                return -1;
+        }
         if (mbjs_ident_is(s, "when")) {
             if (next_token(s))
                 return -1;
             if (mbjs_parse_assign_expr(s))
                 return -1;
             emit_goto(s, OP_if_false, fail_label);
+        } else if (s->token.val == TOK_IF) {
+            if (next_token(s))
+                return -1;
+            if (s->token.val == '(') {
+                if (mbjs_parse_expr_paren(s))
+                    return -1;
+            } else {
+                if (mbjs_parse_assign_expr(s))
+                    return -1;
+            }
+            emit_goto(s, OP_if_false, fail_label);
         }
-        if (mbjs_parse_expect(s, TOK_ARROW))
-            return -1;
+        if (s->token.val == TOK_ARROW || s->token.val == ':') {
+            if (next_token(s))
+                return -1;
+        } else {
+            if (mbjs_parse_expect(s, TOK_ARROW))
+                return -1;
+        }
         if (mbjs_parse_assign_expr(s))
             return -1;
         /* success path leaves the arm scope with the value on the stack */
@@ -28904,7 +29005,7 @@ static __exception int mbjs_parse_match_expr(MBJSParseState *s)
         /* failure path leaves the same scope (compile-time bookkeeping was
            already done, only emit the runtime scope exit) */
         close_scopes(s, arm_scope, parent_scope);
-        if (s->token.val == ',') {
+        if (s->token.val == ',' || s->token.val == ';') {
             if (next_token(s))
                 return -1;
         } else if (s->token.val != '}') {
@@ -33150,8 +33251,9 @@ static MBJSResolveResultEnum mbjs_resolve_export1(MBJSContext *ctx,
             }
         }
     } else {
-        if (export_name != MBJS_ATOM_default) {
-            /* not found in direct or indirect exports: try star exports */
+        {
+            /* not found in direct or indirect exports: try star exports
+               (export * includes default, stage 2.7) */
             int i;
 
             for(i = 0; i < m->star_export_entries_count; i++) {
@@ -33353,8 +33455,7 @@ static __exception int get_exported_names(MBJSContext *ctx,
 
     for(i = 0; i < m->export_entries_count; i++) {
         MBJSExportEntry *me = &m->export_entries[i];
-        if (from_star && me->export_name == MBJS_ATOM_default)
-            continue;
+        /* export * includes default (stage 2.7) */
         j = find_exported_name(s, me->export_name);
         if (j < 0) {
             if (mbjs_resize_array(ctx, (void **)&s->exported_names, sizeof(s->exported_names[0]),
@@ -33979,6 +34080,26 @@ static int mbjs_create_module_function(MBJSContext *ctx, MBJSModuleDef *m)
 
 /* Prepare a module to be executed by resolving all the imported
    variables. */
+/* JS source-phase imports (stage 2.7): a ModuleSource wrapper around a
+   compiled-but-not-evaluated module. The engine loads and compiles the
+   module graph before linking, so the source is already available here. */
+static MBJSValue mbjs_new_module_source_obj(MBJSContext *ctx, MBJSModuleDef *m)
+{
+    MBJSValue obj, tag;
+    obj = MBJS_NewObjectProto(ctx, MBJS_NULL);
+    if (MBJS_IsException(obj))
+        return obj;
+    tag = MBJS_NewString(ctx, "ModuleSource");
+    if (MBJS_IsException(tag)) {
+        MBJS_FreeValue(ctx, obj);
+        return tag;
+    }
+    MBJS_DefinePropertyValue(ctx, obj, MBJS_ATOM_Symbol_toStringTag, tag,
+                             MBJS_PROP_CONFIGURABLE);
+    (void)m;
+    return obj;
+}
+
 static int mbjs_inner_module_linking(MBJSContext *ctx, MBJSModuleDef *m,
                                    MBJSModuleDef **pstack_top, int index)
 {
@@ -34088,10 +34209,21 @@ static int mbjs_inner_module_linking(MBJSContext *ctx, MBJSModuleDef *m,
 #endif
             m1 = m->req_module_entries[mi->req_module_idx].module;
             if (mi->phase == MBJS_IMPORT_PHASE_SOURCE) {
-                /* GetModuleSource of a Source Text Module is always
-                   abrupt (the ModuleSource object is not implemented) */
-                MBJS_ThrowSyntaxError(ctx, "module source is not available");
-                goto fail;
+                MBJSValue src_obj = mbjs_new_module_source_obj(ctx, m1);
+                if (MBJS_IsException(src_obj))
+                    goto fail;
+                var_ref = var_refs[mi->var_idx];
+                if (!var_ref) {
+                    var_ref = mbjs_create_module_var(ctx, true);
+                    if (!var_ref) {
+                        MBJS_FreeValue(ctx, src_obj);
+                        goto fail;
+                    }
+                    var_refs[mi->var_idx] = var_ref;
+                }
+                set_value(ctx, &var_ref->value, src_obj);
+                module_trace(ctx, "module source\n");
+                continue;
             }
             if (mi->import_name == MBJS_ATOM__star_) {
                 MBJSValue val;
@@ -34365,8 +34497,7 @@ static void MBJS_LoadModuleInternal(MBJSContext *ctx, const char *basename,
         if (phase == MBJS_IMPORT_PHASE_DEFER) {
             result = MBJS_GetDeferredModuleNamespace(ctx, m);
         } else {
-            /* GetModuleSource of a Source Text Module is always abrupt */
-            result = MBJS_ThrowSyntaxError(ctx, "module source is not available");
+            result = mbjs_new_module_source_obj(ctx, m);
         }
         if (MBJS_IsException(result))
             goto fail;
@@ -39988,6 +40119,7 @@ static MBJSValue mbjs_create_function(MBJSContext *ctx, MBJSFunctionDef *fd)
     b->super_allowed = fd->super_allowed;
     b->arguments_allowed = fd->arguments_allowed;
     b->backtrace_barrier = fd->backtrace_barrier;
+    b->hide_source = fd->hide_source;
     b->realm = MBJS_DupContext(ctx);
 
     add_gc_object(ctx->rt, &b->header, MBJS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
@@ -40130,6 +40262,10 @@ static __exception int mbjs_parse_directives(MBJSParseState *s)
         if (!strcmp(str, "use strict")) {
             s->cur_func->has_use_strict = true;
             s->cur_func->is_strict_mode = true;
+        } else if (!strcmp(str, "hide implementation") ||
+                   !strcmp(str, "hide source") ||
+                   !strcmp(str, "sensitive")) {
+            s->cur_func->hide_source = true;
         }
     }
     return mbjs_parse_seek_token(s, &pos);
@@ -40368,6 +40504,8 @@ static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
     if (pfd)
         *pfd = fd;
     s->cur_func = fd;
+    if (fd->parent && fd->parent->hide_source)
+        fd->hide_source = true;
     fd->func_name = func_name;
     /* XXX: test !fd->is_generator is always false */
     fd->has_prototype = (func_type == MBJS_PARSE_FUNC_STATEMENT ||
@@ -41144,12 +41282,149 @@ static MBJSValue __JS_EvalInternal(MBJSContext *ctx, MBJSValueConst this_obj,
 
 #endif // MBJS_DISABLE_PARSER
 
+/* Heuristic for stage-1 Type Annotations / enums in plain eval(): if the
+   source carries type syntax, run the MBTS type eraser before parsing. Valid
+   JS is left byte-for-byte intact by the eraser. */
+static bool mbts_source_looks_ts(const char *s, size_t len)
+{
+    static const char *const kw[] = {
+        "enum", "interface", "namespace", "declare", "satisfies",
+        "type", NULL
+    };
+    static const char *const ty[] = {
+        "number", "string", "boolean", "bigint", "symbol", "object",
+        "any", "unknown", "never", "void", "undefined", "null", NULL
+    };
+    size_t i, j;
+    char dstack[512];
+    int dsp = 0;
+    if (!s || len == 0)
+        return false;
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        /* skip comments and quoted strings so prose never triggers the eraser */
+        if (c == '/' && i + 1 < len && s[i + 1] == '/') {
+            i += 2;
+            while (i < len && s[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < len && s[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < len && !(s[i] == '*' && s[i + 1] == '/')) i++;
+            i++;
+            continue;
+        }
+        if (c == '"' || c == '\'' || c == '`') {
+            unsigned char q = c;
+            i++;
+            while (i < len) {
+                if (s[i] == '\\') { i += 2; continue; }
+                if ((unsigned char)s[i] == q) break;
+                i++;
+            }
+            continue;
+        }
+        if (c == '(' || c == '{' || c == '[') {
+            if (dsp < (int)sizeof(dstack))
+                dstack[dsp++] = (char)c;
+            continue;
+        }
+        if (c == ')' || c == '}' || c == ']') {
+            if (dsp > 0)
+                dsp--;
+            continue;
+        }
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'))
+            continue;
+        j = i;
+        while (j < len) {
+            c = (unsigned char)s[j];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '$'))
+                break;
+            j++;
+        }
+        {
+            size_t wl = j - i;
+            int k;
+            if (wl == 3 && !memcmp(s + i, "var", 3)) {
+                size_t p = j;
+                while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
+                if (p < len && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || s[p] == '_' || s[p] == '$')) {
+                    while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
+                    if (p < len && s[p] == '?') { p++; while (p < len && (s[p] == ' ' || s[p] == '\t')) p++; }
+                    if (p < len && s[p] == ':') return true;
+                }
+            }
+            if (wl == 3 && !memcmp(s + i, "let", 3)) {
+                size_t p = j;
+                while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
+                if (p < len && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || s[p] == '_' || s[p] == '$')) {
+                    while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
+                    if (p < len && s[p] == '?') { p++; while (p < len && (s[p] == ' ' || s[p] == '\t')) p++; }
+                    if (p < len && s[p] == ':') return true;
+                }
+            }
+            if (wl == 5 && !memcmp(s + i, "const", 5)) {
+                size_t p = j;
+                while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
+                if (p < len && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || s[p] == '_' || s[p] == '$')) {
+                    while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
+                    if (p < len && s[p] == '?') { p++; while (p < len && (s[p] == ' ' || s[p] == '\t')) p++; }
+                    if (p < len && s[p] == ':') return true;
+                }
+            }
+            for (k = 0; kw[k]; k++) {
+                if (strlen(kw[k]) == wl && !memcmp(s + i, kw[k], wl)) {
+                    /* enum/interface/namespace/declare need whitespace after */
+                    if (k < 4) {
+                        size_t p = j;
+                        while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r'))
+                            p++;
+                        if (p < len && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || s[p] == '_' || s[p] == '$'))
+                            return true;
+                    } else if (k == 4) {
+                        return true; /* satisfies */
+                    }
+                }
+            }
+            /* annotation inside parameter lists: (a: number) */
+            {
+                size_t p = j;
+                while (p < len && (s[p] == ' ' || s[p] == '\t'))
+                    p++;
+                if (dsp > 0 && dstack[dsp - 1] == '(' &&
+                    p < len && s[p] == ':' && p + 1 < len) {
+                    p++;
+                    while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n'))
+                        p++;
+                    for (k = 0; ty[k]; k++) {
+                        size_t tl = strlen(ty[k]);
+                        if (p + tl <= len && !memcmp(s + p, ty[k], tl) &&
+                            (p + tl == len || !((s[p + tl] >= 'a' && s[p + tl] <= 'z') ||
+                                                (s[p + tl] >= 'A' && s[p + tl] <= 'Z') ||
+                                                (s[p + tl] >= '0' && s[p + tl] <= '9') ||
+                                                s[p + tl] == '_' || s[p + tl] == '$')))
+                            return true;
+                    }
+                }
+            }
+        }
+        i = j;
+    }
+    return false;
+}
+
 /* the indirection is needed to make 'eval' optional */
 static MBJSValue MBJS_EvalInternal(MBJSContext *ctx, MBJSValueConst this_obj,
                                const char *input, size_t input_len,
                                const char *filename, int line, int flags, int scope_idx)
 {
     MBJSRuntime *rt = ctx->rt;
+    MBJSValue ret;
+    char *ts_js = NULL;
+    const char *src = input;
+    size_t src_len = input_len;
 
     if (unlikely(!ctx->eval_internal)) {
         return MBJS_ThrowTypeError(ctx, "eval is not supported");
@@ -41158,8 +41433,27 @@ static MBJSValue MBJS_EvalInternal(MBJSContext *ctx, MBJSValueConst this_obj,
         MBJS_FreeValueRT(rt, ctx->error_back_trace);
         ctx->error_back_trace = MBJS_UNDEFINED;
     }
-    return ctx->eval_internal(ctx, this_obj, input, input_len, filename, line,
-                              flags, scope_idx);
+    if (input_len > 0 &&
+        (mbts_superset || mbts_is_ts_filename(filename) ||
+         mbts_source_looks_ts(input, input_len))) {
+        const char *diag = NULL;
+        int dline = 0, dcol = 0;
+        size_t jlen = 0;
+        MBTSStatus st = mbts_strip(input, input_len, 0, &diag, &dline, &dcol,
+                                   &ts_js, &jlen);
+        if (st == MBTS_OK && ts_js) {
+            src = ts_js;
+            src_len = jlen;
+        } else if (ts_js) {
+            MBTS_Free(ts_js);
+            ts_js = NULL;
+        }
+    }
+    ret = ctx->eval_internal(ctx, this_obj, src, src_len, filename, line,
+                             flags, scope_idx);
+    if (ts_js)
+        MBTS_Free(ts_js);
+    return ret;
 }
 
 static MBJSValue mbjs_host_code_for_eval(MBJSContext *ctx, MBJSValueConst val)
@@ -41726,6 +42020,7 @@ static int MBJS_WriteFunctionTag(BCWriterState *s, MBJSValueConst obj)
     bc_set_flags(&flags, &idx, b->arguments_allowed, 1);
     bc_set_flags(&flags, &idx, b->backtrace_barrier, 1);
     bc_set_flags(&flags, &idx, s->allow_debug, 1);
+    bc_set_flags(&flags, &idx, b->hide_source, 1);
     assert(idx <= 16);
     bc_put_u16(s, flags);
     bc_put_u8(s, b->is_strict_mode);
@@ -42659,6 +42954,7 @@ static MBJSValue MBJS_ReadFunctionTag(BCReaderState *s)
     bc.arguments_allowed = bc_get_flags(v16, &idx, 1);
     bc.backtrace_barrier = bc_get_flags(v16, &idx, 1);
     has_debug_info = bc_get_flags(v16, &idx, 1);
+    bc.hide_source = bc_get_flags(v16, &idx, 1);
     if (bc_get_u8(s, &v8))
         goto fail;
     bc.is_strict_mode = (v8 > 0);
@@ -45594,7 +45890,7 @@ static MBJSValue mbjs_function_toString(MBJSContext *ctx, MBJSValueConst this_va
     if (mbjs_class_has_bytecode(p->class_id)) {
         MBJSFunctionBytecode *b = p->u.func.function_bytecode;
         /* `b->source` must be pure ASCII or UTF-8 encoded */
-        if (b->source)
+        if (b->source && !b->hide_source)
             return MBJS_NewStringLen(ctx, b->source, b->source_len);
     }
     {
