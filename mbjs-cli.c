@@ -500,7 +500,7 @@ void help(int exit_status)
            "    --std          make 'std', 'os' and 'bjson' available to script\n"
            "    --mochilli[=full|off|auto]\n"
            "                   MochiLLI tier 0: 'full' = use it first (default\n"
-           "                   when the flag has no value), 'off' = 100% pure\n"
+           "                   when the flag has no value), 'off' = 100%% pure\n"
            "                   stack interpreter, 'auto' = TurboJet first\n"
            "    --no-mochilli  same as --mochilli=off\n"
            "-T  --trace        trace memory allocation\n"
