@@ -151,17 +151,17 @@ throwsName(() => D.from("P1Y").total({ unit: "hour" }), "RangeError", "total yea
 throwsName(() => D.from("P1Y").total({ unit: "year" }), "RangeError", "total year to year");
 throwsName(() => D.from("P2W").total({ unit: "week" }), "RangeError", "total week to week");
 
-/* ---- Duration: relativeTo (per-runtime) ---- */
-if (IS_NODE) {
-    eq(D.from("P1M").total({ unit: "day", relativeTo: "2020-01-01" }), 31, "node total month rel");
-    eq(D.from("P1Y7M").round({ smallestUnit: "year", relativeTo: "2020-01-01" }).toString(), "P2Y", "node round year rel");
-    eq(D.from("P14M").round({ largestUnit: "year", relativeTo: "2020-01-01" }).toString(), "P1Y2M", "node round largest year rel");
-} else {
-    throwsName(() => D.from("P1M").total({ unit: "day", relativeTo: "2020-01-01" }), "RangeError", "mbjs total month rel");
-    throwsName(() => D.from("P1Y7M").round({ smallestUnit: "year", relativeTo: "2020-01-01" }), "RangeError", "mbjs round year rel");
-    throwsName(() => D.from("P14M").round({ largestUnit: "year", relativeTo: "2020-01-01" }), "RangeError", "mbjs round largest year rel");
-}
+/* ---- Duration: relativeTo ---- */
+eq(D.from("P1M").total({ unit: "day", relativeTo: "2020-01-01" }), 31, "total month rel");
+eq(D.from("P1Y7M").round({ smallestUnit: "year", relativeTo: "2020-01-01" }).toString(), "P2Y", "round year rel");
+eq(D.from("P14M").round({ largestUnit: "year", relativeTo: "2020-01-01" }).toString(), "P1Y2M", "round largest year rel");
 eq(D.from("PT25H").round({ smallestUnit: "day", relativeTo: "2020-01-01" }).toString(), "P1D", "round day rel ignored");
+eq(D.compare({ years: 1 }, { months: 12 }, { relativeTo: "2020-01-01" }), 0, "compare rel years months");
+eq(D.compare({ months: 1 }, { days: 30 }, { relativeTo: "2020-01-01" }), 1, "compare rel month vs days");
+eq(D.from("P40D").round({ smallestUnit: "month", relativeTo: "2020-01-01" }).toString(), "P1M", "round month rel");
+eq(D.from("P15D").round({ smallestUnit: "month", relativeTo: "2020-01-01" }).toString(), "PT0S", "round month rel down");
+eq(D.from("-P1M").total({ unit: "day", relativeTo: "2020-01-01" }), -31, "total negative month rel");
+eq(D.from("P1Y").total({ unit: "day", relativeTo: "2020-01-01" }), 366, "total year day rel leap");
 
 /* ---- Duration: compare / from ---- */
 eq(D.compare("PT1S", "PT2S"), -1, "compare less");

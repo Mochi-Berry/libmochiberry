@@ -1,11 +1,16 @@
 #!/usr/bin/env sh
 #
-# build-native.sh — compile a JavaScript app to a native executable (AOT),
-# Bun `bun build --compile` / Clang style: JS -> bytecode -> C -> machine code.
+# build-native.sh — package a JavaScript app into a single self-contained
+# executable (standalone binary + runtime JIT), Bun `bun build --compile` style.
+#
+# This is NOT machine-code AOT: the JavaScript is compiled to bytecode, the
+# bytecode is embedded in the binary, and it runs on the engine's interpreter
+# plus the runtime JIT tiers (TurboJet / CC). "Standalone" means the app and
+# engine are one file — no .js and no external bytecode needed at run time.
 #
 # Pipeline:
 #   build/mbjsc -e app.js   ->  app.c   (bytecode embedded, self-contained main)
-#   cc -O2 app.c + libmochiberry  ->  native binary
+#   cc -O2 app.c + libmochiberry  ->  standalone binary
 #
 # Usage:
 #   sh scripts/build-native.sh <app.js> [out] [options]
@@ -78,7 +83,7 @@ fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-echo "== AOT native build: $APP -> $OUT =="
+echo "== standalone binary build (bytecode + runtime JIT): $APP -> $OUT =="
 
 echo "  [1/3] compiling JS to embedded-bytecode C (mbjsc -e)..."
 build/mbjsc -e -o "$TMP/app.c" "$APP" || exit 1

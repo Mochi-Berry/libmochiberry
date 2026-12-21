@@ -50,6 +50,7 @@
 #include "dtoa.h"
 #include "mbjs-superset.h"
 #include "mbjs-profile.h"
+#include "mb-lli.h"
 
 /* Optional whole-program TurboJet hook (mbjs-turboj.c). Declared weak so
  * engines built without the direct-code tier still link; it stays NULL there
@@ -96,10 +97,9 @@ extern int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source,
 #define NO_TM_GMTOFF
 #endif
 
-// atomic_store etc. are completely busted in recent versions of tcc;
-// somehow the compiler forgets to load |ptr| into %rdi when calling
-// the __atomic_*() helpers in its lib/stdatomic.c and lib/atomic.S
-#if !defined(__TINYC__) && !defined(EMSCRIPTEN) && !defined(__wasi__) && !__STDC_NO_ATOMICS__ && !defined(__DJGPP)
+// The C11 atomics backend lives in mbjs-c-atomics.h; it also has a
+// TinyCC/Windows fallback because tcc's stdatomic helpers are broken.
+#if !defined(EMSCRIPTEN) && !defined(__wasi__) && !__STDC_NO_ATOMICS__ && !defined(__DJGPP)
 #include "mbjs-c-atomics.h"
 #define CONFIG_ATOMICS
 #endif
@@ -355,6 +355,16 @@ typedef struct MBJSValueLink {
     MBJSValueConst value;
 } MBJSValueLink;
 
+typedef struct MBJSLLICacheEntry {
+    const uint8_t *bc_ptr;
+    int bc_len;
+    int arg_count;
+    uint32_t hash;
+    uint8_t *code;
+    int code_len;
+    int state;
+} MBJSLLICacheEntry;
+
 typedef struct MBJSClass {
     uint32_t class_id; /* 0 means free entry */
     MBJSAtom class_name;
@@ -419,6 +429,18 @@ struct MBJSRuntime {
     /* Superset selector for the MochiBerry engine/compiler (Takegawa TGPM).
      * NULL means "default engine" (no superset). */
     char *superset;
+
+    /* MochiLLI tier selection and translated-bytecode cache (Tier 0). */
+    int lli_mode;   /* -1 = unresolved; else MBJS_MOCHILLI_* */
+    int lli_trace;  /* -1 = follow MBJS_MOCHILLI_TRACE; else 0/1 */
+    struct MBJSLLICacheEntry lli_cache[8];
+    int lli_cache_next;
+
+    /* Exit interception (test hosts). When non-zero, mbjs_std_exit() must
+       not terminate the process; the requested status is recorded here and
+       the call unwinds as a JS exception instead (see MBJS_SetExitIntercept). */
+    /* std_exit_intercept and std_exit_status are file-scope globals so the
+       runtime struct layout is unchanged (A/B and split-TU builds). */
 
     int ecma_version;
 
@@ -2434,7 +2456,7 @@ static int init_class_range(MBJSRuntime *rt, MBJSClassShortDef const *tab,
 /* Uses code from LLVM project. */
 static inline uintptr_t mbjs_get_stack_pointer(void)
 {
-#if defined(__clang__) || defined(__GNUC__)
+#if (defined(__clang__) || defined(__GNUC__)) && !defined(__TINYC__)
     return (uintptr_t)__builtin_frame_address(0);
 #elif defined(_MSC_VER)
     return (uintptr_t)_AddressOfReturnAddress();
@@ -2535,6 +2557,9 @@ MBJSRuntime *MBJS_NewRuntime2(const MBJSMallocFunctions *mf, void *opaque)
     if (!rt)
         return NULL;
     rt->ecma_version = mbjs_ecma_from_env();
+    rt->lli_mode = -1;
+    rt->lli_trace = -1;
+    rt->lli_cache_next = 0;
     rt->mf = *mf;
     if (!rt->mf.mbjs_malloc_usable_size) {
         /* use dummy function if none provided */
@@ -2601,6 +2626,37 @@ void *MBJS_GetRuntimeOpaque(MBJSRuntime *rt)
 void MBJS_SetRuntimeOpaque(MBJSRuntime *rt, void *opaque)
 {
     rt->user_opaque = opaque;
+}
+
+/* ---- std.exit() interception (see MBJS_SetExitIntercept in mbjs.h) ---- */
+/* Uses file-scope globals so struct MBJSRuntime layout is unchanged (the
+   struct is defined in two places: mbjs.c and mbjs-internal.h, and adding
+   fields to both caused cross-TU ABI mismatch → NULL runtime in split TUs). */
+static int std_exit_intercept = 0;
+static int std_exit_status = -1;
+
+void MBJS_SetExitIntercept(MBJSRuntime *rt, int enable)
+{
+    (void)rt;
+    std_exit_intercept = enable ? 1 : 0;
+    std_exit_status = -1;
+}
+
+int MBJS_ExitIntercept(MBJSRuntime *rt, int status)
+{
+    (void)rt;
+    if (!std_exit_intercept)
+        return 0;
+    std_exit_status = status;
+    return 1;
+}
+
+int MBJS_PendingExit(MBJSRuntime *rt)
+{
+    (void)rt;
+    if (!std_exit_intercept)
+        return -2;
+    return std_exit_status;
 }
 
 int MBJS_AddRuntimeFinalizer(MBJSRuntime *rt, MBJSRuntimeFinalizer *finalizer,
@@ -2787,6 +2843,254 @@ const char *MBJS_GetSuperset(MBJSRuntime *rt)
     if (!rt)
         return NULL;
     return rt->superset;
+}
+
+/* ------------------------------------------------------------------ */
+/* MochiLLI tier selection and translated-code cache                  */
+/* ------------------------------------------------------------------ */
+
+const char *MBJS_MochiLLIName(int mode)
+{
+    switch (mode) {
+    case MBJS_MOCHILLI_AUTO: return "auto";
+    case MBJS_MOCHILLI_FULL: return "full";
+    case MBJS_MOCHILLI_OFF:  return "off";
+    default:                 return "unknown";
+    }
+}
+
+static int mbjs_mochilli_parse(const char *s)
+{
+    if (!s || !*s)
+        return MBJS_MOCHILLI_AUTO;
+    if (!strcmp(s, "full") || !strcmp(s, "1") || !strcmp(s, "on") ||
+        !strcmp(s, "yes"))
+        return MBJS_MOCHILLI_FULL;
+    if (!strcmp(s, "off") || !strcmp(s, "0") || !strcmp(s, "pure") ||
+        !strcmp(s, "stack") || !strcmp(s, "no"))
+        return MBJS_MOCHILLI_OFF;
+    return MBJS_MOCHILLI_AUTO;
+}
+
+int MBJS_SetMochiLLI(MBJSRuntime *rt, int mode)
+{
+    if (!rt)
+        return -1;
+    if (mode < MBJS_MOCHILLI_AUTO || mode > MBJS_MOCHILLI_OFF)
+        return -1;
+    rt->lli_mode = mode;
+    return 0;
+}
+
+int MBJS_GetMochiLLI(MBJSRuntime *rt)
+{
+    if (!rt)
+        return MBJS_MOCHILLI_AUTO;
+    if (rt->lli_mode < 0)
+        rt->lli_mode = mbjs_mochilli_parse(getenv("MBJS_MOCHILLI"));
+    return rt->lli_mode;
+}
+
+static int mbjs_mochilli_trace(MBJSRuntime *rt)
+{
+    if (rt->lli_trace < 0) {
+        const char *s = getenv("MBJS_MOCHILLI_TRACE");
+        rt->lli_trace = (s && *s && *s != '0') ? 1 : 0;
+    }
+    return rt->lli_trace;
+}
+
+static uint32_t mbjs_lli_hash(const uint8_t *p, int len)
+{
+    uint32_t h = 2166136261u;
+    int i;
+    for (i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void mbjs_lli_cache_free_all(MBJSRuntime *rt)
+{
+    int i;
+    for (i = 0; i < (int)(sizeof(rt->lli_cache) / sizeof(rt->lli_cache[0])); i++) {
+        if (rt->lli_cache[i].code) {
+            mbjs_free_rt(rt, rt->lli_cache[i].code);
+            rt->lli_cache[i].code = NULL;
+            rt->lli_cache[i].code_len = 0;
+            rt->lli_cache[i].state = 0;
+        }
+    }
+    rt->lli_cache_next = 0;
+}
+
+/* Return the cached IR for this function, translating on first use. Returns
+ * NULL when the function is outside the checked subset (cached as rejected,
+ * so the decision is made once per byte_code_buf). */
+static const uint8_t *mbjs_lli_get_code(MBJSRuntime *rt,
+                                        MBJSFunctionBytecode *b,
+                                        int *out_len)
+{
+    uint32_t hash = mbjs_lli_hash(b->byte_code_buf, b->byte_code_len);
+    int nslot = (int)(sizeof(rt->lli_cache) / sizeof(rt->lli_cache[0]));
+    int i, slot = -1;
+
+    for (i = 0; i < nslot; i++) {
+        struct MBJSLLICacheEntry *e = &rt->lli_cache[i];
+        if (e->state == 0)
+            continue;
+        if (e->bc_ptr == b->byte_code_buf && e->bc_len == b->byte_code_len &&
+            e->arg_count == b->arg_count && e->hash == hash) {
+            if (e->state != 1)
+                return NULL;
+            *out_len = e->code_len;
+            return e->code;
+        }
+    }
+
+    for (i = 0; i < nslot; i++) {
+        if (rt->lli_cache[i].state == 0) { slot = i; break; }
+    }
+    if (slot < 0) {
+        slot = rt->lli_cache_next;
+        rt->lli_cache_next = (rt->lli_cache_next + 1) % nslot;
+        if (rt->lli_cache[slot].code)
+            mbjs_free_rt(rt, rt->lli_cache[slot].code);
+    }
+
+    {
+        struct MBJSLLICacheEntry *e = &rt->lli_cache[slot];
+        size_t cap = (size_t)b->byte_code_len * 6 + 16;
+        uint8_t *buf = (uint8_t *)mbjs_malloc_rt(rt, cap);
+        size_t len;
+
+        e->bc_ptr = b->byte_code_buf;
+        e->bc_len = b->byte_code_len;
+        e->arg_count = b->arg_count;
+        e->hash = hash;
+        e->code = NULL;
+        e->code_len = 0;
+        e->state = 2;
+        if (!buf)
+            return NULL;
+        len = mb_lli_compile_mbjs(b->byte_code_buf, b->byte_code_len,
+                                  b->arg_count, buf, cap);
+        if (len == 0) {
+            mbjs_free_rt(rt, buf);
+            return NULL;
+        }
+        e->code = buf;
+        e->code_len = (int)len;
+        e->state = 1;
+        *out_len = e->code_len;
+        return e->code;
+    }
+}
+
+/* Interrupt poll invoked by MochiLLI on backward branches. The engine's own
+ * handler throws, which is not possible from inside the LLI C frames, so we
+ * only report "stop" and let the engine rerun the function on its stack
+ * interpreter, where the interrupt is delivered normally. */
+static int mbjs_lli_poll(void *opaque)
+{
+    MBJSContext *ctx = (MBJSContext *)opaque;
+    MBJSRuntime *rt;
+    if (!ctx)
+        return 1;
+    rt = ctx->rt;
+    if (rt->interrupt_handler &&
+        rt->interrupt_handler(ctx, rt->interrupt_opaque))
+        return 1;
+    return 0;
+}
+
+/* Try to run one already-entered function on MochiLLI. Returns 1 and sets
+ * *ret when the whole function ran; returns 0 when the caller must continue
+ * with the normal stack interpreter (unsupported code, deopt, interrupt). */
+static int mbjs_lli_try_call(MBJSContext *caller_ctx, MBJSFunctionBytecode *b,
+                             MBJSValue this_obj, int argc,
+                             MBJSValueConst *argv, uint64_t flags,
+                             MBJSValue *ret)
+{
+    MBJSRuntime *rt = caller_ctx->rt;
+    MbLliVM vm;
+    const uint8_t *code;
+    int code_len = 0;
+    int i, nargs;
+
+    (void)this_obj;
+    (void)flags;
+
+    if (b->func_kind != MBJS_FUNC_NORMAL || !b->has_simple_parameter_list ||
+        (flags & MBJS_CALL_FLAG_CONSTRUCTOR))
+        return 0;
+    if (b->arg_count + b->var_count > MB_LLI_MAX_LOCALS)
+        return 0;
+    if (b->stack_size + 2 > MB_LLI_MAX_STACK)
+        return 0;
+    if (b->byte_code_len > MB_LLI_MAX_BC || b->var_ref_count != 0)
+        return 0;
+
+    code = mbjs_lli_get_code(rt, b, &code_len);
+    if (!code)
+        return 0;
+
+    memset(&vm, 0, sizeof(vm));
+    vm.nlocals = b->arg_count + b->var_count;
+    nargs = argc < (int)b->arg_count ? argc : (int)b->arg_count;
+    for (i = 0; i < nargs; i++) {
+        MBJSValue v = argv[i];
+        int tag = MBJS_VALUE_GET_TAG(v);
+        if (tag == MBJS_TAG_INT) {
+            vm.locals[i].u = (uint64_t)(uint32_t)MBJS_VALUE_GET_INT(v);
+            vm.locals[i].tag = MB_LLI_TAG_INT;
+        } else if (tag == MBJS_TAG_BOOL) {
+            vm.locals[i].u = (uint64_t)(uint32_t)MBJS_VALUE_GET_BOOL(v);
+            vm.locals[i].tag = MB_LLI_TAG_BOOL;
+        } else if (tag == MBJS_TAG_NULL) {
+            vm.locals[i].tag = MB_LLI_TAG_NULL;
+        } else if (tag == MBJS_TAG_UNDEFINED) {
+            vm.locals[i].tag = MB_LLI_TAG_UNDEFINED;
+        } else {
+            /* floats, strings, objects: outside the fast subset; let the
+             * stack interpreter handle the call. */
+            return 0;
+        }
+    }
+    for (; i < vm.nlocals; i++) {
+        vm.locals[i].u = 0;
+        vm.locals[i].tag = MB_LLI_TAG_UNDEFINED;
+    }
+    vm.poll = mbjs_lli_poll;
+    vm.poll_opaque = caller_ctx;
+    vm.poll_interval = 4096;
+    vm.poll_counter = 4096;
+
+    mb_lli_exec_threaded(&vm, code);
+
+    if (vm.deopt || vm.error || !vm.halted)
+        return 0;
+
+    switch (vm.ret.tag) {
+    case MB_LLI_TAG_INT:
+        *ret = mbjs_int32((int32_t)vm.ret.u);
+        break;
+    case MB_LLI_TAG_BOOL:
+        *ret = mbjs_bool((int32_t)vm.ret.u != 0);
+        break;
+    case MB_LLI_TAG_NULL:
+        *ret = MBJS_NULL;
+        break;
+    default:
+        *ret = MBJS_UNDEFINED;
+        break;
+    }
+    if (mbjs_mochilli_trace(rt)) {
+        fprintf(stderr, "[mochilli] ran func argc=%d bc=%d\n",
+                b->arg_count, b->byte_code_len);
+    }
+    return 1;
 }
 
 int MBJS_SetECMAVersion(MBJSRuntime *rt, int year)
@@ -3194,6 +3498,8 @@ void MBJS_FreeRuntime(MBJSRuntime *rt)
 #endif
 
     leak &= check_dump_flag(rt, MBJS_ABORT_ON_LEAKS);
+
+    mbjs_lli_cache_free_all(rt);
 
     if (rt->superset) {
         mbjs_free_rt(rt, rt->superset);
@@ -18755,26 +19061,32 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
     }
     b = p->u.func.function_bytecode;
 
-    /* Unified whole-program tier selector (default on; MBJS_TURBO_WHOLE=0
-     * disables). The interpreter hands eligible bytecode functions to
-     * TurboJet automatically, so the plain interpreter, the .mbc VM and the
-     * standalone binary all share one per-function tier decision.
-     *
-     * The gate is deliberately minimal: TurboJet's own parser is the real
-     * safety net, because any body that reads a free variable (closure),
-     * touches `this`, or calls another function is rejected at compile time
-     * and we simply fall through to bytecode. Here we only skip shapes that
-     * would never compile anyway (wrong arity, non-simple params, methods). */
-    if (mbjs_turbo_try_whole_call != NULL &&
-        b->source != NULL && b->source_len > 0 &&
-        b->func_kind == MBJS_FUNC_NORMAL &&
-        b->has_simple_parameter_list && b->arg_count <= 4 &&
-        !(flags & (MBJS_CALL_FLAG_CONSTRUCTOR | MBJS_CALL_FLAG_GENERATOR))) {
-        MBJSValue tj_ret;
-        if (mbjs_turbo_try_whole_call(caller_ctx, b->source, b->source_len,
-                                      b->arg_count, this_obj, argc,
-                                      argv, &tj_ret))
-            return tj_ret;
+    /* Per-runtime tier order, resolved once (CLI flag or MBJS_MOCHILLI env):
+     *   AUTO - TurboJet whole call, then MochiLLI, then stack interpreter.
+     *   FULL - MochiLLI first; unsupported functions go straight to the
+     *          stack interpreter (TurboJet whole is suppressed).
+     *   OFF  - 100% pure stack interpreter (both fast tiers suppressed). */
+    {
+        int lli_mode = MBJS_GetMochiLLI(rt);
+
+        if (lli_mode == MBJS_MOCHILLI_AUTO && mbjs_turbo_try_whole_call != NULL &&
+            b->source != NULL && b->source_len > 0 &&
+            b->func_kind == MBJS_FUNC_NORMAL &&
+            b->has_simple_parameter_list && b->arg_count <= 4 &&
+            !(flags & (MBJS_CALL_FLAG_CONSTRUCTOR | MBJS_CALL_FLAG_GENERATOR))) {
+            MBJSValue tj_ret;
+            if (mbjs_turbo_try_whole_call(caller_ctx, b->source, b->source_len,
+                                          b->arg_count, this_obj, argc,
+                                          argv, &tj_ret))
+                return tj_ret;
+        }
+
+        if (lli_mode != MBJS_MOCHILLI_OFF) {
+            MBJSValue lli_ret;
+            if (mbjs_lli_try_call(caller_ctx, b, this_obj, argc, argv, flags,
+                                  &lli_ret))
+                return lli_ret;
+        }
     }
 
     if (unlikely(argc < b->arg_count || (flags & MBJS_CALL_FLAG_COPY_ARGV))) {
@@ -66530,7 +66842,7 @@ static const IntlListPat intl_list_patterns[5][3][3] = {
         {
             { " ou ", ", ", ", ", " ou " },
             { " ou ", ", ", ", ", " ou " },
-            { ", ", ", ", ", ", ", " },
+            { " ou ", ", ", ", ", " ou " },
         },
         {
             { " et ", ", ", ", ", " et " },
@@ -66810,7 +67122,7 @@ static MBJSValue intl_listformat_ctor(MBJSContext *ctx,
         locale = MBJS_ToString(ctx, first);
     if (MBJS_IsException(locale))
         goto fail;
-    if (MBJS_IsNull(options)) {
+    if (!MBJS_IsUndefined(options) && !MBJS_IsObject(options)) {
         MBJS_ThrowTypeError(ctx, "Intl options must be an object");
         goto fail;
     }
@@ -67218,6 +67530,114 @@ static int intl_char_is_alnum(unsigned char c)
         (c >= 'a' && c <= 'z');
 }
 
+/* unit display data: en/id/de only for the common units; other sanctioned
+   identifiers are accepted and fall back to the identifier itself. */
+typedef struct IntlUnitName {
+    const char *id;
+    const char *sn[3];   /* short: en id de */
+    const char *l1[3];   /* long singular */
+    const char *lp[3];   /* long plural */
+    const char *nn[3];   /* narrow, NULL = same as short */
+} IntlUnitName;
+
+static const IntlUnitName intl_unit_names[] = {
+    { "meter", { "m", "m", "m" }, { "meter", "meter", "Meter" }, { "meters", "meter", "Meter" }, { "m", NULL, NULL } },
+    { "kilometer", { "km", "km", "km" }, { "kilometer", "kilometer", "Kilometer" }, { "kilometers", "kilometer", "Kilometer" }, { "km", NULL, NULL } },
+    { "centimeter", { "cm", "cm", "cm" }, { "centimeter", "sentimeter", "Zentimeter" }, { "centimeters", "sentimeter", "Zentimeter" }, { "cm", NULL, NULL } },
+    { "kilogram", { "kg", "kg", "kg" }, { "kilogram", "kilogram", "Kilogramm" }, { "kilograms", "kilogram", "Kilogramm" }, { "kg", NULL, NULL } },
+    { "gram", { "g", "g", "g" }, { "gram", "gram", "Gramm" }, { "grams", "gram", "Gramm" }, { "g", NULL, NULL } },
+    { "liter", { "L", "L", "l" }, { "liter", "liter", "Liter" }, { "liters", "liter", "Liter" }, { "L", NULL, NULL } },
+    { "milliliter", { "mL", "mL", "ml" }, { "milliliter", "mililiter", "Milliliter" }, { "milliliters", "mililiter", "Milliliter" }, { "mL", NULL, NULL } },
+    { "hour", { "hr", "j", "Std." }, { "hour", "jam", "Stunde" }, { "hours", "jam", "Stunden" }, { "h", NULL, NULL } },
+    { "minute", { "min", "mnt", "Min." }, { "minute", "menit", "Minute" }, { "minutes", "menit", "Minuten" }, { "m", NULL, NULL } },
+    { "second", { "sec", "dtk", "Sek." }, { "second", "detik", "Sekunde" }, { "seconds", "detik", "Sekunden" }, { "s", NULL, NULL } },
+    { "millisecond", { "ms", "md", "ms" }, { "millisecond", "milidetik", "Millisekunde" }, { "milliseconds", "milidetik", "Millisekunden" }, { "ms", NULL, NULL } },
+    { "day", { "days", "hr", "Tg." }, { "day", "hari", "Tag" }, { "days", "hari", "Tage" }, { "d", NULL, NULL } },
+    { "week", { "wks", "mgg", "Wo." }, { "week", "minggu", "Woche" }, { "weeks", "minggu", "Wochen" }, { "w", NULL, NULL } },
+    { "month", { "mths", "bln", "Mon." }, { "month", "bulan", "Monat" }, { "months", "bulan", "Monate" }, { "m", NULL, NULL } },
+    { "year", { "yrs", "thn", "J" }, { "year", "tahun", "Jahr" }, { "years", "tahun", "Jahre" }, { "y", NULL, NULL } },
+    { "byte", { "byte", "byte", "Byte" }, { "byte", "byte", "Byte" }, { "bytes", "byte", "Byte" }, { "B", NULL, NULL } },
+    { "kilobyte", { "kB", "kB", "kB" }, { "kilobyte", "kilobyte", "Kilobyte" }, { "kilobytes", "kilobyte", "Kilobyte" }, { "kB", NULL, NULL } },
+    { "megabyte", { "MB", "MB", "MB" }, { "megabyte", "megabyte", "Megabyte" }, { "megabytes", "megabyte", "Megabyte" }, { "MB", NULL, NULL } },
+    { "mile", { "mi", "mi", "mi" }, { "mile", "mil", "Meile" }, { "miles", "mil", "Meilen" }, { "mi", NULL, NULL } },
+    { "foot", { "ft", "ft", "ft" }, { "foot", "kaki", "Fu\u00df" }, { "feet", "kaki", "Fu\u00df" }, { "\u2032", NULL, NULL } },
+    { "inch", { "in", "in", "in" }, { "inch", "inci", "Zoll" }, { "inches", "inci", "Zoll" }, { "\u2033", NULL, NULL } },
+    { "percent", { "%", "%", "%" }, { "percent", "persen", "Prozent" }, { "percent", "persen", "Prozent" }, { "%", NULL, NULL } },
+};
+
+/* accepted sanctioned unit identifiers without display data (shown as-is) */
+static const char *const intl_unit_extra[] = {
+    "acre", "bit", "celsius", "degree", "dozen", "euro", "furlong",
+    "gallon", "gigabit", "gigabyte", "hectare", "joule", "karat", "kelvin",
+    "megabit", "microsecond", "mile-scandinavian", "millimeter",
+    "nanosecond", "nautical-mile", "ounce", "petabyte", "pound", "stone",
+    "terabit", "terabyte", "yard",
+};
+
+static const IntlUnitName *intl_unit_find(const char *id)
+{
+    int i;
+    for (i = 0; i < (int)countof(intl_unit_names); i++)
+        if (!strcmp(intl_unit_names[i].id, id))
+            return &intl_unit_names[i];
+    return NULL;
+}
+
+static int intl_unit_single_valid(const char *id, int len)
+{
+    char tmp[48];
+    int i;
+    if (len <= 0 || len >= (int)sizeof(tmp))
+        return 0;
+    memcpy(tmp, id, len);
+    tmp[len] = '\0';
+    if (intl_unit_find(tmp))
+        return 1;
+    for (i = 0; i < (int)countof(intl_unit_extra); i++)
+        if (!strcmp(intl_unit_extra[i], tmp))
+            return 1;
+    return 0;
+}
+
+static int intl_unit_valid(const char *u)
+{
+    const char *per = strstr(u, "-per-");
+    if (per)
+        return intl_unit_single_valid(u, (int)(per - u)) &&
+            intl_unit_single_valid(per + 5, (int)strlen(per + 5));
+    return intl_unit_single_valid(u, (int)strlen(u));
+}
+
+typedef struct IntlCcyName {
+    const char *code;
+    const char *en1, *enp;
+    const char *de, *id;
+} IntlCcyName;
+
+static const IntlCcyName intl_ccy_names[] = {
+    { "USD", "US dollar", "US dollars", "US-Dollar", "Dolar Amerika Serikat" },
+    { "EUR", "euro", "euros", "Euro", "Euro" },
+    { "IDR", "Indonesian rupiah", "Indonesian rupiahs", "Indonesische Rupiah", "Rupiah Indonesia" },
+    { "JPY", "Japanese yen", "Japanese yen", "Japanische Yen", "Yen Jepang" },
+    { "GBP", "British pound", "British pounds", "Britische Pfund", "Pound Inggris" },
+    { "CNY", "Chinese yuan", "Chinese yuan", "Renminbi Yuan", "Yuan Tiongkok" },
+    { "KRW", "South Korean won", "South Korean won", "S\u00fcdkoreanische Won", "Won Korea Selatan" },
+    { "INR", "Indian rupee", "Indian rupees", "Indische Rupien", "Rupee India" },
+};
+
+static const char *intl_currency_narrow_symbol(const char *code)
+{
+    if (!strcmp(code, "USD")) return "$";
+    if (!strcmp(code, "EUR")) return "\u20ac";
+    if (!strcmp(code, "GBP")) return "\u00a3";
+    if (!strcmp(code, "JPY")) return "\u00a5";
+    if (!strcmp(code, "CNY")) return "\u00a5";
+    if (!strcmp(code, "IDR")) return "Rp";
+    if (!strcmp(code, "KRW")) return "\u20a9";
+    if (!strcmp(code, "INR")) return "\u20b9";
+    return NULL;
+}
+
 static int intl_slot_int(MBJSContext *ctx, MBJSValueConst obj,
                          const char *name, int dflt)
 {
@@ -67387,69 +67807,185 @@ static int intl_nf_part_str(IntlNumFmt *f, const char *type, const char *s)
     return intl_nf_part_slice(f, type, s, (int)strlen(s));
 }
 
+/* compact notation suffixes: short, long singular, long plural */
+static const char *const intl_compact_en[4][3] = {
+    { "K", "thousand", "thousand" }, { "M", "million", "million" },
+    { "B", "billion", "billion" }, { "T", "trillion", "trillion" },
+};
+static const char *const intl_compact_id[4][3] = {
+    { "rb", "ribu", "ribu" }, { "jt", "juta", "juta" },
+    { "M", "miliar", "miliar" }, { "T", "triliun", "triliun" },
+};
+static const char *const intl_compact_de[4][3] = {
+    { "", "Tausend", "Tausend" }, { "Mio.", "Million", "Millionen" },
+    { "Mrd.", "Milliarde", "Milliarden" }, { "Bio.", "Billion", "Billionen" },
+};
+
 static int intl_nf_build(MBJSContext *ctx, MBJSValueConst this_val,
                          MBJSValueConst value, IntlNumFmt *f)
 {
-    char *locale, *style, *currency, *cdisp;
+    char *locale = NULL, *style = NULL, *currency = NULL, *cdisp = NULL;
+    char *notation = NULL, *ccompact = NULL, *sdisp = NULL, *udisp = NULL;
+    char *unit = NULL;
     double n, v;
-    int lang, minF, maxF, minInt, useGroup, neg, i, ilen, flen, ccyDigits;
+    int lang, minF, maxF, minInt, useGroup, i, ilen, flen, rinc;
+    int neg, negZero, showMinus = 0, showPlus = 0;
     char numbuf[512], ip[400], fp[160];
     char *dot;
-    const char *groupSep, *decSep, *sym;
-    int ccySuffix, ccySpace, isCurrency, isPercent;
+    const char *groupSep, *decSep, *sym = NULL;
+    int ccySuffix = 0, ccySpace = 0, isCurrency, isPercent, isUnit;
+    int mag = 0, expo = 0, maxFuse, minFuse;
+    const IntlUnitName *un = NULL;
 
     f->len = 0;
     f->nparts = 0;
 
     if (MBJS_ToFloat64(ctx, &n, value))
         return -1;
-    if (n != n) {
-        return intl_nf_part_str(f, "nan", "NaN");
-    }
-    if (n == 1.0 / 0.0 || n == -1.0 / 0.0) {
-        if (n < 0 && intl_nf_part_str(f, "minusSign", "-"))
-            return -1;
-        return intl_nf_part_str(f, "infinity", INTL_INFINITY);
-    }
     locale = intl_listformat_prop(ctx, this_val, "_locale");
-    if (!locale)
-        return -1;
     style = intl_listformat_prop(ctx, this_val, "_style");
-    if (!style) {
-        MBJS_FreeCString(ctx, locale);
-        return -1;
-    }
+    notation = intl_listformat_prop(ctx, this_val, "_notation");
+    ccompact = intl_listformat_prop(ctx, this_val, "_compactDisplay");
+    sdisp = intl_listformat_prop(ctx, this_val, "_signDisplay");
+    udisp = intl_listformat_prop(ctx, this_val, "_unitDisplay");
+    if (!locale || !style || !notation || !ccompact || !sdisp || !udisp)
+        goto oom;
     minF = intl_slot_int(ctx, this_val, "_minF", 0);
     maxF = intl_slot_int(ctx, this_val, "_maxF", 3);
+    rinc = intl_slot_int(ctx, this_val, "_rinc", 1);
     minInt = intl_slot_int(ctx, this_val, "_minInt", 1);
-    useGroup = intl_slot_bool(ctx, this_val, "_useGrouping", 1);
+    useGroup = intl_slot_int(ctx, this_val, "_useGrouping", 1);
     lang = intl_num_lang(locale);
     groupSep = (lang == 0) ? "," : ".";
     decSep = (lang == 0) ? "." : ",";
     isPercent = !strcmp(style, "percent");
     isCurrency = !strcmp(style, "currency");
-    currency = NULL;
-    cdisp = NULL;
+    isUnit = !strcmp(style, "unit");
     if (isCurrency) {
         currency = intl_listformat_prop(ctx, this_val, "_currency");
         cdisp = intl_listformat_prop(ctx, this_val, "_currencyDisplay");
-        if (!currency || !cdisp) {
-            if (currency)
-                MBJS_FreeCString(ctx, currency);
-            MBJS_FreeCString(ctx, locale);
-            MBJS_FreeCString(ctx, style);
-            return -1;
-        }
+        if (!currency || !cdisp)
+            goto oom;
+    }
+    if (isUnit) {
+        unit = intl_listformat_prop(ctx, this_val, "_unit");
+        if (!unit)
+            goto oom;
+        un = intl_unit_find(unit);
     }
 
     neg = (n < 0) || (n == 0 && 1.0 / n < 0);
+    negZero = (n == 0 && 1.0 / n < 0);
+    if (!strcmp(sdisp, "never")) {
+        ;
+    } else if (!strcmp(sdisp, "always")) {
+        if (neg)
+            showMinus = 1;
+        else
+            showPlus = 1;
+    } else if (!strcmp(sdisp, "exceptZero")) {
+        if (!(n == 0)) {
+            if (neg)
+                showMinus = 1;
+            else
+                showPlus = 1;
+        }
+    } else if (!strcmp(sdisp, "negative")) {
+        if (neg && !negZero)
+            showMinus = 1;
+    } else if (neg) {
+        showMinus = 1;
+    }
+
+    if (n != n) {
+        if (isCurrency && strcmp(cdisp, "name")) {
+            sym = !strcmp(cdisp, "code") ? currency
+                : !strcmp(cdisp, "narrowSymbol")
+                    ? (intl_currency_narrow_symbol(currency) ? intl_currency_narrow_symbol(currency) : intl_currency_symbol(lang, currency))
+                    : intl_currency_symbol(lang, currency);
+            if (intl_nf_part_str(f, "currency", sym))
+                goto oom;
+        }
+        if (intl_nf_part_str(f, "nan", "NaN"))
+            goto oom;
+        if (isPercent && intl_nf_part_str(f, "percentSign", "%"))
+            goto oom;
+        if (isUnit && intl_nf_part_str(f, "unit", un ? un->sn[lang] : unit))
+            goto oom;
+        goto ok;
+    }
+    if (n == 1.0 / 0.0 || n == -1.0 / 0.0) {
+        if (showMinus && intl_nf_part_str(f, "minusSign", "-"))
+            goto oom;
+        if (showPlus && intl_nf_part_str(f, "plusSign", "+"))
+            goto oom;
+        if (isCurrency && strcmp(cdisp, "name")) {
+            sym = !strcmp(cdisp, "code") ? currency
+                : !strcmp(cdisp, "narrowSymbol")
+                    ? (intl_currency_narrow_symbol(currency) ? intl_currency_narrow_symbol(currency) : intl_currency_symbol(lang, currency))
+                    : intl_currency_symbol(lang, currency);
+            if (intl_nf_part_str(f, "currency", sym))
+                goto oom;
+        }
+        if (intl_nf_part_str(f, "infinity", INTL_INFINITY))
+            goto oom;
+        if (isPercent) {
+            if (lang == 2 && intl_nf_part_str(f, "literal", INTL_NBSP))
+                goto oom;
+            if (intl_nf_part_str(f, "percentSign", "%"))
+                goto oom;
+        }
+        if (isUnit && intl_nf_part_str(f, "unit", un ? un->sn[lang] : unit))
+            goto oom;
+        goto ok;
+    }
+
     v = fabs(n);
+    if (v == 0.0)
+        v = 0.0; /* normalize -0 (the runtime's fabs keeps the sign) */
     if (isPercent)
         v *= 100;
+    if (rinc > 1) {
+        double scale = pow(10.0, maxF);
+        v = round(v * scale / rinc) * rinc / scale;
+    }
 
-    if (v == 0)
-        v = 0; /* normalize -0 from naive fabs */
-    snprintf(numbuf, sizeof(numbuf), "%.*f", maxF, v);
+    if (!strcmp(notation, "compact") && v >= 1000.0) {
+        double av = v;
+        while (av >= 1000.0 && mag < 12) {
+            av /= 1000.0;
+            mag += 3;
+        }
+        if (lang == 2 && mag == 3 && strcmp(ccompact, "long")) {
+            mag = 0;
+        } else {
+            v = av;
+        }
+    } else if (!strcmp(notation, "scientific") ||
+               !strcmp(notation, "engineering")) {
+        int sci = !strcmp(notation, "scientific");
+        if (v > 0) {
+            expo = (int)floor(log10(v));
+            if (!sci)
+                expo = (int)floor(expo / 3.0) * 3;
+            v = v / pow(10.0, expo);
+        }
+    }
+
+    maxFuse = maxF;
+    minFuse = minF;
+    if (!intl_slot_bool(ctx, this_val, "_digitsSet", 0)) {
+        if (!strcmp(notation, "compact")) {
+            maxFuse = v < 10.0 ? 1 : 0;
+            minFuse = 0;
+        } else if (!strcmp(notation, "scientific") ||
+                   !strcmp(notation, "engineering")) {
+            maxFuse = 3;
+            minFuse = 0;
+        }
+    }
+
+    snprintf(numbuf, sizeof(numbuf), "%.*f", maxFuse, v);
     dot = strchr(numbuf, '.');
     if (dot) {
         ilen = (int)(dot - numbuf);
@@ -67467,19 +68003,41 @@ static int intl_nf_build(MBJSContext *ctx, MBJSValueConst this_val,
         ilen = (int)sizeof(ip) - 1;
     memcpy(ip, numbuf, ilen);
     ip[ilen] = '\0';
-    while (flen > minF && fp[flen - 1] == '0')
+    while (flen > minFuse && fp[flen - 1] == '0')
         fp[--flen] = '\0';
     while (ilen < minInt && ilen < (int)sizeof(ip) - 2) {
         memmove(ip + 1, ip, ilen + 1);
         ip[0] = '0';
         ilen++;
     }
+    /* rounding may overflow the mantissa in scientific notation */
+    if (!strcmp(notation, "scientific") && ilen > 1) {
+        expo += ilen - 1;
+        snprintf(numbuf, sizeof(numbuf), "%.*f", maxFuse, v / pow(10.0, ilen - 1));
+        dot = strchr(numbuf, '.');
+        ilen = dot ? (int)(dot - numbuf) : (int)strlen(numbuf);
+        flen = dot ? (int)strlen(dot + 1) : 0;
+        memcpy(ip, numbuf, ilen);
+        ip[ilen] = '\0';
+        if (flen) {
+            memcpy(fp, dot + 1, flen);
+            fp[flen] = '\0';
+        } else {
+            fp[0] = '\0';
+        }
+        while (flen > minFuse && fp[flen - 1] == '0')
+            fp[--flen] = '\0';
+    }
 
-    if (neg && intl_nf_part_str(f, "minusSign", "-"))
+    if (showMinus && intl_nf_part_str(f, "minusSign", "-"))
         goto oom;
-    if (isCurrency) {
-        sym = !strcmp(cdisp, "code") ? currency :
-            intl_currency_symbol(lang, currency);
+    if (showPlus && intl_nf_part_str(f, "plusSign", "+"))
+        goto oom;
+    if (isCurrency && strcmp(cdisp, "name")) {
+        sym = !strcmp(cdisp, "code") ? currency
+            : !strcmp(cdisp, "narrowSymbol")
+                ? (intl_currency_narrow_symbol(currency) ? intl_currency_narrow_symbol(currency) : intl_currency_symbol(lang, currency))
+                : intl_currency_symbol(lang, currency);
         ccySuffix = (lang == 2);
         ccySpace = ccySuffix ||
             intl_char_is_alnum((unsigned char)sym[strlen(sym) - 1]) ||
@@ -67491,7 +68049,7 @@ static int intl_nf_build(MBJSContext *ctx, MBJSValueConst this_val,
                 goto oom;
         }
     }
-    if (useGroup && ilen > 3) {
+    if (useGroup >= 1 && ilen > 3 && !(useGroup == 2 && ilen % 3 == 1)) {
         int first = ilen % 3;
         if (first == 0)
             first = 3;
@@ -67511,33 +68069,108 @@ static int intl_nf_build(MBJSContext *ctx, MBJSValueConst this_val,
             intl_nf_part_slice(f, "fraction", fp, flen))
             goto oom;
     }
+    if (mag >= 3) {
+        const char *const (*tab)[3] = lang == 1 ? intl_compact_id
+            : lang == 2 ? intl_compact_de : intl_compact_en;
+        int longForm = !strcmp(ccompact, "long");
+        const char *suf = tab[mag / 3 - 1][0];
+        const char *sep = lang == 0 ? "" : INTL_NBSP;
+        if (longForm) {
+            suf = tab[mag / 3 - 1][(v == 1.0 && flen == 0) ? 1 : 2];
+            sep = " ";
+        }
+        if (suf[0]) {
+            if (sep[0] && intl_nf_part_str(f, "literal", sep))
+                goto oom;
+            if (intl_nf_part_str(f, "compact", suf))
+                goto oom;
+        }
+    }
+    if (!strcmp(notation, "scientific") || !strcmp(notation, "engineering")) {
+        char eb[16];
+        if (intl_nf_part_str(f, "exponentSeparator", "E"))
+            goto oom;
+        if (expo < 0 && intl_nf_part_str(f, "exponentMinusSign", "-"))
+            goto oom;
+        snprintf(eb, sizeof(eb), "%d", expo < 0 ? -expo : expo);
+        if (intl_nf_part_str(f, "exponentInteger", eb))
+            goto oom;
+    }
     if (isPercent) {
         if (lang == 2 && intl_nf_part_str(f, "literal", INTL_NBSP))
             goto oom;
         if (intl_nf_part_str(f, "percentSign", "%"))
             goto oom;
     }
-    if (isCurrency && ccySuffix) {
-        if (ccySpace && intl_nf_part_str(f, "literal", INTL_NBSP))
+    if (isCurrency) {
+        if (!strcmp(cdisp, "name")) {
+            const IntlCcyName *cn = NULL;
+            int plural = !(v == 1.0 && flen == 0);
+            for (i = 0; i < (int)countof(intl_ccy_names); i++)
+                if (!strcmp(intl_ccy_names[i].code, currency)) {
+                    cn = &intl_ccy_names[i];
+                    break;
+                }
+            if (intl_nf_part_str(f, "literal", " "))
+                goto oom;
+            if (intl_nf_part_str(f, "currency",
+                                 cn ? (lang == 0 ? (plural ? cn->enp : cn->en1)
+                                        : lang == 1 ? cn->id : cn->de)
+                                    : currency))
+                goto oom;
+        } else if (ccySuffix) {
+            if (ccySpace && intl_nf_part_str(f, "literal", INTL_NBSP))
+                goto oom;
+            if (intl_nf_part_str(f, "currency", sym))
+                goto oom;
+        }
+    }
+    if (isUnit) {
+        const char *uf = unit;
+        int noSpace;
+        if (un) {
+            if (!strcmp(udisp, "long"))
+                uf = (v == 1.0 && flen == 0) ? un->l1[lang] : un->lp[lang];
+            else if (!strcmp(udisp, "narrow"))
+                uf = un->nn[lang] ? un->nn[lang] : un->sn[lang];
+            else
+                uf = un->sn[lang];
+        }
+        noSpace = (!strcmp(unit, "percent") &&
+                   strcmp(udisp, "long") && lang != 2) ||
+            (lang == 0 && !strcmp(udisp, "narrow"));
+        if (!noSpace &&
+            intl_nf_part_str(f, "literal",
+                             (lang == 2 && (!strcmp(unit, "milliliter") ||
+                                            (!strcmp(unit, "percent") &&
+                                             strcmp(udisp, "long"))))
+                                 ? INTL_NBSP : " "))
             goto oom;
-        if (intl_nf_part_str(f, "currency", sym))
+        if (intl_nf_part_str(f, "unit", uf))
             goto oom;
     }
-    (void)ccyDigits;
-    if (currency)
-        MBJS_FreeCString(ctx, currency);
-    if (cdisp)
-        MBJS_FreeCString(ctx, cdisp);
-    MBJS_FreeCString(ctx, locale);
-    MBJS_FreeCString(ctx, style);
+
+ok:
+    if (locale) MBJS_FreeCString(ctx, locale);
+    if (style) MBJS_FreeCString(ctx, style);
+    if (currency) MBJS_FreeCString(ctx, currency);
+    if (cdisp) MBJS_FreeCString(ctx, cdisp);
+    if (notation) MBJS_FreeCString(ctx, notation);
+    if (ccompact) MBJS_FreeCString(ctx, ccompact);
+    if (sdisp) MBJS_FreeCString(ctx, sdisp);
+    if (udisp) MBJS_FreeCString(ctx, udisp);
+    if (unit) MBJS_FreeCString(ctx, unit);
     return 0;
 oom:
-    if (currency)
-        MBJS_FreeCString(ctx, currency);
-    if (cdisp)
-        MBJS_FreeCString(ctx, cdisp);
-    MBJS_FreeCString(ctx, locale);
-    MBJS_FreeCString(ctx, style);
+    if (locale) MBJS_FreeCString(ctx, locale);
+    if (style) MBJS_FreeCString(ctx, style);
+    if (currency) MBJS_FreeCString(ctx, currency);
+    if (cdisp) MBJS_FreeCString(ctx, cdisp);
+    if (notation) MBJS_FreeCString(ctx, notation);
+    if (ccompact) MBJS_FreeCString(ctx, ccompact);
+    if (sdisp) MBJS_FreeCString(ctx, sdisp);
+    if (udisp) MBJS_FreeCString(ctx, udisp);
+    if (unit) MBJS_FreeCString(ctx, unit);
     return -1;
 }
 
@@ -67547,14 +68180,20 @@ static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
 {
     MBJSValueConst locales = argc > 0 ? argv[0] : MBJS_UNDEFINED;
     MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
-    static const char *const styles[] = { "decimal", "percent", "currency" };
+    static const char *const styles[] = { "decimal", "percent", "currency", "unit" };
     static const char *const cdisps[] = { "symbol", "code", "name", "narrowSymbol" };
     static const char *const matchers[] = { "lookup", "best fit" };
-    static const char *const nots[] = { "standard" };
-    const char *style, *cdisp = "symbol", *lm, *notation;
+    static const char *const nots[] = { "standard", "scientific", "engineering", "compact" };
+    static const char *const ccompacts[] = { "short", "long" };
+    static const char *const sdisps[] = { "auto", "always", "never", "exceptZero", "negative" };
+    static const char *const udisps[] = { "short", "long", "narrow" };
+    const char *style, *cdisp = "symbol", *lm, *notation, *ccompact = "short";
+    const char *sdisp = "auto", *udisp = "short", *unit = NULL;
     MBJSValue locale = MBJS_UNDEFINED, ccyv = MBJS_UNDEFINED;
     MBJSValue obj = MBJS_UNDEFINED, ccyjv = MBJS_UNDEFINED;
-    int minF = -1, maxF = -1, minInt = 1, useGroup = 1;
+    MBJSValue unitv = MBJS_UNDEFINED;
+    int minF = -1, maxF = -1, minInt = 1, useGroup = 1, digitsSet = 0, rinc = 1;
+    int ugSet = 0;
     int dmin, dmax, digits = 2;
     char code[8];
 
@@ -67568,19 +68207,39 @@ static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
     }
     if (intl_read_enum_opt(ctx, options, "localeMatcher", matchers, 2,
                           "best fit", &lm) ||
-        intl_read_enum_opt(ctx, options, "style", styles, 3,
+        intl_read_enum_opt(ctx, options, "style", styles, 4,
                            "decimal", &style) ||
-        intl_read_enum_opt(ctx, options, "notation", nots, 1,
-                           "standard", &notation))
+        intl_read_enum_opt(ctx, options, "notation", nots, 4,
+                           "standard", &notation) ||
+        intl_read_enum_opt(ctx, options, "compactDisplay", ccompacts, 2,
+                           "short", &ccompact) ||
+        intl_read_enum_opt(ctx, options, "signDisplay", sdisps, 5,
+                           "auto", &sdisp) ||
+        intl_read_enum_opt(ctx, options, "unitDisplay", udisps, 3,
+                           "short", &udisp))
         goto fail;
+    {
+        MBJSValue ugv = intl_read_value_opt(ctx, options, "useGrouping");
+        if (MBJS_IsException(ugv))
+            goto fail;
+        if (!MBJS_IsUndefined(ugv)) {
+            useGroup = MBJS_ToBool(ctx, ugv) ? 3 : 0;
+            if (useGroup < 0)
+                goto fail;
+            ugSet = 1;
+        }
+        MBJS_FreeValue(ctx, ugv);
+    }
+    if (!strcmp(notation, "compact") && !ugSet)
+        useGroup = 2;
     if (intl_read_number_opt(ctx, options, "minimumIntegerDigits", 1, 21,
                              &minInt) ||
         intl_read_number_opt(ctx, options, "minimumFractionDigits", 0, 100,
                              &minF) ||
         intl_read_number_opt(ctx, options, "maximumFractionDigits", 0, 100,
-                             &maxF) ||
-        intl_read_bool_flag_opt(ctx, options, "useGrouping", &useGroup))
+                             &maxF))
         goto fail;
+    digitsSet = minF >= 0 || maxF >= 0;
     if (!strcmp(style, "currency")) {
         int i, ok;
         char *cs;
@@ -67617,6 +68276,23 @@ static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
         if (MBJS_IsException(ccyjv))
             goto fail;
     }
+    if (!strcmp(style, "unit")) {
+        unitv = intl_read_value_opt(ctx, options, "unit");
+        if (MBJS_IsException(unitv))
+            goto fail;
+        if (MBJS_IsUndefined(unitv)) {
+            MBJS_ThrowTypeError(ctx, "Invalid unit argument for Intl.NumberFormat() ''");
+            goto fail;
+        }
+        unit = (char *)MBJS_ToCString(ctx, unitv);
+        if (!unit)
+            goto fail;
+        if (!intl_unit_valid(unit)) {
+            MBJS_ThrowRangeError(ctx,
+                "Invalid unit argument for Intl.NumberFormat() '%s'", unit);
+            goto fail;
+        }
+    }
     if (!strcmp(style, "percent")) {
         dmin = 0;
         dmax = 0;
@@ -67639,19 +68315,67 @@ static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
         MBJS_ThrowRangeError(ctx, "Intl.NumberFormat: minimumFractionDigits exceeds maximumFractionDigits");
         goto fail;
     }
+    {
+        static const int increments[] = { 1, 2, 5, 10, 20, 25, 50, 100, 200,
+                                          250, 500, 1000, 2000, 2500, 5000 };
+        MBJSValue rv = intl_read_value_opt(ctx, options, "roundingIncrement");
+        double rd = 1;
+        int i, ok = 0;
+        if (MBJS_IsException(rv))
+            goto fail;
+        if (!MBJS_IsUndefined(rv) && MBJS_ToFloat64(ctx, &rd, rv)) {
+            MBJS_FreeValue(ctx, rv);
+            goto fail;
+        }
+        MBJS_FreeValue(ctx, rv);
+        for (i = 0; i < (int)countof(increments); i++)
+            if (rd == increments[i])
+                ok = 1;
+        if (!ok) {
+            MBJS_ThrowRangeError(ctx, "Intl.NumberFormat: invalid roundingIncrement");
+            goto fail;
+        }
+        rinc = (int)rd;
+        if (rinc != 1 && minF != maxF) {
+            MBJS_ThrowRangeError(ctx,
+                "Intl.NumberFormat: roundingIncrement requires equal minimumFractionDigits and maximumFractionDigits");
+            goto fail;
+        }
+    }
     obj = MBJS_NewObjectClass(ctx, intl_numberformat_class_id);
     if (MBJS_IsException(obj))
         goto fail;
     if (intl_set_hidden_str(ctx, obj, "_locale", &locale) < 0 ||
         intl_set_hidden_num(ctx, obj, "_minF", minF) < 0 ||
         intl_set_hidden_num(ctx, obj, "_maxF", maxF) < 0 ||
+        intl_set_hidden_num(ctx, obj, "_rinc", rinc) < 0 ||
         intl_set_hidden_num(ctx, obj, "_minInt", minInt) < 0 ||
-        intl_set_hidden_bool(ctx, obj, "_useGrouping", useGroup) < 0 ||
+        intl_set_hidden_num(ctx, obj, "_useGrouping", useGroup) < 0 ||
+        intl_set_hidden_bool(ctx, obj, "_digitsSet", digitsSet) < 0 ||
         MBJS_DefinePropertyValueStr(ctx, obj, "_style",
                                     MBJS_NewString(ctx, style),
                                     MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
         MBJS_DefinePropertyValueStr(ctx, obj, "_currencyDisplay",
                                     MBJS_NewString(ctx, cdisp),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_notation",
+                                    MBJS_NewString(ctx, notation),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_compactDisplay",
+                                    MBJS_NewString(ctx, ccompact),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_signDisplay",
+                                    MBJS_NewString(ctx, sdisp),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_unitDisplay",
+                                    MBJS_NewString(ctx, udisp),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        goto fail;
+    }
+    if (unit &&
+        MBJS_DefinePropertyValueStr(ctx, obj, "_unit",
+                                    MBJS_NewString(ctx, unit),
                                     MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
         MBJS_FreeValue(ctx, obj);
         goto fail;
@@ -67670,6 +68394,9 @@ done:
     MBJS_FreeValue(ctx, locale);
     MBJS_FreeValue(ctx, ccyv);
     MBJS_FreeValue(ctx, ccyjv);
+    MBJS_FreeValue(ctx, unitv);
+    if (unit)
+        MBJS_FreeCString(ctx, unit);
     return obj;
 }
 
@@ -67913,25 +68640,29 @@ static MBJSValue intl_numberformat_resolved_options(MBJSContext *ctx,
                                                    MBJSValueConst *argv)
 {
     MBJSValue obj = MBJS_UNDEFINED;
-    char *locale, *style, *cdisp = NULL;
+    char *locale = NULL, *style = NULL, *cdisp = NULL;
+    char *notation = NULL, *sdisp = NULL, *unit = NULL, *udisp = NULL;
+    char *ccompact = NULL;
     MBJSValue ccy = MBJS_UNDEFINED;
+    int ug;
 
     (void)argc;
     (void)argv;
     if (!intl_is_numberformat(ctx, this_val))
         return MBJS_ThrowTypeError(ctx, "Intl.NumberFormat method called on incompatible receiver");
     locale = intl_listformat_prop(ctx, this_val, "_locale");
-    if (!locale)
-        return MBJS_EXCEPTION;
     style = intl_listformat_prop(ctx, this_val, "_style");
-    if (!style) {
-        MBJS_FreeCString(ctx, locale);
-        return MBJS_EXCEPTION;
-    }
+    notation = intl_listformat_prop(ctx, this_val, "_notation");
+    sdisp = intl_listformat_prop(ctx, this_val, "_signDisplay");
+    if (!locale || !style || !notation || !sdisp)
+        goto fail;
     obj = MBJS_NewObject(ctx);
     if (MBJS_IsException(obj))
-        goto done;
+        goto fail;
+    ug = intl_slot_int(ctx, this_val, "_useGrouping", 1);
     if (MBJS_SetPropertyStr(ctx, obj, "locale", MBJS_NewString(ctx, locale)) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "numberingSystem",
+                            MBJS_NewString(ctx, "latn")) < 0 ||
         MBJS_SetPropertyStr(ctx, obj, "style", MBJS_NewString(ctx, style)) < 0 ||
         MBJS_SetPropertyStr(ctx, obj, "minimumIntegerDigits",
                             MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val, "_minInt", 1))) < 0 ||
@@ -67940,8 +68671,30 @@ static MBJSValue intl_numberformat_resolved_options(MBJSContext *ctx,
         MBJS_SetPropertyStr(ctx, obj, "maximumFractionDigits",
                             MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val, "_maxF", 3))) < 0 ||
         MBJS_SetPropertyStr(ctx, obj, "useGrouping",
-                            MBJS_NewBool(ctx, intl_slot_bool(ctx, this_val, "_useGrouping", 1))) < 0)
+                            ug == 0 ? MBJS_NewBool(ctx, 0)
+                            : ug == 2 ? MBJS_NewString(ctx, "min2")
+                            : ug == 3 ? MBJS_NewString(ctx, "always")
+                            : MBJS_NewString(ctx, "auto")) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "notation",
+                            MBJS_NewString(ctx, notation)) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "signDisplay",
+                            MBJS_NewString(ctx, sdisp)) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "roundingIncrement",
+                            MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val, "_rinc", 1))) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "roundingMode",
+                            MBJS_NewString(ctx, "halfExpand")) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "roundingPriority",
+                            MBJS_NewString(ctx, "auto")) < 0 ||
+        MBJS_SetPropertyStr(ctx, obj, "trailingZeroDisplay",
+                            MBJS_NewString(ctx, "auto")) < 0)
         goto fail_obj;
+    if (!strcmp(notation, "compact")) {
+        ccompact = intl_listformat_prop(ctx, this_val, "_compactDisplay");
+        if (!ccompact ||
+            MBJS_SetPropertyStr(ctx, obj, "compactDisplay",
+                                MBJS_NewString(ctx, ccompact)) < 0)
+            goto fail_obj;
+    }
     if (!strcmp(style, "currency")) {
         cdisp = intl_listformat_prop(ctx, this_val, "_currencyDisplay");
         ccy = MBJS_GetPropertyStr(ctx, this_val, "_currency");
@@ -67954,16 +68707,42 @@ static MBJSValue intl_numberformat_resolved_options(MBJSContext *ctx,
                                 MBJS_NewString(ctx, cdisp)) < 0)
             goto fail_obj;
     }
+    if (!strcmp(style, "unit")) {
+        unit = intl_listformat_prop(ctx, this_val, "_unit");
+        udisp = intl_listformat_prop(ctx, this_val, "_unitDisplay");
+        if (!unit || !udisp ||
+            MBJS_SetPropertyStr(ctx, obj, "unit",
+                                MBJS_NewString(ctx, unit)) < 0 ||
+            MBJS_SetPropertyStr(ctx, obj, "unitDisplay",
+                                MBJS_NewString(ctx, udisp)) < 0)
+            goto fail_obj;
+    }
     goto done;
 fail_obj:
     MBJS_FreeValue(ctx, obj);
+    obj = MBJS_EXCEPTION;
+fail:
+    if (!MBJS_IsException(obj) && !MBJS_IsUndefined(obj))
+        MBJS_FreeValue(ctx, obj);
     obj = MBJS_EXCEPTION;
 done:
     MBJS_FreeValue(ctx, ccy);
     if (cdisp)
         MBJS_FreeCString(ctx, cdisp);
-    MBJS_FreeCString(ctx, locale);
-    MBJS_FreeCString(ctx, style);
+    if (locale)
+        MBJS_FreeCString(ctx, locale);
+    if (style)
+        MBJS_FreeCString(ctx, style);
+    if (notation)
+        MBJS_FreeCString(ctx, notation);
+    if (sdisp)
+        MBJS_FreeCString(ctx, sdisp);
+    if (unit)
+        MBJS_FreeCString(ctx, unit);
+    if (udisp)
+        MBJS_FreeCString(ctx, udisp);
+    if (ccompact)
+        MBJS_FreeCString(ctx, ccompact);
     return obj;
 }
 
@@ -68062,15 +68841,34 @@ static const MBJSCFunctionListEntry intl_numberformat_funcs[] = {
 
 /* ── PluralRules ───────────────────────────────────────────────── */
 
-static const char *intl_plural_category(double n, int lang, int ordinal)
+static const char *intl_plural_category(double n, int lang, int ordinal,
+                                        int minF, int maxF)
 {
-    double a = fabs(n), m10, m100;
+    double a;
+    int v = 0;
 
-    if (a != a)
+    if (n != n)
         return "other";
+    a = fabs(n);
+    {
+        char buf[512];
+        char *dot, *end;
+
+        snprintf(buf, sizeof(buf), "%.*f", maxF, a);
+        dot = strchr(buf, '.');
+        if (dot) {
+            end = buf + strlen(buf);
+            while (end > dot + 1 + minF && end[-1] == '0')
+                *--end = '\0';
+            v = (int)strlen(dot + 1);
+        }
+        a = strtod(buf, NULL);
+    }
     if (lang == 1)
         return "other";
     if (ordinal) {
+        double m10, m100;
+
         if (lang != 0)
             return "other";
         m10 = fmod(a, 10.0);
@@ -68083,7 +68881,7 @@ static const char *intl_plural_category(double n, int lang, int ordinal)
             return "few";
         return "other";
     }
-    return a == 1.0 ? "one" : "other";
+    return a == 1.0 && v == 0 ? "one" : "other";
 }
 
 static MBJSValue intl_pluralrules_ctor(MBJSContext *ctx,
@@ -68170,7 +68968,9 @@ static MBJSValue intl_pluralrules_select(MBJSContext *ctx,
     }
     lang = intl_num_lang(locale);
     ordinal = !strcmp(type, "ordinal");
-    cat = intl_plural_category(n, lang, ordinal);
+    cat = intl_plural_category(n, lang, ordinal,
+                               intl_slot_int(ctx, this_val, "_minF", 0),
+                               intl_slot_int(ctx, this_val, "_maxF", 3));
     MBJS_FreeCString(ctx, locale);
     MBJS_FreeCString(ctx, type);
     return MBJS_NewString(ctx, cat);
@@ -68182,16 +68982,41 @@ static MBJSValue intl_pluralrules_select_range(MBJSContext *ctx,
                                               MBJSValueConst *argv)
 {
     double a, b;
-    (void)argv;
+    char *locale, *type;
+    int lang, ordinal, minF, maxF;
+    const char *ca, *cb, *res = "other";
+
     if (!intl_is_pluralrules(ctx, this_val))
         return MBJS_ThrowTypeError(ctx, "Intl.PluralRules method called on incompatible receiver");
-    if (MBJS_ToFloat64(ctx, &a, argc > 0 ? argv[0] : MBJS_UNDEFINED) ||
-        MBJS_ToFloat64(ctx, &b, argc > 1 ? argv[1] : MBJS_UNDEFINED))
+    if (argc < 2 || MBJS_IsUndefined(argv[0]) || MBJS_IsUndefined(argv[1]))
+        return MBJS_ThrowTypeError(ctx, "start and end are required");
+    if (MBJS_ToFloat64(ctx, &a, argv[0]) || MBJS_ToFloat64(ctx, &b, argv[1]))
         return MBJS_EXCEPTION;
-    (void)a;
-    (void)b;
-    /* CLDR range rules for the implementations we carry collapse to "other" */
-    return MBJS_NewString(ctx, "other");
+    if (a != a)
+        return MBJS_ThrowRangeError(ctx, "Invalid startRange : NaN");
+    if (b != b)
+        return MBJS_ThrowRangeError(ctx, "Invalid endRange : NaN");
+    locale = intl_listformat_prop(ctx, this_val, "_locale");
+    if (!locale)
+        return MBJS_EXCEPTION;
+    type = intl_listformat_prop(ctx, this_val, "_type");
+    if (!type) {
+        MBJS_FreeCString(ctx, locale);
+        return MBJS_EXCEPTION;
+    }
+    lang = intl_num_lang(locale);
+    ordinal = !strcmp(type, "ordinal");
+    minF = intl_slot_int(ctx, this_val, "_minF", 0);
+    maxF = intl_slot_int(ctx, this_val, "_maxF", 3);
+    MBJS_FreeCString(ctx, locale);
+    MBJS_FreeCString(ctx, type);
+    if (lang == 2 && !ordinal) {
+        ca = intl_plural_category(a, lang, 0, minF, maxF);
+        cb = intl_plural_category(b, lang, 0, minF, maxF);
+        if (!strcmp(cb, "one") && strcmp(ca, "one"))
+            res = "one";
+    }
+    return MBJS_NewString(ctx, res);
 }
 
 static MBJSValue intl_pluralrules_resolved_options(MBJSContext *ctx,
@@ -70340,6 +71165,36 @@ static const IntlDtfArea intl_dtf_areas[] = {
     { "pacific", "apia auckland bougainville chatham easter efate enderbury fakaofo fiji funafuti galapagos gambier guadalcanal guam honolulu kiritimati kosrae kwajalein majuro marquesas midway nauru niue norfolk noumea pago_pago palau pitcairn ponape port_moresby rarotonga saipan tahiti tarawa tongatapu truk wake wallis" },
 };
 
+/* time zone names for the zones whose offsets are simulated exactly
+   (see intl_dtf_zones); other zones fall back to a GMT offset */
+typedef struct IntlDtfZoneName {
+    const char *zone;
+    int lang;
+    const char *short_std, *short_dst, *long_std, *long_dst;
+} IntlDtfZoneName;
+
+static const IntlDtfZoneName intl_dtf_zone_names[] = {
+    { "utc", 0, "UTC", "UTC", "Coordinated Universal Time",
+      "Coordinated Universal Time" },
+    { "utc", 1, "UTC", "UTC", "Waktu Universal Terkoordinasi",
+      "Waktu Universal Terkoordinasi" },
+    { "utc", 2, "UTC", "UTC", "Koordinierte Weltzeit",
+      "Koordinierte Weltzeit" },
+    { "asia/jakarta", 0, "GMT+7", "GMT+7", "Western Indonesia Time",
+      "Western Indonesia Time" },
+    { "asia/jakarta", 1, "WIB", "WIB", "Waktu Indonesia Barat",
+      "Waktu Indonesia Barat" },
+    { "asia/jakarta", 2, "GMT+7", "GMT+7", "Westindonesische Zeit",
+      "Westindonesische Zeit" },
+    { "america/new_york", 0, "EST", "EDT", "Eastern Standard Time",
+      "Eastern Daylight Time" },
+    { "america/new_york", 1, "EST", "EDT", "Waktu Standar Timur",
+      "Waktu Musim Panas Timur" },
+    { "america/new_york", 2, "GMT-5", "GMT-4",
+      "Nordamerikanische Ostk\303\274sten-Normalzeit",
+      "Nordamerikanische Ostk\303\274sten-Sommerzeit" },
+};
+
 static const char *const intl_dtf_months_en[] = {
     "January", "February", "March", "April", "May", "June", "July",
     "August", "September", "October", "November", "December",
@@ -70416,6 +71271,72 @@ static const char *const intl_dtf_wd_styles[] = { "long", "short", "narrow" };
 static const char *const intl_dtf_hour_cycles[] = {
     "h11", "h12", "h23", "h24",
 };
+
+/* day period names; hour ranges follow CLDR rules for en/id/de.
+   width: 0 long, 1 short, 2 narrow */
+static const char *intl_dtf_day_period(int lang, int h, int width)
+{
+    if (lang == 1) {
+        if (h < 10)
+            return "pagi";
+        if (h < 12)
+            return "siang";
+        if (h == 12)
+            return "tengah hari";
+        if (h < 15)
+            return "siang";
+        if (h < 18)
+            return "sore";
+        return "malam";
+    }
+    if (lang == 2) {
+        int shortw = width != 0;
+        if (h < 5)
+            return "nachts";
+        if (h < 10)
+            return "morgens";
+        if (h < 12)
+            return shortw ? "vorm." : "vormittags";
+        if (h == 12)
+            return "mittags";
+        if (h < 18)
+            return shortw ? "nachm." : "nachmittags";
+        return "abends";
+    }
+    if (h == 12)
+        return width == 2 ? "n" : "noon";
+    if (h < 12)
+        return "in the morning";
+    if (h < 18)
+        return "in the afternoon";
+    if (h < 21)
+        return "in the evening";
+    return "at night";
+}
+
+/* append the day period (or plain AM/PM) of an hour field */
+static int intl_dtf_add_day_period(MBJSContext *ctx, MBJSValue arr, int *idx,
+                                   int lang, int h, const char *dps, int am)
+{
+    const char *nm;
+
+    if (dps) {
+        int width = !strcmp(dps, "short") ? 1 : !strcmp(dps, "narrow") ? 2 : 0;
+        nm = intl_dtf_day_period(lang, h, width);
+        if (lang == 2) {
+            if (intl_add_rtf_part(ctx, arr, idx, "literal", " Uhr ", 5, NULL))
+                return -1;
+        } else if (intl_add_rtf_part(ctx, arr, idx, "literal", " ", 1, NULL)) {
+            return -1;
+        }
+    } else {
+        nm = am ? "AM" : "PM";
+        if (intl_add_rtf_part(ctx, arr, idx, "literal", " ", 1, NULL))
+            return -1;
+    }
+    return intl_add_rtf_part(ctx, arr, idx, "dayPeriod", nm, (int)strlen(nm),
+                             NULL);
+}
 
 static int intl_dtf_lang(const char *locale)
 {
@@ -70580,7 +71501,7 @@ static int intl_dtf_local_offset(double epoch_sec)
 {
     time_t t = (time_t)epoch_sec;
     struct tm gt = *gmtime(&t);
-    return (int)((double)mktime(&gt) - epoch_sec);
+    return (int)(epoch_sec - (double)mktime(&gt));
 }
 
 static int intl_token_contains(const char *list, const char *tok)
@@ -70613,6 +71534,132 @@ static const IntlDtfZone *intl_dtf_zone_find(const char *lower)
             return &intl_dtf_zones[i];
     return NULL;
 }
+
+/* Windows time zone id -> IANA name (subset of CLDR windowsZones, territory
+   001). Unknown ids fall back to UTC. */
+typedef struct IntlDtfWinZone {
+    const char *win;
+    const char *iana;
+} IntlDtfWinZone;
+
+static const IntlDtfWinZone intl_dtf_win_zones[] = {
+    { "utc", "UTC" },
+    { "co-ordinated universal time", "UTC" },
+    { "gmt standard time", "Europe/London" },
+    { "w. europe standard time", "Europe/Berlin" },
+    { "central europe standard time", "Europe/Budapest" },
+    { "central european standard time", "Europe/Warsaw" },
+    { "romance standard time", "Europe/Paris" },
+    { "e. europe standard time", "Europe/Chisinau" },
+    { "fle standard time", "Europe/Kiev" },
+    { "russian standard time", "Europe/Moscow" },
+    { "turkey standard time", "Europe/Istanbul" },
+    { "israel standard time", "Asia/Jerusalem" },
+    { "arab standard time", "Asia/Riyadh" },
+    { "arabian standard time", "Asia/Dubai" },
+    { "iran standard time", "Asia/Tehran" },
+    { "india standard time", "Asia/Kolkata" },
+    { "nepal standard time", "Asia/Kathmandu" },
+    { "bangladesh standard time", "Asia/Dhaka" },
+    { "se asia standard time", "Asia/Jakarta" },
+    { "singapore standard time", "Asia/Singapore" },
+    { "china standard time", "Asia/Shanghai" },
+    { "tokyo standard time", "Asia/Tokyo" },
+    { "korea standard time", "Asia/Seoul" },
+    { "taipei standard time", "Asia/Taipei" },
+    { "aus eastern standard time", "Australia/Sydney" },
+    { "aus central standard time", "Australia/Darwin" },
+    { "w. australia standard time", "Australia/Perth" },
+    { "new zealand standard time", "Pacific/Auckland" },
+    { "hawaiian standard time", "Pacific/Honolulu" },
+    { "south africa standard time", "Africa/Johannesburg" },
+    { "egypt standard time", "Africa/Cairo" },
+    { "morocco standard time", "Africa/Casablanca" },
+    { "atlantic standard time", "America/Halifax" },
+    { "eastern standard time", "America/New_York" },
+    { "central standard time", "America/Chicago" },
+    { "mountain standard time", "America/Denver" },
+    { "pacific standard time", "America/Los_Angeles" },
+    { "alaskan standard time", "America/Anchorage" },
+    { "sa pacific standard time", "America/Bogota" },
+    { "e. south america standard time", "America/Sao_Paulo" },
+    { "central america standard time", "America/Guatemala" },
+    { "mexico standard time", "America/Mexico_City" },
+};
+
+/* IANA name of the host zone, e.g. "Asia/Jakarta" for Windows
+   "SE Asia Standard Time". */
+static void intl_dtf_host_zone(char *buf, int bufsize)
+{
+#if defined(_WIN32)
+    WCHAR wkey[128];
+    char key[128];
+    int i, n;
+
+    wkey[0] = 0;
+    {
+        /* GetDynamicTimeZoneInformation is not in tcc's import lib; look it
+           up at runtime to get the stable English key name. */
+        typedef struct {
+            TIME_ZONE_INFORMATION tzi;
+            WCHAR time_zone_key_name[128];
+            BOOLEAN dynamic_daylight_time_disabled;
+        } DynamicTzi;
+        typedef DWORD (WINAPI *GetDynTziFn)(DynamicTzi *);
+        GetDynTziFn fn = (GetDynTziFn)(void *)GetProcAddress(
+            GetModuleHandleA("kernel32.dll"),
+            "GetDynamicTimeZoneInformation");
+        DynamicTzi dtzi;
+        if (fn != NULL && fn(&dtzi) != TIME_ZONE_ID_INVALID) {
+            for (n = 0; n < 127 && dtzi.time_zone_key_name[n]; n++)
+                wkey[n] = dtzi.time_zone_key_name[n];
+            wkey[n] = 0;
+        }
+    }
+    for (n = 0; n < 127 && wkey[n]; n++)
+        key[n] = (char)wkey[n];
+    key[n] = '\0';
+    intl_dtf_lower(key, key, sizeof(key));
+    for (i = 0; i < (int)countof(intl_dtf_win_zones); i++) {
+        if (!strcmp(key, intl_dtf_win_zones[i].win)) {
+            snprintf(buf, bufsize, "%s", intl_dtf_win_zones[i].iana);
+            return;
+        }
+    }
+#endif
+    snprintf(buf, bufsize, "UTC");
+}
+
+/* name of a zone at a given offset; dst selects the daylight variant */
+static void intl_dtf_zone_name(int lang, const char *zone_lower, int dst,
+                               int off, int style_long, char *buf, int bufsize)
+{
+    int i;
+
+    for (i = 0; i < (int)countof(intl_dtf_zone_names); i++) {
+        const IntlDtfZoneName *n = &intl_dtf_zone_names[i];
+        if (n->lang == lang && !strcmp(n->zone, zone_lower)) {
+            const char *nm = style_long
+                ? (dst ? n->long_dst : n->long_std)
+                : (dst ? n->short_dst : n->short_std);
+            snprintf(buf, bufsize, "%s", nm);
+            return;
+        }
+    }
+    if (off == 0) {
+        snprintf(buf, bufsize, "GMT");
+        return;
+    }
+    {
+        int a = off < 0 ? -off : off;
+        int hh = a / 3600, mm = (a % 3600) / 60;
+        if (mm)
+            snprintf(buf, bufsize, "GMT%c%d:%02d", off < 0 ? '-' : '+', hh, mm);
+        else
+            snprintf(buf, bufsize, "GMT%c%d", off < 0 ? '-' : '+', hh);
+    }
+}
+
 
 static int intl_dtf_known_zone(const char *id)
 {
@@ -70863,11 +71910,13 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
 {
     char *locale = NULL, *dstyle = NULL, *tstyle = NULL;
     char *ys = NULL, *ms = NULL, *ds = NULL, *wds = NULL;
-    char *hs = NULL, *mins = NULL, *secs = NULL, *hc = NULL;
+    char *hs = NULL, *mins = NULL, *secs = NULL, *hc = NULL, *dps = NULL;
     const IntlDtfLocale *ld;
     int lang, order, de, zone_idx, fixed, local, h12, frac, cycle;
     int y, mo, d, wd, h, mi, s, msf, epoch_sec, idx = 0;
     int have_time, show_hour, show_min, show_sec, pad_min, pad_sec;
+    const char *name_zone = "utc";
+    int name_dst = 0;
     double t, msec, off;
     MBJSValue arr = MBJS_EXCEPTION;
 
@@ -70895,6 +71944,7 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
     mins = intl_dtf_opt_str(ctx, this_val, "_minute");
     secs = intl_dtf_opt_str(ctx, this_val, "_second");
     hc = intl_dtf_opt_str(ctx, this_val, "_hc");
+    dps = intl_dtf_opt_str(ctx, this_val, "_dayPeriod");
     cycle = hc ? (!strcmp(hc, "h11") ? 0 : !strcmp(hc, "h12") ? 1 :
                   !strcmp(hc, "h23") ? 2 : 3) : 1;
 
@@ -70918,6 +71968,23 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
         off = 0;
     else
         off = intl_dtf_local_offset(epoch_sec);
+    {
+        const IntlDtfZone *z = zone_idx >= 0 ? &intl_dtf_zones[zone_idx] : NULL;
+        if (z == NULL && fixed == -2147483647 && local) {
+            char hz[128], hzl[128];
+            intl_dtf_host_zone(hz, sizeof(hz));
+            intl_dtf_lower(hz, hzl, sizeof(hzl));
+            z = intl_dtf_zone_find(hzl);
+        }
+        if (z != NULL) {
+            name_zone = z->id;
+            name_dst = z->dst_off != z->std_off && off == z->dst_off;
+        } else if (fixed == -2147483647 && !local) {
+            name_zone = "utc";
+        } else {
+            name_zone = "";
+        }
+    }
     msec = t + off * 1000.0;
     intl_dtf_fields(msec, &y, &mo, &d, &wd, &h, &mi, &s, &msf);
     arr = MBJS_NewArray(ctx);
@@ -71164,13 +72231,14 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
         show_sec = secs != NULL ||
             (tstyle && (!strcmp(tstyle, "full") || !strcmp(tstyle, "long") ||
                         !strcmp(tstyle, "medium")));
-        show_min = mins != NULL || show_sec ||
+        show_min = mins != NULL || (show_sec && show_hour) ||
             (tstyle && !strcmp(tstyle, "short"));
-        pad_min = show_hour || tstyle != NULL;
-        pad_sec = pad_min;
+        pad_min = show_hour || show_sec || tstyle != NULL;
+        pad_sec = show_min || tstyle != NULL;
         {
             int am = h < 12;
             int hh;
+            int sec_paren = show_hour && show_sec && mins == NULL && !tstyle;
             if (h12) {
                 hh = h % 12;
                 if (cycle == 1 && hh == 0)
@@ -71191,7 +72259,30 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
                                           !strcmp(secs, "numeric")) ||
                                          lang == 0)))
                 goto fail;
-            if (show_min) {
+            if (sec_paren) {
+                const char *sl = lang == 1 ? "detik"
+                               : lang == 2 ? "Sekunde" : "second";
+                if (h12) {
+                    if (intl_dtf_add_day_period(ctx, arr, &idx, lang, h, dps,
+                                                am))
+                        goto fail;
+                } else if (de) {
+                    if (intl_add_rtf_part(ctx, arr, &idx, "literal", " Uhr", 4,
+                                          NULL))
+                        goto fail;
+                }
+                if (intl_add_rtf_part(ctx, arr, &idx, "literal", " (", 2,
+                                      NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", sl,
+                                      (int)strlen(sl), NULL) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", ": ", 2,
+                                      NULL) ||
+                    intl_dtf_num_part(ctx, arr, &idx, "second", s, 0) ||
+                    intl_add_rtf_part(ctx, arr, &idx, "literal", ")", 1,
+                                      NULL))
+                    goto fail;
+            }
+            if (show_min && !sec_paren) {
                 if (show_hour &&
                     intl_add_rtf_part(ctx, arr, &idx, "literal",
                                       ld->time_sep,
@@ -71200,7 +72291,7 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
                 if (intl_dtf_num_part(ctx, arr, &idx, "minute", mi, pad_min))
                     goto fail;
             }
-            if (show_sec) {
+            if (show_sec && !sec_paren) {
                 if (show_min &&
                     intl_add_rtf_part(ctx, arr, &idx, "literal",
                                       ld->time_sep,
@@ -71209,7 +72300,7 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
                 if (intl_dtf_num_part(ctx, arr, &idx, "second", s, pad_sec))
                     goto fail;
             }
-            if (frac >= 0 && show_sec) {
+            if (frac >= 0 && show_sec && !sec_paren) {
                 char fb[8];
                 snprintf(fb, sizeof(fb), "%03d", msf);
                 if (intl_add_rtf_part(ctx, arr, &idx, "literal", ld->dec_sep,
@@ -71223,11 +72314,19 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
                                       NULL))
                     goto fail;
             }
-            if (show_hour && h12) {
+            if (show_hour && h12 && !sec_paren) {
+                if (intl_dtf_add_day_period(ctx, arr, &idx, lang, h, dps, am))
+                    goto fail;
+            }
+            if (tstyle && (!strcmp(tstyle, "long") ||
+                           !strcmp(tstyle, "full"))) {
+                char zn[128];
+                intl_dtf_zone_name(lang, name_zone, name_dst, (int)off,
+                                   !strcmp(tstyle, "full"), zn, sizeof(zn));
                 if (intl_add_rtf_part(ctx, arr, &idx, "literal", " ", 1,
                                       NULL) ||
-                    intl_add_rtf_part(ctx, arr, &idx, "dayPeriod",
-                                      am ? "AM" : "PM", 2, NULL))
+                    intl_add_rtf_part(ctx, arr, &idx, "timeZoneName", zn,
+                                      (int)strlen(zn), NULL))
                     goto fail;
             }
         }
@@ -71265,6 +72364,8 @@ done:
         MBJS_FreeCString(ctx, secs);
     if (hc)
         MBJS_FreeCString(ctx, hc);
+    if (dps)
+        MBJS_FreeCString(ctx, dps);
     return arr;
 }
 
@@ -71279,15 +72380,19 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
     MBJSValue h12v = MBJS_UNDEFINED, fracv = MBJS_UNDEFINED;
     const char *dstyle = NULL, *tstyle = NULL, *hcycle = NULL;
     const char *ys = NULL, *ms = NULL, *ds = NULL, *wds = NULL;
-    const char *hs = NULL, *mins = NULL, *secs = NULL;
+    const char *hs = NULL, *mins = NULL, *secs = NULL, *dayp = NULL;
+    static const char *const dayperiods[] = { "narrow", "short", "long" };
     char tz_buf[128];
-    const char *tz_resolved = "UTC";
+    char tz_default[128];
+    const char *tz_resolved;
     int zone_idx = -1, fixed = -2147483647, use_local = 1;
     int h12_opt = -1, h12, frac = -1, lang;
     const char *hc;
     const IntlDtfLocale *ld;
 
     (void)new_target;
+    intl_dtf_host_zone(tz_default, sizeof(tz_default));
+    tz_resolved = tz_default;
     if (MBJS_IsNull(options)) {
         MBJS_ThrowTypeError(ctx, "Intl.DateTimeFormat: options cannot be null");
         return MBJS_EXCEPTION;
@@ -71322,7 +72427,9 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
         intl_read_enum_opt(ctx, options, "second", intl_dtf_num_styles, 2,
                            NULL, &secs) ||
         intl_read_enum_opt(ctx, options, "hourCycle", intl_dtf_hour_cycles,
-                           4, NULL, &hcycle))
+                           4, NULL, &hcycle) ||
+        intl_read_enum_opt(ctx, options, "dayPeriod", dayperiods, 3,
+                           NULL, &dayp))
         goto fail;
 
     h12v = intl_read_value_opt(ctx, options, "hour12");
@@ -71384,6 +72491,12 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
             }
         }
         MBJS_FreeCString(ctx, tzs);
+    }
+    if ((dstyle || tstyle) &&
+        (ys || ms || ds || wds || hs || mins || secs || frac >= 0 || dayp)) {
+        MBJS_ThrowTypeError(ctx,
+            "Intl.DateTimeFormat: dateStyle/timeStyle cannot be combined with component options");
+        goto fail;
     }
     if (!dstyle && !tstyle && !ys && !ms && !ds && !wds && !hs && !mins &&
         !secs && frac < 0) {
@@ -71453,7 +72566,8 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
         intl_dtf_set_opt(ctx, obj, "_wd", wds) < 0 ||
         intl_dtf_set_opt(ctx, obj, "_hour", hs) < 0 ||
         intl_dtf_set_opt(ctx, obj, "_minute", mins) < 0 ||
-        intl_dtf_set_opt(ctx, obj, "_second", secs) < 0) {
+        intl_dtf_set_opt(ctx, obj, "_second", secs) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_dayPeriod", dayp) < 0) {
         MBJS_FreeValue(ctx, obj);
         goto fail;
     }
@@ -71522,16 +72636,164 @@ static MBJSValue intl_dtf_format_to_parts(MBJSContext *ctx,
                                 argc > 0 ? argv[0] : MBJS_UNDEFINED);
 }
 
-static MBJSValue intl_dtf_format_range(MBJSContext *ctx,
-                                      MBJSValueConst this_val,
-                                      int argc, MBJSValueConst *argv)
+static int intl_arr_len(MBJSContext *ctx, MBJSValueConst arr)
 {
-    MBJSValueConst a = argc > 0 ? argv[0] : MBJS_UNDEFINED;
-    MBJSValueConst b = argc > 1 ? argv[1] : MBJS_UNDEFINED;
-    MBJSValue pa, pb, sa, sb, ret = MBJS_EXCEPTION;
-    char *ca = NULL, *cb = NULL;
-    IntlBuf buf;
+    MBJSValue lv = MBJS_GetPropertyStr(ctx, arr, "length");
+    double d = 0;
+    int n = -1;
 
+    if (!MBJS_IsException(lv) && !MBJS_ToFloat64(ctx, &d, lv) && d >= 0 &&
+        d < 2147483647)
+        n = (int)d;
+    MBJS_FreeValue(ctx, lv);
+    return n;
+}
+
+static char *intl_arr_part_key(MBJSContext *ctx, MBJSValueConst arr, int i)
+{
+    MBJSValue p = MBJS_GetPropertyUint32(ctx, arr, i);
+    MBJSValue tv, vv;
+    char *ts = NULL, *vs = NULL, *key = NULL;
+
+    if (MBJS_IsException(p))
+        return NULL;
+    tv = MBJS_GetPropertyStr(ctx, p, "type");
+    vv = MBJS_GetPropertyStr(ctx, p, "value");
+    MBJS_FreeValue(ctx, p);
+    if (!MBJS_IsException(tv))
+        ts = (char *)MBJS_ToCString(ctx, tv);
+    if (!MBJS_IsException(vv))
+        vs = (char *)MBJS_ToCString(ctx, vv);
+    MBJS_FreeValue(ctx, tv);
+    MBJS_FreeValue(ctx, vv);
+    if (ts && vs) {
+        size_t n = strlen(ts) + strlen(vs) + 2;
+        key = mbjs_malloc_rt(ctx->rt, n);
+        if (key)
+            snprintf(key, n, "%s|%s", ts, vs);
+    }
+    if (ts)
+        MBJS_FreeCString(ctx, ts);
+    if (vs)
+        MBJS_FreeCString(ctx, vs);
+    return key;
+}
+
+static int intl_arr_keys_eq(MBJSContext *ctx, MBJSValueConst a, int i,
+                            MBJSValueConst b, int j)
+{
+    char *ka = intl_arr_part_key(ctx, a, i);
+    char *kb = ka ? intl_arr_part_key(ctx, b, j) : NULL;
+    int eq = ka && kb && !strcmp(ka, kb);
+
+    if (ka)
+        mbjs_free_rt(ctx->rt, ka);
+    if (kb)
+        mbjs_free_rt(ctx->rt, kb);
+    return eq;
+}
+
+static int intl_dtf_copy_part(MBJSContext *ctx, MBJSValue arr, int *idx,
+                              MBJSValueConst src, int i, const char *source)
+{
+    MBJSValue p = MBJS_GetPropertyUint32(ctx, src, i);
+    MBJSValue tv, vv;
+    char *ts = NULL, *vs = NULL;
+    int r = -1;
+
+    if (MBJS_IsException(p))
+        return -1;
+    tv = MBJS_GetPropertyStr(ctx, p, "type");
+    vv = MBJS_GetPropertyStr(ctx, p, "value");
+    MBJS_FreeValue(ctx, p);
+    if (!MBJS_IsException(tv) && !MBJS_IsException(vv)) {
+        ts = (char *)MBJS_ToCString(ctx, tv);
+        vs = (char *)MBJS_ToCString(ctx, vv);
+        if (ts && vs)
+            r = intl_add_typed_part(ctx, arr, idx, ts, vs, (int)strlen(vs),
+                                    source);
+    }
+    MBJS_FreeValue(ctx, tv);
+    MBJS_FreeValue(ctx, vv);
+    if (ts)
+        MBJS_FreeCString(ctx, ts);
+    if (vs)
+        MBJS_FreeCString(ctx, vs);
+    return r;
+}
+
+static int intl_dtf_part_is_time(MBJSContext *ctx, MBJSValueConst arr, int i)
+{
+    MBJSValue p = MBJS_GetPropertyUint32(ctx, arr, i);
+    MBJSValue tv;
+    char *ts;
+    int r = 0;
+
+    if (MBJS_IsException(p))
+        return 0;
+    tv = MBJS_GetPropertyStr(ctx, p, "type");
+    MBJS_FreeValue(ctx, p);
+    if (MBJS_IsException(tv))
+        return 0;
+    ts = (char *)MBJS_ToCString(ctx, tv);
+    MBJS_FreeValue(ctx, tv);
+    if (ts) {
+        r = !strcmp(ts, "hour") || !strcmp(ts, "minute") ||
+            !strcmp(ts, "second") || !strcmp(ts, "fractionalSecond") ||
+            !strcmp(ts, "dayPeriod");
+        MBJS_FreeCString(ctx, ts);
+    }
+    return r;
+}
+
+static int intl_arr_first_time(MBJSContext *ctx, MBJSValueConst arr, int n)
+{
+    int i;
+
+    for (i = 0; i < n; i++)
+        if (intl_dtf_part_is_time(ctx, arr, i))
+            return i;
+    return -1;
+}
+
+static int intl_arr_part_type_is(MBJSContext *ctx, MBJSValueConst arr, int i,
+                                 const char *type)
+{
+    MBJSValue p = MBJS_GetPropertyUint32(ctx, arr, i);
+    MBJSValue tv;
+    char *ts;
+    int r = 0;
+
+    if (MBJS_IsException(p))
+        return 0;
+    tv = MBJS_GetPropertyStr(ctx, p, "type");
+    MBJS_FreeValue(ctx, p);
+    if (MBJS_IsException(tv))
+        return 0;
+    ts = (char *)MBJS_ToCString(ctx, tv);
+    MBJS_FreeValue(ctx, tv);
+    if (ts) {
+        r = !strcmp(ts, type);
+        MBJS_FreeCString(ctx, ts);
+    }
+    return r;
+}
+
+static MBJSValue intl_dtf_range_parts(MBJSContext *ctx, MBJSValueConst this_val,
+                                     MBJSValueConst a, MBJSValueConst b)
+{
+    MBJSValue pa = MBJS_UNDEFINED, pb = MBJS_UNDEFINED, arr = MBJS_EXCEPTION;
+    int na, nb, pre = 0, suf = 0, i, idx = 0;
+
+    if (MBJS_IsUndefined(a) || MBJS_IsUndefined(b))
+        return MBJS_ThrowTypeError(ctx, "Invalid time value");
+    {
+        double ams, bms;
+        if (intl_dtf_time_ms(ctx, a, &ams) || intl_dtf_time_ms(ctx, b, &bms))
+            return MBJS_EXCEPTION;
+        if (ams != ams || bms != bms)
+            return MBJS_ThrowRangeError(ctx, "Invalid time value");
+    }
     pa = intl_dtf_build_parts(ctx, this_val, a);
     if (MBJS_IsException(pa))
         return pa;
@@ -71540,41 +72802,97 @@ static MBJSValue intl_dtf_format_range(MBJSContext *ctx,
         MBJS_FreeValue(ctx, pa);
         return pb;
     }
-    sa = intl_rtf_join_parts(ctx, pa);
-    sb = intl_rtf_join_parts(ctx, pb);
-    MBJS_FreeValue(ctx, pa);
-    MBJS_FreeValue(ctx, pb);
-    if (MBJS_IsException(sa) || MBJS_IsException(sb)) {
-        MBJS_FreeValue(ctx, sa);
-        MBJS_FreeValue(ctx, sb);
-        return MBJS_EXCEPTION;
-    }
-    ca = (char *)MBJS_ToCString(ctx, sa);
-    cb = (char *)MBJS_ToCString(ctx, sb);
-    MBJS_FreeValue(ctx, sa);
-    MBJS_FreeValue(ctx, sb);
-    if (!ca || !cb)
-        goto done;
-    intl_buf_init(&buf, ctx);
-    if (intl_buf_append(&buf, ca) ||
-        intl_buf_append(&buf, "\342\200\211\342\200\223\342\200\211") ||
-        intl_buf_append(&buf, cb)) {
-        intl_buf_free(&buf);
-        goto done;
-    }
+    na = intl_arr_len(ctx, pa);
+    nb = intl_arr_len(ctx, pb);
+    if (na < 0 || nb < 0)
+        goto fail;
+    arr = MBJS_NewArray(ctx);
+    if (MBJS_IsException(arr))
+        goto fail;
     {
-        char *s = intl_buf_take(&buf);
-        if (s) {
-            ret = MBJS_NewString(ctx, s);
-            mbjs_free_rt(ctx->rt, s);
+        int ta = intl_arr_first_time(ctx, pa, na);
+        int tb = intl_arr_first_time(ctx, pb, nb);
+        int all_eq = na == nb;
+
+        for (i = 0; all_eq && i < na; i++)
+            all_eq = intl_arr_keys_eq(ctx, pa, i, pb, i);
+        if (all_eq) {
+            pre = na;
+            suf = 0;
+        } else if (ta >= 0 && tb >= 0) {
+            int same_date = (ta == tb);
+            for (i = 0; same_date && i < ta; i++)
+                same_date = intl_arr_keys_eq(ctx, pa, i, pb, i);
+            pre = same_date ? ta : 0;
+            if (!(pre == na && pre == nb) &&
+                intl_arr_keys_eq(ctx, pa, na - 1, pb, nb - 1) &&
+                intl_arr_part_type_is(ctx, pa, na - 1, "dayPeriod")) {
+                suf = 1;
+                if (na - 2 >= pre && nb - 2 >= pre &&
+                    intl_arr_keys_eq(ctx, pa, na - 2, pb, nb - 2) &&
+                    intl_arr_part_type_is(ctx, pa, na - 2, "literal"))
+                    suf = 2;
+            }
+        } else {
+            while (pre < na && pre < nb &&
+                   intl_arr_keys_eq(ctx, pa, pre, pb, pre))
+                pre++;
+            while (suf < na - pre && suf < nb - pre &&
+                   intl_arr_keys_eq(ctx, pa, na - 1 - suf, pb, nb - 1 - suf))
+                suf++;
         }
     }
-done:
-    if (ca)
-        MBJS_FreeCString(ctx, ca);
-    if (cb)
-        MBJS_FreeCString(ctx, cb);
+    for (i = 0; i < pre; i++)
+        if (intl_dtf_copy_part(ctx, arr, &idx, pa, i, "shared"))
+            goto fail;
+    if (!(pre == na && pre == nb)) {
+        for (i = pre; i < na - suf; i++)
+            if (intl_dtf_copy_part(ctx, arr, &idx, pa, i, "startRange"))
+                goto fail;
+        if (intl_add_typed_part(ctx, arr, &idx, "literal",
+                                "\342\200\211\342\200\223\342\200\211", 9,
+                                "shared"))
+            goto fail;
+        for (i = pre; i < nb - suf; i++)
+            if (intl_dtf_copy_part(ctx, arr, &idx, pb, i, "endRange"))
+                goto fail;
+        for (i = na - suf; i < na; i++)
+            if (intl_dtf_copy_part(ctx, arr, &idx, pa, i, "shared"))
+                goto fail;
+    }
+    MBJS_FreeValue(ctx, pa);
+    MBJS_FreeValue(ctx, pb);
+    return arr;
+fail:
+    MBJS_FreeValue(ctx, arr);
+    MBJS_FreeValue(ctx, pa);
+    MBJS_FreeValue(ctx, pb);
+    return MBJS_EXCEPTION;
+}
+
+static MBJSValue intl_dtf_format_range(MBJSContext *ctx,
+                                      MBJSValueConst this_val,
+                                      int argc, MBJSValueConst *argv)
+{
+    MBJSValue parts, ret;
+
+    parts = intl_dtf_range_parts(ctx, this_val,
+                                 argc > 0 ? argv[0] : MBJS_UNDEFINED,
+                                 argc > 1 ? argv[1] : MBJS_UNDEFINED);
+    if (MBJS_IsException(parts))
+        return parts;
+    ret = intl_rtf_join_parts(ctx, parts);
+    MBJS_FreeValue(ctx, parts);
     return ret;
+}
+
+static MBJSValue intl_dtf_format_range_to_parts(MBJSContext *ctx,
+                                               MBJSValueConst this_val,
+                                               int argc, MBJSValueConst *argv)
+{
+    return intl_dtf_range_parts(ctx, this_val,
+                                argc > 0 ? argv[0] : MBJS_UNDEFINED,
+                                argc > 1 ? argv[1] : MBJS_UNDEFINED);
 }
 
 static MBJSValue intl_dtf_resolved_options(MBJSContext *ctx,
@@ -71653,6 +72971,20 @@ static MBJSValue intl_dtf_resolved_options(MBJSContext *ctx,
                 MBJS_FreeCString(ctx, v);
             }
         }
+        {
+            int fr = intl_dtf_int_prop(ctx, this_val, "_frac", -1);
+            if (fr >= 0)
+                MBJS_SetPropertyStr(ctx, obj, "fractionalSecondDigits",
+                                    MBJS_NewInt32(ctx, fr));
+            if (!strncmp(locale, "en", 2)) {
+                v = intl_dtf_opt_str(ctx, this_val, "_dayPeriod");
+                if (v) {
+                    MBJS_SetPropertyStr(ctx, obj, "dayPeriod",
+                                        MBJS_NewString(ctx, v));
+                    MBJS_FreeCString(ctx, v);
+                }
+            }
+        }
     }
 fail:
     MBJS_FreeCString(ctx, locale);
@@ -71676,6 +73008,7 @@ static const MBJSCFunctionListEntry intl_datetimeformat_proto_funcs[] = {
     MBJS_CGETSET_DEF("format", intl_dtf_format_getter, NULL),
     MBJS_CFUNC_DEF("formatToParts", 1, intl_dtf_format_to_parts),
     MBJS_CFUNC_DEF("formatRange", 2, intl_dtf_format_range),
+    MBJS_CFUNC_DEF("formatRangeToParts", 2, intl_dtf_format_range_to_parts),
     MBJS_CFUNC_DEF("resolvedOptions", 0, intl_dtf_resolved_options),
     MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Intl.DateTimeFormat",
                          MBJS_PROP_CONFIGURABLE),
@@ -71694,6 +73027,620 @@ static int intl_is_displaynames(MBJSContext *ctx, MBJSValueConst v)
     (void)ctx;
     return MBJS_IsObject(v) && intl_displaynames_class_id != 0 &&
         MBJS_GetClassID(v) == intl_displaynames_class_id;
+}
+
+/* CLDR display-name subset for en/id/de (generated from ICU data). */
+typedef struct IntlDnName {
+    const char *code;
+    const char *long_name;
+    const char *short_name;
+    const char *narrow_name;
+} IntlDnName;
+
+static const IntlDnName intl_dn_regions_en[] = {
+    { "US", "United States", "US", NULL },
+    { "ID", "Indonesia", NULL, NULL },
+    { "DE", "Germany", NULL, NULL },
+    { "GB", "United Kingdom", "UK", NULL },
+    { "FR", "France", NULL, NULL },
+    { "JP", "Japan", NULL, NULL },
+    { "CN", "China", NULL, NULL },
+    { "BR", "Brazil", NULL, NULL },
+    { "IN", "India", NULL, NULL },
+    { "RU", "Russia", NULL, NULL },
+    { "ES", "Spain", NULL, NULL },
+    { "IT", "Italy", NULL, NULL },
+    { "NL", "Netherlands", NULL, NULL },
+    { "CA", "Canada", NULL, NULL },
+    { "AU", "Australia", NULL, NULL },
+    { "MX", "Mexico", NULL, NULL },
+    { "KR", "South Korea", NULL, NULL },
+    { "SG", "Singapore", NULL, NULL },
+    { "MY", "Malaysia", NULL, NULL },
+    { "TH", "Thailand", NULL, NULL },
+    { "VN", "Vietnam", NULL, NULL },
+    { "PH", "Philippines", NULL, NULL },
+    { "SA", "Saudi Arabia", NULL, NULL },
+    { "AE", "United Arab Emirates", NULL, NULL },
+    { "CH", "Switzerland", NULL, NULL },
+    { "AT", "Austria", NULL, NULL },
+    { "BE", "Belgium", NULL, NULL },
+    { "SE", "Sweden", NULL, NULL },
+    { "NO", "Norway", NULL, NULL },
+    { "DK", "Denmark", NULL, NULL },
+    { "FI", "Finland", NULL, NULL },
+    { "PL", "Poland", NULL, NULL },
+    { "TR", "Türkiye", NULL, NULL },
+    { "EG", "Egypt", NULL, NULL },
+    { "ZA", "South Africa", NULL, NULL },
+    { "AR", "Argentina", NULL, NULL },
+    { "HK", "Hong Kong SAR China", "Hong Kong", NULL },
+    { "TW", "Taiwan", NULL, NULL },
+    { "NZ", "New Zealand", NULL, NULL },
+    { "IE", "Ireland", NULL, NULL },
+    { "PT", "Portugal", NULL, NULL },
+    { "GR", "Greece", NULL, NULL },
+    { "CZ", "Czechia", NULL, NULL },
+    { "HU", "Hungary", NULL, NULL },
+    { "RO", "Romania", NULL, NULL },
+    { "UA", "Ukraine", NULL, NULL },
+    { "IL", "Israel", NULL, NULL },
+    { "IR", "Iran", NULL, NULL },
+    { "PK", "Pakistan", NULL, NULL },
+    { "BD", "Bangladesh", NULL, NULL },
+    { "LK", "Sri Lanka", NULL, NULL },
+    { "MM", "Myanmar (Burma)", "Myanmar", NULL },
+    { "KH", "Cambodia", NULL, NULL },
+    { "LA", "Laos", NULL, NULL },
+    { "BN", "Brunei", NULL, NULL },
+    { "001", "world", NULL, NULL },
+    { "419", "Latin America", NULL, NULL },
+    { "EU", "European Union", NULL, NULL },
+    { "UN", "United Nations", "UN", NULL },
+    { "ZZ", "Unknown Region", NULL, NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName intl_dn_regions_id[] = {
+    { "US", "Amerika Serikat", "AS", NULL },
+    { "ID", "Indonesia", NULL, NULL },
+    { "DE", "Jerman", NULL, NULL },
+    { "GB", "Inggris Raya", "UK", NULL },
+    { "FR", "Prancis", NULL, NULL },
+    { "JP", "Jepang", NULL, NULL },
+    { "CN", "Tiongkok", NULL, NULL },
+    { "BR", "Brasil", NULL, NULL },
+    { "IN", "India", NULL, NULL },
+    { "RU", "Rusia", NULL, NULL },
+    { "ES", "Spanyol", NULL, NULL },
+    { "IT", "Italia", NULL, NULL },
+    { "NL", "Belanda", NULL, NULL },
+    { "CA", "Kanada", NULL, NULL },
+    { "AU", "Australia", NULL, NULL },
+    { "MX", "Meksiko", NULL, NULL },
+    { "KR", "Korea Selatan", NULL, NULL },
+    { "SG", "Singapura", NULL, NULL },
+    { "MY", "Malaysia", NULL, NULL },
+    { "TH", "Thailand", NULL, NULL },
+    { "VN", "Vietnam", NULL, NULL },
+    { "PH", "Filipina", NULL, NULL },
+    { "SA", "Arab Saudi", NULL, NULL },
+    { "AE", "Uni Emirat Arab", NULL, NULL },
+    { "CH", "Swiss", NULL, NULL },
+    { "AT", "Austria", NULL, NULL },
+    { "BE", "Belgia", NULL, NULL },
+    { "SE", "Swedia", NULL, NULL },
+    { "NO", "Norwegia", NULL, NULL },
+    { "DK", "Denmark", NULL, NULL },
+    { "FI", "Finlandia", NULL, NULL },
+    { "PL", "Polandia", NULL, NULL },
+    { "TR", "Turki", NULL, NULL },
+    { "EG", "Mesir", NULL, NULL },
+    { "ZA", "Afrika Selatan", NULL, NULL },
+    { "AR", "Argentina", NULL, NULL },
+    { "HK", "Hong Kong DAK Tiongkok", "Hong Kong", NULL },
+    { "TW", "Taiwan", NULL, NULL },
+    { "NZ", "Selandia Baru", NULL, NULL },
+    { "IE", "Irlandia", NULL, NULL },
+    { "PT", "Portugal", NULL, NULL },
+    { "GR", "Yunani", NULL, NULL },
+    { "CZ", "Ceko", NULL, NULL },
+    { "HU", "Hungaria", NULL, NULL },
+    { "RO", "Rumania", NULL, NULL },
+    { "UA", "Ukraina", NULL, NULL },
+    { "IL", "Israel", NULL, NULL },
+    { "IR", "Iran", NULL, NULL },
+    { "PK", "Pakistan", NULL, NULL },
+    { "BD", "Bangladesh", NULL, NULL },
+    { "LK", "Sri Lanka", NULL, NULL },
+    { "MM", "Myanmar (Burma)", NULL, NULL },
+    { "KH", "Kamboja", NULL, NULL },
+    { "LA", "Laos", NULL, NULL },
+    { "BN", "Brunei", NULL, NULL },
+    { "001", "Dunia", NULL, NULL },
+    { "419", "Amerika Latin", NULL, NULL },
+    { "EU", "Uni Eropa", NULL, NULL },
+    { "UN", "Perserikatan Bangsa-Bangsa", "PBB", NULL },
+    { "ZZ", "Wilayah Tidak Dikenal", NULL, NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName intl_dn_regions_de[] = {
+    { "US", "Vereinigte Staaten", "USA", NULL },
+    { "ID", "Indonesien", NULL, NULL },
+    { "DE", "Deutschland", NULL, NULL },
+    { "GB", "Vereinigtes Königreich", "UK", NULL },
+    { "FR", "Frankreich", NULL, NULL },
+    { "JP", "Japan", NULL, NULL },
+    { "CN", "China", NULL, NULL },
+    { "BR", "Brasilien", NULL, NULL },
+    { "IN", "Indien", NULL, NULL },
+    { "RU", "Russland", NULL, NULL },
+    { "ES", "Spanien", NULL, NULL },
+    { "IT", "Italien", NULL, NULL },
+    { "NL", "Niederlande", NULL, NULL },
+    { "CA", "Kanada", NULL, NULL },
+    { "AU", "Australien", NULL, NULL },
+    { "MX", "Mexiko", NULL, NULL },
+    { "KR", "Südkorea", NULL, NULL },
+    { "SG", "Singapur", NULL, NULL },
+    { "MY", "Malaysia", NULL, NULL },
+    { "TH", "Thailand", NULL, NULL },
+    { "VN", "Vietnam", NULL, NULL },
+    { "PH", "Philippinen", NULL, NULL },
+    { "SA", "Saudi-Arabien", NULL, NULL },
+    { "AE", "Vereinigte Arabische Emirate", NULL, NULL },
+    { "CH", "Schweiz", NULL, NULL },
+    { "AT", "Österreich", NULL, NULL },
+    { "BE", "Belgien", NULL, NULL },
+    { "SE", "Schweden", NULL, NULL },
+    { "NO", "Norwegen", NULL, NULL },
+    { "DK", "Dänemark", NULL, NULL },
+    { "FI", "Finnland", NULL, NULL },
+    { "PL", "Polen", NULL, NULL },
+    { "TR", "Türkei", NULL, NULL },
+    { "EG", "Ägypten", NULL, NULL },
+    { "ZA", "Südafrika", NULL, NULL },
+    { "AR", "Argentinien", NULL, NULL },
+    { "HK", "Sonderverwaltungsregion Hongkong", "Hongkong", NULL },
+    { "TW", "Taiwan", NULL, NULL },
+    { "NZ", "Neuseeland", NULL, NULL },
+    { "IE", "Irland", NULL, NULL },
+    { "PT", "Portugal", NULL, NULL },
+    { "GR", "Griechenland", NULL, NULL },
+    { "CZ", "Tschechien", NULL, NULL },
+    { "HU", "Ungarn", NULL, NULL },
+    { "RO", "Rumänien", NULL, NULL },
+    { "UA", "Ukraine", NULL, NULL },
+    { "IL", "Israel", NULL, NULL },
+    { "IR", "Iran", NULL, NULL },
+    { "PK", "Pakistan", NULL, NULL },
+    { "BD", "Bangladesch", NULL, NULL },
+    { "LK", "Sri Lanka", NULL, NULL },
+    { "MM", "Myanmar", NULL, NULL },
+    { "KH", "Kambodscha", NULL, NULL },
+    { "LA", "Laos", NULL, NULL },
+    { "BN", "Brunei Darussalam", NULL, NULL },
+    { "001", "Welt", NULL, NULL },
+    { "419", "Lateinamerika", NULL, NULL },
+    { "EU", "Europäische Union", NULL, NULL },
+    { "UN", "Vereinte Nationen", "UN", NULL },
+    { "ZZ", "Unbekannte Region", NULL, NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName *const intl_dn_regions[3] = { intl_dn_regions_en, intl_dn_regions_id, intl_dn_regions_de };
+
+static const IntlDnName intl_dn_languages_en[] = {
+    { "en", "English", NULL, NULL },
+    { "id", "Indonesian", NULL, NULL },
+    { "de", "German", NULL, NULL },
+    { "fr", "French", NULL, NULL },
+    { "es", "Spanish", NULL, NULL },
+    { "it", "Italian", NULL, NULL },
+    { "pt", "Portuguese", NULL, NULL },
+    { "ru", "Russian", NULL, NULL },
+    { "ja", "Japanese", NULL, NULL },
+    { "zh", "Chinese", NULL, NULL },
+    { "ko", "Korean", NULL, NULL },
+    { "ar", "Arabic", NULL, NULL },
+    { "hi", "Hindi", NULL, NULL },
+    { "nl", "Dutch", NULL, NULL },
+    { "pl", "Polish", NULL, NULL },
+    { "tr", "Turkish", NULL, NULL },
+    { "th", "Thai", NULL, NULL },
+    { "vi", "Vietnamese", NULL, NULL },
+    { "ms", "Malay", NULL, NULL },
+    { "sv", "Swedish", NULL, NULL },
+    { "da", "Danish", NULL, NULL },
+    { "nb", "Norwegian Bokmål", NULL, NULL },
+    { "fi", "Finnish", NULL, NULL },
+    { "cs", "Czech", NULL, NULL },
+    { "uk", "Ukrainian", NULL, NULL },
+    { "he", "Hebrew", NULL, NULL },
+    { "fa", "Persian", NULL, NULL },
+    { "ur", "Urdu", NULL, NULL },
+    { "bn", "Bangla", NULL, NULL },
+    { "ta", "Tamil", NULL, NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName intl_dn_languages_id[] = {
+    { "en", "Inggris", NULL, NULL },
+    { "id", "Indonesia", NULL, NULL },
+    { "de", "Jerman", NULL, NULL },
+    { "fr", "Prancis", NULL, NULL },
+    { "es", "Spanyol", NULL, NULL },
+    { "it", "Italia", NULL, NULL },
+    { "pt", "Portugis", NULL, NULL },
+    { "ru", "Rusia", NULL, NULL },
+    { "ja", "Jepang", NULL, NULL },
+    { "zh", "Tionghoa", NULL, NULL },
+    { "ko", "Korea", NULL, NULL },
+    { "ar", "Arab", NULL, NULL },
+    { "hi", "Hindi", NULL, NULL },
+    { "nl", "Belanda", NULL, NULL },
+    { "pl", "Polski", NULL, NULL },
+    { "tr", "Turki", NULL, NULL },
+    { "th", "Thai", NULL, NULL },
+    { "vi", "Vietnam", NULL, NULL },
+    { "ms", "Melayu", NULL, NULL },
+    { "sv", "Swedia", NULL, NULL },
+    { "da", "Dansk", NULL, NULL },
+    { "nb", "Bokmål Norwegia", NULL, NULL },
+    { "fi", "Suomi", NULL, NULL },
+    { "cs", "Ceko", NULL, NULL },
+    { "uk", "Ukraina", NULL, NULL },
+    { "he", "Ibrani", NULL, NULL },
+    { "fa", "Persia", NULL, NULL },
+    { "ur", "Urdu", NULL, NULL },
+    { "bn", "Bengali", NULL, NULL },
+    { "ta", "Tamil", NULL, NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName intl_dn_languages_de[] = {
+    { "en", "Englisch", NULL, NULL },
+    { "id", "Indonesisch", NULL, NULL },
+    { "de", "Deutsch", NULL, NULL },
+    { "fr", "Französisch", NULL, NULL },
+    { "es", "Spanisch", NULL, NULL },
+    { "it", "Italienisch", NULL, NULL },
+    { "pt", "Portugiesisch", NULL, NULL },
+    { "ru", "Russisch", NULL, NULL },
+    { "ja", "Japanisch", NULL, NULL },
+    { "zh", "Chinesisch", NULL, NULL },
+    { "ko", "Koreanisch", NULL, NULL },
+    { "ar", "Arabisch", NULL, NULL },
+    { "hi", "Hindi", NULL, NULL },
+    { "nl", "Niederländisch", NULL, NULL },
+    { "pl", "Polnisch", NULL, NULL },
+    { "tr", "Türkisch", NULL, NULL },
+    { "th", "Thailändisch", NULL, NULL },
+    { "vi", "Vietnamesisch", NULL, NULL },
+    { "ms", "Malaiisch", NULL, NULL },
+    { "sv", "Schwedisch", NULL, NULL },
+    { "da", "Dänisch", NULL, NULL },
+    { "nb", "Norwegisch (Bokmål)", NULL, NULL },
+    { "fi", "Finnisch", NULL, NULL },
+    { "cs", "Tschechisch", NULL, NULL },
+    { "uk", "Ukrainisch", NULL, NULL },
+    { "he", "Hebräisch", NULL, NULL },
+    { "fa", "Persisch", NULL, NULL },
+    { "ur", "Urdu", NULL, NULL },
+    { "bn", "Bengalisch", NULL, NULL },
+    { "ta", "Tamil", NULL, NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName *const intl_dn_languages[3] = { intl_dn_languages_en, intl_dn_languages_id, intl_dn_languages_de };
+
+static const IntlDnName intl_dn_scripts_en[] = {
+    { "Latn", "Latin", NULL, NULL },
+    { "Arab", "Arabic", NULL, NULL },
+    { "Cyrl", "Cyrillic", NULL, NULL },
+    { "Grek", "Greek", NULL, NULL },
+    { "Hans", "Simplified", NULL, NULL },
+    { "Hant", "Traditional", NULL, NULL },
+    { "Hebr", "Hebrew", NULL, NULL },
+    { "Deva", "Devanagari", NULL, NULL },
+    { "Jpan", "Japanese", NULL, NULL },
+    { "Kore", "Korean", NULL, NULL },
+    { "Zzzz", "Unknown Script", NULL, NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName intl_dn_scripts_id[] = {
+    { "Latn", "Latin", NULL, NULL },
+    { "Cyrl", "Sirilik", NULL, NULL },
+    { "Grek", "Yunani", NULL, NULL },
+    { "Hans", "Sederhana", NULL, NULL },
+    { "Hant", "Tradisional", NULL, NULL },
+    { "Hebr", "Ibrani", NULL, NULL },
+    { "Deva", "Dewanagari", NULL, NULL },
+    { "Jpan", "Jepang", NULL, NULL },
+    { "Kore", "Korea", NULL, NULL },
+    { "Zzzz", "Skrip Tidak Dikenal", NULL, NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName intl_dn_scripts_de[] = {
+    { "Latn", "Lateinisch", NULL, NULL },
+    { "Arab", "Arabisch", NULL, NULL },
+    { "Cyrl", "Kyrillisch", NULL, NULL },
+    { "Grek", "Griechisch", NULL, NULL },
+    { "Hans", "Vereinfacht", NULL, NULL },
+    { "Hant", "Traditionell", NULL, NULL },
+    { "Hebr", "Hebräisch", NULL, NULL },
+    { "Deva", "Devanagari", NULL, NULL },
+    { "Jpan", "Japanisch", NULL, NULL },
+    { "Kore", "Koreanisch", NULL, NULL },
+    { "Zzzz", "Unbekannte Schrift", NULL, NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName *const intl_dn_scripts[3] = { intl_dn_scripts_en, intl_dn_scripts_id, intl_dn_scripts_de };
+
+static const IntlDnName intl_dn_currencies_en[] = {
+    { "USD", "US Dollar", NULL, NULL },
+    { "IDR", "Indonesian Rupiah", NULL, NULL },
+    { "EUR", "Euro", NULL, NULL },
+    { "GBP", "British Pound", NULL, NULL },
+    { "JPY", "Japanese Yen", NULL, NULL },
+    { "CNY", "Chinese Yuan", NULL, NULL },
+    { "INR", "Indian Rupee", NULL, NULL },
+    { "RUB", "Russian Ruble", NULL, NULL },
+    { "KRW", "South Korean Won", NULL, NULL },
+    { "SGD", "Singapore Dollar", NULL, NULL },
+    { "MYR", "Malaysian Ringgit", NULL, NULL },
+    { "THB", "Thai Baht", NULL, NULL },
+    { "VND", "Vietnamese Dong", NULL, NULL },
+    { "PHP", "Philippine Peso", NULL, NULL },
+    { "AUD", "Australian Dollar", NULL, NULL },
+    { "CAD", "Canadian Dollar", NULL, NULL },
+    { "CHF", "Swiss Franc", NULL, NULL },
+    { "SEK", "Swedish Krona", NULL, NULL },
+    { "NOK", "Norwegian Krone", NULL, NULL },
+    { "DKK", "Danish Krone", NULL, NULL },
+    { "PLN", "Polish Zloty", NULL, NULL },
+    { "TRY", "Turkish Lira", NULL, NULL },
+    { "BRL", "Brazilian Real", NULL, NULL },
+    { "MXN", "Mexican Peso", NULL, NULL },
+    { "ZAR", "South African Rand", NULL, NULL },
+    { "SAR", "Saudi Riyal", NULL, NULL },
+    { "AED", "United Arab Emirates Dirham", NULL, NULL },
+    { "ILS", "Israeli New Shekel", NULL, NULL },
+    { "HKD", "Hong Kong Dollar", NULL, NULL },
+    { "TWD", "New Taiwan Dollar", NULL, NULL },
+    { "NZD", "New Zealand Dollar", NULL, NULL },
+    { "XXX", "Unknown Currency", NULL, NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName intl_dn_currencies_id[] = {
+    { "USD", "Dolar Amerika Serikat", NULL, NULL },
+    { "IDR", "Rupiah Indonesia", NULL, NULL },
+    { "EUR", "Euro", NULL, NULL },
+    { "GBP", "Pound Inggris", NULL, NULL },
+    { "JPY", "Yen Jepang", NULL, NULL },
+    { "CNY", "Yuan Tiongkok", NULL, NULL },
+    { "INR", "Rupee India", NULL, NULL },
+    { "RUB", "Rubel Rusia", NULL, NULL },
+    { "KRW", "Won Korea Selatan", NULL, NULL },
+    { "SGD", "Dolar Singapura", NULL, NULL },
+    { "MYR", "Ringgit Malaysia", NULL, NULL },
+    { "THB", "Baht Thailand", NULL, NULL },
+    { "VND", "Dong Vietnam", NULL, NULL },
+    { "PHP", "Peso Filipina", NULL, NULL },
+    { "AUD", "Dolar Australia", NULL, NULL },
+    { "CAD", "Dolar Kanada", NULL, NULL },
+    { "CHF", "Franc Swiss", NULL, NULL },
+    { "SEK", "Krona Swedia", NULL, NULL },
+    { "NOK", "Krone Norwegia", NULL, NULL },
+    { "DKK", "Krone Denmark", NULL, NULL },
+    { "PLN", "Zloty Polandia", NULL, NULL },
+    { "TRY", "Lira Turki", NULL, NULL },
+    { "BRL", "Real Brasil", NULL, NULL },
+    { "MXN", "Peso Meksiko", NULL, NULL },
+    { "ZAR", "Rand Afrika Selatan", NULL, NULL },
+    { "SAR", "Riyal Arab Saudi", NULL, NULL },
+    { "AED", "Dirham Uni Emirat Arab", NULL, NULL },
+    { "ILS", "Shekel Baru Israel", NULL, NULL },
+    { "HKD", "Dolar Hong Kong", NULL, NULL },
+    { "TWD", "Dolar Baru Taiwan", NULL, NULL },
+    { "NZD", "Dolar Selandia Baru", NULL, NULL },
+    { "XXX", "Mata Uang Tidak Dikenal", NULL, NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName intl_dn_currencies_de[] = {
+    { "USD", "US-Dollar", NULL, NULL },
+    { "IDR", "Indonesische Rupiah", NULL, NULL },
+    { "EUR", "Euro", NULL, NULL },
+    { "GBP", "Britisches Pfund", NULL, NULL },
+    { "JPY", "Japanischer Yen", NULL, NULL },
+    { "CNY", "Renminbi Yuan", NULL, NULL },
+    { "INR", "Indische Rupie", NULL, NULL },
+    { "RUB", "Russischer Rubel", NULL, NULL },
+    { "KRW", "Südkoreanischer Won", NULL, NULL },
+    { "SGD", "Singapur-Dollar", NULL, NULL },
+    { "MYR", "Malaysischer Ringgit", NULL, NULL },
+    { "THB", "Thailändischer Baht", NULL, NULL },
+    { "VND", "Vietnamesischer Dong", NULL, NULL },
+    { "PHP", "Philippinischer Peso", NULL, NULL },
+    { "AUD", "Australischer Dollar", NULL, NULL },
+    { "CAD", "Kanadischer Dollar", NULL, NULL },
+    { "CHF", "Schweizer Franken", NULL, NULL },
+    { "SEK", "Schwedische Krone", NULL, NULL },
+    { "NOK", "Norwegische Krone", NULL, NULL },
+    { "DKK", "Dänische Krone", NULL, NULL },
+    { "PLN", "Polnischer Złoty", NULL, NULL },
+    { "TRY", "Türkische Lira", NULL, NULL },
+    { "BRL", "Brasilianischer Real", NULL, NULL },
+    { "MXN", "Mexikanischer Peso", NULL, NULL },
+    { "ZAR", "Südafrikanischer Rand", NULL, NULL },
+    { "SAR", "Saudi-Rial", NULL, NULL },
+    { "AED", "VAE-Dirham", NULL, NULL },
+    { "ILS", "Israelischer Neuer Schekel", NULL, NULL },
+    { "HKD", "Hongkong-Dollar", NULL, NULL },
+    { "TWD", "Neuer Taiwan-Dollar", NULL, NULL },
+    { "NZD", "Neuseeland-Dollar", NULL, NULL },
+    { "XXX", "Unbekannte Währung", NULL, NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName *const intl_dn_currencies[3] = { intl_dn_currencies_en, intl_dn_currencies_id, intl_dn_currencies_de };
+
+static const IntlDnName intl_dn_calendars_en[] = {
+    { "gregory", "Gregorian Calendar", NULL, NULL },
+    { "islamic", "Hijri Calendar", NULL, NULL },
+    { "buddhist", "Buddhist Calendar", NULL, NULL },
+    { "japanese", "Japanese Calendar", NULL, NULL },
+    { "roc", "Minguo Calendar", NULL, NULL },
+    { "persian", "Persian Calendar", NULL, NULL },
+    { "hebrew", "Hebrew Calendar", NULL, NULL },
+    { "iso8601", "Gregorian Calendar (ISO 8601 Weeks)", NULL, NULL },
+    { "indian", "Indian National Calendar", NULL, NULL },
+    { "coptic", "Coptic Calendar", NULL, NULL },
+    { "ethiopic", "Ethiopic Calendar", NULL, NULL },
+    { "chinese", "Chinese Calendar", NULL, NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName intl_dn_calendars_id[] = {
+    { "gregory", "Kalender Gregorian", NULL, NULL },
+    { "islamic", "Kalender Islam", NULL, NULL },
+    { "buddhist", "Kalender Buddha", NULL, NULL },
+    { "japanese", "Kalender Jepang", NULL, NULL },
+    { "roc", "Kalender Min-guo", NULL, NULL },
+    { "persian", "Kalender Persia", NULL, NULL },
+    { "hebrew", "Kalender Ibrani", NULL, NULL },
+    { "iso8601", "Kalender ISO-8601", NULL, NULL },
+    { "indian", "Kalender Nasional India", NULL, NULL },
+    { "coptic", "Kalender Koptik", NULL, NULL },
+    { "ethiopic", "Kalender Etiopia", NULL, NULL },
+    { "chinese", "Kalender Tionghoa", NULL, NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName intl_dn_calendars_de[] = {
+    { "gregory", "Gregorianischer Kalender", NULL, NULL },
+    { "islamic", "Hidschra-Kalender", NULL, NULL },
+    { "buddhist", "Buddhistischer Kalender", NULL, NULL },
+    { "japanese", "Japanischer Kalender", NULL, NULL },
+    { "roc", "Minguo-Kalender", NULL, NULL },
+    { "persian", "Persischer Kalender", NULL, NULL },
+    { "hebrew", "Jüdischer Kalender", NULL, NULL },
+    { "iso8601", "ISO-8601-Kalender", NULL, NULL },
+    { "indian", "Indischer Nationalkalender", NULL, NULL },
+    { "coptic", "Koptischer Kalender", NULL, NULL },
+    { "ethiopic", "Äthiopischer Kalender", NULL, NULL },
+    { "chinese", "Chinesischer Kalender", NULL, NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName *const intl_dn_calendars[3] = { intl_dn_calendars_en, intl_dn_calendars_id, intl_dn_calendars_de };
+
+static const IntlDnName intl_dn_fields_en[] = {
+    { "year", "year", "yr.", "yr" },
+    { "quarter", "quarter", "qtr.", "qtr" },
+    { "month", "month", "mo.", "mo" },
+    { "hour", "hour", "hr.", "hr" },
+    { "minute", "minute", "min.", "min" },
+    { "second", "second", "sec.", "sec" },
+    { "weekOfYear", "week", "wk.", "wk" },
+    { "weekday", "day of the week", "day of wk.", NULL },
+    { "dayPeriod", "AM/PM", NULL, NULL },
+    { "timeZoneName", "time zone", "zone", NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName intl_dn_fields_id[] = {
+    { "year", "tahun", "thn.", NULL },
+    { "quarter", "kuartal", "krtl.", NULL },
+    { "month", "bulan", "bln.", NULL },
+    { "weekOfYear", "minggu", "mgg.", NULL },
+    { "weekday", "hari dalam seminggu", "hari dlm seminggu", NULL },
+    { "day", "hari", "hr", "h" },
+    { "dayPeriod", "AM/PM", NULL, NULL },
+    { "hour", "jam", NULL, "j" },
+    { "minute", "menit", "mnt.", "m" },
+    { "second", "detik", "dtk.", "d" },
+    { "timeZoneName", "zona waktu", "zona wkt", NULL },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName intl_dn_fields_de[] = {
+    { "era", "Epoche", "Ep.", "E" },
+    { "year", "Jahr", NULL, "J" },
+    { "quarter", "Quartal", "Quart.", "Q" },
+    { "month", "Monat", "Mon.", "M" },
+    { "weekOfYear", "Woche", NULL, "W" },
+    { "weekday", "Wochentag", NULL, "Wochent." },
+    { "day", "Tag", NULL, NULL },
+    { "dayPeriod", "Tageshälfte", NULL, "Tagesh." },
+    { "hour", "Stunde", "Std.", NULL },
+    { "minute", "Minute", "Min.", NULL },
+    { "second", "Sekunde", "Sek.", NULL },
+    { "timeZoneName", "Zeitzone", NULL, "Zeitz." },
+    { NULL, NULL, NULL, NULL },
+};
+static const IntlDnName *const intl_dn_fields[3] = { intl_dn_fields_en, intl_dn_fields_id, intl_dn_fields_de };
+
+static const char *intl_dn_lookup(const IntlDnName *const *table, int lang,
+                                  const char *code, const char *style)
+{
+    const IntlDnName *e = table[lang];
+
+    while (e->code) {
+        if (!strcmp(e->code, code)) {
+            if (!strcmp(style, "narrow"))
+                return e->narrow_name ? e->narrow_name
+                     : (e->short_name ? e->short_name : e->long_name);
+            if (!strcmp(style, "short"))
+                return e->short_name ? e->short_name : e->long_name;
+            return e->long_name;
+        }
+        e++;
+    }
+    return NULL;
+}
+
+/* en dialect adjectives for the common language-region pairs */
+static const char *const intl_dn_en_dialects[] = {
+    "US", "American", "GB", "British", "AU", "Australian",
+    "CA", "Canadian", "IN", "Indian", "NZ", "New Zealand",
+    "ZA", "South African", "IE", "Irish", "SG", "Singapore",
+    "PH", "Philippine", "NG", "Nigerian",
+};
+
+static int intl_dn_language_name(char *buf, size_t sz, int lang,
+                                 const char *code, const char *ldisp)
+{
+    char prim[16], reg[8] = "";
+    const char *base, *rname;
+    int n = 0, i;
+
+    while (code[n] && code[n] != '-' && n < 15) {
+        prim[n] = code[n];
+        n++;
+    }
+    prim[n] = '\0';
+    while (code[n]) {
+        int sub = 0;
+        n++;
+        while (code[n] && code[n] != '-') {
+            if (sub < 7)
+                reg[sub] = code[n];
+            sub++;
+            n++;
+        }
+        reg[sub < 7 ? sub : 7] = '\0';
+        if (sub == 2)
+            break;
+        reg[0] = '\0';
+    }
+    base = intl_dn_lookup(intl_dn_languages, lang, prim, "long");
+    if (!base)
+        return 0;
+    if (reg[0] && ldisp && !strcmp(ldisp, "dialect") && lang == 0 &&
+        !strcmp(prim, "en")) {
+        for (i = 0; i < (int)countof(intl_dn_en_dialects) / 2; i++)
+            if (!strcmp(reg, intl_dn_en_dialects[2 * i])) {
+                snprintf(buf, sz, "%s English", intl_dn_en_dialects[2 * i + 1]);
+                return 1;
+            }
+    }
+    if (reg[0] &&
+        (rname = intl_dn_lookup(intl_dn_regions, lang, reg, "long"))) {
+        snprintf(buf, sz, "%s (%s)", base, rname);
+        return 1;
+    }
+    snprintf(buf, sz, "%s", base);
+    return 1;
 }
 
 static int intl_dn_lang_supported(const char *s)
@@ -71833,9 +73780,11 @@ static MBJSValue intl_displaynames_of(MBJSContext *ctx,
         "era", "year", "quarter", "month", "weekOfYear", "weekday", "day",
         "dayPeriod", "hour", "minute", "second", "timeZoneName",
     };
-    char *code, *type, *fallback;
+    char *code, *type, *fallback, *style, *ldisp, *locale;
+    const char *name = NULL;
+    char nbuf[64];
     MBJSValue ret = MBJS_UNDEFINED;
-    int valid = 0, i;
+    int valid = 0, i, lang;
     size_t n;
 
     if (!intl_is_displaynames(ctx, this_val))
@@ -71845,11 +73794,20 @@ static MBJSValue intl_displaynames_of(MBJSContext *ctx,
         return MBJS_EXCEPTION;
     type = intl_dtf_opt_str(ctx, this_val, "_type");
     fallback = intl_dtf_opt_str(ctx, this_val, "_fallback");
-    if (!type || !fallback) {
+    style = intl_dtf_opt_str(ctx, this_val, "_style");
+    ldisp = intl_dtf_opt_str(ctx, this_val, "_ldisp");
+    locale = intl_dtf_opt_str(ctx, this_val, "_locale");
+    if (!type || !fallback || !style || !locale) {
         if (type)
             MBJS_FreeCString(ctx, type);
         if (fallback)
             MBJS_FreeCString(ctx, fallback);
+        if (style)
+            MBJS_FreeCString(ctx, style);
+        if (ldisp)
+            MBJS_FreeCString(ctx, ldisp);
+        if (locale)
+            MBJS_FreeCString(ctx, locale);
         MBJS_FreeCString(ctx, code);
         return MBJS_EXCEPTION;
     }
@@ -71875,14 +73833,36 @@ static MBJSValue intl_displaynames_of(MBJSContext *ctx,
             "Invalid code %s for Intl.DisplayNames type %s", code, type);
         MBJS_FreeCString(ctx, type);
         MBJS_FreeCString(ctx, fallback);
+        MBJS_FreeCString(ctx, style);
+        if (ldisp)
+            MBJS_FreeCString(ctx, ldisp);
+        MBJS_FreeCString(ctx, locale);
         MBJS_FreeCString(ctx, code);
         return MBJS_EXCEPTION;
     }
-    /* No CLDR display strings are bundled: fall back to the code itself. */
-    if (strcmp(fallback, "none"))
+    lang = intl_num_lang(locale);
+    if (!strcmp(type, "region"))
+        name = intl_dn_lookup(intl_dn_regions, lang, code, style);
+    else if (!strcmp(type, "script"))
+        name = intl_dn_lookup(intl_dn_scripts, lang, code, style);
+    else if (!strcmp(type, "currency"))
+        name = intl_dn_lookup(intl_dn_currencies, lang, code, style);
+    else if (!strcmp(type, "calendar"))
+        name = intl_dn_lookup(intl_dn_calendars, lang, code, style);
+    else if (!strcmp(type, "dateTimeField"))
+        name = intl_dn_lookup(intl_dn_fields, lang, code, style);
+    else if (intl_dn_language_name(nbuf, sizeof(nbuf), lang, code, ldisp))
+        name = nbuf;
+    if (name)
+        ret = MBJS_NewString(ctx, name);
+    else if (strcmp(fallback, "none"))
         ret = MBJS_NewString(ctx, code);
     MBJS_FreeCString(ctx, type);
     MBJS_FreeCString(ctx, fallback);
+    MBJS_FreeCString(ctx, style);
+    if (ldisp)
+        MBJS_FreeCString(ctx, ldisp);
+    MBJS_FreeCString(ctx, locale);
     MBJS_FreeCString(ctx, code);
     return ret;
 }
@@ -72488,8 +74468,8 @@ static MBJSValue intl_segmenter_ctor(MBJSContext *ctx,
     if (MBJS_IsUndefined(new_target))
         return MBJS_ThrowTypeError(ctx,
             "Constructor Intl.Segmenter requires 'new'");
-    if (MBJS_IsNull(options)) {
-        MBJS_ThrowTypeError(ctx, "Intl.Segmenter: options cannot be null");
+    if (!MBJS_IsUndefined(options) && !MBJS_IsObject(options)) {
+        MBJS_ThrowTypeError(ctx, "Intl.Segmenter: options must be an object");
         return MBJS_EXCEPTION;
     }
     locale = intl_negotiate_locale(ctx, locales, intl_dn_lang_supported);
@@ -73241,6 +75221,12 @@ static MBJSClassID temporal_plaintime_class_id;
 #define TEMPORAL_DAY_SEC     86400LL
 #define TEMPORAL_MAX_SEC     8640000000000LL
 #define TEMPORAL_MAX_DAYS    100000000LL
+#define TEMPORAL_MIN_DAYS    (-100000001LL)
+
+enum {
+    TEMPORAL_OVERFLOW_CONSTRAIN,
+    TEMPORAL_OVERFLOW_REJECT,
+};
 
 static const char *const temporal_duration_field_names[10] = {
     "years", "months", "weeks", "days", "hours", "minutes",
@@ -73472,6 +75458,8 @@ static int temporal_read_fraction(const char **pp, int64_t *pns, bool allow_empt
     return 0;
 }
 
+static const char *temporal_skip_annotations(MBJSContext *ctx, const char *p);
+
 static int temporal_parse_iso(MBJSContext *ctx, const char *str,
                               int64_t *psec, int32_t *pns)
 {
@@ -73597,12 +75585,9 @@ static int temporal_parse_iso(MBJSContext *ctx, const char *str,
                 offset_ns = -offset_ns;
             has_offset = true;
         }
-        while (*p == '[') {
-            const char *q = strchr(p + 1, ']');
-            if (!q || q == p + 1)
-                goto error;
-            p = q + 1;
-        }
+        p = temporal_skip_annotations(ctx, p);
+        if (!p)
+            return -1;
     }
     if (*p != '\0')
         goto error;
@@ -73613,7 +75598,7 @@ static int temporal_parse_iso(MBJSContext *ctx, const char *str,
     ddelta = temporal_floor_div(bal, TEMPORAL_NS_PER_DAY);
     sod = bal - ddelta * TEMPORAL_NS_PER_DAY;
     days = intl_days_from_civil(year, month, day) + ddelta;
-    if (days > TEMPORAL_MAX_DAYS || days < -TEMPORAL_MAX_DAYS)
+    if (days > TEMPORAL_MAX_DAYS || days < TEMPORAL_MIN_DAYS)
         goto range_error;
     sec = days * TEMPORAL_DAY_SEC + sod / TEMPORAL_NS_PER_SEC;
     pns[0] = (int32_t)(sod % TEMPORAL_NS_PER_SEC);
@@ -73673,6 +75658,52 @@ static void temporal_round_parts_positive(int64_t *psec, int64_t *pns, int64_t i
         return;
     days = temporal_floor_div(sec, TEMPORAL_DAY_SEC);
     sod = (sec - days * TEMPORAL_DAY_SEC) * TEMPORAL_NS_PER_SEC + ns;
+    if (inc > TEMPORAL_NS_PER_DAY && inc % TEMPORAL_NS_PER_DAY == 0) {
+        int64_t incd = inc / TEMPORAL_NS_PER_DAY;
+        int64_t rdays = days % incd;
+        int64_t cur = rdays * TEMPORAL_NS_PER_DAY + sod;
+        int64_t half = inc / 2;
+
+        if (cur == 0)
+            return;
+        switch (mode) {
+        case TEMPORAL_ROUND_CEIL:
+        case TEMPORAL_ROUND_EXPAND:
+            up = true;
+            break;
+        case TEMPORAL_ROUND_FLOOR:
+        case TEMPORAL_ROUND_TRUNC:
+            up = false;
+            break;
+        default:
+            if (cur > half) {
+                up = true;
+            } else if (cur < half) {
+                up = false;
+            } else {
+                switch (mode) {
+                case TEMPORAL_ROUND_HALF_CEIL:
+                case TEMPORAL_ROUND_HALF_EXPAND:
+                    up = true;
+                    break;
+                case TEMPORAL_ROUND_HALF_FLOOR:
+                case TEMPORAL_ROUND_HALF_TRUNC:
+                    up = false;
+                    break;
+                default:
+                    up = (days / incd) & 1;
+                    break;
+                }
+            }
+            break;
+        }
+        days -= rdays;
+        if (up)
+            days += incd;
+        *psec = days * TEMPORAL_DAY_SEC;
+        *pns = 0;
+        return;
+    }
     rem = sod % inc;
     if (rem == 0)
         return;
@@ -73732,6 +75763,63 @@ static void temporal_round_parts(int64_t *psec, int64_t *pns, int64_t inc, int m
     ans = (neg && ns != 0) ? TEMPORAL_NS_PER_SEC - ns : ns;
     days = asec / TEMPORAL_DAY_SEC;
     sod = (asec - days * TEMPORAL_DAY_SEC) * TEMPORAL_NS_PER_SEC + ans;
+    if (inc > TEMPORAL_NS_PER_DAY && inc % TEMPORAL_NS_PER_DAY == 0) {
+        int64_t incd = inc / TEMPORAL_NS_PER_DAY;
+        int64_t rdays = days % incd;
+        int64_t cur = rdays * TEMPORAL_NS_PER_DAY + sod;
+        int64_t half = inc / 2;
+
+        if (cur == 0)
+            return;
+        switch (mode) {
+        case TEMPORAL_ROUND_CEIL:
+            m_up = !neg;
+            break;
+        case TEMPORAL_ROUND_FLOOR:
+            m_up = neg;
+            break;
+        case TEMPORAL_ROUND_EXPAND:
+            m_up = true;
+            break;
+        case TEMPORAL_ROUND_TRUNC:
+            m_up = false;
+            break;
+        default:
+            if (cur > half) {
+                m_up = true;
+            } else if (cur < half) {
+                m_up = false;
+            } else {
+                switch (mode) {
+                case TEMPORAL_ROUND_HALF_CEIL:
+                    m_up = !neg;
+                    break;
+                case TEMPORAL_ROUND_HALF_FLOOR:
+                    m_up = neg;
+                    break;
+                case TEMPORAL_ROUND_HALF_EXPAND:
+                    m_up = true;
+                    break;
+                case TEMPORAL_ROUND_HALF_TRUNC:
+                    m_up = false;
+                    break;
+                default:
+                    qfloor = days / incd;
+                    if (neg)
+                        qfloor = -qfloor - 1;
+                    m_up = (((qfloor & 1) != 0) != neg);
+                    break;
+                }
+            }
+            break;
+        }
+        days -= rdays;
+        if (m_up)
+            days += incd;
+        *psec = neg ? -(days * TEMPORAL_DAY_SEC) : days * TEMPORAL_DAY_SEC;
+        *pns = 0;
+        return;
+    }
     rem = sod % inc;
     if (rem == 0)
         return;
@@ -73845,6 +75933,24 @@ static MBJSValue temporal_get_options(MBJSContext *ctx, MBJSValueConst v)
     return MBJS_EXCEPTION;
 }
 
+/* round()/total() shorthand: a string option is { key: string } */
+static MBJSValue temporal_get_round_options(MBJSContext *ctx, MBJSValueConst v,
+                                           const char *key)
+{
+    MBJSValue obj;
+
+    if (!MBJS_IsString(v))
+        return temporal_get_options(ctx, v);
+    obj = MBJS_NewObjectProto(ctx, MBJS_NULL);
+    if (MBJS_IsException(obj))
+        return obj;
+    if (MBJS_SetPropertyStr(ctx, obj, key, MBJS_DupValue(ctx, v)) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
+    return obj;
+}
+
 static int temporal_get_unit_option(MBJSContext *ctx, MBJSValueConst options,
                                     const char *key, bool allow_auto, int *punit)
 {
@@ -73864,7 +75970,16 @@ static int temporal_get_unit_option(MBJSContext *ctx, MBJSValueConst options,
     MBJS_FreeValue(ctx, v);
     if (MBJS_IsException(s))
         return -1;
-    str = MBJS_ToCString(ctx, s);
+    {
+        size_t len;
+        str = MBJS_ToCStringLen(ctx, &len, s);
+        if (str && strlen(str) != len) {
+            MBJS_FreeCString(ctx, str);
+            str = NULL;
+            MBJS_ThrowRangeError(ctx, "invalid unit for %s", key);
+            return -1;
+        }
+    }
     MBJS_FreeValue(ctx, s);
     if (!str)
         return -1;
@@ -73900,12 +76015,8 @@ static int temporal_get_increment_option(MBJSContext *ctx, MBJSValueConst option
         return -1;
     }
     MBJS_FreeValue(ctx, v);
-    if (d != d) {
-        *pinc = 1;
-        return 0;
-    }
     d = floor(d);
-    if (!isfinite(d) || d < 1 || d > 1e15) {
+    if (!isfinite(d) || d < 1 || d > 1e9) {
         MBJS_ThrowRangeError(ctx, "roundingIncrement must be at least 1");
         return -1;
     }
@@ -73932,7 +76043,16 @@ static int temporal_get_rounding_mode(MBJSContext *ctx, MBJSValueConst options,
     MBJS_FreeValue(ctx, v);
     if (MBJS_IsException(s))
         return -1;
-    str = MBJS_ToCString(ctx, s);
+    {
+        size_t len;
+        str = MBJS_ToCStringLen(ctx, &len, s);
+        if (str && strlen(str) != len) {
+            MBJS_FreeCString(ctx, str);
+            MBJS_FreeValue(ctx, s);
+            MBJS_ThrowRangeError(ctx, "invalid roundingMode");
+            return -1;
+        }
+    }
     MBJS_FreeValue(ctx, s);
     if (!str)
         return -1;
@@ -74674,6 +76794,19 @@ static MBJSValue temporal_plaindate_new(MBJSContext *ctx, int64_t days);
 static MBJSValue temporal_plaintime_new(MBJSContext *ctx, const int64_t *fields);
 static MBJSValue temporal_plaindatetime_new(MBJSContext *ctx, int64_t days,
                                             int64_t sec, int32_t ns);
+static MBJSValue temporal_plaindate_from_value(MBJSContext *ctx, MBJSValueConst v,
+                                               int overflow, int64_t *pdays);
+static MBJSValue temporal_plainyearmonth_new(MBJSContext *ctx, int64_t year,
+                                             int64_t month, int64_t refday);
+static MBJSValue temporal_plainmonthday_new(MBJSContext *ctx, int64_t month,
+                                            int64_t day, int64_t refyear);
+static double temporal_unit_ns(int unit);
+static int temporal_validate_increment(MBJSContext *ctx, int unit, int64_t inc);
+static int64_t temporal_balance_year_month(int64_t *pyear, int64_t month);
+static void temporal_date_fields_from_days(int64_t days, int64_t *py,
+                                          int64_t *pm, int64_t *pd);
+static int temporal_date_days_from_fields(MBJSContext *ctx, int64_t y,
+                                          int64_t m, int64_t d, int64_t *pdays);
 static MBJSValue temporal_zdt_create(MBJSContext *ctx, int64_t sec, int32_t ns,
                                      const TemporalTimeZoneValue *tzv);
 static MBJSValue temporal_instant_to_locale_string(MBJSContext *ctx, MBJSValueConst this_val,
@@ -74895,6 +77028,15 @@ static void temporal_system_time_zone(MBJSContext *ctx, TemporalTimeZoneValue *t
     memcpy(tz->id, "UTC", 4);
 }
 
+static int temporal_now_time_zone(MBJSContext *ctx, int argc,
+                                  MBJSValueConst *argv, TemporalTimeZoneValue *tz)
+{
+    if (argc > 0 && !MBJS_IsUndefined(argv[0]))
+        return temporal_tz_parse(ctx, argv[0], tz);
+    temporal_system_time_zone(ctx, tz);
+    return 0;
+}
+
 static MBJSValue temporal_now_plain_date_iso(MBJSContext *ctx, MBJSValueConst this_val,
                                              int argc, MBJSValueConst *argv)
 {
@@ -74902,9 +77044,8 @@ static MBJSValue temporal_now_plain_date_iso(MBJSContext *ctx, MBJSValueConst th
     int64_t sec = (int64_t)time(NULL), wall;
 
     (void)this_val;
-    (void)argc;
-    (void)argv;
-    temporal_system_time_zone(ctx, &tz);
+    if (temporal_now_time_zone(ctx, argc, argv, &tz))
+        return MBJS_EXCEPTION;
     wall = sec + temporal_tz_offset_sec(&tz, sec);
     return temporal_plaindate_new(ctx, temporal_floor_div(wall, TEMPORAL_DAY_SEC));
 }
@@ -74916,9 +77057,8 @@ static MBJSValue temporal_now_plain_time_iso(MBJSContext *ctx, MBJSValueConst th
     int64_t sec = (int64_t)time(NULL), wall, days, sod, f[6];
 
     (void)this_val;
-    (void)argc;
-    (void)argv;
-    temporal_system_time_zone(ctx, &tz);
+    if (temporal_now_time_zone(ctx, argc, argv, &tz))
+        return MBJS_EXCEPTION;
     wall = sec + temporal_tz_offset_sec(&tz, sec);
     days = temporal_floor_div(wall, TEMPORAL_DAY_SEC);
     sod = wall - days * TEMPORAL_DAY_SEC;
@@ -74936,9 +77076,8 @@ static MBJSValue temporal_now_plain_datetime_iso(MBJSContext *ctx, MBJSValueCons
     int64_t sec = (int64_t)time(NULL), wall, days;
 
     (void)this_val;
-    (void)argc;
-    (void)argv;
-    temporal_system_time_zone(ctx, &tz);
+    if (temporal_now_time_zone(ctx, argc, argv, &tz))
+        return MBJS_EXCEPTION;
     wall = sec + temporal_tz_offset_sec(&tz, sec);
     days = temporal_floor_div(wall, TEMPORAL_DAY_SEC);
     return temporal_plaindatetime_new(ctx, days, wall - days * TEMPORAL_DAY_SEC, 0);
@@ -74950,9 +77089,8 @@ static MBJSValue temporal_now_zoned_datetime_iso(MBJSContext *ctx, MBJSValueCons
     TemporalTimeZoneValue tz;
 
     (void)this_val;
-    (void)argc;
-    (void)argv;
-    temporal_system_time_zone(ctx, &tz);
+    if (temporal_now_time_zone(ctx, argc, argv, &tz))
+        return MBJS_EXCEPTION;
     return temporal_zdt_create(ctx, (int64_t)time(NULL), 0, &tz);
 }
 
@@ -75020,6 +77158,9 @@ static int temporal_install_date_bridge(MBJSContext *ctx)
 }
 
 
+static int temporal_check_calendar(MBJSContext *ctx, MBJSValueConst v);
+static int temporal_ieq_n(const char *a, const char *b, size_t n);
+
 static MBJSValue temporal_instant_to_zoned_iso(MBJSContext *ctx, MBJSValueConst this_val,
                                                int argc, MBJSValueConst *argv)
 {
@@ -75033,6 +77174,58 @@ static MBJSValue temporal_instant_to_zoned_iso(MBJSContext *ctx, MBJSValueConst 
     return temporal_zdt_create(ctx, d->sec, d->ns, &tz);
 }
 
+static MBJSValue temporal_instant_to_zoned(MBJSContext *ctx, MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv)
+{
+    TemporalInstantValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_instant_class_id);
+    TemporalTimeZoneValue tz;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (temporal_tz_parse(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &tz))
+        return MBJS_EXCEPTION;
+    if (temporal_check_calendar(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED))
+        return MBJS_EXCEPTION;
+    return temporal_zdt_create(ctx, d->sec, d->ns, &tz);
+}
+
+static MBJSValue temporal_instant_round(MBJSContext *ctx, MBJSValueConst this_val,
+                                        int argc, MBJSValueConst *argv)
+{
+    TemporalInstantValue *d = MBJS_GetOpaque2(ctx, this_val, temporal_instant_class_id);
+    MBJSValue options;
+    int64_t sec, ns, inc_ns, inc;
+    int smallest, mode;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (!argc)
+        return MBJS_ThrowTypeError(ctx, "options is required");
+    options = temporal_get_round_options(ctx, argv[0], "smallestUnit");
+    if (MBJS_IsException(options))
+        return options;
+    if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &smallest) ||
+        temporal_get_increment_option(ctx, options, &inc) ||
+        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_HALF_EXPAND, &mode)) {
+        MBJS_FreeValue(ctx, options);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, options);
+    if (smallest == -1)
+        return MBJS_ThrowRangeError(ctx, "smallestUnit is required");
+    if (smallest < TD_HOURS)
+        return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for Temporal.Instant");
+    if (temporal_validate_increment(ctx, smallest, inc))
+        return MBJS_EXCEPTION;
+    sec = d->sec;
+    ns = d->ns;
+    inc_ns = (int64_t)(temporal_unit_ns(smallest) * (double)inc);
+    temporal_round_parts(&sec, &ns, inc_ns, mode);
+    if (!temporal_in_range(sec, (int32_t)ns))
+        return MBJS_ThrowRangeError(ctx, "Temporal.Instant out of range");
+    return temporal_instant_create(ctx, sec, (int32_t)ns);
+}
+
 static const MBJSCFunctionListEntry temporal_instant_proto_funcs[] = {
     MBJS_CGETSET_DEF("epochMilliseconds", temporal_instant_get_epoch_ms, NULL),
     MBJS_CGETSET_DEF("epochNanoseconds", temporal_instant_get_epoch_ns, NULL),
@@ -75040,9 +77233,11 @@ static const MBJSCFunctionListEntry temporal_instant_proto_funcs[] = {
     MBJS_CFUNC_DEF("subtract", 1, temporal_instant_subtract),
     MBJS_CFUNC_DEF("until", 1, temporal_instant_until),
     MBJS_CFUNC_DEF("since", 1, temporal_instant_since),
+    MBJS_CFUNC_DEF("round", 1, temporal_instant_round),
     MBJS_CFUNC_DEF("equals", 1, temporal_instant_equals),
     MBJS_CFUNC_DEF("toString", 0, temporal_instant_to_string),
     MBJS_CFUNC_DEF("toZonedDateTimeISO", 1, temporal_instant_to_zoned_iso),
+    MBJS_CFUNC_DEF("toZonedDateTime", 2, temporal_instant_to_zoned),
     MBJS_CFUNC_DEF("toLocaleString", 0, temporal_instant_to_locale_string),
     MBJS_CFUNC_DEF("toJSON", 0, temporal_instant_to_json),
     MBJS_CFUNC_DEF("valueOf", 0, temporal_instant_value_of),
@@ -75461,11 +77656,678 @@ static MBJSValue temporal_duration_to_json(MBJSContext *ctx, MBJSValueConst this
     return MBJS_NewString(ctx, buf);
 }
 
+/* add a duration to an ISO date/time (days/sec/ns); calendar units are
+   added to the date, time units are carried into days */
+static int temporal_add_duration_iso(MBJSContext *ctx, int64_t days, int64_t sec,
+                                    int32_t ns, const TemporalDurationFields *dur,
+                                    int sign, int overflow, int64_t *pdays,
+                                    int64_t *psec, int32_t *pns)
+{
+    int64_t y, m, dd, y2, m2, day2, time_sec, time_ns, s, n, dday;
+
+    temporal_date_fields_from_days(days, &y, &m, &dd);
+    y2 = y + (int64_t)dur->v[TD_YEARS] * sign;
+    m2 = temporal_balance_year_month(&y2, m + (int64_t)dur->v[TD_MONTHS] * sign);
+    {
+        int64_t maxday = temporal_days_in_month((int)y2, (int)m2);
+        day2 = dd;
+        if (day2 > maxday) {
+            if (overflow == TEMPORAL_OVERFLOW_REJECT) {
+                MBJS_ThrowRangeError(ctx, "day value out of range");
+                return -1;
+            }
+            day2 = maxday;
+        }
+    }
+    temporal_duration_time_parts(dur, sign, &time_sec, &time_ns);
+    s = sec + time_sec;
+    n = ns + time_ns;
+    temporal_normalize(&s, &n);
+    dday = temporal_floor_div(s, TEMPORAL_DAY_SEC);
+    *pdays = intl_days_from_civil((int)y2, (int)m2, (int)day2) +
+             ((int64_t)dur->v[TD_WEEKS] * 7 + (int64_t)dur->v[TD_DAYS]) * sign +
+             dday;
+    *psec = s - dday * TEMPORAL_DAY_SEC;
+    *pns = (int32_t)n;
+    if (*pdays > TEMPORAL_MAX_DAYS || *pdays < TEMPORAL_MIN_DAYS) {
+        MBJS_ThrowRangeError(ctx, "date value is outside the supported range");
+        return -1;
+    }
+    return 0;
+}
+
+/* Parse a relativeTo value into a day number on the ISO calendar. Accepts
+   ISO strings (date, datetime, optional offset/Z/zone annotation), property
+   bags and Temporal date-like objects. Non-ISO calendars are a documented
+   ceiling: only the ISO date part is used. */
+static int temporal_resolve_time_fields(MBJSContext *ctx, MBJSValueConst v,
+                                        int overflow, const int64_t *defaults,
+                                        int64_t *pout);
+
+static int temporal_resolve_date_fields(MBJSContext *ctx, MBJSValueConst v,
+                                        int overflow, const int64_t *defaults,
+                                        bool require_any, int64_t *py, int64_t *pm,
+                                        int64_t *pd);
+
+static int temporal_parse_offset_ns(const char *s, int64_t *pns)
+{
+    int sign, i, n = 0, h = 0, mi = 0, se = 0;
+    int64_t frac = 0;
+
+    if (*s == 'Z' || *s == 'z') {
+        *pns = 0;
+        return 0;
+    }
+    if (*s != '+' && *s != '-')
+        return -1;
+    sign = *s == '-' ? -1 : 1;
+    s++;
+    for (;;) {
+        int v = 0;
+        for (i = 0; i < 2; i++) {
+            if (s[i] < '0' || s[i] > '9')
+                return -1;
+            v = v * 10 + (s[i] - '0');
+        }
+        if (n == 0)
+            h = v;
+        else if (n == 1)
+            mi = v;
+        else if (n == 2)
+            se = v;
+        else
+            return -1;
+        n++;
+        s += 2;
+        if (*s != ':')
+            break;
+        s++;
+        if (n == 2 && *s == '.')
+            break;
+    }
+    if (n < 2 || h > 23 || mi > 59 || se > 59)
+        return -1;
+    if (*s == '.') {
+        int digits = 0;
+        s++;
+        while (*s >= '0' && *s <= '9') {
+            if (digits < 9) {
+                frac = frac * 10 + (*s - '0');
+                digits++;
+            }
+            s++;
+        }
+        if (digits == 0)
+            return -1;
+        while (digits < 9) {
+            frac *= 10;
+            digits++;
+        }
+    }
+    if (*s)
+        return -1;
+    *pns = sign * ((int64_t)(h * 3600 + mi * 60 + se) * 1000000000LL + frac);
+    return 0;
+}
+
+static int temporal_parse_time_part(const char *s, int64_t *psec, int32_t *pns)
+{
+    int h = 0, mi = 0, se = 0, i, n = 0;
+    int64_t frac = 0;
+
+    for (;;) {
+        int v = 0;
+        for (i = 0; i < 2; i++) {
+            if (s[i] < '0' || s[i] > '9')
+                return -1;
+            v = v * 10 + (s[i] - '0');
+        }
+        if (n == 0)
+            h = v;
+        else if (n == 1)
+            mi = v;
+        else if (n == 2)
+            se = v;
+        else
+            return -1;
+        n++;
+        s += 2;
+        if (*s != ':')
+            break;
+        s++;
+    }
+    if (h > 23 || mi > 59 || se > 59)
+        return -1;
+    if (*s == '.') {
+        int digits = 0;
+        s++;
+        while (*s >= '0' && *s <= '9') {
+            if (digits < 9) {
+                frac = frac * 10 + (*s - '0');
+                digits++;
+            }
+            s++;
+        }
+        if (digits == 0)
+            return -1;
+        while (digits < 9) {
+            frac *= 10;
+            digits++;
+        }
+    }
+    if (*s)
+        return -1;
+    *psec = h * 3600 + mi * 60 + se;
+    *pns = (int32_t)frac;
+    return 0;
+}
+
+static MBJSValue temporal_relative_to_days(MBJSContext *ctx, MBJSValueConst v,
+                                           int64_t *pdays)
+{
+    if (MBJS_IsString(v)) {
+        const char *str = MBJS_ToCString(ctx, v);
+        char *buf;
+        size_t len, i, n;
+        MBJSValue ret, sv;
+        char zone_ann[128];
+        const char *off_p = NULL;
+        int off_len = 0, has_ann = 0;
+
+        if (!str)
+            return MBJS_EXCEPTION;
+        zone_ann[0] = '\0';
+        {
+            const char *q = strchr(str, '[');
+            int has_zone_ann = 0;
+            const char *br = q;
+            while (q && *q == '[') {
+                const char *e = strchr(q + 1, ']');
+                const char *k;
+                int kl;
+                if (!e)
+                    break;
+                k = q + 1;
+                kl = (int)(e - k);
+                if (kl > 0 && *k == '!') {
+                    k++;
+                    kl--;
+                }
+                if (kl >= 5 && temporal_ieq_n(k, "u-ca=", 5)) {
+                    if (!(kl == 12 && temporal_ieq_n(k, "u-ca=iso8601", 12))) {
+                        MBJS_FreeCString(ctx, str);
+                        return MBJS_ThrowRangeError(ctx,
+                            "only the iso8601 calendar is supported");
+                    }
+                } else if (memchr(k, '=', kl) == NULL) {
+                    has_zone_ann = 1;
+                    if (!has_ann && kl > 0 && kl < (int)sizeof(zone_ann)) {
+                        memcpy(zone_ann, k, kl);
+                        zone_ann[kl] = '\0';
+                        has_ann = 1;
+                    }
+                }
+                q = e + 1;
+            }
+            if (!has_zone_ann) {
+                const char *t = strpbrk(str, "Tt");
+                const char *z = strpbrk(str, "Zz");
+                if (t && z && (!br || z < br)) {
+                    MBJS_FreeCString(ctx, str);
+                    return MBJS_ThrowRangeError(ctx,
+                        "UTC designator requires a time zone annotation");
+                }
+            }
+            {
+                const char *t = strpbrk(str, "Tt");
+                if (t) {
+                    const char *lim = br ? br : str + strlen(str);
+                    const char *p2 = t + 1;
+                    while (p2 < lim && *p2 && *p2 != '+' && *p2 != '-')
+                        p2++;
+                    if (p2 < lim && (*p2 == '+' || *p2 == '-')) {
+                        off_p = p2;
+                        off_len = (int)(lim - p2);
+                    }
+                }
+            }
+        }
+        len = strlen(str);
+        buf = mbjs_malloc_rt(ctx->rt, len + 1);
+        if (!buf) {
+            MBJS_FreeCString(ctx, str);
+            return MBJS_ThrowOutOfMemory(ctx);
+        }
+        n = 0;
+        for (i = 0; i < len && str[i] != '['; i++)
+            buf[n++] = str[i];
+        buf[n] = '\0';
+        {
+            int64_t rel_tsec = 0, off_ns = 0;
+            int32_t rel_tns;
+            int have_off = 0;
+            char offbuf[40];
+
+            if (n > 0 && (buf[n - 1] == 'Z' || buf[n - 1] == 'z')) {
+                buf[--n] = '\0';
+            } else {
+                char *t = strchr(buf, 'T');
+                if (t) {
+                    char *p = t + 1;
+                    while (*p && *p != '+' && *p != '-')
+                        p++;
+                    if (*p == '+' || *p == '-')
+                        *p = '\0';
+                }
+            }
+            if (has_ann && off_p && off_len > 0 &&
+                off_len < (int)sizeof(offbuf)) {
+                const char *tp = strchr(buf, 'T');
+                memcpy(offbuf, off_p, off_len);
+                offbuf[off_len] = '\0';
+                if (tp &&
+                    !temporal_parse_offset_ns(offbuf, &off_ns) &&
+                    !temporal_parse_time_part(tp + 1, &rel_tsec, &rel_tns))
+                    have_off = 1;
+            }
+            MBJS_FreeCString(ctx, str);
+            sv = MBJS_NewString(ctx, buf);
+            mbjs_free_rt(ctx->rt, buf);
+            if (MBJS_IsException(sv))
+                return sv;
+            ret = temporal_plaindate_from_value(ctx, sv,
+                                                TEMPORAL_OVERFLOW_CONSTRAIN,
+                                                pdays);
+            MBJS_FreeValue(ctx, sv);
+            if (have_off && !MBJS_IsException(ret)) {
+                TemporalTimeZoneValue tz;
+                if (!temporal_tz_parse_cstr(ctx, zone_ann, &tz)) {
+                    int64_t wall = *pdays * 86400 + rel_tsec;
+                    if (off_ns != (int64_t)temporal_tz_offset_sec(&tz, wall) *
+                                      1000000000LL)
+                        ret = MBJS_ThrowRangeError(ctx,
+                            "offset does not match time zone");
+                } else {
+                    ret = MBJS_EXCEPTION;
+                }
+            }
+        }
+        return ret;
+    }
+    if (MBJS_IsObject(v)) {
+        MBJSValue yv = MBJS_GetPropertyStr(ctx, v, "year");
+        MBJSValue mv = MBJS_GetPropertyStr(ctx, v, "month");
+        MBJSValue mcv = MBJS_GetPropertyStr(ctx, v, "monthCode");
+        MBJSValue dv = MBJS_GetPropertyStr(ctx, v, "day");
+        int bad = MBJS_IsException(yv) || MBJS_IsException(mv) ||
+                  MBJS_IsException(mcv) || MBJS_IsException(dv) ||
+                  MBJS_IsUndefined(yv) || MBJS_IsUndefined(dv) ||
+                  (MBJS_IsUndefined(mv) && MBJS_IsUndefined(mcv));
+        if (!MBJS_IsException(yv))
+            MBJS_FreeValue(ctx, yv);
+        if (!MBJS_IsException(mv))
+            MBJS_FreeValue(ctx, mv);
+        if (!MBJS_IsException(mcv))
+            MBJS_FreeValue(ctx, mcv);
+        if (!MBJS_IsException(dv))
+            MBJS_FreeValue(ctx, dv);
+        if (bad)
+            return MBJS_ThrowTypeError(ctx,
+                "relativeTo must have year, month and day properties");
+        {
+            int64_t tf[6], y, m, dd, days;
+            MBJSValue p;
+            TemporalTimeZoneValue tz;
+            int has_tz = 0;
+
+            if (temporal_resolve_time_fields(ctx, v, TEMPORAL_OVERFLOW_CONSTRAIN,
+                                             NULL, tf) ||
+                temporal_resolve_date_fields(ctx, v, TEMPORAL_OVERFLOW_CONSTRAIN,
+                                             NULL, false, &y, &m, &dd))
+                return MBJS_EXCEPTION;
+            p = MBJS_GetPropertyStr(ctx, v, "timeZone");
+            if (MBJS_IsException(p))
+                return p;
+            if (!MBJS_IsUndefined(p)) {
+                int r = temporal_tz_parse(ctx, p, &tz);
+                MBJS_FreeValue(ctx, p);
+                if (r)
+                    return MBJS_EXCEPTION;
+                has_tz = 1;
+            } else {
+                MBJS_FreeValue(ctx, p);
+            }
+            p = MBJS_GetPropertyStr(ctx, v, "offset");
+            if (MBJS_IsException(p))
+                return p;
+            if (!MBJS_IsUndefined(p)) {
+                const char *s;
+                int64_t off_ns;
+                int r;
+                if (!MBJS_IsString(p)) {
+                    MBJS_FreeValue(ctx, p);
+                    return MBJS_ThrowTypeError(ctx,
+                        "offset must be a string");
+                }
+                s = MBJS_ToCString(ctx, p);
+                if (!s) {
+                    MBJS_FreeValue(ctx, p);
+                    return MBJS_EXCEPTION;
+                }
+                r = temporal_parse_offset_ns(s, &off_ns);
+                MBJS_FreeCString(ctx, s);
+                MBJS_FreeValue(ctx, p);
+                if (r)
+                    return MBJS_ThrowRangeError(ctx, "invalid offset string");
+                if (has_tz) {
+                    int64_t wall;
+                    if (temporal_date_days_from_fields(ctx, y, m, dd, &days))
+                        return MBJS_EXCEPTION;
+                    wall = days * 86400 + tf[0] * 3600 + tf[1] * 60 + tf[2];
+                    if (off_ns != (int64_t)temporal_tz_offset_sec(&tz, wall) *
+                                      1000000000LL)
+                        return MBJS_ThrowRangeError(ctx,
+                            "offset does not match time zone");
+                }
+            } else {
+                MBJS_FreeValue(ctx, p);
+            }
+            p = MBJS_GetPropertyStr(ctx, v, "calendar");
+            if (MBJS_IsException(p))
+                return p;
+            if (!MBJS_IsUndefined(p)) {
+                int r = temporal_check_calendar(ctx, p);
+                MBJS_FreeValue(ctx, p);
+                if (r)
+                    return MBJS_EXCEPTION;
+            } else {
+                MBJS_FreeValue(ctx, p);
+            }
+            if (temporal_date_days_from_fields(ctx, y, m, dd, pdays))
+                return MBJS_EXCEPTION;
+        }
+        return MBJS_UNDEFINED;
+    }
+    return MBJS_ThrowTypeError(ctx, "invalid value for relativeTo");
+}
+
+static int temporal_cmp_target(int64_t days, int64_t sec, int64_t ns,
+                               int64_t tdays, int64_t tsec, int64_t tns)
+{
+    if (days != tdays)
+        return days < tdays ? -1 : 1;
+    if (sec != tsec)
+        return sec < tsec ? -1 : 1;
+    if (ns != tns)
+        return ns < tns ? -1 : 1;
+    return 0;
+}
+
+static int temporal_add_unit_days(MBJSContext *ctx, int64_t base, int unit, int64_t n,
+                                  int64_t *pdays)
+{
+    TemporalDurationFields u;
+    int64_t sec;
+    int32_t ns;
+    int i;
+
+    for (i = 0; i < 10; i++)
+        u.v[i] = 0;
+    u.v[unit] = (double)n;
+    return temporal_add_duration_iso(ctx, base, 0, 0, &u, 1,
+                                     TEMPORAL_OVERFLOW_CONSTRAIN, pdays, &sec, &ns);
+}
+
+/* Cursor date for base + years/months, constraining the day like dateAdd. */
+static int temporal_iso_ym_cursor(MBJSContext *ctx, int64_t base,
+                                  int64_t years, int64_t months,
+                                  int64_t *pdays)
+{
+    int64_t by, bm, bd, y, m, maxday;
+
+    temporal_date_fields_from_days(base, &by, &bm, &bd);
+    y = by + years;
+    m = bm - 1 + months;
+    y += m / 12;
+    m %= 12;
+    if (m < 0) {
+        m += 12;
+        y -= 1;
+    }
+    m += 1;
+    maxday = temporal_days_in_month((int)y, (int)m);
+    if (bd > maxday)
+        bd = maxday;
+    return temporal_date_days_from_fields(ctx, y, m, bd, pdays);
+}
+
+/* ISO calendar date difference, matching the spec's DateUntil normalization:
+   raw component differences, then one month borrowed (with the day remainder
+   recomputed from a single-shot addition) when days has the opposite sign. */
+static int temporal_until_iso(MBJSContext *ctx, int64_t base, int64_t tdays,
+                              int largest, int64_t *out)
+{
+    int64_t by, bm, bd, ty, tm, td, cursor;
+    int i;
+
+    for (i = 0; i < 10; i++)
+        out[i] = 0;
+    temporal_date_fields_from_days(base, &by, &bm, &bd);
+    temporal_date_fields_from_days(tdays, &ty, &tm, &td);
+    if (largest == TD_YEARS) {
+        out[TD_YEARS] = ty - by;
+        out[TD_MONTHS] = tm - bm;
+        out[TD_DAYS] = td - bd;
+    } else if (largest == TD_MONTHS) {
+        out[TD_MONTHS] = (ty - by) * 12 + tm - bm;
+        out[TD_DAYS] = td - bd;
+    } else {
+        out[TD_DAYS] = tdays - base;
+        if (largest == TD_WEEKS) {
+            out[TD_WEEKS] = out[TD_DAYS] / 7;
+            out[TD_DAYS] %= 7;
+        }
+        return 0;
+    }
+    if ((tdays > base && (out[TD_MONTHS] < 0 || out[TD_DAYS] < 0)) ||
+        (tdays < base && (out[TD_MONTHS] > 0 || out[TD_DAYS] > 0))) {
+        for (i = 0; i < 8; i++) {
+            int changed = 0;
+            if (tdays > base) {
+                if (out[TD_MONTHS] < 0) {
+                    out[TD_YEARS] -= 1;
+                    out[TD_MONTHS] += 12;
+                    changed = 1;
+                }
+                if (out[TD_DAYS] < 0) {
+                    out[TD_MONTHS] -= 1;
+                    changed = 1;
+                }
+            } else {
+                if (out[TD_MONTHS] > 0) {
+                    out[TD_YEARS] += 1;
+                    out[TD_MONTHS] -= 12;
+                    changed = 1;
+                }
+                if (out[TD_DAYS] > 0) {
+                    out[TD_MONTHS] += 1;
+                    changed = 1;
+                }
+            }
+            if (!changed)
+                break;
+            if (temporal_iso_ym_cursor(ctx, base, out[TD_YEARS],
+                                       out[TD_MONTHS], &cursor))
+                return -1;
+            out[TD_DAYS] = tdays - cursor;
+        }
+    }
+    return 0;
+}
+
+/* Count whole `unit`s from base toward the target using the spec's calendar
+   difference (constrain overflow), returning the count and cursor date. */
+static int temporal_count_units(MBJSContext *ctx, int64_t base,
+                                int64_t tdays, int64_t tsec, int64_t tns,
+                                int unit, int64_t *pcount, int64_t *pcursor)
+{
+    int64_t f[10], cursor;
+
+    if (temporal_until_iso(ctx, base, tdays, unit, f))
+        return -1;
+    *pcount = f[unit];
+    if (temporal_iso_ym_cursor(ctx, base, f[TD_YEARS],
+                               unit == TD_YEARS ? 0 : f[TD_MONTHS], &cursor))
+        return -1;
+    cursor += f[TD_WEEKS] * 7;
+    if (unit == TD_DAYS)
+        cursor = tdays;
+    *pcursor = cursor;
+    return 0;
+}
+
+/* Express the span base -> (tdays, tsec, tns) as a duration with `largest`
+   as the largest unit. */
+static int temporal_balance_range(MBJSContext *ctx, int64_t base, int64_t tdays,
+                                  int64_t tsec, int64_t tns, int largest,
+                                  double *out)
+{
+    int64_t f[10], cursor;
+    int i;
+
+    for (i = 0; i < 10; i++)
+        out[i] = 0;
+    if (largest > TD_WEEKS) {
+        int64_t sec = (tdays - base) * 86400 + tsec;
+        temporal_duration_balance_time(sec, tns, largest, out);
+        return 0;
+    }
+    if (temporal_until_iso(ctx, base, tdays, largest, f))
+        return -1;
+    out[TD_YEARS] = (double)f[TD_YEARS];
+    out[TD_MONTHS] = (double)f[TD_MONTHS];
+    out[TD_WEEKS] = (double)f[TD_WEEKS];
+    if (temporal_iso_ym_cursor(ctx, base, f[TD_YEARS], f[TD_MONTHS], &cursor))
+        return -1;
+    cursor += f[TD_WEEKS] * 7;
+    {
+        int64_t sec = (tdays - cursor) * 86400 + tsec;
+        double tmp[10];
+        temporal_duration_balance_time(sec, tns, TD_DAYS, tmp);
+        for (i = TD_DAYS; i <= TD_NS; i++)
+            out[i] = tmp[i];
+    }
+    return 0;
+}
+
+/* Total length of the duration in `unit`, calendar-aware around base. */
+static int temporal_total_in_unit(MBJSContext *ctx, int64_t base,
+                                  const TemporalDurationFields *f, int unit,
+                                  double *pres)
+{
+    int64_t tdays, tsec, tns;
+    int32_t tns32;
+
+    if (temporal_add_duration_iso(ctx, base, 0, 0, f, 1,
+                                  TEMPORAL_OVERFLOW_CONSTRAIN,
+                                  &tdays, &tsec, &tns32))
+        return -1;
+    tns = tns32;
+    if (unit >= TD_HOURS) {
+        double total_ns = (double)(tdays - base) * 86400e9 +
+                          (double)tsec * 1e9 + (double)tns;
+        *pres = total_ns / temporal_unit_ns(unit);
+        return 0;
+    }
+    {
+        int64_t count, cursor, next;
+        int dir = -temporal_cmp_target(base, 0, 0, tdays, tsec, tns);
+        double rem, span;
+        int64_t uf[10];
+        int i;
+
+        if (dir == 0) {
+            *pres = 0;
+            return 0;
+        }
+        if (temporal_until_iso(ctx, base, tdays, unit, uf))
+            return -1;
+        count = uf[unit];
+        if (temporal_add_unit_days(ctx, base, unit, count, &cursor))
+            return -1;
+        for (i = 0; i < 1000; i++) {
+            if (temporal_add_unit_days(ctx, base, unit, count + dir, &next))
+                return -1;
+            if (temporal_cmp_target(next, 0, 0, tdays, tsec, tns) * dir > 0)
+                break;
+            count += dir;
+            cursor = next;
+        }
+        for (i = 0; i < 1000; i++) {
+            if (temporal_cmp_target(cursor, 0, 0, tdays, tsec, tns) * dir <= 0)
+                break;
+            count -= dir;
+            if (temporal_add_unit_days(ctx, base, unit, count, &cursor))
+                return -1;
+        }
+        if (temporal_add_unit_days(ctx, base, unit, count + dir, &next))
+            return -1;
+        rem = (double)(tdays - cursor) * 86400e9 + (double)tsec * 1e9 +
+              (double)tns;
+        span = (double)(next - cursor) * 86400e9;
+        if (span < 0)
+            span = -span;
+        *pres = (double)count + rem / span;
+    }
+    return 0;
+}
+
+static double temporal_round_number(double x, double inc, int mode)
+{
+    double q = x / inc, fl = floor(q), frac = q - fl, res;
+
+    switch (mode) {
+    case TEMPORAL_ROUND_CEIL:
+        res = ceil(q);
+        break;
+    case TEMPORAL_ROUND_FLOOR:
+        res = fl;
+        break;
+    case TEMPORAL_ROUND_EXPAND:
+        res = q < 0 ? fl : ceil(q);
+        break;
+    case TEMPORAL_ROUND_TRUNC:
+        res = q < 0 ? ceil(q) : fl;
+        break;
+    case TEMPORAL_ROUND_HALF_CEIL:
+        res = frac >= 0.5 ? fl + 1 : fl;
+        break;
+    case TEMPORAL_ROUND_HALF_FLOOR:
+        res = frac > 0.5 ? fl + 1 : fl;
+        break;
+    case TEMPORAL_ROUND_HALF_EXPAND:
+        res = frac > 0.5 ? fl + 1 : frac < 0.5 ? fl : (q < 0 ? fl : fl + 1);
+        break;
+    case TEMPORAL_ROUND_HALF_TRUNC:
+        res = frac > 0.5 ? fl + 1 : frac < 0.5 ? fl : (q < 0 ? fl + 1 : fl);
+        break;
+    default:
+        if (frac > 0.5)
+            res = fl + 1;
+        else if (frac < 0.5)
+            res = fl;
+        else
+            res = fmod(fl, 2.0) == 0 ? fl : fl + 1;
+        break;
+    }
+    return res * inc;
+}
+
 static MBJSValue temporal_duration_compare(MBJSContext *ctx, MBJSValueConst this_val,
                                            int argc, MBJSValueConst *argv)
 {
     TemporalDurationFields f1, f2;
-    MBJSValue options;
+    MBJSValue options, rel;
     int64_t sec1, sec2;
     int64_t ns1, ns2;
 
@@ -75475,10 +78337,50 @@ static MBJSValue temporal_duration_compare(MBJSContext *ctx, MBJSValueConst this
     options = temporal_get_options(ctx, argc > 2 ? argv[2] : MBJS_UNDEFINED);
     if (MBJS_IsException(options))
         return options;
+    rel = MBJS_GetPropertyStr(ctx, options, "relativeTo");
     MBJS_FreeValue(ctx, options);
+    if (MBJS_IsException(rel))
+        return rel;
     if (temporal_to_duration(ctx, argv[0], &f1) ||
-        temporal_to_duration(ctx, argv[1], &f2))
+        temporal_to_duration(ctx, argv[1], &f2)) {
+        MBJS_FreeValue(ctx, rel);
         return MBJS_EXCEPTION;
+    }
+    {
+        int i, same = 1;
+        for (i = 0; i < 10; i++)
+            if (f1.v[i] != f2.v[i])
+                same = 0;
+        if (same) {
+            MBJS_FreeValue(ctx, rel);
+            return MBJS_NewInt32(ctx, 0);
+        }
+    }
+    if (!MBJS_IsUndefined(rel)) {
+        int64_t base, d1, d2, s1, s2;
+        int32_t n1, n2;
+        MBJSValue ret;
+
+        ret = temporal_relative_to_days(ctx, rel, &base);
+        if (MBJS_IsException(ret)) {
+            MBJS_FreeValue(ctx, rel);
+            return MBJS_EXCEPTION;
+        }
+        MBJS_FreeValue(ctx, rel);
+        if (temporal_add_duration_iso(ctx, base, 0, 0, &f1, 1,
+                                      TEMPORAL_OVERFLOW_CONSTRAIN, &d1, &s1, &n1) ||
+            temporal_add_duration_iso(ctx, base, 0, 0, &f2, 1,
+                                      TEMPORAL_OVERFLOW_CONSTRAIN, &d2, &s2, &n2))
+            return MBJS_EXCEPTION;
+        if (d1 != d2)
+            return MBJS_NewInt32(ctx, d1 < d2 ? -1 : 1);
+        if (s1 != s2)
+            return MBJS_NewInt32(ctx, s1 < s2 ? -1 : 1);
+        if (n1 != n2)
+            return MBJS_NewInt32(ctx, n1 < n2 ? -1 : 1);
+        return MBJS_NewInt32(ctx, 0);
+    }
+    MBJS_FreeValue(ctx, rel);
     if (f1.v[TD_YEARS] || f1.v[TD_MONTHS] || f1.v[TD_WEEKS] ||
         f2.v[TD_YEARS] || f2.v[TD_MONTHS] || f2.v[TD_WEEKS])
         return MBJS_ThrowRangeError(ctx,
@@ -75515,6 +78417,7 @@ static const MBJSCFunctionListEntry temporal_duration_proto_funcs[] = {
     MBJS_CGETSET_DEF("sign", temporal_duration_get_sign, NULL),
     MBJS_CGETSET_DEF("blank", temporal_duration_get_blank, NULL),
     MBJS_CFUNC_DEF("with", 1, temporal_duration_with),
+    MBJS_CFUNC_DEF("negated", 0, temporal_duration_negate),
     MBJS_CFUNC_DEF("negate", 0, temporal_duration_negate),
     MBJS_CFUNC_DEF("abs", 0, temporal_duration_abs),
     MBJS_CFUNC_DEF("equals", 1, temporal_duration_equals),
@@ -75641,6 +78544,19 @@ static MBJSValue temporal_duration_subtract(MBJSContext *ctx, MBJSValueConst thi
     return temporal_duration_add_subtract(ctx, this_val, argc, argv, -1);
 }
 
+static int temporal_zoneddatetime_class_id;
+
+static void temporal_duration_zero_sign(double *out, const TemporalDurationFields *f,
+                                        int smallest, int64_t inc)
+{
+    int i;
+    if (!(smallest == -1 || (smallest == TD_NS && inc == 1)))
+        return;
+    for (i = 0; i < 10; i++)
+        if (out[i] == 0 && f->v[i] == 0)
+            out[i] = copysign(0.0, f->v[i]);
+}
+
 static MBJSValue temporal_duration_round(MBJSContext *ctx, MBJSValueConst this_val,
                                          int argc, MBJSValueConst *argv)
 {
@@ -75650,95 +78566,286 @@ static MBJSValue temporal_duration_round(MBJSContext *ctx, MBJSValueConst this_v
     int64_t inc, sec;
     int64_t ns;
     int smallest, largest, mode, chosen, i;
-    bool has_cal, has_rel;
+    bool has_cal, has_rel, largest_given, rel_zoned;
 
     if (!d)
         return MBJS_EXCEPTION;
-    if (!argc)
+    if (!argc || MBJS_IsUndefined(argv[0]))
         return MBJS_ThrowTypeError(ctx, "options is required");
-    options = temporal_get_options(ctx, argv[0]);
+    options = temporal_get_round_options(ctx, argv[0], "smallestUnit");
     if (MBJS_IsException(options))
         return options;
+    rel = MBJS_GetPropertyStr(ctx, options, "relativeTo");
+    if (MBJS_IsException(rel)) {
+        MBJS_FreeValue(ctx, options);
+        return rel;
+    }
+    has_rel = !MBJS_IsUndefined(rel);
+    rel_zoned = has_rel && MBJS_IsObject(rel) &&
+                MBJS_GetOpaque(rel, temporal_zoneddatetime_class_id) != NULL;
     if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &smallest) ||
         temporal_get_unit_option(ctx, options, "largestUnit", true, &largest) ||
         temporal_get_increment_option(ctx, options, &inc) ||
         temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_HALF_EXPAND, &mode)) {
         MBJS_FreeValue(ctx, options);
+        MBJS_FreeValue(ctx, rel);
         return MBJS_EXCEPTION;
     }
-    rel = MBJS_GetPropertyStr(ctx, options, "relativeTo");
+    {
+        MBJSValue lv = MBJS_GetPropertyStr(ctx, options, "largestUnit");
+        if (MBJS_IsException(lv)) {
+            MBJS_FreeValue(ctx, options);
+            MBJS_FreeValue(ctx, rel);
+            return MBJS_EXCEPTION;
+        }
+        largest_given = !MBJS_IsUndefined(lv);
+        MBJS_FreeValue(ctx, lv);
+    }
     MBJS_FreeValue(ctx, options);
-    if (MBJS_IsException(rel))
-        return rel;
-    has_rel = !MBJS_IsUndefined(rel);
-    MBJS_FreeValue(ctx, rel);
-    if (smallest == -1 && largest == -2)
+    if (smallest == -1 && largest == -2 && !largest_given) {
+        MBJS_FreeValue(ctx, rel);
         return MBJS_ThrowRangeError(ctx, "no rounding or balancing requested");
-    if (smallest != -1 && largest != -2 && smallest < largest)
+    }
+    if (smallest != -1 && largest != -2 && smallest < largest) {
+        MBJS_FreeValue(ctx, rel);
         return MBJS_ThrowRangeError(ctx, "smallestUnit larger than largestUnit");
-    if (smallest != -1 && temporal_validate_increment(ctx, smallest, inc))
+    }
+    if (smallest != -1 && temporal_validate_increment(ctx, smallest, inc)) {
+        MBJS_FreeValue(ctx, rel);
         return MBJS_EXCEPTION;
+    }
     f = *d;
     has_cal = f.v[TD_YEARS] != 0 || f.v[TD_MONTHS] != 0 || f.v[TD_WEEKS] != 0;
-    if (has_cal && (has_rel ||
-                    (smallest != -1 && smallest >= TD_DAYS) ||
-                    (largest != -2 && largest != -1 && largest >= TD_DAYS)))
-        return MBJS_ThrowRangeError(ctx,
-            "calendar units are not supported without a relativeTo date");
-    if (!has_cal && largest != -2 && largest != -1 && largest <= TD_WEEKS)
-        return MBJS_ThrowRangeError(ctx,
-            "calendar units are not supported without a relativeTo date");
-    temporal_duration_time_sec_ns(&f, &sec, &ns);
-    if (smallest != -1 && smallest >= TD_DAYS) {
-        int64_t inc_ns = (int64_t)(temporal_unit_ns(smallest) * (double)inc);
-        temporal_round_parts(&sec, &ns, inc_ns, mode);
-    }
-    chosen = TD_SECONDS;
-    for (i = TD_DAYS; i <= TD_NS; i++) {
-        if (f.v[i]) {
-            chosen = i;
-            break;
+    if (!has_rel) {
+        MBJS_FreeValue(ctx, rel);
+        if (has_cal ||
+            (smallest != -1 && smallest <= TD_WEEKS && smallest != TD_DAYS) ||
+            (largest != -2 && largest != -1 && largest <= TD_WEEKS))
+            return MBJS_ThrowRangeError(ctx,
+                "calendar units are not supported without a relativeTo date");
+        temporal_duration_time_sec_ns(&f, &sec, &ns);
+        if (smallest != -1 && smallest >= TD_DAYS) {
+            int64_t inc_ns = (int64_t)(temporal_unit_ns(smallest) * (double)inc);
+            if (smallest == TD_DAYS &&
+                inc > INT64_MAX / (86400LL * 1000000000LL)) {
+                int64_t dd = temporal_floor_div(sec, 86400);
+                int64_t rr = sec - dd * 86400;
+                double frac = ((double)rr + (double)ns / 1e9) / 86400.0;
+                int64_t r = (int64_t)temporal_round_number(
+                    (double)dd + frac, (double)inc, mode);
+                if (r > INT64_MAX / 86400)
+                    return MBJS_ThrowRangeError(ctx, "duration out of range");
+                sec = r * 86400;
+                ns = 0;
+            } else {
+                temporal_round_parts(&sec, &ns, inc_ns, mode);
+            }
         }
+        chosen = TD_SECONDS;
+        for (i = TD_DAYS; i <= TD_NS; i++) {
+            if (f.v[i]) {
+                chosen = i;
+                break;
+            }
+        }
+        if (smallest != -1 && smallest < chosen)
+            chosen = smallest;
+        if (largest != -2 && largest != -1)
+            chosen = largest;
+        temporal_duration_balance_time(sec, ns, chosen, out);
+        out[TD_YEARS] = f.v[TD_YEARS];
+        out[TD_MONTHS] = f.v[TD_MONTHS];
+        out[TD_WEEKS] = f.v[TD_WEEKS];
+        temporal_duration_zero_sign(out, &f, smallest, inc);
+        return temporal_duration_new(ctx, out);
     }
-    if (smallest != -1 && smallest < chosen)
-        chosen = smallest;
-    if (largest != -2 && largest != -1)
-        chosen = largest;
-    temporal_duration_balance_time(sec, ns, chosen, out);
-    out[TD_YEARS] = f.v[TD_YEARS];
-    out[TD_MONTHS] = f.v[TD_MONTHS];
-    out[TD_WEEKS] = f.v[TD_WEEKS];
-    return temporal_duration_new(ctx, out);
+    {
+        int64_t base, tdays, tsec, tns;
+        int32_t tns32;
+        int dmax = -1, largest_eff;
+        MBJSValue ret = temporal_relative_to_days(ctx, rel, &base);
+
+        MBJS_FreeValue(ctx, rel);
+        if (MBJS_IsException(ret))
+            return MBJS_EXCEPTION;
+        for (i = 0; i <= TD_NS; i++)
+            if (f.v[i] != 0) {
+                dmax = i;
+                break;
+            }
+        if (dmax == -1)
+            dmax = smallest != -1 ? smallest : TD_SECONDS;
+        if (largest == -2)
+            largest_eff = smallest != -1 && smallest < dmax ? smallest : dmax;
+        else
+            largest_eff = largest;
+        if (smallest != -1 && inc > 1 && largest_eff < smallest &&
+            smallest <= TD_DAYS)
+            return MBJS_ThrowRangeError(ctx,
+                "cannot round to an increment of calendar units while balancing to a larger unit");
+        if (smallest != -1 && smallest <= TD_DAYS) {
+            TemporalDurationFields coarse;
+            double b[10], rem_ns, span_ns, q, qr;
+            int64_t t0, s0, n0, nxt, whole, dir;
+
+            if (temporal_add_duration_iso(ctx, base, 0, 0, &f, 1,
+                                          TEMPORAL_OVERFLOW_CONSTRAIN,
+                                          &tdays, &tsec, &tns32))
+                return MBJS_EXCEPTION;
+            tns = tns32;
+            if (temporal_balance_range(ctx, base, tdays, tsec, tns, largest_eff, b))
+                return MBJS_EXCEPTION;
+            for (i = 0; i < 10; i++)
+                coarse.v[i] = i <= smallest ? b[i] : 0;
+            if (temporal_add_duration_iso(ctx, base, 0, 0, &coarse, 1,
+                                          TEMPORAL_OVERFLOW_CONSTRAIN,
+                                          &t0, &s0, &tns32))
+                return MBJS_EXCEPTION;
+            n0 = tns32;
+            rem_ns = (double)(tdays - t0) * 86400e9 +
+                     (double)(tsec - s0) * 1e9 + (double)(tns - n0);
+            dir = temporal_cmp_target(t0, s0, n0, tdays, tsec, tns);
+            q = 0;
+            if (dir != 0) {
+                if (temporal_add_unit_days(ctx, t0, smallest, -dir, &nxt))
+                    return MBJS_EXCEPTION;
+                span_ns = (double)(nxt - t0) * 86400e9;
+                if (span_ns < 0)
+                    span_ns = -span_ns;
+                q = rem_ns / span_ns;
+            }
+            qr = temporal_round_number((double)b[smallest] + q, (double)inc, mode);
+            whole = (int64_t)qr - (int64_t)b[smallest];
+            for (i = 0; i <= smallest; i++)
+                out[i] = b[i];
+            for (i = smallest + 1; i < 10; i++)
+                out[i] = 0;
+            out[smallest] += (double)whole;
+            if (largest_eff < smallest) {
+                int64_t f2[10], cday;
+                int64_t keep_w = (int64_t)out[TD_WEEKS];
+                int64_t keep_d = (int64_t)out[TD_DAYS];
+
+                if (largest_eff == TD_WEEKS) {
+                    int64_t total = keep_w * 7 + keep_d;
+                    for (i = 0; i < 10; i++)
+                        out[i] = 0;
+                    out[TD_WEEKS] = (double)(total / 7);
+                    out[TD_DAYS] = (double)(total % 7);
+                    temporal_duration_zero_sign(out, &f, smallest, inc);
+                    return temporal_duration_new(ctx, out);
+                }
+            if (smallest == TD_MONTHS && largest_eff == TD_YEARS) {
+                    int64_t total = (int64_t)out[TD_YEARS] * 12 +
+                                    (int64_t)out[TD_MONTHS];
+                    for (i = 0; i < 10; i++)
+                        out[i] = 0;
+                    out[TD_YEARS] = (double)(total / 12);
+                    out[TD_MONTHS] = (double)(total % 12);
+                    temporal_duration_zero_sign(out, &f, smallest, inc);
+                    return temporal_duration_new(ctx, out);
+                }
+                if (temporal_iso_ym_cursor(ctx, base, (int64_t)out[TD_YEARS],
+                                           (int64_t)out[TD_MONTHS], &cday))
+                    return MBJS_EXCEPTION;
+                if (temporal_until_iso(ctx, base, cday, largest_eff, f2))
+                    return MBJS_EXCEPTION;
+                for (i = 0; i < 10; i++)
+                    out[i] = 0;
+                out[TD_YEARS] = (double)f2[TD_YEARS];
+                out[TD_MONTHS] = (double)f2[TD_MONTHS];
+                out[TD_WEEKS] = (double)keep_w;
+                out[TD_DAYS] = (double)(f2[TD_DAYS] + keep_d);
+            }
+            temporal_duration_zero_sign(out, &f, smallest, inc);
+            return temporal_duration_new(ctx, out);
+        } else if (smallest != -1) {
+            int64_t inc_ns = (int64_t)((double)temporal_unit_ns(smallest) * (double)inc);
+            int64_t sec2, ns2, dday;
+
+            if (temporal_add_duration_iso(ctx, base, 0, 0, &f, 1,
+                                          TEMPORAL_OVERFLOW_CONSTRAIN,
+                                          &tdays, &tsec, &tns32))
+                return MBJS_EXCEPTION;
+            sec2 = (tdays - base) * 86400 + tsec;
+            ns2 = tns32;
+            temporal_normalize(&sec2, &ns2);
+            if (rel_zoned && smallest >= TD_HOURS) {
+                /* Round the time-of-day part relative to the day boundary. */
+                int64_t dd = temporal_floor_div(sec2, TEMPORAL_DAY_SEC);
+                int64_t tod = sec2 - dd * TEMPORAL_DAY_SEC;
+                temporal_round_parts(&tod, &ns2, inc_ns, mode);
+                if (tod >= TEMPORAL_DAY_SEC) {
+                    dd++;
+                    tod -= TEMPORAL_DAY_SEC;
+                }
+                sec2 = dd * TEMPORAL_DAY_SEC + tod;
+            } else {
+                temporal_round_parts(&sec2, &ns2, inc_ns, mode);
+            }
+            dday = temporal_floor_div(sec2, TEMPORAL_DAY_SEC);
+            tdays = base + dday;
+            tsec = sec2 - dday * TEMPORAL_DAY_SEC;
+            tns = ns2;
+        } else {
+            if (temporal_add_duration_iso(ctx, base, 0, 0, &f, 1,
+                                          TEMPORAL_OVERFLOW_CONSTRAIN,
+                                          &tdays, &tsec, &tns32))
+                return MBJS_EXCEPTION;
+            tns = tns32;
+        }
+        if (temporal_balance_range(ctx, base, tdays, tsec, tns, largest_eff, out))
+            return MBJS_EXCEPTION;
+        temporal_duration_zero_sign(out, &f, smallest, inc);
+        return temporal_duration_new(ctx, out);
+    }
 }
 
 static MBJSValue temporal_duration_total(MBJSContext *ctx, MBJSValueConst this_val,
                                          int argc, MBJSValueConst *argv)
 {
     TemporalDurationFields *d = temporal_duration_opaque(ctx, this_val);
-    MBJSValue options;
-    int64_t sec;
+    MBJSValue options, rel;
+    int64_t sec, base;
     int64_t ns;
     int unit;
     double total_ns;
 
     if (!d)
         return MBJS_EXCEPTION;
-    if (!argc)
+    if (!argc || MBJS_IsUndefined(argv[0]))
         return MBJS_ThrowTypeError(ctx, "options is required");
-    options = temporal_get_options(ctx, argv[0]);
+    options = temporal_get_round_options(ctx, argv[0], "unit");
     if (MBJS_IsException(options))
         return options;
+    rel = MBJS_GetPropertyStr(ctx, options, "relativeTo");
+    if (MBJS_IsException(rel)) {
+        MBJS_FreeValue(ctx, options);
+        return rel;
+    }
     if (temporal_get_unit_option(ctx, options, "unit", false, &unit)) {
         MBJS_FreeValue(ctx, options);
+        MBJS_FreeValue(ctx, rel);
         return MBJS_EXCEPTION;
     }
     MBJS_FreeValue(ctx, options);
-    if (unit == -1)
-        return MBJS_ThrowTypeError(ctx, "unit is required");
-    if (unit <= TD_WEEKS)
-        return MBJS_ThrowRangeError(ctx,
-            "calendar units are not supported without a relativeTo date");
-    if (d->v[TD_YEARS] || d->v[TD_MONTHS] || d->v[TD_WEEKS])
+    if (unit == -1) {
+        MBJS_FreeValue(ctx, rel);
+        return MBJS_ThrowRangeError(ctx, "unit is required");
+    }
+    if (!MBJS_IsUndefined(rel)) {
+        MBJSValue ret = temporal_relative_to_days(ctx, rel, &base);
+
+        MBJS_FreeValue(ctx, rel);
+        if (MBJS_IsException(ret))
+            return MBJS_EXCEPTION;
+        if (temporal_total_in_unit(ctx, base, d, unit, &total_ns))
+            return MBJS_EXCEPTION;
+        return MBJS_NewFloat64(ctx, total_ns);
+    }
+    MBJS_FreeValue(ctx, rel);
+    if (d->v[TD_YEARS] || d->v[TD_MONTHS] || d->v[TD_WEEKS] ||
+        unit == TD_YEARS || unit == TD_MONTHS || unit == TD_WEEKS)
         return MBJS_ThrowRangeError(ctx,
             "calendar units are not supported without a relativeTo date");
     temporal_duration_time_sec_ns(d, &sec, &ns);
@@ -75747,11 +78854,6 @@ static MBJSValue temporal_duration_total(MBJSContext *ctx, MBJSValueConst this_v
 }
 
 /* Temporal.PlainTime */
-
-enum {
-    TEMPORAL_OVERFLOW_CONSTRAIN,
-    TEMPORAL_OVERFLOW_REJECT,
-};
 
 static const char *const temporal_plaintime_field_names[6] = {
     "hour", "minute", "second", "millisecond", "microsecond", "nanosecond",
@@ -75841,7 +78943,16 @@ static int temporal_get_overflow_option(MBJSContext *ctx, MBJSValueConst options
     MBJS_FreeValue(ctx, v);
     if (MBJS_IsException(s))
         return -1;
-    str = MBJS_ToCString(ctx, s);
+    {
+        size_t len;
+        str = MBJS_ToCStringLen(ctx, &len, s);
+        if (str && strlen(str) != len) {
+            MBJS_FreeCString(ctx, str);
+            MBJS_FreeValue(ctx, s);
+            MBJS_ThrowRangeError(ctx, "overflow must be 'constrain' or 'reject'");
+            return -1;
+        }
+    }
     MBJS_FreeValue(ctx, s);
     if (!str)
         return -1;
@@ -75901,6 +79012,56 @@ static int temporal_plaintime_record(MBJSContext *ctx, MBJSValueConst v,
     return 0;
 }
 
+/* Validate RFC 9557 annotations starting at p; returns end pointer or NULL. */
+static const char *temporal_skip_annotations(MBJSContext *ctx, const char *p)
+{
+    int seen_tz = 0, seen_cal = 0, seen_kv = 0, cal_crit = 0;
+
+    while (*p == '[') {
+        const char *q = strchr(p + 1, ']');
+        const char *k;
+        int len, crit, i;
+
+        if (!q || q == p + 1)
+            goto invalid;
+        k = p + 1;
+        len = (int)(q - k);
+        crit = len > 0 && *k == '!';
+        if (crit) {
+            k++;
+            len--;
+        }
+        if (memchr(k, '=', len) == NULL) {
+            if (seen_tz || seen_kv)
+                goto invalid;
+            seen_tz = 1;
+        } else {
+            for (i = 0; i < len && k[i] != '='; i++) {
+                if (k[i] >= 'A' && k[i] <= 'Z')
+                    goto invalid;
+            }
+            if (len >= 5 && temporal_ieq_n(k, "u-ca=", 5)) {
+                if (!(len == 12 && temporal_ieq_n(k, "u-ca=iso8601", 12))) {
+                    MBJS_ThrowRangeError(ctx, "only the iso8601 calendar is supported");
+                    return NULL;
+                }
+                if (seen_cal && (crit || cal_crit))
+                    goto invalid;
+                seen_cal = 1;
+                cal_crit |= crit;
+            } else if (crit) {
+                goto invalid;
+            }
+            seen_kv = 1;
+        }
+        p = q + 1;
+    }
+    return p;
+invalid:
+    MBJS_ThrowRangeError(ctx, "invalid RFC 9557 annotation");
+    return NULL;
+}
+
 static int temporal_plaintime_parse(MBJSContext *ctx, const char *str, int64_t *out)
 {
     const char *p = str, *t;
@@ -75908,11 +79069,20 @@ static int temporal_plaintime_parse(MBJSContext *ctx, const char *str, int64_t *
     int i, digits;
     char c;
 
-    t = strchr(p, 'T');
-    if (!t)
-        t = strchr(p, 't');
-    if (t)
-        p = t + 1;
+    {
+        const char *br = strchr(p, '[');
+        t = strpbrk(p, "Tt");
+        if (t && br && t > br)
+            t = NULL;
+        if (t) {
+            p = t + 1;
+        } else if (!br && strchr(p, ' ')) {
+            /* space may separate date and time, never inside a time */
+            const char *sp = strchr(p, ' ');
+            if (strchr(p, '-') && strchr(p, '-') < sp)
+                p = sp + 1;
+        }
+    }
     if (!(p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9'))
         goto invalid;
     h = (p[0] - '0') * 10 + (p[1] - '0');
@@ -75927,6 +79097,35 @@ static int temporal_plaintime_parse(MBJSContext *ctx, const char *str, int64_t *
             p++;
             if (!(p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9'))
                 goto invalid;
+            sec = (p[0] - '0') * 10 + (p[1] - '0');
+            p += 2;
+            if (*p == '.' || *p == ',') {
+                int64_t frac = 0;
+                p++;
+                digits = 0;
+                while (*p >= '0' && *p <= '9') {
+                    if (digits >= 9) {
+                        MBJS_ThrowRangeError(ctx,
+                            "fractional time exceeds 9 digits");
+                        return -1;
+                    }
+                    frac = frac * 10 + (*p - '0');
+                    digits++;
+                    p++;
+                }
+                if (digits == 0)
+                    goto invalid;
+                for (i = digits; i < 9; i++)
+                    frac *= 10;
+                ms = frac / 1000000;
+                us = (frac / 1000) % 1000;
+                ns = frac % 1000;
+            }
+        }
+    } else if (p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9') {
+        m = (p[0] - '0') * 10 + (p[1] - '0');
+        p += 2;
+        if (p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9') {
             sec = (p[0] - '0') * 10 + (p[1] - '0');
             p += 2;
             if (*p == '.' || *p == ',') {
@@ -75981,8 +79180,26 @@ static int temporal_plaintime_parse(MBJSContext *ctx, const char *str, int64_t *
                         p++;
                 }
             }
+        } else if (p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9') {
+            p += 2;
+            if (p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9') {
+                int fd = 0;
+                p += 2;
+                if (*p == '.' || *p == ',') {
+                    p++;
+                    while (*p >= '0' && *p <= '9') {
+                        fd++;
+                        p++;
+                    }
+                    if (fd == 0 || fd > 9)
+                        goto invalid;
+                }
+            }
         }
     }
+    p = temporal_skip_annotations(ctx, p);
+    if (!p)
+        return -1;
     if (*p != '\0')
         goto invalid;
     if (sec == 60)
@@ -76212,7 +79429,7 @@ static MBJSValue temporal_plaintime_round(MBJSContext *ctx, MBJSValueConst this_
         return MBJS_EXCEPTION;
     if (!argc)
         return MBJS_ThrowTypeError(ctx, "options is required");
-    options = temporal_get_options(ctx, argv[0]);
+    options = temporal_get_round_options(ctx, argv[0], "smallestUnit");
     if (MBJS_IsException(options))
         return options;
     if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &smallest) ||
@@ -76234,6 +79451,29 @@ static MBJSValue temporal_plaintime_round(MBJSContext *ctx, MBJSValueConst this_
     memcpy(f, cur, sizeof(f));
     temporal_plaintime_set_sec_ns(f, sec, ns);
     return temporal_plaintime_new(ctx, f);
+}
+
+static MBJSValue temporal_plaintime_to_plain_datetime(MBJSContext *ctx,
+                                                      MBJSValueConst this_val,
+                                                      int argc,
+                                                      MBJSValueConst *argv)
+{
+    int64_t *cur = temporal_plaintime_opaque(ctx, this_val);
+    MBJSValue r;
+    int64_t days;
+
+    if (!cur)
+        return MBJS_EXCEPTION;
+    if (argc < 1 || MBJS_IsUndefined(argv[0]))
+        return MBJS_ThrowTypeError(ctx, "date argument is required");
+    r = temporal_plaindate_from_value(ctx, argv[0], TEMPORAL_OVERFLOW_CONSTRAIN,
+                                      &days);
+    if (MBJS_IsException(r))
+        return r;
+    return temporal_plaindatetime_new(ctx, days,
+                                      cur[0] * 3600 + cur[1] * 60 + cur[2],
+                                      (int32_t)(cur[3] * 1000000 + cur[4] * 1000 +
+                                                cur[5]));
 }
 
 static MBJSValue temporal_plaintime_equals(MBJSContext *ctx, MBJSValueConst this_val,
@@ -76395,6 +79635,7 @@ static const MBJSCFunctionListEntry temporal_plaintime_proto_funcs[] = {
     MBJS_CFUNC_DEF("toString", 0, temporal_plaintime_to_string),
     MBJS_CFUNC_DEF("toLocaleString", 0, temporal_plaintime_to_locale_string),
     MBJS_CFUNC_DEF("toJSON", 0, temporal_plaintime_to_json),
+    MBJS_CFUNC_DEF("toPlainDateTime", 1, temporal_plaintime_to_plain_datetime),
     MBJS_CFUNC_DEF("valueOf", 0, temporal_plaintime_value_of),
     MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Temporal.PlainTime",
                          MBJS_PROP_CONFIGURABLE),
@@ -76576,18 +79817,9 @@ static int temporal_parse_date_time_fields(MBJSContext *ctx, const char *str,
             out->offset_sec = osign * (oh * 3600 + om * 60 + os);
         }
     }
-    while (*p == '[') {
-        const char *q = strchr(p + 1, ']');
-        if (!q || q == p + 1)
-            goto error;
-        if (q - (p + 1) > 5 && memcmp(p + 1, "u-ca=", 5) == 0) {
-            if (!(q - (p + 6) == 7 && memcmp(p + 6, "iso8601", 7) == 0)) {
-                MBJS_ThrowRangeError(ctx, "only the iso8601 calendar is supported");
-                return -1;
-            }
-        }
-        p = q + 1;
-    }
+    p = temporal_skip_annotations(ctx, p);
+    if (!p)
+        return -1;
     if (*p != '\0')
         goto error;
     out->year = year;
@@ -76623,7 +79855,7 @@ static int temporal_date_days_from_fields(MBJSContext *ctx, int64_t y,
         return -1;
     }
     days = intl_days_from_civil((int)y, (int)m, (int)d);
-    if (days > TEMPORAL_MAX_DAYS || days < -TEMPORAL_MAX_DAYS) {
+    if (days > TEMPORAL_MAX_DAYS || days < TEMPORAL_MIN_DAYS) {
         MBJS_ThrowRangeError(ctx, "date value is outside the supported range");
         return -1;
     }
@@ -76631,14 +79863,35 @@ static int temporal_date_days_from_fields(MBJSContext *ctx, int64_t y,
     return 0;
 }
 
-static int temporal_check_calendar(MBJSContext *ctx, MBJSValueConst v)
+static int temporal_ieq_n(const char *a, const char *b, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        unsigned char ca = (unsigned char)a[i], cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z')
+            ca += 32;
+        if (cb >= 'A' && cb <= 'Z')
+            cb += 32;
+        if (ca != cb)
+            return 0;
+    }
+    return 1;
+}
+
+static int temporal_ieq(const char *a, const char *b)
+{
+    size_t n = strlen(b);
+    if (strlen(a) != n)
+        return 0;
+    return temporal_ieq_n(a, b, n);
+}
+
+static int temporal_calendar_id_ok(MBJSContext *ctx, MBJSValueConst v)
 {
     MBJSValue s;
     const char *str;
-    bool ok;
+    int ok;
 
-    if (MBJS_IsUndefined(v))
-        return 0;
     s = MBJS_ToString(ctx, v);
     if (MBJS_IsException(s))
         return -1;
@@ -76646,13 +79899,50 @@ static int temporal_check_calendar(MBJSContext *ctx, MBJSValueConst v)
     MBJS_FreeValue(ctx, s);
     if (!str)
         return -1;
-    ok = strcmp(str, "iso8601") == 0;
+    ok = temporal_ieq(str, "iso8601");
     MBJS_FreeCString(ctx, str);
     if (!ok) {
         MBJS_ThrowRangeError(ctx, "only the iso8601 calendar is supported");
         return -1;
     }
     return 0;
+}
+
+static int temporal_check_calendar(MBJSContext *ctx, MBJSValueConst v)
+{
+    MBJSValue s;
+    int ret;
+
+    if (MBJS_IsUndefined(v))
+        return 0;
+    if (MBJS_IsNull(v)) {
+        MBJS_ThrowTypeError(ctx, "calendar cannot be null");
+        return -1;
+    }
+    if (MBJS_IsObject(v)) {
+        s = MBJS_GetPropertyStr(ctx, v, "calendar");
+        if (MBJS_IsException(s))
+            return -1;
+        if (MBJS_IsUndefined(s)) {
+            MBJS_FreeValue(ctx, s);
+            s = MBJS_GetPropertyStr(ctx, v, "calendarId");
+            if (MBJS_IsException(s))
+                return -1;
+        }
+        if (MBJS_IsUndefined(s)) {
+            MBJS_FreeValue(ctx, s);
+            MBJS_ThrowTypeError(ctx, "calendar property is required");
+            return -1;
+        }
+        ret = temporal_check_calendar(ctx, s);
+        MBJS_FreeValue(ctx, s);
+        return ret;
+    }
+    if (!MBJS_IsString(v)) {
+        MBJS_ThrowTypeError(ctx, "calendar must be a string or object");
+        return -1;
+    }
+    return temporal_calendar_id_ok(ctx, v);
 }
 
 static int temporal_month_code_to_month(MBJSContext *ctx, const char *s, int *pm)
@@ -77033,6 +80323,20 @@ static MBJSValue temporal_plaindate_with(MBJSContext *ctx, MBJSValueConst this_v
     return temporal_plaindate_new(ctx, days);
 }
 
+static MBJSValue temporal_plaindate_with_calendar(MBJSContext *ctx, MBJSValueConst this_val,
+                                                  int argc, MBJSValueConst *argv)
+{
+    TemporalPlainDateValue *d = temporal_plaindate_opaque(ctx, this_val);
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (argc < 1 || MBJS_IsUndefined(argv[0]))
+        return MBJS_ThrowTypeError(ctx, "calendar is required");
+    if (temporal_check_calendar(ctx, argv[0]))
+        return MBJS_EXCEPTION;
+    return temporal_plaindate_new(ctx, d->days);
+}
+
 static int64_t temporal_balance_year_month(int64_t *pyear, int64_t month)
 {
     int64_t carry = temporal_floor_div(month - 1, 12);
@@ -77088,7 +80392,7 @@ static MBJSValue temporal_plaindate_add_subtract(MBJSContext *ctx,
     days = intl_days_from_civil((int)y2, (int)m2, (int)day2) +
            ((int64_t)dur.v[TD_WEEKS] * 7 + (int64_t)dur.v[TD_DAYS]) * sign +
            day_delta;
-    if (days > TEMPORAL_MAX_DAYS || days < -TEMPORAL_MAX_DAYS)
+    if (days > TEMPORAL_MAX_DAYS || days < TEMPORAL_MIN_DAYS)
         return MBJS_ThrowRangeError(ctx, "date value is outside the supported range");
     return temporal_plaindate_new(ctx, days);
 }
@@ -77205,7 +80509,7 @@ static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
         int u;
         if (temporal_get_unit_option(ctx, options, "largestUnit", true, &u))
             goto fail;
-        largest = u == -2 ? TD_DAYS : u;
+        largest = u;
         if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &u))
             goto fail;
         smallest = u;
@@ -77220,10 +80524,16 @@ static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
     }
     MBJS_FreeValue(ctx, options);
     (void)overflow;
-    if (largest > TD_DAYS || largest < TD_YEARS)
+    if (largest != -2 && (largest > TD_DAYS || largest < TD_YEARS))
         return MBJS_ThrowRangeError(ctx, "invalid largestUnit for Temporal.PlainDate");
     if (smallest != -1 && (smallest > TD_DAYS || smallest < TD_YEARS))
         return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for Temporal.PlainDate");
+    if (smallest != -1 && largest != -2 && smallest < largest)
+        return MBJS_ThrowRangeError(ctx, "smallestUnit must be smaller than largestUnit");
+    if (largest == -2)
+        largest = smallest != -1 && smallest < TD_DAYS ? smallest : TD_DAYS;
+    if (smallest != -1 && temporal_validate_increment(ctx, (int)smallest, inc))
+        return MBJS_EXCEPTION;
     temporal_date_fields_from_days(d->days, &ay, &am, &ad);
     temporal_date_fields_from_days(other_days, &by, &bm, &bd);
     if (since) {
@@ -77277,6 +80587,10 @@ static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
                 years--;
                 months += 12;
             }
+            if (largest == TD_MONTHS) {
+                months += years * 12;
+                years = 0;
+            }
         }
         if (largest == TD_WEEKS) {
             weeks = days / 7;
@@ -77299,8 +80613,12 @@ static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
                 int64_t total_months = years * 12 + months;
                 int64_t inc_months = smallest == TD_YEARS ? 12 * inc : inc;
                 total_months = temporal_round_scalar(total_months, inc_months, (int)mode);
-                years = total_months / 12;
-                months = total_months % 12;
+                if (largest == TD_YEARS) {
+                    years = total_months / 12;
+                    months = total_months % 12;
+                } else {
+                    months = total_months;
+                }
             }
         }
         if (dir < 0) {
@@ -77465,6 +80783,15 @@ static MBJSValue temporal_plaindate_to_plain_datetime(MBJSContext *ctx,
                                                       MBJSValueConst this_val,
                                                       int argc,
                                                       MBJSValueConst *argv);
+static MBJSValue temporal_plaindate_to_year_month(MBJSContext *ctx,
+                                                  MBJSValueConst this_val,
+                                                  int argc, MBJSValueConst *argv);
+static MBJSValue temporal_plaindate_to_month_day(MBJSContext *ctx,
+                                                 MBJSValueConst this_val,
+                                                 int argc, MBJSValueConst *argv);
+static MBJSValue temporal_plaindate_to_zoned(MBJSContext *ctx,
+                                             MBJSValueConst this_val,
+                                             int argc, MBJSValueConst *argv);
 
 static const MBJSCFunctionListEntry temporal_plaindate_proto_funcs[] = {
     MBJS_CGETSET_MAGIC_DEF("year", temporal_plaindate_get_field, NULL, 0),
@@ -77483,6 +80810,7 @@ static const MBJSCFunctionListEntry temporal_plaindate_proto_funcs[] = {
     MBJS_CGETSET_MAGIC_DEF("monthsInYear", temporal_plaindate_get_field, NULL, 13),
     MBJS_CGETSET_MAGIC_DEF("inLeapYear", temporal_plaindate_get_field, NULL, 14),
     MBJS_CFUNC_DEF("with", 1, temporal_plaindate_with),
+    MBJS_CFUNC_DEF("withCalendar", 1, temporal_plaindate_with_calendar),
     MBJS_CFUNC_DEF("add", 1, temporal_plaindate_add),
     MBJS_CFUNC_DEF("subtract", 1, temporal_plaindate_subtract),
     MBJS_CFUNC_DEF("until", 1, temporal_plaindate_until),
@@ -77493,6 +80821,9 @@ static const MBJSCFunctionListEntry temporal_plaindate_proto_funcs[] = {
     MBJS_CFUNC_DEF("toJSON", 0, temporal_plaindate_to_json),
     MBJS_CFUNC_DEF("valueOf", 0, temporal_plaindate_value_of),
     MBJS_CFUNC_DEF("toPlainDateTime", 0, temporal_plaindate_to_plain_datetime),
+    MBJS_CFUNC_DEF("toPlainYearMonth", 0, temporal_plaindate_to_year_month),
+    MBJS_CFUNC_DEF("toPlainMonthDay", 0, temporal_plaindate_to_month_day),
+    MBJS_CFUNC_DEF("toZonedDateTime", 1, temporal_plaindate_to_zoned),
     MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Temporal.PlainDate",
                          MBJS_PROP_CONFIGURABLE),
 };
@@ -77620,6 +80951,88 @@ static MBJSValue temporal_plaindate_to_plain_datetime(MBJSContext *ctx,
                                       (int32_t)(f[3] * 1000000 + f[4] * 1000 + f[5]));
 }
 
+static MBJSValue temporal_plaindate_to_year_month(MBJSContext *ctx,
+                                                  MBJSValueConst this_val,
+                                                  int argc, MBJSValueConst *argv)
+{
+    TemporalPlainDateValue *d = temporal_plaindate_opaque(ctx, this_val);
+    int64_t y, m, dd;
+
+    (void)argc;
+    (void)argv;
+    if (!d)
+        return MBJS_EXCEPTION;
+    temporal_date_fields_from_days(d->days, &y, &m, &dd);
+    return temporal_plainyearmonth_new(ctx, y, m, dd);
+}
+
+static MBJSValue temporal_plaindate_to_month_day(MBJSContext *ctx,
+                                                 MBJSValueConst this_val,
+                                                 int argc, MBJSValueConst *argv)
+{
+    TemporalPlainDateValue *d = temporal_plaindate_opaque(ctx, this_val);
+    int64_t y, m, dd;
+
+    (void)argc;
+    (void)argv;
+    if (!d)
+        return MBJS_EXCEPTION;
+    temporal_date_fields_from_days(d->days, &y, &m, &dd);
+    return temporal_plainmonthday_new(ctx, m, dd, y);
+}
+
+static MBJSValue temporal_plaindate_to_zoned(MBJSContext *ctx,
+                                             MBJSValueConst this_val,
+                                             int argc, MBJSValueConst *argv)
+{
+    TemporalPlainDateValue *d = temporal_plaindate_opaque(ctx, this_val);
+    TemporalTimeZoneValue tz;
+    MBJSValue tzv;
+    int64_t f[6] = { 0, 0, 0, 0, 0, 0 }, wall, sec;
+    int32_t ns;
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (!argc || MBJS_IsUndefined(argv[0]))
+        return MBJS_ThrowTypeError(ctx, "timeZone is required");
+    if (MBJS_IsObject(argv[0])) {
+        MBJSValue pt;
+        tzv = MBJS_GetPropertyStr(ctx, argv[0], "timeZone");
+        if (MBJS_IsException(tzv))
+            return tzv;
+        if (MBJS_IsUndefined(tzv)) {
+            MBJS_FreeValue(ctx, tzv);
+            return MBJS_ThrowTypeError(ctx, "timeZone property is required");
+        }
+        pt = MBJS_GetPropertyStr(ctx, argv[0], "plainTime");
+        if (MBJS_IsException(pt)) {
+            MBJS_FreeValue(ctx, tzv);
+            return pt;
+        }
+        if (!MBJS_IsUndefined(pt) &&
+            temporal_plaintime_from_value(ctx, pt, TEMPORAL_OVERFLOW_CONSTRAIN, f)) {
+            MBJS_FreeValue(ctx, tzv);
+            MBJS_FreeValue(ctx, pt);
+            return MBJS_EXCEPTION;
+        }
+        MBJS_FreeValue(ctx, pt);
+    } else {
+        tzv = MBJS_DupValue(ctx, argv[0]);
+    }
+    if (temporal_tz_parse(ctx, tzv, &tz)) {
+        MBJS_FreeValue(ctx, tzv);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, tzv);
+    wall = d->days * TEMPORAL_DAY_SEC + f[0] * 3600 + f[1] * 60 + f[2];
+    ns = (int32_t)(f[3] * 1000000 + f[4] * 1000 + f[5]);
+    if (temporal_zdt_resolve(ctx, &tz, wall, 0, &sec))
+        return MBJS_EXCEPTION;
+    if (!temporal_in_range(sec, ns))
+        return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
+    return temporal_zdt_create(ctx, sec, ns, &tz);
+}
+
 static TemporalPlainDateTimeValue *temporal_plaindatetime_opaque(MBJSContext *ctx,
                                                                   MBJSValueConst v)
 {
@@ -77637,8 +81050,13 @@ static void temporal_plaindatetime_finalizer(MBJSRuntime *rt, MBJSValueConst val
 static int temporal_plaindatetime_check(MBJSContext *ctx, int64_t days,
                                          int64_t sec, int64_t ns)
 {
-    if (days > TEMPORAL_MAX_DAYS || days < -TEMPORAL_MAX_DAYS || sec < 0 ||
-        sec >= TEMPORAL_DAY_SEC || ns < 0 || ns >= TEMPORAL_NS_PER_SEC) {
+    int bad = days > TEMPORAL_MAX_DAYS || days < TEMPORAL_MIN_DAYS ||
+              sec < 0 || sec >= TEMPORAL_DAY_SEC || ns < 0 ||
+              ns >= TEMPORAL_NS_PER_SEC;
+
+    if (!bad && days == TEMPORAL_MIN_DAYS && sec == 0 && ns == 0)
+        bad = 1;
+    if (bad) {
         MBJS_ThrowRangeError(ctx, "date/time value is outside the supported range");
         return -1;
     }
@@ -77702,6 +81120,8 @@ static MBJSValue temporal_plaindatetime_from_value(MBJSContext *ctx,
             return MBJS_EXCEPTION;
         *psec = f.sec;
         *pns = (int32_t)f.ns;
+        if (temporal_plaindatetime_check(ctx, *pdays, *psec, *pns))
+            return MBJS_EXCEPTION;
         return MBJS_UNDEFINED;
     }
     if (MBJS_IsObject(v)) {
@@ -78048,7 +81468,7 @@ static MBJSValue temporal_plaindatetime_add_subtract(MBJSContext *ctx,
     total_ns -= temporal_floor_div(total_ns, TEMPORAL_NS_PER_DAY) * TEMPORAL_NS_PER_DAY;
     new_sec = total_ns / TEMPORAL_NS_PER_SEC;
     new_ns = (int32_t)(total_ns % TEMPORAL_NS_PER_SEC);
-    if (days > TEMPORAL_MAX_DAYS || days < -TEMPORAL_MAX_DAYS)
+    if (days > TEMPORAL_MAX_DAYS || days < TEMPORAL_MIN_DAYS)
         return MBJS_ThrowRangeError(ctx, "date/time value is outside the supported range");
     return temporal_plaindatetime_new(ctx, days, new_sec, new_ns);
 }
@@ -78094,7 +81514,7 @@ static MBJSValue temporal_plaindatetime_until_since(MBJSContext *ctx,
         int u;
         if (temporal_get_unit_option(ctx, options, "largestUnit", true, &u))
             goto fail;
-        largest = u == -2 ? TD_DAYS : u;
+        largest = u;
         if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &u))
             goto fail;
         smallest = u;
@@ -78108,12 +81528,16 @@ static MBJSValue temporal_plaindatetime_until_since(MBJSContext *ctx,
         }
     }
     MBJS_FreeValue(ctx, options);
-    if (largest > TD_NS || largest < TD_YEARS)
+    if (largest != -2 && (largest > TD_NS || largest < TD_YEARS))
         return MBJS_ThrowRangeError(ctx, "invalid largestUnit for Temporal.PlainDateTime");
     if (smallest != -1 && (smallest > TD_NS || smallest < TD_YEARS))
         return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for Temporal.PlainDateTime");
-    if (smallest != -1 && smallest < largest)
-        largest = smallest;
+    if (smallest != -1 && largest != -2 && smallest < largest)
+        return MBJS_ThrowRangeError(ctx, "smallestUnit must be smaller than largestUnit");
+    if (largest == -2)
+        largest = smallest != -1 && smallest < TD_DAYS ? smallest : TD_DAYS;
+    if (smallest != -1 && temporal_validate_increment(ctx, (int)smallest, inc))
+        return MBJS_EXCEPTION;
     {
         int64_t a_days = t->days, a_sec = t->sec;
         int32_t a_ns = t->ns;
@@ -78289,10 +81713,12 @@ static MBJSValue temporal_plaindatetime_round(MBJSContext *ctx,
 
     if (!t)
         return MBJS_EXCEPTION;
-    if (!argc || !MBJS_IsObject(argv[0]))
+    if (!argc)
         return MBJS_ThrowTypeError(ctx,
             "options is required for Temporal.PlainDateTime.prototype.round");
-    options = MBJS_DupValue(ctx, argv[0]);
+    options = temporal_get_round_options(ctx, argv[0], "smallestUnit");
+    if (MBJS_IsException(options))
+        return options;
     {
         int u;
         if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &u)) {
@@ -78528,6 +81954,22 @@ static MBJSValue temporal_plaindatetime_to_zoned(MBJSContext *ctx, MBJSValueCons
     return temporal_zdt_create(ctx, sec, d->ns, &tz);
 }
 
+static MBJSValue temporal_plaindatetime_with_calendar(MBJSContext *ctx,
+                                                      MBJSValueConst this_val,
+                                                      int argc,
+                                                      MBJSValueConst *argv)
+{
+    TemporalPlainDateTimeValue *d = temporal_plaindatetime_opaque(ctx, this_val);
+
+    if (!d)
+        return MBJS_EXCEPTION;
+    if (argc < 1 || MBJS_IsUndefined(argv[0]))
+        return MBJS_ThrowTypeError(ctx, "calendar is required");
+    if (temporal_check_calendar(ctx, argv[0]))
+        return MBJS_EXCEPTION;
+    return temporal_plaindatetime_new(ctx, d->days, d->sec, d->ns);
+}
+
 static const MBJSCFunctionListEntry temporal_plaindatetime_proto_funcs[] = {
     MBJS_CGETSET_MAGIC_DEF("year", temporal_plaindatetime_get_field, NULL, 0),
     MBJS_CGETSET_MAGIC_DEF("month", temporal_plaindatetime_get_field, NULL, 1),
@@ -78553,6 +81995,7 @@ static const MBJSCFunctionListEntry temporal_plaindatetime_proto_funcs[] = {
     MBJS_CFUNC_DEF("with", 1, temporal_plaindatetime_with),
     MBJS_CFUNC_DEF("withPlainTime", 0, temporal_plaindatetime_with_plain_time),
     MBJS_CFUNC_DEF("withPlainDate", 1, temporal_plaindatetime_with_plain_date),
+    MBJS_CFUNC_DEF("withCalendar", 1, temporal_plaindatetime_with_calendar),
     MBJS_CFUNC_DEF("toZonedDateTime", 1, temporal_plaindatetime_to_zoned),
     MBJS_CFUNC_DEF("toPlainDate", 0, temporal_plaindatetime_to_plain_date),
     MBJS_CFUNC_DEF("toPlainTime", 0, temporal_plaindatetime_to_plain_time),
@@ -78589,27 +82032,6 @@ typedef struct {
 static MBJSClassID temporal_plainyearmonth_class_id;
 static MBJSClassID temporal_plainmonthday_class_id;
 
-static int temporal_check_calendar_annotation(MBJSContext *ctx, const char *p)
-{
-    while (*p == '[') {
-        const char *q = strchr(p + 1, ']');
-        if (!q || q == p + 1)
-            goto error;
-        if (q - (p + 1) > 5 && memcmp(p + 1, "u-ca=", 5) == 0) {
-            if (!(q - (p + 6) == 7 && memcmp(p + 6, "iso8601", 7) == 0)) {
-                MBJS_ThrowRangeError(ctx, "only the iso8601 calendar is supported");
-                return -1;
-            }
-        }
-        p = q + 1;
-    }
-    if (*p != '\0')
-        goto error;
-    return 0;
-error:
-    MBJS_ThrowRangeError(ctx, "invalid RFC 9557 string");
-    return -1;
-}
 
 static int temporal_parse_year_month(MBJSContext *ctx, const char *str,
                                      int64_t *py, int64_t *pm, int64_t *pday)
@@ -78655,8 +82077,12 @@ static int temporal_parse_year_month(MBJSContext *ctx, const char *str,
             MBJS_ThrowRangeError(ctx, "UTC designator is not valid here");
             return -1;
         }
-    } else if (temporal_check_calendar_annotation(ctx, p)) {
-        return -1;
+    } else {
+        p = temporal_skip_annotations(ctx, p);
+        if (!p)
+            return -1;
+        if (*p != '\0')
+            goto error;
     }
     *py = year;
     *pm = month;
@@ -78696,8 +82122,12 @@ static int temporal_parse_month_day(MBJSContext *ctx, const char *str,
                 MBJS_ThrowRangeError(ctx, "UTC designator is not valid here");
                 return -1;
             }
-        } else if (temporal_check_calendar_annotation(ctx, p)) {
-            return -1;
+        } else {
+            p = temporal_skip_annotations(ctx, p);
+            if (!p)
+                return -1;
+            if (*p != '\0')
+                goto error;
         }
         *pm = month;
         *pd = day;
@@ -79023,7 +82453,8 @@ static MBJSValue temporal_plainyearmonth_from_value(MBJSContext *ctx,
                                                     int64_t *py, int64_t *pm,
                                                     int64_t *prefday)
 {
-    TemporalPlainYearMonthValue *other = temporal_plainyearmonth_opaque(ctx, v);
+    TemporalPlainYearMonthValue *other = MBJS_IsObject(v)
+        ? MBJS_GetOpaque(v, temporal_plainyearmonth_class_id) : NULL;
 
     if (other) {
         *py = other->year;
@@ -79186,7 +82617,7 @@ static MBJSValue temporal_plainyearmonth_add_subtract(MBJSContext *ctx,
     days = intl_days_from_civil((int)y2, (int)m2, (int)start_day) +
            ((int64_t)dur.v[TD_WEEKS] * 7 + (int64_t)dur.v[TD_DAYS]) * sign +
            dsec / TEMPORAL_DAY_SEC;
-    if (days > TEMPORAL_MAX_DAYS || days < -TEMPORAL_MAX_DAYS)
+    if (days > TEMPORAL_MAX_DAYS || days < TEMPORAL_MIN_DAYS)
         return MBJS_ThrowRangeError(ctx, "date value is outside the supported range");
     {
         int64_t ry, rm, rd;
@@ -79251,6 +82682,10 @@ static MBJSValue temporal_plainyearmonth_until_since(MBJSContext *ctx,
         return MBJS_ThrowRangeError(ctx, "invalid largestUnit for Temporal.PlainYearMonth");
     if (smallest != -1 && (smallest < TD_YEARS || smallest > TD_MONTHS))
         return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for Temporal.PlainYearMonth");
+    if (smallest != -1 && largest != -2 && smallest < largest)
+        return MBJS_ThrowRangeError(ctx, "smallestUnit must be smaller than largestUnit");
+    if (smallest != -1 && temporal_validate_increment(ctx, (int)smallest, inc))
+        return MBJS_EXCEPTION;
     total = (by - v->year) * 12 + (bm - v->month);
     if (since) {
         total = -total;
@@ -79521,7 +82956,8 @@ static MBJSValue temporal_plainmonthday_from_value(MBJSContext *ctx,
                                                    int overflow, int64_t *pm,
                                                    int64_t *pd, int64_t *prefyear)
 {
-    TemporalPlainMonthDayValue *other = temporal_plainmonthday_opaque(ctx, v);
+    TemporalPlainMonthDayValue *other = MBJS_IsObject(v)
+        ? MBJS_GetOpaque(v, temporal_plainmonthday_class_id) : NULL;
 
     if (other) {
         *pm = other->month;
@@ -80368,20 +83804,9 @@ static int temporal_zdt_disamb_mode(MBJSContext *ctx, MBJSValueConst options, in
 
 static int temporal_zdt_check_calendar(MBJSContext *ctx, MBJSValueConst v)
 {
-    const char *s;
-    int ret = 0;
-
     if (MBJS_IsUndefined(v))
         return 0;
-    s = MBJS_ToCString(ctx, v);
-    if (!s)
-        return -1;
-    if (strcmp(s, "iso8601")) {
-        MBJS_ThrowRangeError(ctx, "unsupported calendar: %s (only iso8601)", s);
-        ret = -1;
-    }
-    MBJS_FreeCString(ctx, s);
-    return ret;
+    return temporal_check_calendar(ctx, v);
 }
 
 static int temporal_get_string_option(MBJSContext *ctx, MBJSValueConst options,
@@ -80410,6 +83835,52 @@ static int temporal_get_string_option(MBJSContext *ctx, MBJSValueConst options,
     return 0;
 }
 
+static int temporal_validate_annotations(MBJSContext *ctx, const char *str)
+{
+    const char *p = strchr(str, '[');
+    int seen_tz = 0, seen_cal = 0, seen_kv = 0, cal_crit = 0;
+
+    while (p && *p == '[') {
+        const char *q = strchr(p + 1, ']');
+        const char *k;
+        int len, crit, i;
+
+        if (!q || q == p + 1)
+            goto invalid;
+        k = p + 1;
+        len = (int)(q - k);
+        crit = len > 0 && *k == '!';
+        if (crit) {
+            k++;
+            len--;
+        }
+        if (memchr(k, '=', len) == NULL) {
+            if (seen_tz || seen_kv)
+                goto invalid;
+            seen_tz = 1;
+        } else {
+            for (i = 0; i < len && k[i] != '='; i++) {
+                if (k[i] >= 'A' && k[i] <= 'Z')
+                    goto invalid;
+            }
+            if (len >= 5 && temporal_ieq_n(k, "u-ca=", 5)) {
+                if (seen_cal && (crit || cal_crit))
+                    goto invalid;
+                seen_cal = 1;
+                cal_crit |= crit;
+            } else if (crit) {
+                goto invalid;
+            }
+            seen_kv = 1;
+        }
+        p = q + 1;
+    }
+    return 0;
+invalid:
+    MBJS_ThrowRangeError(ctx, "invalid RFC 9557 string");
+    return -1;
+}
+
 static int temporal_zdt_split_zone(const char *str, char *zone, int zlen,
                                        char *clean, int clen)
 {
@@ -80421,7 +83892,7 @@ static int temporal_zdt_split_zone(const char *str, char *zone, int zlen,
         const char *q = strchr(p, ']');
         if (!q)
             break;
-        if (strncmp(p + 1, "u-ca=", 5)) {
+        if (!has && memchr(p + 1, '=', q - p - 1) == NULL) {
             zb = p;
             ze = q;
             has = 1;
@@ -80473,6 +83944,8 @@ static MBJSValue temporal_zdt_parse_string(MBJSContext *ctx, const char *str)
     char zone[128], clean[256];
     int has_zone, has_offset, offset_sec;
 
+    if (temporal_validate_annotations(ctx, str))
+        return MBJS_EXCEPTION;
     has_zone = temporal_zdt_split_zone(str, zone, sizeof(zone), clean, sizeof(clean));
     memset(&f, 0, sizeof(f));
     if (temporal_parse_date_time_fields(ctx, clean, &f))
@@ -80515,6 +83988,17 @@ static MBJSValue temporal_zdt_from_bag(MBJSContext *ctx, MBJSValueConst v)
     tzv = MBJS_GetPropertyStr(ctx, v, "timeZone");
     if (MBJS_IsException(tzv))
         return tzv;
+    calv = MBJS_GetPropertyStr(ctx, v, "calendar");
+    if (MBJS_IsException(calv)) {
+        MBJS_FreeValue(ctx, tzv);
+        return calv;
+    }
+    if (temporal_zdt_check_calendar(ctx, calv)) {
+        MBJS_FreeValue(ctx, calv);
+        MBJS_FreeValue(ctx, tzv);
+        return MBJS_EXCEPTION;
+    }
+    MBJS_FreeValue(ctx, calv);
     if (MBJS_IsUndefined(tzv)) {
         MBJS_FreeValue(ctx, tzv);
         return MBJS_ThrowTypeError(ctx, "Must specify time zone.");
@@ -80524,14 +84008,6 @@ static MBJSValue temporal_zdt_from_bag(MBJSContext *ctx, MBJSValueConst v)
         return MBJS_EXCEPTION;
     }
     MBJS_FreeValue(ctx, tzv);
-    calv = MBJS_GetPropertyStr(ctx, v, "calendar");
-    if (MBJS_IsException(calv))
-        return calv;
-    if (temporal_zdt_check_calendar(ctx, calv)) {
-        MBJS_FreeValue(ctx, calv);
-        return MBJS_EXCEPTION;
-    }
-    MBJS_FreeValue(ctx, calv);
     if (temporal_resolve_date_fields(ctx, v, overflow, NULL, true, &y, &m, &dd))
         return MBJS_EXCEPTION;
     if (temporal_resolve_time_fields(ctx, v, overflow, NULL, tf))
@@ -81035,17 +84511,121 @@ static MBJSValue temporal_zdt_subtract(MBJSContext *ctx, MBJSValueConst this_val
     return temporal_zdt_add_subtract(ctx, this_val, argc, argv, -1);
 }
 
+static MBJSValue temporal_zdt_diff_fields(MBJSContext *ctx,
+                                          const TemporalZonedDateTimeValue *d,
+                                          int64_t t_sec, int32_t t_ns,
+                                          int largest, double *fields)
+{
+    int i;
+
+    for (i = 0; i < 10; i++)
+        fields[i] = 0;
+    if (largest >= TD_HOURS) {
+        MBJSValue rem;
+        TemporalDurationFields *rf;
+        int64_t dsec = t_sec - d->sec;
+        int32_t dns = t_ns - d->ns;
+        int64_t carry = temporal_floor_div(dns, TEMPORAL_NS_PER_SEC);
+
+        dsec += carry;
+        dns = (int32_t)(dns - carry * TEMPORAL_NS_PER_SEC);
+        rem = temporal_duration_from_diff(ctx, dsec, dns, largest);
+        if (MBJS_IsException(rem))
+            return rem;
+        rf = temporal_duration_opaque(ctx, rem);
+        for (i = 0; i < 10; i++)
+            fields[i] = rf->v[i];
+        MBJS_FreeValue(ctx, rem);
+    } else {
+        int64_t adays, asod, tdays, tsod, mid_sec;
+        int32_t mid_ns;
+        int64_t rns;
+        int64_t rsec;
+        MBJSValue pa, pb, popts, date_dur, mid;
+        MBJSValueConst args[2];
+        TemporalDurationFields *df;
+        TemporalZonedDateTimeValue *md;
+        double tmp[10];
+
+        temporal_zdt_local(d, &adays, &asod);
+        (void)asod;
+        tsod = t_sec + temporal_tz_offset_sec(&d->tz, t_sec);
+        tdays = temporal_floor_div(tsod, TEMPORAL_DAY_SEC);
+        pa = temporal_plaindate_new(ctx, adays);
+        if (MBJS_IsException(pa))
+            return pa;
+        pb = temporal_plaindate_new(ctx, tdays);
+        if (MBJS_IsException(pb)) {
+            MBJS_FreeValue(ctx, pa);
+            return pb;
+        }
+        popts = MBJS_NewObject(ctx);
+        if (MBJS_IsException(popts)) {
+            MBJS_FreeValue(ctx, pa);
+            MBJS_FreeValue(ctx, pb);
+            return popts;
+        }
+        MBJS_SetPropertyStr(ctx, popts, "largestUnit",
+                            MBJS_NewString(ctx,
+                                largest == TD_YEARS ? "year" :
+                                largest == TD_MONTHS ? "month" :
+                                largest == TD_WEEKS ? "week" : "day"));
+        args[0] = pb;
+        args[1] = popts;
+        date_dur = temporal_plaindate_until_since(ctx, pa, 2, args, 0);
+        MBJS_FreeValue(ctx, pa);
+        MBJS_FreeValue(ctx, pb);
+        MBJS_FreeValue(ctx, popts);
+        if (MBJS_IsException(date_dur))
+            return date_dur;
+        df = temporal_duration_opaque(ctx, date_dur);
+        for (i = 0; i < 10; i++)
+            fields[i] = df->v[i];
+        MBJS_FreeValue(ctx, date_dur);
+        mid = temporal_zdt_add_fields(ctx, d, fields, 1,
+                                      TEMPORAL_OVERFLOW_CONSTRAIN);
+        if (MBJS_IsException(mid))
+            return mid;
+        md = MBJS_GetOpaque(mid, temporal_zoneddatetime_class_id);
+        mid_sec = md->sec;
+        mid_ns = md->ns;
+        MBJS_FreeValue(ctx, mid);
+        rsec = t_sec - mid_sec;
+        rns = (int32_t)(t_ns - mid_ns);
+        {
+            int64_t carry = temporal_floor_div(rns, TEMPORAL_NS_PER_SEC);
+            rsec += carry;
+            rns = (int32_t)(rns - carry * TEMPORAL_NS_PER_SEC);
+        }
+        {
+            /* ponytail: borrow one whole day at a fixed 24h when date days and
+               time remainder disagree in sign; DST edge days off by up to an
+               hour. Upgrade: measure day length via add_fields. */
+            while (fields[TD_DAYS] != 0 && rsec != 0 &&
+                   ((fields[TD_DAYS] > 0) != (rsec > 0))) {
+                int64_t sgn = fields[TD_DAYS] > 0 ? 1 : -1;
+                fields[TD_DAYS] -= (double)sgn;
+                rsec += sgn * 86400;
+            }
+        }
+        temporal_duration_balance_time(rsec, rns, TD_HOURS, tmp);
+        for (i = TD_HOURS; i <= TD_NS; i++)
+            fields[i] = tmp[i];
+    }
+    return MBJS_UNDEFINED;
+}
+
 static MBJSValue temporal_zdt_until_since(MBJSContext *ctx, MBJSValueConst this_val,
                                           int argc, MBJSValueConst *argv, int since)
 {
     TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
     TemporalZonedDateTimeValue *b;
-    MBJSValue other, options, date_dur, mid;
-    int64_t largest = TD_HOURS;
-    int64_t adays, asod, bdays, bsod, dsec;
-    int32_t dns;
-    double fields[10] = { 0 };
-    int u;
+    MBJSValue other, options, ret;
+    int64_t largest = TD_HOURS, inc = 1;
+    int smallest = -1, mode = TEMPORAL_ROUND_TRUNC, u, smallest_given;
+    int64_t t_sec;
+    int32_t t_ns;
+    double fields[10];
 
     if (!d)
         return MBJS_EXCEPTION;
@@ -81058,111 +84638,144 @@ static MBJSValue temporal_zdt_until_since(MBJSContext *ctx, MBJSValueConst this_
         MBJS_FreeValue(ctx, other);
         return options;
     }
-    if (temporal_get_unit_option(ctx, options, "largestUnit", true, &u)) {
+    if (temporal_get_unit_option(ctx, options, "largestUnit", true, &u))
+        goto fail;
+    largest = u;
+    if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &u))
+        goto fail;
+    smallest = u;
+    if (temporal_get_increment_option(ctx, options, &inc) ||
+        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_TRUNC, &mode))
+        goto fail;
+    smallest_given = smallest != -1;
+    MBJS_FreeValue(ctx, options);
+    options = MBJS_UNDEFINED;
+    if (smallest != -1 && largest != -2 && smallest < largest) {
         MBJS_FreeValue(ctx, other);
-        MBJS_FreeValue(ctx, options);
+        return MBJS_ThrowRangeError(ctx, "smallestUnit larger than largestUnit");
+    }
+    if (smallest != -1 && temporal_validate_increment(ctx, smallest, inc)) {
+        MBJS_FreeValue(ctx, other);
         return MBJS_EXCEPTION;
     }
-    if (u != -2)
-        largest = u;
-    MBJS_FreeValue(ctx, options);
+    if (largest == -2)
+        largest = (smallest != -1 && smallest < TD_HOURS) ? smallest : TD_HOURS;
+    if (smallest == -1)
+        smallest = largest <= TD_DAYS ? TD_DAYS : TD_NS;
+    if (!smallest_given && temporal_validate_increment(ctx, smallest, inc)) {
+        MBJS_FreeValue(ctx, other);
+        return MBJS_EXCEPTION;
+    }
     if (since) {
         TemporalZonedDateTimeValue *tmp = d;
         d = b;
         b = tmp;
+        mode = temporal_negate_rounding_mode(mode);
     }
-    if (largest == TD_YEARS || largest == TD_MONTHS || largest == TD_WEEKS || largest == TD_DAYS) {
-        const char *uname = largest == TD_YEARS ? "year" : largest == TD_MONTHS ? "month" :
-                            largest == TD_WEEKS ? "week" : "day";
-        MBJSValue pa, pb, popts;
-        MBJSValueConst args[2];
-
-        temporal_zdt_local(d, &adays, &asod);
-        temporal_zdt_local(b, &bdays, &bsod);
-        (void)asod;
-        (void)bsod;
-        pa = temporal_plaindate_new(ctx, adays);
-        if (MBJS_IsException(pa)) {
-            MBJS_FreeValue(ctx, other);
-            return pa;
-        }
-        pb = temporal_plaindate_new(ctx, bdays);
-        if (MBJS_IsException(pb)) {
-            MBJS_FreeValue(ctx, other);
-            MBJS_FreeValue(ctx, pa);
-            return pb;
-        }
-        popts = MBJS_NewObject(ctx);
-        if (MBJS_IsException(popts)) {
-            MBJS_FreeValue(ctx, other);
-            MBJS_FreeValue(ctx, pa);
-            MBJS_FreeValue(ctx, pb);
-            return popts;
-        }
-        MBJS_SetPropertyStr(ctx, popts, "largestUnit", MBJS_NewString(ctx, uname));
-        args[0] = pb;
-        args[1] = popts;
-        date_dur = temporal_plaindate_until_since(ctx, pa, 2, args, 0);
-        MBJS_FreeValue(ctx, pa);
-        MBJS_FreeValue(ctx, pb);
-        MBJS_FreeValue(ctx, popts);
-        if (MBJS_IsException(date_dur)) {
-            MBJS_FreeValue(ctx, other);
-            return date_dur;
-        }
-        {
-            TemporalDurationFields *df = temporal_duration_opaque(ctx, date_dur);
-            memcpy(fields, df->v, sizeof(fields));
-        }
-        MBJS_FreeValue(ctx, date_dur);
-        mid = temporal_zdt_add_fields(ctx, d, fields, 1, TEMPORAL_OVERFLOW_CONSTRAIN);
-        if (MBJS_IsException(mid)) {
-            MBJS_FreeValue(ctx, other);
-            return mid;
-        }
-        {
-            TemporalZonedDateTimeValue *md = MBJS_GetOpaque(mid, temporal_zoneddatetime_class_id);
-            int64_t mid_sec = md->sec;
-            int32_t mid_ns = md->ns;
-            MBJSValue rem;
-            TemporalDurationFields *rf;
-
-            MBJS_FreeValue(ctx, mid);
-            dsec = b->sec - mid_sec;
-            dns = b->ns - mid_ns;
-            {
-                int64_t carry = temporal_floor_div(dns, TEMPORAL_NS_PER_SEC);
-                dsec += carry;
-                dns = (int32_t)(dns - carry * TEMPORAL_NS_PER_SEC);
-            }
-            rem = temporal_duration_from_diff(ctx, dsec, dns, TD_HOURS);
-            if (MBJS_IsException(rem)) {
-                MBJS_FreeValue(ctx, other);
-                return rem;
-            }
-            rf = temporal_duration_opaque(ctx, rem);
-            {
-                int i;
-                for (i = 0; i < 10; i++)
-                    fields[i] += rf->v[i];
-            }
-            MBJS_FreeValue(ctx, rem);
-        }
-    } else {
-        MBJSValue rem;
-        dsec = b->sec - d->sec;
-        dns = b->ns - d->ns;
-        {
+    t_sec = b->sec;
+    t_ns = b->ns;
+    if (smallest != -1) {
+        if (smallest >= TD_HOURS) {
+            int64_t dsec = t_sec - d->sec;
+            int64_t dns = (int64_t)(t_ns - d->ns);
             int64_t carry = temporal_floor_div(dns, TEMPORAL_NS_PER_SEC);
+
             dsec += carry;
             dns = (int32_t)(dns - carry * TEMPORAL_NS_PER_SEC);
+            temporal_round_parts(&dsec, &dns,
+                (int64_t)temporal_unit_ns(smallest) * inc, mode);
+            t_sec = d->sec + dsec;
+            t_ns = (int32_t)(d->ns + dns);
+            carry = temporal_floor_div(t_ns, TEMPORAL_NS_PER_SEC);
+            t_sec += carry;
+            t_ns = (int32_t)(t_ns - carry * TEMPORAL_NS_PER_SEC);
+        } else {
+            double b[10], f0[10], q, qr;
+            MBJSValue mid, next;
+            TemporalZonedDateTimeValue *md, *nd;
+            int64_t rsec, mid_sec, span_ns;
+            int32_t rns, mid_ns;
+            int dir, k;
+            TemporalDurationFields one, part;
+
+            if (!smallest_given && inc == 1) {
+                ret = temporal_zdt_diff_fields(ctx, d, t_sec, t_ns,
+                                               (int)largest, fields);
+                MBJS_FreeValue(ctx, other);
+                if (MBJS_IsException(ret))
+                    return ret;
+                return temporal_duration_create(ctx, fields);
+            }
+            ret = temporal_zdt_diff_fields(ctx, d, t_sec, t_ns, largest, b);
+            if (MBJS_IsException(ret)) {
+                MBJS_FreeValue(ctx, other);
+                return ret;
+            }
+            for (k = 0; k < 10; k++)
+                part.v[k] = k <= smallest ? b[k] : 0;
+            mid = temporal_zdt_add_fields(ctx, d, part.v, 1,
+                                          TEMPORAL_OVERFLOW_CONSTRAIN);
+            if (MBJS_IsException(mid)) {
+                MBJS_FreeValue(ctx, other);
+                return mid;
+            }
+            md = MBJS_GetOpaque(mid, temporal_zoneddatetime_class_id);
+            mid_sec = md->sec;
+            mid_ns = md->ns;
+            rsec = t_sec - mid_sec;
+            rns = (int32_t)(t_ns - mid_ns);
+            {
+                int64_t carry = temporal_floor_div(rns, TEMPORAL_NS_PER_SEC);
+                rsec += carry;
+                rns = (int32_t)(rns - carry * TEMPORAL_NS_PER_SEC);
+            }
+            dir = rsec != 0 ? (rsec > 0 ? 1 : -1) :
+                  rns > 0 ? 1 : rns < 0 ? -1 : 0;
+            q = 0;
+            if (dir != 0) {
+                for (k = 0; k < 10; k++)
+                    one.v[k] = 0;
+                one.v[smallest] = 1;
+                next = temporal_zdt_add_fields(ctx, md, one.v, dir,
+                                               TEMPORAL_OVERFLOW_CONSTRAIN);
+                if (MBJS_IsException(next)) {
+                    MBJS_FreeValue(ctx, mid);
+                    MBJS_FreeValue(ctx, other);
+                    return next;
+                }
+                nd = MBJS_GetOpaque(next, temporal_zoneddatetime_class_id);
+                span_ns = nd->sec - mid_sec;
+                MBJS_FreeValue(ctx, next);
+                if (span_ns < 0)
+                    span_ns = -span_ns;
+                q = ((double)rsec * 1e9 + (double)rns) /
+                    ((double)span_ns * 1e9);
+            }
+            MBJS_FreeValue(ctx, mid);
+            qr = temporal_round_number((double)b[smallest] + q,
+                                       (double)inc, mode);
+            for (k = 0; k < 10; k++)
+                f0[k] = k < smallest ? b[k] : 0;
+            f0[smallest] = qr;
+            if (smallest == TD_MONTHS) {
+                int64_t total = (int64_t)f0[TD_YEARS] * 12 +
+                                (int64_t)f0[TD_MONTHS];
+                f0[TD_YEARS] = (double)(total / 12);
+                f0[TD_MONTHS] = (double)(total % 12);
+            }
+            MBJS_FreeValue(ctx, other);
+            return temporal_duration_create(ctx, f0);
         }
-        rem = temporal_duration_from_diff(ctx, dsec, dns, largest);
-        MBJS_FreeValue(ctx, other);
-        return rem;
     }
+    ret = temporal_zdt_diff_fields(ctx, d, t_sec, t_ns, (int)largest, fields);
     MBJS_FreeValue(ctx, other);
+    if (MBJS_IsException(ret))
+        return ret;
     return temporal_duration_create(ctx, fields);
+fail:
+    MBJS_FreeValue(ctx, other);
+    MBJS_FreeValue(ctx, options);
+    return MBJS_EXCEPTION;
 }
 
 static MBJSValue temporal_zdt_until(MBJSContext *ctx, MBJSValueConst this_val,
@@ -81191,7 +84804,8 @@ static MBJSValue temporal_zdt_round(MBJSContext *ctx, MBJSValueConst this_val,
 
     if (!d)
         return MBJS_EXCEPTION;
-    options = temporal_get_options(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    options = temporal_get_round_options(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED,
+                                         "smallestUnit");
     if (MBJS_IsException(options))
         return options;
     if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &smallest) ||
@@ -86100,10 +89714,11 @@ static MBJSValue mbjs_atomics_isLockFree(MBJSContext *ctx,
                                      MBJSValueConst this_obj,
                                      int argc, MBJSValueConst *argv)
 {
-    int v, ret;
-    if (MBJS_ToInt32Sat(ctx, &v, argv[0]))
+    double d;
+    int ret;
+    if (MBJS_ToFloat64(ctx, &d, argv[0]))
         return MBJS_EXCEPTION;
-    ret = (v == 1 || v == 2 || v == 4 || v == 8);
+    ret = (d == 1 || d == 2 || d == 4 || d == 8);
     return mbjs_bool(ret);
 }
 
@@ -86192,9 +89807,9 @@ static MBJSValue mbjs_atomics_wait(MBJSContext *ctx,
        'ptr' value */
     mbjs_mutex_lock(&mbjs_atomics_mutex);
     if (size_log2 == 3) {
-        res = *(int64_t *)ptr != v;
+        res = atomic_load((_Atomic int64_t *)ptr) != v;
     } else {
-        res = *(int32_t *)ptr != v;
+        res = atomic_load((_Atomic int32_t *)ptr) != v;
     }
     if (res) {
         mbjs_mutex_unlock(&mbjs_atomics_mutex);
@@ -86211,7 +89826,10 @@ static MBJSValue mbjs_atomics_wait(MBJSContext *ctx,
         mbjs_cond_wait(&waiter->cond, &mbjs_atomics_mutex);
         ret = 0;
     } else {
-        ret = mbjs_cond_timedwait(&waiter->cond, &mbjs_atomics_mutex, timeout * 1e6 /* to ns */);
+        /* Windows waits take a 32-bit millisecond count; clamp like node */
+        if (timeout > 0x7fffffff)
+            timeout = 0x7fffffff;
+        ret = mbjs_cond_timedwait(&waiter->cond, &mbjs_atomics_mutex, (uint64_t)timeout * 1000000 /* to ns */);
     }
     if (waiter->linked)
         list_del(&waiter->link);
@@ -86280,6 +89898,139 @@ static MBJSValue mbjs_atomics_notify(MBJSContext *ctx,
     return mbjs_int32(n);
 }
 
+static MBJSValue mbjs_atomics_waitasync_result(MBJSContext *ctx,
+                                               int is_async,
+                                               MBJSValue value)
+{
+    MBJSValue obj = MBJS_NewObject(ctx);
+    if (MBJS_IsException(obj)) {
+        MBJS_FreeValue(ctx, value);
+        return obj;
+    }
+    if (MBJS_SetPropertyStr(ctx, obj, "async",
+                            MBJS_NewBool(ctx, is_async)) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        MBJS_FreeValue(ctx, value);
+        return MBJS_EXCEPTION;
+    }
+    if (MBJS_SetPropertyStr(ctx, obj, "value", value) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
+    return obj;
+}
+
+/* timer callback for Atomics.waitAsync: resolves the promise with
+   "timed-out"; func_data[0] is the promise resolve function */
+static MBJSValue mbjs_atomics_waitasync_timer(MBJSContext *ctx,
+                                              MBJSValueConst this_val,
+                                              int argc, MBJSValueConst *argv,
+                                              int magic, MBJSValueConst *func_data)
+{
+    MBJSValueConst args[1];
+    MBJSValue arg, ret;
+
+    arg = MBJS_NewString(ctx, "timed-out");
+    if (MBJS_IsException(arg))
+        return arg;
+    args[0] = arg;
+    ret = MBJS_Call(ctx, MBJS_UNDEFINED, func_data[0], 1, args);
+    MBJS_FreeValue(ctx, arg);
+    return ret;
+}
+
+static MBJSValue mbjs_atomics_waitAsync(MBJSContext *ctx,
+                                        MBJSValueConst this_obj,
+                                        int argc, MBJSValueConst *argv)
+{
+    int64_t v, timeout;
+    int32_t v32;
+    void *ptr;
+    uint64_t idx;
+    MBJSObject *p;
+    int size_log2, res;
+    double d;
+    MBJSValue resolving_funcs[2], promise, obj, tfn = MBJS_UNDEFINED, ms;
+    MBJSValueConst data[1], args[2];
+    MBJSValue set_timeout = MBJS_UNDEFINED;
+
+    p = mbjs_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 2);
+    if (!p)
+        return MBJS_EXCEPTION;
+    size_log2 = typed_array_size_log2(p->class_id);
+    if (size_log2 == 3) {
+        if (MBJS_ToBigInt64(ctx, &v, argv[2]))
+            return MBJS_EXCEPTION;
+    } else {
+        if (MBJS_ToInt32(ctx, &v32, argv[2]))
+            return MBJS_EXCEPTION;
+        v = v32;
+    }
+    if (MBJS_ToFloat64(ctx, &d, argv[3]))
+        return MBJS_EXCEPTION;
+    if (isnan(d) || d >= 0x1p63)
+        timeout = INT64_MAX;
+    else if (d < 0)
+        timeout = 0;
+    else
+        timeout = (int64_t)d;
+
+    /* check if an evil .valueOf has resized or detached the array */
+    if (idx >= p->u.array.count)
+        return MBJS_ThrowRangeError(ctx, "out-of-bound access");
+
+    ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
+    if (size_log2 == 3)
+        res = atomic_load((_Atomic int64_t *)ptr) != v;
+    else
+        res = atomic_load((_Atomic int32_t *)ptr) != v;
+    if (res)
+        return mbjs_atomics_waitasync_result(ctx, 0,
+                                             MBJS_NewString(ctx, "not-equal"));
+    if (timeout == 0)
+        return mbjs_atomics_waitasync_result(ctx, 0,
+                                             MBJS_NewString(ctx, "timed-out"));
+
+    promise = MBJS_NewPromiseCapability(ctx, resolving_funcs);
+    if (MBJS_IsException(promise))
+        return promise;
+    if (timeout != INT64_MAX) {
+        set_timeout = MBJS_GetPropertyStr(ctx, ctx->global_obj, "setTimeout");
+        if (!MBJS_IsException(set_timeout) &&
+            MBJS_IsFunction(ctx, set_timeout)) {
+            data[0] = resolving_funcs[0];
+            tfn = MBJS_NewCFunctionData(ctx, mbjs_atomics_waitasync_timer,
+                                        0, 0, 1, data);
+            if (MBJS_IsException(tfn))
+                goto fail;
+            ms = MBJS_NewInt32(ctx, timeout > 0x7fffffff ? 0x7fffffff
+                                                        : (int32_t)timeout);
+            if (MBJS_IsException(ms))
+                goto fail;
+            args[0] = tfn;
+            args[1] = ms;
+            obj = MBJS_Call(ctx, MBJS_UNDEFINED, set_timeout, 2, args);
+            MBJS_FreeValue(ctx, ms);
+            if (MBJS_IsException(obj))
+                goto fail;
+            MBJS_FreeValue(ctx, obj);
+            MBJS_FreeValue(ctx, tfn);
+            tfn = MBJS_UNDEFINED;
+        }
+    }
+    MBJS_FreeValue(ctx, set_timeout);
+    MBJS_FreeValue(ctx, resolving_funcs[0]);
+    MBJS_FreeValue(ctx, resolving_funcs[1]);
+    return mbjs_atomics_waitasync_result(ctx, 1, promise);
+fail:
+    MBJS_FreeValue(ctx, tfn);
+    MBJS_FreeValue(ctx, set_timeout);
+    MBJS_FreeValue(ctx, resolving_funcs[0]);
+    MBJS_FreeValue(ctx, resolving_funcs[1]);
+    MBJS_FreeValue(ctx, promise);
+    return MBJS_EXCEPTION;
+}
+
 static const MBJSCFunctionListEntry mbjs_atomics_funcs[] = {
     MBJS_CFUNC_MAGIC_DEF("add", 3, mbjs_atomics_op, ATOMICS_OP_ADD ),
     MBJS_CFUNC_MAGIC_DEF("and", 3, mbjs_atomics_op, ATOMICS_OP_AND ),
@@ -86294,6 +90045,7 @@ static const MBJSCFunctionListEntry mbjs_atomics_funcs[] = {
     MBJS_CFUNC_DEF("pause", 0, mbjs_atomics_pause ),
     MBJS_CFUNC_DEF("wait", 4, mbjs_atomics_wait ),
     MBJS_CFUNC_DEF("notify", 3, mbjs_atomics_notify ),
+    MBJS_CFUNC_DEF("waitAsync", 4, mbjs_atomics_waitAsync ),
     MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Atomics", MBJS_PROP_CONFIGURABLE ),
 };
 
@@ -88292,32 +92044,67 @@ bool MBJS_DetectModule(const char *input, size_t input_len)
     MBJSValue val;
     bool is_module;
 
-    /* A source that parses cleanly as a module (e.g. one that only has
-       `export` and no `import`) is a module; only a parse failure that is
-       not the loader-missing error keeps it a script. */
-    is_module = true;
+    /* Decide by trying the two parses in the order that cannot misfire:
+     *
+     *   1. compile as a SCRIPT - if that succeeds the source is a script.
+     *      This must come first: almost every module is also a valid script,
+     *      so testing "compiles as module" (the previous behaviour, which
+     *      started from is_module = true) classified EVERY input as a module.
+     *      The CLI then ran plain scripts in module mode, which is observable
+     *      as top-level `this === undefined` and `x = 1` throwing
+     *      ReferenceError instead of creating a global.
+     *   2. otherwise compile as a MODULE - a plain `export`-only file lands
+     *      here (its `export` is a syntax error in script code).
+     *   3. otherwise report module only for the import-loading error, which is
+     *      the one case that proves the source uses module syntax.
+     */
+    is_module = false;
     rt = MBJS_NewRuntime();
     if (!rt)
         return false;
-    ctx = MBJS_NewContextRaw(rt);
+    /* A FULL context, not NewContextRaw(): dm12 measured that a Raw context
+     * cannot parse a module at all (it lacks the class protos and error
+     * objects the module parser needs), so every module-shaped probe failed
+     * for the wrong reason. */
+    ctx = MBJS_NewContext(rt);
     if (!ctx) {
         MBJS_FreeRuntime(rt);
         return false;
     }
-#ifndef MBJS_NO_REGEXP
-    /* The regexp compiler is what makes regexp literals parse. Without it
-     * the parser rejects them with "RegExp are not supported" -- which is
-     * exactly what a slim build wants, and it keeps the whole regexp
-     * engine (libregexp.c included) out of the binary. */
-    MBJS_AddIntrinsicRegExpCompiler(ctx); // otherwise regexp literals don't parse
-#endif
+    /* 1. Script first. */
+    val = __JS_EvalInternal(ctx, MBJS_UNDEFINED, input, input_len, "<unnamed>", 1,
+                            MBJS_EVAL_TYPE_GLOBAL|MBJS_EVAL_FLAG_COMPILE_ONLY, -1);
+    if (!MBJS_IsException(val)) {
+        MBJS_FreeValue(ctx, val);
+        MBJS_FreeContext(ctx);
+        MBJS_FreeRuntime(rt);
+        return false;                       /* it is a script */
+    }
+    MBJS_FreeValue(ctx, val);
+    /* Clear the pending exception: it stays attached to the context and the
+     * next compile reports it instead of its own result, which is what made a
+     * real `import` file fail with the script parse's "Unexpected identifier
+     * 'fs'" rather than reaching the module branch. */
+    MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+
+    /* 2. Then module: an `export`-only file reaches here because `export` is
+     *    a syntax error in script code. */
     val = __JS_EvalInternal(ctx, MBJS_UNDEFINED, input, input_len, "<unnamed>", 1,
                             MBJS_EVAL_TYPE_MODULE|MBJS_EVAL_FLAG_COMPILE_ONLY, -1);
-    if (MBJS_IsException(val)) {
+    if (!MBJS_IsException(val)) {
+        MBJS_FreeValue(ctx, val);
+        MBJS_FreeContext(ctx);
+        MBJS_FreeRuntime(rt);
+        return true;                        /* it is a module */
+    }
+
+    /* 3. Neither parse succeeded. Only the loader-missing error proves module
+     *    syntax (`import`); anything else (a syntax error, an unsupported
+     *    feature) must stay a script so the real error surfaces to the user. */
+    {
         const char *msg = MBJS_ToCString(ctx, rt->current_exception);
-        // gruesome hack to recognize exceptions from import statements;
-        // necessary because we don't pass in a module loader
-        is_module = !!strstr(msg, "ReferenceError: could not load module");
+        is_module = (msg != NULL) &&
+                    (strstr(msg, "could not load module") != NULL);
         MBJS_FreeCString(ctx, msg);
     }
     MBJS_FreeValue(ctx, val);

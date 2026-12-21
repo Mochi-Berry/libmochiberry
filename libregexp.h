@@ -70,6 +70,8 @@ bool lre_check_stack_overflow(void *opaque, size_t alloca_size);
 /* must be provided by the user, return non zero if time out */
 int lre_check_timeout(void *opaque);
 void *lre_realloc(void *opaque, void *ptr, size_t size);
+/* keyed hash key of the runtime, for the string-set hash table */
+const uint64_t *lre_hash_key(void *opaque);
 
 /* JS identifier test */
 extern uint32_t const lre_id_start_table_ascii[4];

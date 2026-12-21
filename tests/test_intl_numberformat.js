@@ -202,4 +202,143 @@ arrEq(["b", "a"].sort(C("en").compare), ["a", "b"], "sort detached default");
     eq(viaCall instanceof Intl.Collator, true, "Collator() instanceof");
     eq(viaCall.compare("a", "b") < 0, true, "Collator() usable");
 }
+/* notation: compact / scientific / engineering */
+eq(NF("en", { notation: "compact" }).format(999), "999", "compact 999");
+eq(NF("en", { notation: "compact" }).format(1234), "1.2K", "compact en 1234");
+eq(NF("en", { notation: "compact" }).format(123456), "123K", "compact en 123456");
+eq(NF("en", { notation: "compact" }).format(1500000), "1.5M", "compact en 1.5M");
+eq(NF("en", { notation: "compact", compactDisplay: "long" }).format(1234),
+   "1.2 thousand", "compact long en");
+eq(NF("id", { notation: "compact" }).format(1234), "1,2\u00A0rb", "compact id");
+eq(NF("id", { notation: "compact", compactDisplay: "long" }).format(1500000),
+   "1,5 juta", "compact long id");
+eq(NF("de", { notation: "compact" }).format(1234), "1234", "compact de 1234");
+eq(NF("de", { notation: "compact" }).format(12345), "12.345", "compact de min2");
+eq(NF("de", { notation: "compact" }).format(1234567), "1,2\u00A0Mio.", "compact de Mio");
+eq(NF("de", { notation: "compact", compactDisplay: "long" }).format(1234),
+   "1,2 Tausend", "compact long de");
+eq(NF("de", { notation: "compact", compactDisplay: "long" }).format(1500000),
+   "1,5 Millionen", "compact long de plural");
+eq(NF("en", { notation: "scientific" }).format(1234), "1.234E3", "sci en");
+eq(NF("en", { notation: "scientific" }).format(0.001234), "1.234E-3", "sci en neg exp");
+eq(NF("en", { notation: "scientific" }).format(0), "0E0", "sci zero");
+eq(NF("en", { notation: "engineering" }).format(123456), "123.456E3", "eng en");
+eq(NF("de", { notation: "scientific" }).format(1234), "1,234E3", "sci de");
+arrEq(NF("en", { notation: "compact" }).formatToParts(1234), [
+    { type: "integer", value: "1" },
+    { type: "decimal", value: "." },
+    { type: "fraction", value: "2" },
+    { type: "compact", value: "K" },
+], "compact parts");
+arrEq(NF("en", { notation: "scientific" }).formatToParts(0.001234), [
+    { type: "integer", value: "1" },
+    { type: "decimal", value: "." },
+    { type: "fraction", value: "234" },
+    { type: "exponentSeparator", value: "E" },
+    { type: "exponentMinusSign", value: "-" },
+    { type: "exponentInteger", value: "3" },
+], "sci parts");
+
+/* style: unit */
+eq(NF("en", { style: "unit", unit: "kilometer" }).format(3), "3 km", "unit en short");
+eq(NF("en", { style: "unit", unit: "kilometer", unitDisplay: "long" }).format(3),
+   "3 kilometers", "unit en long");
+eq(NF("en", { style: "unit", unit: "kilometer", unitDisplay: "long" }).format(1),
+   "1 kilometer", "unit en long singular");
+eq(NF("en", { style: "unit", unit: "kilometer", unitDisplay: "narrow" }).format(3),
+   "3km", "unit en narrow");
+eq(NF("id", { style: "unit", unit: "hour", unitDisplay: "long" }).format(2),
+   "2 jam", "unit id long");
+eq(NF("de", { style: "unit", unit: "hour" }).format(2), "2 Std.", "unit de short");
+eq(NF("de", { style: "unit", unit: "hour", unitDisplay: "long" }).format(2),
+   "2 Stunden", "unit de long");
+eq(NF("en", { style: "unit", unit: "percent" }).format(3), "3%", "unit pct en");
+eq(NF("de", { style: "unit", unit: "percent" }).format(3), "3\u00A0%", "unit pct de");
+arrEq(NF("en", { style: "unit", unit: "meter" }).formatToParts(3), [
+    { type: "integer", value: "3" },
+    { type: "literal", value: " " },
+    { type: "unit", value: "m" },
+], "unit parts");
+
+/* signDisplay */
+eq(NF("en", { signDisplay: "always" }).format(5), "+5", "sign always +");
+eq(NF("en", { signDisplay: "always" }).format(0), "+0", "sign always zero");
+eq(NF("en", { signDisplay: "never" }).format(-5), "5", "sign never");
+eq(NF("en", { signDisplay: "exceptZero" }).format(0), "0", "sign exceptZero 0");
+eq(NF("en", { signDisplay: "exceptZero" }).format(-5), "-5", "sign exceptZero -5");
+eq(NF("en", { signDisplay: "negative" }).format(-0), "0", "sign negative -0");
+eq(NF("en").format(-0), "-0", "sign auto -0");
+arrEq(NF("en", { signDisplay: "always" }).formatToParts(5), [
+    { type: "plusSign", value: "+" },
+    { type: "integer", value: "5" },
+], "sign parts");
+
+/* currencyDisplay: name / narrowSymbol */
+eq(NF("en-US", { style: "currency", currency: "USD", currencyDisplay: "name" }).format(3),
+   "3.00 US dollars", "ccy name en plural");
+eq(NF("de-DE", { style: "currency", currency: "USD", currencyDisplay: "name" }).format(3),
+   "3,00 US-Dollar", "ccy name de");
+eq(NF("id-ID", { style: "currency", currency: "USD", currencyDisplay: "name" }).format(3),
+   "3,00 Dolar Amerika Serikat", "ccy name id");
+eq(NF("en-US", { style: "currency", currency: "USD", currencyDisplay: "narrowSymbol" }).format(3),
+   "$3.00", "ccy narrow USD");
+eq(NF("en-US", { style: "currency", currency: "INR", currencyDisplay: "narrowSymbol" }).format(3),
+   "\u20B93.00", "ccy narrow INR");
+
+/* resolvedOptions for the new options */
+{
+    const rc = NF("en", { notation: "compact" }).resolvedOptions();
+    eq(rc.notation, "compact", "resolved notation");
+    eq(rc.compactDisplay, "short", "resolved compactDisplay");
+    const rs = NF("en").resolvedOptions();
+    eq(rs.notation, "standard", "resolved notation default");
+    eq(rs.signDisplay, "auto", "resolved signDisplay");
+    eq(rs.compactDisplay, undefined, "resolved no compactDisplay");
+    const ru = NF("en", { style: "unit", unit: "kilometer", unitDisplay: "long" }).resolvedOptions();
+    eq(ru.style, "unit", "resolved unit style");
+    eq(ru.unit, "kilometer", "resolved unit");
+    eq(ru.unitDisplay, "long", "resolved unitDisplay");
+}
+
+/* roundingIncrement */
+{
+    eq(NF("en", { roundingIncrement: 5, maximumFractionDigits: 0 }).format(13), "15", "roundingIncrement 5");
+    eq(NF("en", { roundingIncrement: 5, style: "currency", currency: "USD" }).format(1.23), "$1.25", "roundingIncrement currency");
+    eq(NF("en", { roundingIncrement: 5, style: "percent" }).format(0.13), "15%", "roundingIncrement percent");
+    eq(NF("en", { roundingIncrement: 200, minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(1.234), "2.00", "roundingIncrement 200");
+    throwsName(() => NF("en", { roundingIncrement: 3 }), "RangeError", "roundingIncrement invalid");
+    throwsName(() => NF("en", { roundingIncrement: 5 }), "RangeError", "roundingIncrement unequal digits");
+    throwsName(() => NF("en", { roundingIncrement: 5, maximumFractionDigits: 1 }), "RangeError", "roundingIncrement bad digits");
+    eq(NF("en", { roundingIncrement: 5, maximumFractionDigits: 0 }).resolvedOptions().roundingIncrement, 5, "resolved roundingIncrement");
+    eq(NF("en").resolvedOptions().roundingIncrement, 1, "resolved roundingIncrement default");
+    eq(NF("en").resolvedOptions().roundingMode, "halfExpand", "resolved roundingMode");
+    eq(NF("en").resolvedOptions().numberingSystem, "latn", "resolved numberingSystem");
+}
+
+/* formatToParts joins back to format for every formatter */
+function joinParts(parts) { return parts.map(p => p.value).join(""); }
+for (const [l, o, x] of [
+    ["en", { notation: "compact" }, 1234567],
+    ["en", { notation: "scientific" }, 0.001234],
+    ["en", { notation: "engineering" }, 98765],
+    ["id", { notation: "compact", compactDisplay: "long" }, 1500000],
+    ["de", { style: "unit", unit: "kilometer", unitDisplay: "long" }, 1.5],
+    ["en", { style: "unit", unit: "percent" }, 0.25],
+    ["en-US", { style: "currency", currency: "USD", currencyDisplay: "name" }, 1234.5],
+    ["en", { signDisplay: "always" }, 42],
+    ["de", { notation: "compact" }, 123456],
+]) {
+    const f = NF(l, o);
+    eq(joinParts(f.formatToParts(x)), f.format(x),
+       "parts join " + l + " " + JSON.stringify(o));
+}
+
+/* validation for the new options */
+throwsName(() => NF("en", { notation: "bogus" }), "RangeError", "invalid notation");
+throwsName(() => NF("en", { signDisplay: "bogus" }), "RangeError", "invalid signDisplay");
+throwsName(() => NF("en", { compactDisplay: "bogus" }), "RangeError", "invalid compactDisplay");
+throwsName(() => NF("en", { style: "unit", unit: "bogus" }), "RangeError", "invalid unit");
+throwsName(() => NF("en", { style: "unit" }), "TypeError", "missing unit");
+throwsName(() => NF("en", { style: "unit", unit: "meter", unitDisplay: "bogus" }), "RangeError", "invalid unitDisplay");
+
 console.log("test_intl_numberformat OK");

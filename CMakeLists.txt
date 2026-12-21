@@ -280,6 +280,11 @@ set(mbjs_sources
     mbjs-llvm.c
     mbjs-mulch.c
     mbjs-superset.c
+    mbts.c
+    mbjs-opt.c
+    mb-lli.c
+    mb-lli-cp.c
+    mb-lli-mbjs.c
 )
 # mbjs-mem/mbjs-jit/mbjs-llvm/mbjs-mulch/mbjs-superset are the supporting TUs
 # of the split build; they are produced by scripts/split_mbjs.py +
@@ -392,6 +397,11 @@ endif()
 
 add_executable(mbjsc
     mbjsc.c
+    mbjsc-module.c
+    mbjsc-namelist.c
+    mbjsc-compile.c
+    mbjsc-emit.c
+    mbjsc-pseudo.c
 )
 add_mbjs_libc_if_needed(mbjsc)
 add_static_if_needed(mbjsc)
@@ -496,6 +506,7 @@ endif()
 add_executable(api-test
     api-test.c
 )
+add_mbjs_libc_if_needed(api-test)
 target_compile_definitions(api-test PRIVATE ${mbjs_defines})
 target_link_libraries(api-test PRIVATE mbjs)
 

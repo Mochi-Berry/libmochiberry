@@ -2,14 +2,19 @@
  * mbvm.c — MochiVM: the MochiBerry runner.
  *
  * mbvm is the counterpart of mbjsc (the compiler). mbjsc turns JavaScript
- * into bytecode (.mbc), C source or — with the AOT path — native code; mbvm
- * *runs* the result:
+ * into bytecode (.mbc) or an embedded-bytecode C source; mbvm *runs* the
+ * result. Note: "standalone" output is not machine-code AOT — it embeds
+ * bytecode and executes it on the interpreter plus the runtime JIT tiers.
  *
  *   mbvm script.js            evaluate a JavaScript source (interpreted)
  *   mbvm program.mbc          load bytecode (MBJS_ReadObject + EvalFunction)
  *   mbvm --jit expr.js        compile an expression to native code via the JIT
  *                             tier (mbjs-jit) and call it directly
- *   mbvm --aot program.c      run a source file produced by mbjsc -aot
+ *   mbvm --aot program.c      run an embedded-bytecode C file from mbjsc -e
+ *
+ * Hot bytecode functions are compiled by TurboJet automatically (opt out with
+ * MBJS_TURBO_WHOLE=0), so the same per-function tier selector runs here, in
+ * the plain interpreter, and in the standalone binary.
  *
  * Every runtime is backed by an MBJSMemArena (mbjs-mem): a deterministic,
  * non-GC arena allocator in the spirit of libmulchberry. The arena is passed
@@ -46,11 +51,16 @@ static void help(void)
            "options are:\n"
            "  --jit         compile an expression to native code and call it\n"
            "  --jit-llvm    same, but use the LLVM MCJIT backend (libLLVM)\n"
-           "  --aot         treat the input as AOT output (mbjsc -aot)\n"
+           "  --aot         run an embedded-bytecode C file (mbjsc -e output)\n"
            "  --mem-limit N set the arena memory budget to N bytes (0=unlimited)\n"
            "  --superset N  select a MochiBerry language superset (Takegawa TGPM)\n"
            "  --stack N     set the JS stack limit to N bytes\n"
            "  --no-await    do not await top-level promises\n"
+           "  --mochilli[=full|off|auto]\n"
+           "                MochiLLI tier 0: 'full' = use it first (default\n"
+           "                when the flag has no value), 'off' = 100% pure\n"
+           "                stack interpreter, 'auto' = TurboJet first\n"
+           "  --no-mochilli  same as --mochilli=off\n"
            "  -h, --help    show this help\n",
            MBJS_GetVersion());
     exit(0);
@@ -99,6 +109,7 @@ int main(int argc, char **argv)
     RunKind kind = RUN_JS;
     size_t mem_limit = 0, stack_size = MBJS_DEFAULT_STACK_SIZE;
     bool do_await = true;
+    int mochilli_mode = -1;
     MBJSMemArena arena;
     MBJSRuntime *rt;
     MBJSContext *ctx;
@@ -120,6 +131,23 @@ int main(int argc, char **argv)
             kind = RUN_AOT;
         } else if (!strcmp(arg, "--no-await")) {
             do_await = false;
+        } else if (!strcmp(arg, "--mochilli")) {
+            mochilli_mode = MBJS_MOCHILLI_FULL;
+        } else if (!strncmp(arg, "--mochilli=", 11)) {
+            const char *v = arg + 11;
+            if (!strcmp(v, "auto"))
+                mochilli_mode = MBJS_MOCHILLI_AUTO;
+            else if (!strcmp(v, "full") || !strcmp(v, "on") || !strcmp(v, "1"))
+                mochilli_mode = MBJS_MOCHILLI_FULL;
+            else if (!strcmp(v, "off") || !strcmp(v, "pure") || !strcmp(v, "stack") ||
+                     !strcmp(v, "0") || !strcmp(v, "no"))
+                mochilli_mode = MBJS_MOCHILLI_OFF;
+            else {
+                fprintf(stderr, PROG_NAME ": --mochilli expects 'full', 'off' or 'auto'\n");
+                return 1;
+            }
+        } else if (!strcmp(arg, "--no-mochilli")) {
+            mochilli_mode = MBJS_MOCHILLI_OFF;
         } else if (!strcmp(arg, "--mem-limit")) {
             if (optind >= argc) { fprintf(stderr, PROG_NAME ": missing value for --mem-limit\n"); return 1; }
             mem_limit = (size_t)strtoull(argv[optind++], NULL, 0);
@@ -162,6 +190,13 @@ int main(int argc, char **argv)
     }
     mbjs_std_init_handlers(rt);
     MBJS_SetMaxStackSize(rt, stack_size);
+    if (mochilli_mode >= 0) {
+        if (MBJS_SetMochiLLI(rt, mochilli_mode) < 0) {
+            fprintf(stderr, PROG_NAME ": bad --mochilli mode\n");
+            ret = 1;
+            goto end;
+        }
+    }
     if (superset) {
         if (MBJS_SetSuperset(rt, superset) < 0) {
             fprintf(stderr, PROG_NAME ": unknown superset '%s'\n", superset);

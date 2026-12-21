@@ -574,6 +574,17 @@ MBJS_EXTERN MBJSRuntime *MBJS_NewRuntime2(const MBJSMallocFunctions *mf, void *o
 MBJS_EXTERN void MBJS_FreeRuntime(MBJSRuntime *rt);
 MBJS_EXTERN void *MBJS_GetRuntimeOpaque(MBJSRuntime *rt);
 MBJS_EXTERN void MBJS_SetRuntimeOpaque(MBJSRuntime *rt, void *opaque);
+/* Exit interception for test hosts. With interception enabled, a script's
+   std.exit(code) must NOT terminate the process: the requested code is
+   recorded and the call unwinds as a JS exception instead. The standalone
+   CLI leaves this disabled, so the default exit() behaviour is unchanged. */
+MBJS_EXTERN void MBJS_SetExitIntercept(MBJSRuntime *rt, int enable);
+/* True when std.exit() should be intercepted (internal helper for
+   mbjs-libc.c; returns non-zero when the call must not call exit()). */
+MBJS_EXTERN int MBJS_ExitIntercept(MBJSRuntime *rt, int status);
+/* The exit status recorded by a prior std.exit() when interception is
+   enabled, or -2 when no exit has been requested. */
+MBJS_EXTERN int MBJS_PendingExit(MBJSRuntime *rt);
 MBJS_EXTERN int MBJS_AddRuntimeFinalizer(MBJSRuntime *rt,
                                      MBJSRuntimeFinalizer *finalizer, void *arg);
 typedef void MBJS_MarkFunc(MBJSRuntime *rt, MBJSGCObjectHeader *gp);
@@ -1301,6 +1312,21 @@ MBJS_EXTERN void MBJS_SetCanBlock(MBJSRuntime *rt, bool can_block);
 /* Superset selector (Takegawa TGPM). NULL/"default" = plain engine. */
 MBJS_EXTERN int MBJS_SetSuperset(MBJSRuntime *rt, const char *name);
 MBJS_EXTERN const char *MBJS_GetSuperset(MBJSRuntime *rt);
+
+/* MochiLLI tier selection (Tier 0, internal engine interpreter).
+ *   MBJS_MOCHILLI_AUTO  TurboJet first, then MochiLLI, then interpreter.
+ *   MBJS_MOCHILLI_FULL  MochiLLI first; unsupported code -> stack interpreter.
+ *   MBJS_MOCHILLI_OFF   100% pure stack-based interpreter; MochiLLI and the
+ *                       whole-program TurboJet hook are disabled.
+ * The default (unset) is AUTO, or the MBJS_MOCHILLI environment variable:
+ * `full|1|on|yes` -> FULL, `off|0|pure|stack|no` -> OFF, anything else AUTO.
+ * Returns 0 on success, -1 on an unknown mode. */
+#define MBJS_MOCHILLI_AUTO 0
+#define MBJS_MOCHILLI_FULL 1
+#define MBJS_MOCHILLI_OFF  2
+MBJS_EXTERN int MBJS_SetMochiLLI(MBJSRuntime *rt, int mode);
+MBJS_EXTERN int MBJS_GetMochiLLI(MBJSRuntime *rt);
+MBJS_EXTERN const char *MBJS_MochiLLIName(int mode);
 /* ECMAScript edition selector. Accepts 1997/1998/1999/2009/2011 and
    2015..2027, plus aliases es1/es5/es6/es2015/.../es2027 and "latest".
    Pass year 0 to reset to MBJS_ECMA_LATEST. Returns 0 on success, -1 if

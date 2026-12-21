@@ -1,9 +1,17 @@
 /* Intl.DateTimeFormat differential test (native C port).
    Expectations generated from node's ICU output for the CLDR subset the
    native implementation carries (en/id/de).
-   Documented deviations: timeZoneName is not emitted (timeStyle long/full);
-   formatRange always concatenates with "\u2009\u2013\u2009" instead of
-   collapsing shared components. */
+   Known ceilings (documented deviations from node/ICU):
+   - locale data covers en/id/de only; other locales fall back to en-US.
+   - time zone names exist for UTC, Asia/Jakarta and America/New_York;
+     other zones fall back to a GMT offset name, and zone offsets are
+     simulated exactly only for the zones carried by the native table.
+   - resolvedOptions().timeZone maps the host Windows zone through a
+     subset table (unknown ids report UTC).
+   - dayPeriod hour ranges for id/de approximate CLDR.
+   - resolvedOptions keeps fractionalSecondDigits together with dayPeriod
+     (ICU drops it).
+   - error message texts differ (same error types). */
 function eq(a, b, msg) {
     if (a !== b)
         throw new Error(msg + ": " + JSON.stringify(a) + " !== " + JSON.stringify(b));
@@ -548,6 +556,111 @@ const ROWS = [
     ["de-DE","Europe/Berlin","{\"hour\":\"numeric\",\"minute\":\"2-digit\",\"second\":\"2-digit\",\"fractionalSecondDigits\":2}",1783141505007,"7:05:05,00"],
     ["de-DE","Europe/Berlin","{\"year\":\"numeric\",\"month\":\"numeric\",\"day\":\"numeric\",\"hour\":\"numeric\",\"minute\":\"numeric\"}",1797601530123,"18.12.2026, 14:45"],
     ["de-DE","Europe/Berlin","{\"year\":\"numeric\",\"month\":\"numeric\",\"day\":\"numeric\",\"hour\":\"numeric\",\"minute\":\"numeric\"}",1783141505007,"4.7.2026, 07:05"],
+    /* dayPeriod */
+    ["en-US","UTC","{\"hour\":\"numeric\",\"dayPeriod\":\"long\"}",1797601530123,"1 in the afternoon"],
+    ["en-US","UTC","{\"hour\":\"numeric\",\"dayPeriod\":\"short\"}",1797601530123,"1 in the afternoon"],
+    ["en-US","UTC","{\"hour\":\"numeric\",\"dayPeriod\":\"narrow\"}",1797601530123,"1 in the afternoon"],
+    ["en-US","UTC","{\"hour\":\"numeric\",\"dayPeriod\":\"long\"}",1797583500000,"8 in the morning"],
+    ["en-US","UTC","{\"hour\":\"numeric\",\"dayPeriod\":\"long\"}",1797623100000,"7 in the evening"],
+    ["en-US","UTC","{\"hour\":\"numeric\",\"dayPeriod\":\"long\"}",1797637500000,"11 at night"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"dayPeriod\":\"long\"}",1797601530123,"13"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"dayPeriod\":\"long\"}",1797601530123,"13 Uhr"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"long\"}",1768445100000,"2 pagi"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"short\"}",1768445100000,"2 pagi"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true}",1768445100000,"2 AM"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"long\"}",1768463100000,"7 pagi"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"short\"}",1768463100000,"7 pagi"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true}",1768463100000,"7 AM"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"long\"}",1768477500000,"11 siang"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"short\"}",1768477500000,"11 siang"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true}",1768477500000,"11 AM"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"long\"}",1768484700000,"1 siang"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"short\"}",1768484700000,"1 siang"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true}",1768484700000,"1 PM"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"long\"}",1768495500000,"4 sore"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"short\"}",1768495500000,"4 sore"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true}",1768495500000,"4 PM"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"long\"}",1768509900000,"8 malam"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"short\"}",1768509900000,"8 malam"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true}",1768509900000,"8 PM"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"long\"}",1768520700000,"11 malam"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"short\"}",1768520700000,"11 malam"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"hour12\":true}",1768520700000,"11 PM"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"long\"}",1768445100000,"2 Uhr nachts"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"short\"}",1768445100000,"2 Uhr nachts"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true}",1768445100000,"2 AM"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"long\"}",1768463100000,"7 Uhr morgens"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"short\"}",1768463100000,"7 Uhr morgens"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true}",1768463100000,"7 AM"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"long\"}",1768477500000,"11 Uhr vormittags"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"short\"}",1768477500000,"11 Uhr vorm."],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true}",1768477500000,"11 AM"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"long\"}",1768484700000,"1 Uhr nachmittags"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"short\"}",1768484700000,"1 Uhr nachm."],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true}",1768484700000,"1 PM"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"long\"}",1768495500000,"4 Uhr nachmittags"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"short\"}",1768495500000,"4 Uhr nachm."],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true}",1768495500000,"4 PM"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"long\"}",1768509900000,"8 Uhr abends"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"short\"}",1768509900000,"8 Uhr abends"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true}",1768509900000,"8 PM"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"long\"}",1768520700000,"11 Uhr abends"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true,\"dayPeriod\":\"short\"}",1768520700000,"11 Uhr abends"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"hour12\":true}",1768520700000,"11 PM"],
+    /* fractionalSecondDigits */
+    ["en-US","UTC","{\"second\":\"numeric\",\"fractionalSecondDigits\":3}",1797599109123,"9.123"],
+    ["en-US","UTC","{\"second\":\"numeric\",\"fractionalSecondDigits\":1}",1797599109123,"9.1"],
+    ["en-US","UTC","{\"minute\":\"numeric\",\"second\":\"numeric\",\"fractionalSecondDigits\":2}",1797599109123,"05:09.12"],
+    ["en-US","UTC","{\"hour\":\"numeric\",\"minute\":\"numeric\",\"second\":\"numeric\",\"fractionalSecondDigits\":2}",1797601530123,"1:45:30.12 PM"],
+    /* second without minute keeps its natural width */
+    ["en-US","UTC","{\"second\":\"numeric\"}",1797599109123,"9"],
+    ["en-US","UTC","{\"hour\":\"numeric\",\"second\":\"numeric\"}",1797601530123,"1 PM (second: 30)"],
+    ["id-ID","UTC","{\"hour\":\"numeric\",\"second\":\"numeric\"}",1797601530123,"13 (detik: 30)"],
+    ["de-DE","UTC","{\"hour\":\"numeric\",\"second\":\"numeric\"}",1797601530123,"13 Uhr (Sekunde: 30)"],
+    /* timeZoneName */
+    ["en-US","UTC","{\"timeStyle\":\"long\"}",1797601530123,"1:45:30 PM UTC"],
+    ["en-US","UTC","{\"timeStyle\":\"full\"}",1797601530123,"1:45:30 PM Coordinated Universal Time"],
+    ["id-ID","UTC","{\"timeStyle\":\"long\"}",1797601530123,"13.45.30 UTC"],
+    ["id-ID","UTC","{\"timeStyle\":\"full\"}",1797601530123,"13.45.30 Waktu Universal Terkoordinasi"],
+    ["de-DE","UTC","{\"timeStyle\":\"long\"}",1797601530123,"13:45:30 UTC"],
+    ["de-DE","UTC","{\"timeStyle\":\"full\"}",1797601530123,"13:45:30 Koordinierte Weltzeit"],
+    ["en-US","Asia/Jakarta","{\"timeStyle\":\"long\",\"timeZone\":\"Asia/Jakarta\"}",1797601530123,"8:45:30 PM GMT+7"],
+    ["en-US","Asia/Jakarta","{\"timeStyle\":\"long\",\"timeZone\":\"Asia/Jakarta\"}",1783141505007,"12:05:05 PM GMT+7"],
+    ["en-US","Asia/Jakarta","{\"timeStyle\":\"full\",\"timeZone\":\"Asia/Jakarta\"}",1797601530123,"8:45:30 PM Western Indonesia Time"],
+    ["en-US","Asia/Jakarta","{\"timeStyle\":\"full\",\"timeZone\":\"Asia/Jakarta\"}",1783141505007,"12:05:05 PM Western Indonesia Time"],
+    ["en-US","America/New_York","{\"timeStyle\":\"long\",\"timeZone\":\"America/New_York\"}",1797601530123,"8:45:30 AM EST"],
+    ["en-US","America/New_York","{\"timeStyle\":\"long\",\"timeZone\":\"America/New_York\"}",1783141505007,"1:05:05 AM EDT"],
+    ["en-US","America/New_York","{\"timeStyle\":\"full\",\"timeZone\":\"America/New_York\"}",1797601530123,"8:45:30 AM Eastern Standard Time"],
+    ["en-US","America/New_York","{\"timeStyle\":\"full\",\"timeZone\":\"America/New_York\"}",1783141505007,"1:05:05 AM Eastern Daylight Time"],
+    ["en-US","UTC","{\"timeStyle\":\"long\",\"timeZone\":\"UTC\"}",1797601530123,"1:45:30 PM UTC"],
+    ["en-US","UTC","{\"timeStyle\":\"long\",\"timeZone\":\"UTC\"}",1783141505007,"5:05:05 AM UTC"],
+    ["en-US","UTC","{\"timeStyle\":\"full\",\"timeZone\":\"UTC\"}",1797601530123,"1:45:30 PM Coordinated Universal Time"],
+    ["en-US","UTC","{\"timeStyle\":\"full\",\"timeZone\":\"UTC\"}",1783141505007,"5:05:05 AM Coordinated Universal Time"],
+    ["id-ID","Asia/Jakarta","{\"timeStyle\":\"long\",\"timeZone\":\"Asia/Jakarta\"}",1797601530123,"20.45.30 WIB"],
+    ["id-ID","Asia/Jakarta","{\"timeStyle\":\"long\",\"timeZone\":\"Asia/Jakarta\"}",1783141505007,"12.05.05 WIB"],
+    ["id-ID","Asia/Jakarta","{\"timeStyle\":\"full\",\"timeZone\":\"Asia/Jakarta\"}",1797601530123,"20.45.30 Waktu Indonesia Barat"],
+    ["id-ID","Asia/Jakarta","{\"timeStyle\":\"full\",\"timeZone\":\"Asia/Jakarta\"}",1783141505007,"12.05.05 Waktu Indonesia Barat"],
+    ["id-ID","America/New_York","{\"timeStyle\":\"long\",\"timeZone\":\"America/New_York\"}",1797601530123,"08.45.30 EST"],
+    ["id-ID","America/New_York","{\"timeStyle\":\"long\",\"timeZone\":\"America/New_York\"}",1783141505007,"01.05.05 EDT"],
+    ["id-ID","America/New_York","{\"timeStyle\":\"full\",\"timeZone\":\"America/New_York\"}",1797601530123,"08.45.30 Waktu Standar Timur"],
+    ["id-ID","America/New_York","{\"timeStyle\":\"full\",\"timeZone\":\"America/New_York\"}",1783141505007,"01.05.05 Waktu Musim Panas Timur"],
+    ["id-ID","UTC","{\"timeStyle\":\"long\",\"timeZone\":\"UTC\"}",1797601530123,"13.45.30 UTC"],
+    ["id-ID","UTC","{\"timeStyle\":\"long\",\"timeZone\":\"UTC\"}",1783141505007,"05.05.05 UTC"],
+    ["id-ID","UTC","{\"timeStyle\":\"full\",\"timeZone\":\"UTC\"}",1797601530123,"13.45.30 Waktu Universal Terkoordinasi"],
+    ["id-ID","UTC","{\"timeStyle\":\"full\",\"timeZone\":\"UTC\"}",1783141505007,"05.05.05 Waktu Universal Terkoordinasi"],
+    ["de-DE","Asia/Jakarta","{\"timeStyle\":\"long\",\"timeZone\":\"Asia/Jakarta\"}",1797601530123,"20:45:30 GMT+7"],
+    ["de-DE","Asia/Jakarta","{\"timeStyle\":\"long\",\"timeZone\":\"Asia/Jakarta\"}",1783141505007,"12:05:05 GMT+7"],
+    ["de-DE","Asia/Jakarta","{\"timeStyle\":\"full\",\"timeZone\":\"Asia/Jakarta\"}",1797601530123,"20:45:30 Westindonesische Zeit"],
+    ["de-DE","Asia/Jakarta","{\"timeStyle\":\"full\",\"timeZone\":\"Asia/Jakarta\"}",1783141505007,"12:05:05 Westindonesische Zeit"],
+    ["de-DE","America/New_York","{\"timeStyle\":\"long\",\"timeZone\":\"America/New_York\"}",1797601530123,"08:45:30 GMT-5"],
+    ["de-DE","America/New_York","{\"timeStyle\":\"long\",\"timeZone\":\"America/New_York\"}",1783141505007,"01:05:05 GMT-4"],
+    ["de-DE","America/New_York","{\"timeStyle\":\"full\",\"timeZone\":\"America/New_York\"}",1797601530123,"08:45:30 Nordamerikanische Ostküsten-Normalzeit"],
+    ["de-DE","America/New_York","{\"timeStyle\":\"full\",\"timeZone\":\"America/New_York\"}",1783141505007,"01:05:05 Nordamerikanische Ostküsten-Sommerzeit"],
+    ["de-DE","UTC","{\"timeStyle\":\"long\",\"timeZone\":\"UTC\"}",1797601530123,"13:45:30 UTC"],
+    ["de-DE","UTC","{\"timeStyle\":\"long\",\"timeZone\":\"UTC\"}",1783141505007,"05:05:05 UTC"],
+    ["de-DE","UTC","{\"timeStyle\":\"full\",\"timeZone\":\"UTC\"}",1797601530123,"13:45:30 Koordinierte Weltzeit"],
+    ["de-DE","UTC","{\"timeStyle\":\"full\",\"timeZone\":\"UTC\"}",1783141505007,"05:05:05 Koordinierte Weltzeit"],
+    ["en-US","UTC","{\"dateStyle\":\"full\",\"timeStyle\":\"long\"}",1797601530123,"Friday, December 18, 2026 at 1:45:30 PM UTC"],
 ];
 
 for (const row of ROWS) {
@@ -578,6 +691,12 @@ const roIdDate = fmt("id-ID", {}).resolvedOptions();
 eq(roIdDate.year, "numeric", "ro.id.year");
 eq(roIdDate.month, "numeric", "ro.id.month");
 eq(roIdDate.day, "numeric", "ro.id.day");
+eq(fmt("en-US", { second: "numeric", fractionalSecondDigits: 3 }).resolvedOptions().fractionalSecondDigits, 3, "ro.frac");
+eq(fmt("en-US", { hour: "numeric", dayPeriod: "long" }).resolvedOptions().dayPeriod, "long", "ro.dayPeriod");
+eq(fmt("id-ID", { hour: "numeric", dayPeriod: "long" }).resolvedOptions().dayPeriod, undefined, "ro.dayPeriod.id");
+/* deviation: ICU drops fractionalSecondDigits when dayPeriod is resolved */
+if (!IS_NODE)
+    eq(fmt("en-US", { hour: "numeric", dayPeriod: "long", fractionalSecondDigits: 2 }).resolvedOptions().fractionalSecondDigits, 2, "ro.frac+dayPeriod");
 
 
 /* hour cycles at midnight */
@@ -599,6 +718,18 @@ eq(berlin(Date.UTC(2026, 2, 29, 1, 1)), "3/29/26, 3:01:00 AM", "Berlin after spr
 /* fixed offsets */
 eq(new Intl.DateTimeFormat("en", { timeZone: "+05:30", hour: "numeric", minute: "2-digit" }).format(d), "7:15 PM", "fixed offset format");
 eq(new Intl.DateTimeFormat("en", { timeZone: "+05:30" }).resolvedOptions().timeZone, "+05:30", "fixed offset resolved");
+
+/* host zone: resolvedOptions reports the mapped IANA name, not UTC */
+if (new Date().getTimezoneOffset() === -420)
+    eq(new Intl.DateTimeFormat().resolvedOptions().timeZone, "Asia/Jakarta", "host zone resolved");
+eq(new Intl.DateTimeFormat("en", { timeZone: "asia/jakarta" }).resolvedOptions().timeZone, "Asia/Jakarta", "zone canonicalized");
+eq(new Intl.DateTimeFormat("en", { timeZone: "utc" }).resolvedOptions().timeZone, "UTC", "utc canonicalized");
+eq(new Intl.DateTimeFormat("en", { timeZone: "America/New_York" }).resolvedOptions().timeZone, "America/New_York", "ny resolved");
+{
+    const rz = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+    eq(new Intl.DateTimeFormat("en", { timeStyle: "long" }).format(d),
+       new Intl.DateTimeFormat("en", { timeStyle: "long", timeZone: rz }).format(d), "default zone equals resolved zone");
+}
 eq(new Intl.DateTimeFormat("en", { timeZone: "Etc/GMT+7", hour: "numeric" }).format(Date.UTC(2026, 0, 1, 12, 0)), "5 AM", "Etc/GMT+7");
 
 /* format accessor is detachable */
@@ -616,16 +747,29 @@ throwsName(() => new Intl.DateTimeFormat("en", { timeZone: "Not/AZone" }), "Rang
 throwsName(() => new Intl.DateTimeFormat("en", null), "TypeError", "null options");
 throwsName(() => Intl.DateTimeFormat.prototype.formatToParts.call({}), "TypeError", "bad receiver");
 throwsName(() => new Intl.DateTimeFormat("en", { fractionalSecondDigits: 4 }), "RangeError", "bad fractionalSecondDigits");
+throwsName(() => new Intl.DateTimeFormat("en", { dateStyle: "short", year: "numeric" }), "TypeError", "dateStyle with component");
+throwsName(() => new Intl.DateTimeFormat("en", { timeStyle: "short", hour: "numeric" }), "TypeError", "timeStyle with component");
+throwsName(() => new Intl.DateTimeFormat("en", { dateStyle: "short", dayPeriod: "long" }), "TypeError", "dateStyle with dayPeriod");
 
-/* deviations from node, documented above */
-if (!IS_NODE)
-    eq(fmt("en-US", { dateStyle: "full", timeStyle: "long" }).format(d),
-       "Friday, December 18, 2026 at 1:45:30 PM", "long time omits zone name");
+/* formatRange collapses shared fields like ICU */
 {
     const fr = fmt("en-US", { dateStyle: "medium" });
-    const b = Date.UTC(2027, 0, 5, 13, 45);
-    if (!IS_NODE)
-        eq(fr.formatRange(d, b), fr.format(d) + "\u2009\u2013\u2009" + fr.format(b), "formatRange concat");
+    eq(fr.formatRange(d, Date.UTC(2027, 0, 5, 13, 45)), "Dec 18, 2026\u2009\u2013\u2009Jan 5, 2027", "formatRange year");
+    eq(fr.formatRange(d, Date.UTC(2026, 11, 20, 13, 45)), "Dec 18\u2009\u2013\u200920, 2026", "formatRange month");
+    eq(fr.formatRange(d, d), "Dec 18, 2026", "formatRange identical");
+    const ft = fmt("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+    eq(ft.formatRange(d, d + 5 * 3600e3), "Dec 18, 2026, 1:45\u2009\u2013\u20096:45 PM", "formatRange time");
+    arrEq(ft.formatRangeToParts(d, d + 5 * 3600e3).map((p) => p.type + ":" + p.source),
+          ["month:shared", "literal:shared", "day:shared", "literal:shared",
+           "year:shared", "literal:shared", "hour:startRange",
+           "literal:startRange", "minute:startRange", "literal:shared",
+           "hour:endRange", "literal:endRange", "minute:endRange",
+           "literal:shared", "dayPeriod:shared"],
+          "formatRangeToParts sources");
+    eq(ft.formatRangeToParts(d, d + 5 * 3600e3).map((p) => p.value).join(""),
+       ft.formatRange(d, d + 5 * 3600e3), "formatRangeToParts join");
+    throwsName(() => fr.formatRange(new Date(NaN), d), "RangeError", "formatRange invalid date");
+    throwsName(() => fr.formatRange(undefined, d), "TypeError", "formatRange undefined");
 }
 
 /* unsupported locales fall back to en-US */
@@ -638,6 +782,20 @@ if (!IS_NODE)
     const viaCall = Intl.DateTimeFormat();
     eq(viaCall instanceof Intl.DateTimeFormat, true, "DateTimeFormat() instanceof");
     eq(viaCall.resolvedOptions().locale !== undefined, true, "DateTimeFormat() usable");
+}
+
+/* default time zone is the host zone: must agree with Date local fields */
+{
+    const t = Date.UTC(2024, 0, 1, 13, 5);
+    const d = new Date(t);
+    const h = d.getHours();
+    const h12 = h % 12 === 0 ? 12 : h % 12;
+    const ap = h < 12 ? "AM" : "PM";
+    eq(new Intl.DateTimeFormat("en", { hour: "numeric", minute: "numeric" }).format(t),
+       h12 + ":" + String(d.getMinutes()).padStart(2, "0") + " " + ap,
+       "local time hour");
+    eq(new Intl.DateTimeFormat("en", { hour: "numeric", hourCycle: "h23" }).format(t),
+       String(h), "local hour h23");
 }
 
 console.log("test_intl_datetimeformat OK");

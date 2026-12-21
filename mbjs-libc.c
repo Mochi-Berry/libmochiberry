@@ -1645,6 +1645,12 @@ static MBJSValue mbjs_std_exit(MBJSContext *ctx, MBJSValueConst this_val,
     int status;
     if (MBJS_ToInt32(ctx, &status, argv[0]))
         status = -1;
+    /* A test host (run-test262) may intercept the process exit: record the
+       requested status and unwind as a JS exception instead of killing the
+       whole runner. The standalone CLI leaves interception disabled, so the
+       historical exit() behaviour is unchanged. */
+    if (MBJS_ExitIntercept(MBJS_GetRuntime(ctx), status))
+        return MBJS_ThrowInternalError(ctx, "std.exit(%d)", status);
     exit(status);
     return MBJS_UNDEFINED;
 }

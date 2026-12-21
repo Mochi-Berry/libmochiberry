@@ -26,7 +26,7 @@ quickjs    →  mbjs             (files, docs, module specifiers)
 | **Purity gate** | `scripts/purify.sh` | audits the tree for legacy QuickJS tokens; currently **100.00% pure** |
 | **Memory foundation** | `mbjs-mem.h/c` | non-GC arena allocator + ownership-marked handles (borrowed/taken), leak audit, **bare-metal region mode** |
 | **JIT foundation** | `mbjs-jit.h/c` | pluggable just-in-time tier: runtime C compilation (`cc` backend) + hot-function tracker; degrades to interpreter on bare metal |
-| **AOT native builder** | `scripts/build-native.sh` | compile a JS app to a native executable (Bun/Clang style), static or shared |
+| **Standalone builder** | `scripts/build-native.sh` | package a JS app into one self-contained executable (embedded bytecode + runtime JIT), static or shared |
 | **Cross-compile matrix** | `scripts/cross-build.sh` | `libmochiberry.{a,o,so,dll}` for arm32, arm64, riscv32, riscv64, x86_32, x86_64, MinGW |
 | **Berry OS port** | `platform/berry/` | embed adapter with hard memory budgets for ESP32-class devices |
 | **Bare-metal / custom OS port** | `platform/baremetal/` | boot the engine inside one RAM region, no malloc, no OS (`make baremetal-check` proves zero libc refs) |
@@ -501,7 +501,7 @@ the event loop, and audits the arena for leaks on exit.
   script does this automatically).
 - `MBJS_DUMP_FLAGS` (see `mbjs.man`) enables engine debug dumps.
 - `CC` selects the compiler for the JIT backend (`mbjs_jit`) and for the
-  native/AOT builder.
+  standalone (embedded-bytecode) builder.
 
 ## License & thanks
 

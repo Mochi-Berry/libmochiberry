@@ -210,12 +210,24 @@ static int mbts_strip_file_buffer(MBJSContext *ctx, uint8_t **pbuf,
         return -1;
     }
     if (st == MBTS_OK && js) {
+        /* mbts_strip allocates with plain malloc(); the runtime buffer must
+           be freed with the engine allocator (MBJS_FreeRuntime walks the
+           arena), so copy into an mbjs_malloc()'d block instead of handing
+           the malloc()'d pointer to mbjs_free(). */
+        uint8_t *nbuf = mbjs_malloc(ctx, jslen + 1);
+        if (!nbuf) {
+            MBTS_Free(js);
+            return 0;
+        }
+        memcpy(nbuf, js, jslen);
+        nbuf[jslen] = '\0';
+        MBTS_Free(js);
         mbjs_free(ctx, *pbuf);
-        *pbuf = (uint8_t *)js;
+        *pbuf = nbuf;
         *plen = jslen;
         if (filename && strstr(filename, ".ts")) {
             FILE *df = fopen("E:/tmp/mbnj/cli_stripped.js", "wb");
-            if (df) { fwrite(js, 1, jslen, df); fclose(df); }
+            if (df) { fwrite(nbuf, 1, jslen, df); fclose(df); }
         }
         return 1;
     }
@@ -486,6 +498,11 @@ void help(int exit_status)
            "-m  --module       load as ES module (default=autodetect)\n"
            "-I  --include file include an additional file\n"
            "    --std          make 'std', 'os' and 'bjson' available to script\n"
+           "    --mochilli[=full|off|auto]\n"
+           "                   MochiLLI tier 0: 'full' = use it first (default\n"
+           "                   when the flag has no value), 'off' = 100% pure\n"
+           "                   stack interpreter, 'auto' = TurboJet first\n"
+           "    --no-mochilli  same as --mochilli=off\n"
            "-T  --trace        trace memory allocation\n"
            "-d  --dump         dump the memory usage stats\n"
            "-D  --dump-flags   flags for dumping debug data (see DUMP_* defines)\n",
@@ -524,13 +541,14 @@ int main(int argc, char **argv)
     int dump_memory = 0;
     int dump_flags = 0;
     int trace_memory = 0;
+    int mochilli_mode = -1;
     int empty_run = 0;
     int module = -1;
     int load_std = 0;
     char *include_list[32];
     int i, include_count = 0;
     int64_t memory_limit = -1;
-    int64_t stack_size = -1;
+    int64_t stack_size = 128 * 1024 * 1024; /* matches PE stack reserve */
 
     /* save for later */
     mbjs__argc = argc;
@@ -671,10 +689,32 @@ int main(int argc, char **argv)
                 load_std = 1;
                 continue;
             }
-            if (opt == 'q' || !strcmp(longopt, "quit")) {
-                empty_run++;
-                continue;
-            }
+    if (opt == 'q' || !strcmp(longopt, "quit")) {
+        empty_run++;
+        continue;
+    }
+    if (!strcmp(longopt, "mochilli")) {
+        if (!optarg || !*optarg)
+            mochilli_mode = MBJS_MOCHILLI_FULL;
+        else if (!strcmp(optarg, "full") || !strcmp(optarg, "on") ||
+                 !strcmp(optarg, "1") || !strcmp(optarg, "yes"))
+            mochilli_mode = MBJS_MOCHILLI_FULL;
+        else if (!strcmp(optarg, "off") || !strcmp(optarg, "pure") ||
+                 !strcmp(optarg, "stack") || !strcmp(optarg, "none") ||
+                 !strcmp(optarg, "0") || !strcmp(optarg, "no"))
+            mochilli_mode = MBJS_MOCHILLI_OFF;
+        else if (!strcmp(optarg, "auto"))
+            mochilli_mode = MBJS_MOCHILLI_AUTO;
+        else {
+            fprintf(stderr, "mbjs: --mochilli expects 'full', 'off' or 'auto'\n");
+            return 1;
+        }
+        break;
+    }
+    if (!strcmp(longopt, "no-mochilli")) {
+        mochilli_mode = MBJS_MOCHILLI_OFF;
+        break;
+    }
             if (!strcmp(longopt, "memory-limit")) {
                 if (!optarg) {
                     if (optind >= argc) {
@@ -759,6 +799,14 @@ start:
         fprintf(stderr, "mbjs: cannot allocate JS runtime\n");
         exit(2);
     }
+    if (mochilli_mode >= 0) {
+        if (MBJS_SetMochiLLI(rt, mochilli_mode)) {
+            fprintf(stderr, "mbjs: bad --mochilli mode\n");
+            exit(2);
+        }
+    }
+    /* like node, the main thread may block in Atomics.wait */
+    MBJS_SetCanBlock(rt, true);
     if (memory_limit >= 0)
         MBJS_SetMemoryLimit(rt, (size_t)memory_limit);
     if (stack_size >= 0)

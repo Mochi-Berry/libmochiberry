@@ -3002,7 +3002,7 @@ MBJSValue mbjs_dataview_get_byteLength(MBJSContext *ctx, MBJSValueConst this_val
     if (!p)
         return MBJS_EXCEPTION;
     if (dataview_is_oob(p))
-        return MBJS_ThrowTypeErrorArrayBufferOOB(ctx);
+        return mbjs_uint32(0);   /* spec: out-of-bounds view -> +0 */
     ta = p->u.typed_array;
     if (ta->track_rab) {
         abuf = ta->buffer->u.array_buffer;
@@ -3020,7 +3020,7 @@ MBJSValue mbjs_dataview_get_byteOffset(MBJSContext *ctx, MBJSValueConst this_val
     if (!p)
         return MBJS_EXCEPTION;
     if (dataview_is_oob(p))
-        return MBJS_ThrowTypeErrorArrayBufferOOB(ctx);
+        return mbjs_uint32(0);   /* spec: out-of-bounds view -> +0 */
     ta = p->u.typed_array;
     return mbjs_uint32(ta->offset);
 }

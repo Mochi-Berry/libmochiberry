@@ -205,7 +205,7 @@ int main(int argc, char **argv)
     }
     MBJS_FreeValue(ctx, global);
 
-    val = MBJS_LoadModule(ctx, "takegawa.js", script);
+    val = MBJS_LoadModule(ctx, "takegawa.js", script, MBJS_UNDEFINED);
     val = mbjs_std_await(ctx, val);
     if (MBJS_IsException(val)) {
         mbjs_std_dump_error(ctx);

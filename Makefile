@@ -24,9 +24,26 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
-# make mbjsc / mbjs-libc do not go through CMake, so give CC a default here;
-# 'make CC=clang mbjsc' still overrides it.
-CC ?= gcc
+# make mbjsc / mbjs-libc do not go through CMake, so give CC a default here.
+#
+# `CC ?= gcc` does NOT work: make predefines CC with origin `default`, and ?=
+# only assigns when the variable is undefined. The predefined value is `cc`,
+# which is not on PATH on Windows/msys, so every target in this file died with
+# "cc: command not found". Override only the built-in default; a value that
+# came from the environment or from 'make CC=clang mbjsc' still wins.
+ifeq ($(origin CC),default)
+CC := gcc
+endif
+
+# Remaining CMake parity for the hand-rolled targets.
+#
+# This file had no global CFLAGS at all - only jscheck/ctest carried their own -
+# so the mbjsc/mbjs recipes invoked the compiler with no -I, no -std and no
+# _GNU_SOURCE. That surfaced as "fatal error: mbjs-turboj.h: No such file or
+# directory": mbjs-turboj.c here is a one-line shim that #includes
+# ../../mochijitty/src/mbjs-turboj.c, and that file #includes "mbjs-turboj.h"
+# which only exists in THIS directory. -I. is what makes the shim resolve.
+CFLAGS ?= -std=c11 -O2 -Wall -D_GNU_SOURCE -I.
 
 BUILD_DIR=build
 BUILD_TYPE?=Release
@@ -120,28 +137,56 @@ jscheck:
 # PATH we still build mbjsc.exe without it rather than refusing the build.
 # (not $(BUILD_DIR): that target runs the CMake configure, which fails on this
 # tree; 'mkdir -p $(BUILD_DIR)' below creates the directory we actually need.)
+#
 # The engine sources are the same list CMakeLists.txt passes to add_library
-# (mbjs_sources); adding them here makes 'make mbjsc' build the real binary
-# instead of only syntax-checking mbjsc.c.
-MBJS_ENGINE_SRC = dtoa.c libregexp.c libunicode.c mbjs.c mbjs-mem.c \
-                  mbjs-jit.c mbjs-turboj.c mbjs-llvm.c mbjs-mulch.c mbjs-superset.c
+# (mbjs_sources), plus the libc front end that CMake attaches through
+# add_mbjs_libc_if_needed().  Two of the sources CMake names - mbjs-mem.c and
+# mbjs-mulch.c - are NOT tracked in this repo (they come from the split build),
+# and CMakeLists.txt already drops them at configure time.  This Makefile used
+# to list them unconditionally, so a plain `make` died on
+# "No rule to make target 'mbjs-mem.c'" on any fresh clone.
+#
+# mbjs_engine_src below applies the same filter: every candidate that exists is
+# kept, every candidate that does not is reported once and skipped.  Nothing in
+# mbjs.c / mbjs-jit.c / mbjs-llvm.c / mbjs-cli.c references a symbol from the
+# two absent TUs (checked with grep -cE 'mbjs_mulch|mbjs_mem_'), so dropping
+# them is a complete link, not a partial one.
 
-mbjsc: mbjsc.c $(MBJS_ENGINE_SRC) mbjsc.ico mbjsc.rc
+MBJS_ENGINE_CANDIDATES = dtoa.c libregexp.c libunicode.c mbjs.c \
+                         mbjs-mem.c mbjs-jit.c mbjs-turboj.c mbjs-llvm.c \
+                         mbjs-mulch.c mbjs-superset.c mbts.c mbjs-opt.c \
+                         mbjs-libc.c mb-lli.c mb-lli-cp.c mb-lli-mbjs.c
+
+MBJS_ENGINE_SRC = $(foreach f,$(MBJS_ENGINE_CANDIDATES),$(if $(wildcard $(f)),$(f)))
+MBJS_ENGINE_MISSING = $(filter-out $(MBJS_ENGINE_SRC),$(MBJS_ENGINE_CANDIDATES))
+
+# CMake's mbjsc target is mbjsc.c PLUS the five split TUs below; leaving them
+# out left namelist_add / get_c_name / jsc_module_loader / compile_file
+# undefined at link time.
+MBJSC_SRC = mbjsc.c mbjsc-module.c mbjsc-namelist.c mbjsc-compile.c \
+            mbjsc-emit.c mbjsc-pseudo.c
+
+mbjsc_src_check:
+	@if [ -n "$(MBJS_ENGINE_MISSING)" ]; then \
+	  echo "  note: engine sources not in this repo, skipping: $(MBJS_ENGINE_MISSING)"; \
+	fi
+
+mbjsc: mbjsc_src_check $(MBJSC_SRC) $(MBJS_ENGINE_SRC) mbjsc.ico mbjsc.rc
 	@if command -v windres >/dev/null 2>&1; then \
 	  mkdir -p $(BUILD_DIR) && \
 	  echo "  windres mbjsc.rc -> $(BUILD_DIR)/icon.o"; \
 	  windres -i mbjsc.rc -o $(BUILD_DIR)/icon.o && \
-	  $(CC) $(CFLAGS) -o mbjsc.exe mbjsc.c $(MBJS_ENGINE_SRC) $(BUILD_DIR)/icon.o -lm; \
+	  $(CC) $(CFLAGS) -o mbjsc.exe $(MBJSC_SRC) $(MBJS_ENGINE_SRC) $(BUILD_DIR)/icon.o -lm; \
 	else \
 	  echo "  (no windres: mbjsc.exe built without the embedded icon)"; \
-	  $(CC) $(CFLAGS) -o mbjsc.exe mbjsc.c $(MBJS_ENGINE_SRC) -lm; \
+	  $(CC) $(CFLAGS) -o mbjsc.exe $(MBJSC_SRC) $(MBJS_ENGINE_SRC) -lm; \
 	fi
 
 # The engine CLI ('mbjs' executable, i.e. mbjs.exe) gets the same icon.
 # Sources are CMake's mbjs_exe target (OUTPUT_NAME "mbjs").
 MBJS_CLI_SRC = mbjs-repl.c gen/standalone.c mbjs-cli.c
 
-mbjs: $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) mbjsc.ico mbjsc.rc
+mbjs: mbjsc_src_check $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) mbjsc.ico mbjsc.rc
 	@if command -v windres >/dev/null 2>&1; then \
 	  mkdir -p $(BUILD_DIR) && \
 	  echo "  windres mbjsc.rc -> $(BUILD_DIR)/icon.o"; \
@@ -151,6 +196,18 @@ mbjs: $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) mbjsc.ico mbjsc.rc
 	  echo "  (no windres: mbjs.exe built without the embedded icon)"; \
 	  $(CC) $(CFLAGS) -o mbjs.exe $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) -lm; \
 	fi
+
+# MochiLLI: the low-level interpreter (Tier 0). It is an internal part of the
+# engine, not a plugin - see mb-lli.h. This target builds and runs its
+# correctness + dispatch benchmark standalone so the module can be verified
+# without a full engine build.
+# -O2 explicitly: this Makefile leaves CFLAGS empty by default, and an
+# unoptimised build runs the dispatch benchmark ~5x slower - the number would
+# be measuring the absence of -O2, not the interpreter.
+lli: mb-lli.c mb-lli-cp.c mb-lli-test.c mb-lli.h
+	$(CC) -std=gnu11 -O2 -Wall -Wextra $(CFLAGS) -o $(BUILD_DIR)/lli_test \
+	      mb-lli-test.c mb-lli.c mb-lli-cp.c -lm
+	./$(BUILD_DIR)/lli_test
 
 # effectively .PHONY because it doesn't generate output
 ctest: CFLAGS=-std=c11 -fsyntax-only -Wall -Wextra -Werror -pedantic
@@ -178,6 +235,16 @@ test262-update: $(MBJS)
 
 test262-check: $(MBJS)
 	$(RUN262) -m -c test262.conf -E -a
+
+# Harness-based test262 run (tools/t262/run.js). Unlike the targets above, every
+# test runs in its own mbjs process with a timeout, results are written as JSON
+# lines, and expectations live in tools/t262/xfail.txt. Does not build anything:
+# point T262_MBJS at the binary you want measured.
+T262_MBJS?=build_manual/mbjs.exe
+t262:
+	node tools/t262/run.js --mbjs $(T262_MBJS) $(T262_ARGS)
+
+.PHONY: t262
 
 purify:
 	sh scripts/purify.sh --check

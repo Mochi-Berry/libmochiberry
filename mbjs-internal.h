@@ -83,10 +83,7 @@
 #include <alloca.h>
 #endif
 
-// atomic_store etc. are completely busted in recent versions of tcc;
-// somehow the compiler forgets to load |ptr| into %rdi when calling
-// the __atomic_*() helpers in its lib/stdatomic.c and lib/atomic.S
-#if !defined(__TINYC__) && !defined(EMSCRIPTEN) && !defined(__wasi__) && !__STDC_NO_ATOMICS__ && !defined(__DJGPP)
+#if !defined(EMSCRIPTEN) && !defined(__wasi__) && !__STDC_NO_ATOMICS__ && !defined(__DJGPP)
 #include "mbjs-c-atomics.h"
 #endif
 
@@ -101,7 +98,7 @@
 
 
 /* macros required by the declarations below (kept local to this header) */
-#if !defined(__TINYC__) && !defined(EMSCRIPTEN) && !defined(__wasi__) && !__STDC_NO_ATOMICS__ && !defined(__DJGPP)
+#if !defined(EMSCRIPTEN) && !defined(__wasi__) && !__STDC_NO_ATOMICS__ && !defined(__DJGPP)
 #include "mbjs-c-atomics.h"
 #define CONFIG_ATOMICS
 #endif
@@ -282,6 +279,19 @@ typedef struct MBJSRuntimeFinalizerState {
     void *arg;
 } MBJSRuntimeFinalizerState;
 
+/* One cached MochiLLI translation. state: 0 empty, 1 compiled, 2 rejected
+ * (the function is outside the checked subset; remember so it is only
+ * examined once). */
+typedef struct MBJSLLICacheEntry {
+    const uint8_t *bc_ptr;
+    int bc_len;
+    int arg_count;
+    uint32_t hash;
+    uint8_t *code;
+    int code_len;
+    int state;
+} MBJSLLICacheEntry;
+
 typedef struct MBJSValueLink {
     struct MBJSValueLink *next;
     MBJSValueConst value;
@@ -351,6 +361,14 @@ struct MBJSRuntime {
     /* Superset selector for the MochiBerry engine/compiler (Takegawa TGPM).
      * NULL means "default engine" (no superset). */
     char *superset;
+
+    /* MochiLLI tier selection and translated-bytecode cache.
+     * lli_mode: -1 = not resolved yet (env/CLI), else MBJS_MOCHILLI_*.
+     * lli_trace: -1 = follow MBJS_TRACE env, else 0/1. */
+    int lli_mode;
+    int lli_trace;
+    MBJSLLICacheEntry lli_cache[8];
+    int lli_cache_next;
 
     /* ECMA-262 edition selected for this runtime (see MBJS_SetECMAVersion). */
     int ecma_version;

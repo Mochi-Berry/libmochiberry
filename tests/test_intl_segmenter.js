@@ -159,4 +159,8 @@ eq(Intl.Segmenter.prototype.segment.length, 1, "segment length");
 eq(Intl.Segmenter.prototype.resolvedOptions.length, 0, "resolvedOptions length");
 eq(Intl.Segmenter.supportedLocalesOf.length, 1, "supportedLocalesOf length");
 
+/* primitive options are rejected (GetOptionsObject) */
+for (const o of ["x", 5, true])
+    throwsName(() => new Intl.segmenter("en", o), "TypeError", "primitive options");
+
 console.log("test_intl_segmenter OK");

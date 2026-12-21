@@ -1247,10 +1247,7 @@ function test_proxy_own_keys_huge_length()
 /* CVE-2023-31922 */
 function test_proxy_is_array()
 {
-  /* The engine currently overflows the native stack on very deep
-     proxy chains instead of throwing RangeError, so keep the depth
-     within the safe range. */
-  for (var r = new Proxy([], {}), y = 0; y < 1000; y++)
+  for (var r = new Proxy([], {}), y = 0; y < 100000; y++)
       r = new Proxy(r, {});
 
   try {

@@ -74,7 +74,7 @@ assert(dur.seconds === 7, "Duration seconds");
 assert(dur.sign === 1, "Duration sign positive");
 
 /* 12. Duration.negate */
-const durNeg = dur.negate();
+const durNeg = dur.negated ? dur.negated() : dur.negate();
 assert(durNeg.sign === -1, "Duration negate sign");
 assert(durNeg.years === -1, "Duration negate years");
 

@@ -37,6 +37,9 @@ typedef struct mbtsc_Frame {
     int  is_object;   /* brace is an object literal                 */
     int  is_ns;       /* brace is a namespace body                  */
     size_t ns_s, ns_e; /* namespace name span (for is_ns frames)   */
+    int  ns_flat;     /* namespace was `A.B.C` (flattened lowering) */
+    size_t ns_full_s, ns_full_e; /* full dotted path span for ns_flat */
+    int  ns_export_parent; /* nested `export namespace`: assign into parent */
     int  ternary;     /* a '?' is pending at this level             */
     int  expect_var;  /* const/let/var seen at this level           */
     int  is_ctor;     /* paren is a constructor parameter list      */
@@ -70,6 +73,9 @@ typedef struct mbtsc_Ctx {
     int         ns_depth;        /* >0 inside a namespace body        */
     int         pending_ns;      /* next '{' is a namespace body      */
     size_t      ns_name_s, ns_name_e;   /* current namespace name span */
+    int         pending_ns_flat;        /* next namespace is dotted     */
+    size_t      pending_ns_full_s, pending_ns_full_e; /* full path span  */
+    int         pending_ns_export_parent; /* next ns assigns into parent */
     int         is_module;       /* file has a top-level import/export */
     /* ctor parameter-property names: source spans [s,e), in order */
     size_t      cprop_s[32], cprop_e[32];
@@ -1046,6 +1052,57 @@ static int mbtsc_scan_import(mbtsc_Ctx *c, size_t start, size_t *out_i)
         size_t e = mbtsc_scan_ident_end(s, len, p);
         size_t r = mbtsc_skip_ws(s, len, e);
         if (r < len && s[r] == '=') {
+            /* `import X = require("m")` -> `import X from "m"`
+               `import X = A.B`          -> `const X = A.B;` */
+            size_t q = mbtsc_skip_ws(s, len, r + 1);
+            size_t idlen = e - p;
+            char  *code = NULL;
+            size_t clen = 0;
+            if (mbtsc_word_at(s, len, q, "require")) {
+                size_t lp = mbtsc_skip_ws(s, len, q + 7);
+                if (lp < len && s[lp] == '(') {
+                    size_t a = mbtsc_skip_ws(s, len, lp + 1);
+                    if (a < len && (s[a] == '"' || s[a] == '\'')) {
+                        size_t a2 = mbtsc_skip_quoted(s, len, a, s[a]);
+                        size_t need = 7 + idlen + 6 + (a2 - a) + 2;
+                        code = (char *)malloc(need);
+                        if (code) {
+                            size_t w = 0;
+                            memcpy(code + w, "import ", 7); w += 7;
+                            memcpy(code + w, s + p, idlen); w += idlen;
+                            memcpy(code + w, " from ", 6); w += 6;
+                            memcpy(code + w, s + a, a2 - a); w += (a2 - a);
+                            code[w++] = ';';
+                            clen = w;
+                        }
+                    }
+                }
+            } else {
+                size_t xe = end;
+                while (xe > q && (mbtsc_is_ws((unsigned char)s[xe - 1]) ||
+                                  s[xe - 1] == ';'))
+                    xe--;
+                if (xe > q) {
+                    size_t need = 6 + idlen + 3 + (xe - q) + 2;
+                    code = (char *)malloc(need);
+                    if (code) {
+                        size_t w = 0;
+                        memcpy(code + w, "const ", 6); w += 6;
+                        memcpy(code + w, s + p, idlen); w += idlen;
+                        memcpy(code + w, " = ", 3); w += 3;
+                        memcpy(code + w, s + q, xe - q); w += (xe - q);
+                        code[w++] = ';';
+                        clen = w;
+                    }
+                }
+            }
+            if (code && clen && mbtsc_splice(c, start, end, code, clen) == 0) {
+                mbtsc_erase(c, start, end);
+                free(code);
+                *out_i = end;
+                return 1;
+            }
+            free(code);
             mbtsc_erase(c, start, end);
             *out_i = end;
             return 1;
@@ -1269,6 +1326,19 @@ static int mbtsc_ns_export(mbtsc_Ctx *c, size_t start, size_t *out_i)
                 return mbtsc_refuse(c, "namespace export needs a transpiler, use tsc", start);
             assign_at = cl2;
         }
+    } else if (n == 9 && memcmp(s + p, "namespace", 9) == 0) {
+        /* nested `export namespace B` inside another namespace: drop the
+           `export`, lower the namespace, and let its closing '}' assign the
+           inner object into the parent (`})(B = A.B || (A.B = {}));`). */
+        size_t oi = 0;
+        mbtsc_erase(c, start, start + 6);
+        if (!mbtsc_lower_namespace(c, p, &oi))
+            return mbtsc_refuse(c, "namespace needs a transpiler, use tsc", p);
+        c->ns_depth++;              /* balanced by the body's closing '}' */
+        if (!c->pending_ns_flat)
+            c->pending_ns_export_parent = 1;
+        *out_i = oi;
+        return 1;
     } else {
         return mbtsc_refuse(c, "namespace export needs a transpiler, use tsc", start);
     }
@@ -1348,8 +1418,13 @@ static int mbtsc_scan_export(mbtsc_Ctx *c, size_t start, size_t *out_i)
             }
             if (n2 == 4 && memcmp(s + p, "enum", 4) == 0)
                 return mbtsc_refuse(c, "enum needs a transpiler, use tsc", p);
-            if (n2 == 9 && memcmp(s + p, "namespace", 9) == 0)
-                return mbtsc_refuse(c, "namespace needs a transpiler, use tsc", p);
+            if (n2 == 9 && memcmp(s + p, "namespace", 9) == 0) {
+                /* keep `export ` and let the main loop lower the namespace:
+                   `export namespace N {...}` -> `export var N; (function (N)
+                   {...})(N || (N = {}));` */
+                *out_i = p;
+                return 1;
+            }
             if (n2 == 6 && memcmp(s + p, "module", 6) == 0) {
                 size_t r = mbtsc_skip_ws(s, len, e2);
                 if (r < len && (s[r] == '"' || s[r] == '\'')) {
@@ -1358,6 +1433,21 @@ static int mbtsc_scan_export(mbtsc_Ctx *c, size_t start, size_t *out_i)
                     return 1;
                 }
                 return mbtsc_refuse(c, "namespace needs a transpiler, use tsc", p);
+            }
+            /* `export default ...` needs two TS-only forms handled here:
+               `export default interface X {}` is type-only (erase it) and
+               `export default abstract class` must drop `abstract`. */
+            if (n2 == 7 && memcmp(s + p, "default", 7) == 0) {
+                size_t q = mbtsc_skip_ws(s, len, e2);
+                if (q < len && mbtsc_word_at(s, len, q, "interface")) {
+                    mbtsc_erase(c, start, end);
+                    *out_i = end;
+                    return 1;
+                }
+                if (q < len && mbtsc_word_at(s, len, q, "abstract")) {
+                    size_t qe = mbtsc_scan_ident_end(s, len, q);
+                    mbtsc_erase_kw(c, q, qe);
+                }
             }
             /* `export default` / `export const|let|var|function|class`:
                preserve the keyword. */
@@ -1424,8 +1514,12 @@ static int mbtsc_scan_export(mbtsc_Ctx *c, size_t start, size_t *out_i)
         }
         if (n == 4 && memcmp(s + p, "enum", 4) == 0)
             return mbtsc_refuse(c, "enum needs a transpiler, use tsc", p);
-        if (n == 9 && memcmp(s + p, "namespace", 9) == 0)
-            return mbtsc_refuse(c, "namespace needs a transpiler, use tsc", p);
+        if (n == 9 && memcmp(s + p, "namespace", 9) == 0) {
+            /* script mode: drop `export`, lower the namespace below */
+            mbtsc_erase(c, start, p);
+            *out_i = p;
+            return 1;
+        }
         if (n == 6 && memcmp(s + p, "module", 6) == 0) {
             size_t r = mbtsc_skip_ws(s, len, e);
             if (r < len && (s[r] == '"' || s[r] == '\'')) {
@@ -1640,6 +1734,107 @@ static int mbtsc_is_type_pos(mbtsc_Ctx *c, size_t pos)
     return 0;
 }
 
+/* Erase a class-member method signature that has no body (an overload
+   declaration, an optional method, or an abstract accessor): `m?(): T;`,
+   `get x(): T;`, `f(a: A): R;`.  Returns the offset past the signature, or
+   0 when the '(' at `open` is a real method body / not a member signature. */
+static size_t mbtsc_erase_bodiless_member(mbtsc_Ctx *c, size_t open)
+{
+    const char *s = c->src;
+    size_t len = c->len;
+    mbtsc_Frame *t = mbtsc_top(c);
+    size_t ms, close, j, te;
+    int ok = 0, ad = 0, bd = 0;
+    if (!(t->kind == 'c' && t->is_class))
+        return 0;
+    /* member start: just after the previous ';', '{' or '}' at class level */
+    ms = open;
+    while (ms > 0 && s[ms - 1] != ';' && s[ms - 1] != '{' && s[ms - 1] != '}')
+        ms--;
+    while (ms < open && mbtsc_is_ws((unsigned char)s[ms]))
+        ms++;
+    /* a field initializer / nested call has '=' or '(' at depth 0 before this
+       '(' — then this is not a method signature */
+    {
+        size_t k;
+        for (k = ms; k < open; k++) {
+            char ch = s[k];
+            if (ch == '"' || ch == '\'') { k = mbtsc_skip_quoted(s, len, k, ch) - 1; continue; }
+            if (ch == '`') { k = mbtsc_skip_template(s, len, k) - 1; continue; }
+            if (ch == '/' && k + 1 < len && (s[k + 1] == '/' || s[k + 1] == '*')) {
+                k = mbtsc_skip_comment(s, len, k) - 1; continue;
+            }
+            if (ch == '<') { ad++; continue; }
+            if (ch == '>') { if (ad) ad--; continue; }
+            if (ch == '(') { if (!ad && !bd) return 0; continue; }
+            if (ch == '[') { bd++; continue; }
+            if (ch == ']') { if (bd) bd--; continue; }
+            if (ch == '=' && !ad && !bd) return 0;
+            if (ch == ';' && !ad && !bd) return 0;
+        }
+    }
+    close = mbtsc_match_paren(s, len, open, &ok);
+    if (!ok)
+        return 0;
+    j = mbtsc_skip_ws(s, len, close);
+    if (j < len && s[j] == ':') {
+        te = mbtsc_scan_type(s, len, j + 1, 1);
+        if (te)
+            j = mbtsc_skip_ws(s, len, te);
+    }
+    if (j < len && s[j] == '{')
+        return 0;                       /* real method body */
+    {
+        size_t sig_end = j;
+        if (j < len && s[j] == ';')
+            sig_end = j + 1;
+        mbtsc_erase(c, ms, sig_end);
+        return sig_end;
+    }
+}
+
+/* Is the '?' at `q` the optional marker of a class member name
+   (`m?(): T`, `m?() {}`)?  Rejects a ternary `?` inside a field initializer. */
+static int mbtsc_is_member_optional_q(mbtsc_Ctx *c, size_t q)
+{
+    const char *s = c->src;
+    size_t len = c->len;
+    mbtsc_Frame *t = mbtsc_top(c);
+    size_t b, ms, k;
+    int ad = 0, bd = 0;
+    if (!(t->kind == 'c' && t->is_class))
+        return 0;
+    b = q;
+    while (b > 0 && mbtsc_is_ws((unsigned char)s[b - 1]))
+        b--;
+    if (b == 0)
+        return 0;
+    if (!(mbtsc_is_ident_char((unsigned char)s[b - 1]) || s[b - 1] == ']'))
+        return 0;
+    ms = b;
+    while (ms > 0 && s[ms - 1] != ';' && s[ms - 1] != '{' && s[ms - 1] != '}')
+        ms--;
+    while (ms < b && mbtsc_is_ws((unsigned char)s[ms]))
+        ms++;
+    for (k = ms; k < b; k++) {
+        char ch = s[k];
+        if (ch == '<') { ad++; continue; }
+        if (ch == '>') { if (ad) ad--; continue; }
+        if (ch == '[') { bd++; continue; }
+        if (ch == ']') { if (bd) bd--; continue; }
+        if ((ch == '=' || ch == '(' || ch == ';') && !ad && !bd)
+            return 0;
+    }
+    {
+        size_t r = mbtsc_skip_ws(s, len, q + 1);
+        char nc = (r < len) ? s[r] : 0;
+        if (nc == '(' || nc == ';' || nc == '=' || nc == ',' || nc == '{' ||
+            nc == '}')
+            return 1;
+    }
+    return 0;
+}
+
 /* Consume a run of digits / number literal. */
 static size_t mbtsc_skip_number(const char *src, size_t len, size_t i)
 {
@@ -1714,6 +1909,22 @@ static size_t mbtsc_dec_expr_end(const char *s, size_t len, size_t i)
         if (ch == '"' || ch == '\'' || ch == '`') {
             i = mbtsc_skip_quoted(s, len, i, ch);
             continue;
+        }
+        if (mbtsc_is_ws(ch)) {
+            /* A decorator expression ends at whitespace unless the next token
+               continues it (`@foo.bar`, `@foo(x)`, `@foo[0]`, `@foo?.bar`).
+               This is what keeps an inline member decorator such as
+               `@prop p: number = 1;` from swallowing the member. */
+            size_t j = i;
+            while (j < len && mbtsc_is_ws((unsigned char)s[j]) &&
+                   s[j] != '\n' && s[j] != '\r')
+                j++;
+            if (j < len && (s[j] == '.' || s[j] == '(' || s[j] == '[' ||
+                            (s[j] == '?' && j + 1 < len && s[j + 1] == '.'))) {
+                i = j;
+                continue;
+            }
+            break;
         }
         if (ch == '(') par++;
         else if (ch == ')') { if (!par) break; par--; }
@@ -2195,6 +2406,37 @@ static int mbtsc_scan(mbtsc_Ctx *c)
                 return mbtsc_refuse(c, "namespace needs a transpiler, use tsc", a);
             }
 
+            /* `static` is real JS (keep it) but it opens a member, so the
+               type-only modifiers after it (`static readonly`, `static
+               accessor`, `static override`) must still be recognised. */
+            if (n == 6 && memcmp(s + a, "static", 6) == 0 &&
+                mbtsc_at_class_member(c, prev_was_mod)) {
+                c->prev_sig = ';';
+                c->prev_expr = 0;
+                c->at_stmt = 1;
+                prev_was_mod = 1;
+                i = b;
+                continue;
+            }
+            /* `accessor` field modifier (TS 4.9): erase it only when a
+               property name follows, so a member literally named `accessor`
+               is left alone. */
+            if (n == 8 && memcmp(s + a, "accessor", 8) == 0 &&
+                mbtsc_at_class_member(c, prev_was_mod)) {
+                size_t r = mbtsc_skip_ws(s, len, b);
+                char nc = (r < len) ? s[r] : 0;
+                if (nc == '#' || mbtsc_is_ident_start((unsigned char)nc) ||
+                    nc == '[') {
+                    mbtsc_erase_kw(c, a, b);
+                    c->prev_sig = ';';
+                    c->prev_expr = 0;
+                    c->at_stmt = 1;
+                    prev_was_mod = 1;
+                    i = b;
+                    continue;
+                }
+            }
+
             /* access modifiers */
             if (mbtsc_is_modifier(s, a, b)) {
                 mbtsc_Frame *tp = mbtsc_top(c);
@@ -2466,6 +2708,16 @@ static int mbtsc_scan(mbtsc_Ctx *c)
             int def = 0;
             int is_params = mbtsc_paren_is_params(s, len, i, c->at_stmt,
                                                   0, c->prev_sig, &def);
+            size_t sig = mbtsc_erase_bodiless_member(c, i);
+            if (sig > 0) {
+                i = sig;
+                mbtsc_top(c)->ternary = 0;
+                c->prev_sig = ';';
+                c->prev_expr = 0;
+                c->at_stmt = 1;
+                prev_was_mod = 0;
+                continue;
+            }
             mbtsc_push(c, 'p');
             f = mbtsc_top(c);
             f->is_params = is_params;
@@ -2562,7 +2814,13 @@ static int mbtsc_scan(mbtsc_Ctx *c)
                 f->is_ns = 1;
                 f->ns_s = c->ns_name_s;
                 f->ns_e = c->ns_name_e;
+                f->ns_flat = c->pending_ns_flat;
+                f->ns_full_s = c->pending_ns_full_s;
+                f->ns_full_e = c->pending_ns_full_e;
+                f->ns_export_parent = c->pending_ns_export_parent;
                 c->pending_ns = 0;
+                c->pending_ns_flat = 0;
+                c->pending_ns_export_parent = 0;
             }
             c->pending_class = 0;
             c->class_hdr = 0;
@@ -2590,12 +2848,42 @@ static int mbtsc_scan(mbtsc_Ctx *c)
                 }
                 for (k = 0; k < c->nmemdec; k++) {
                     for (j = 0; j < c->ndec_for_mem[k]; j++) {
-                        mbtsc_jb_put_expr(&jb, s, c->memdec_s[k][j], c->memdec_e[k][j]);
-                        mbtsc_jb_puts(&jb, "(");
-                        mbtsc_jb_putn(&jb, s + c->dec_cls_s, c->dec_cls_e - c->dec_cls_s);
-                        mbtsc_jb_puts(&jb, ".prototype, \"");
-                        mbtsc_jb_putn(&jb, s + c->memname_s[k], c->memname_e[k] - c->memname_s[k]);
-                        mbtsc_jb_puts(&jb, "\");");
+                        size_t ms = c->memname_s[k], me = c->memname_e[k];
+                        size_t q = mbtsc_skip_ws(s, len, me);
+                        int is_method = 0;
+                        if (q < len && s[q] == '<') {
+                            int aok = 0;
+                            size_t ge = mbtsc_match_angle(s, len, q, &aok);
+                            if (aok) q = mbtsc_skip_ws(s, len, ge);
+                        }
+                        if (q < len && s[q] == '(')
+                            is_method = 1;
+                        if (is_method) {
+                            /* method decorator: pass and apply the property
+                               descriptor (tsc-style). */
+                            mbtsc_jb_puts(&jb, "(function(d){var r=");
+                            mbtsc_jb_put_expr(&jb, s, c->memdec_s[k][j], c->memdec_e[k][j]);
+                            mbtsc_jb_puts(&jb, "(");
+                            mbtsc_jb_putn(&jb, s + c->dec_cls_s, c->dec_cls_e - c->dec_cls_s);
+                            mbtsc_jb_puts(&jb, ".prototype,\"");
+                            mbtsc_jb_putn(&jb, s + ms, me - ms);
+                            mbtsc_jb_puts(&jb, "\",d);Object.defineProperty(");
+                            mbtsc_jb_putn(&jb, s + c->dec_cls_s, c->dec_cls_e - c->dec_cls_s);
+                            mbtsc_jb_puts(&jb, ".prototype,\"");
+                            mbtsc_jb_putn(&jb, s + ms, me - ms);
+                            mbtsc_jb_puts(&jb, "\",r||d);})(Object.getOwnPropertyDescriptor(");
+                            mbtsc_jb_putn(&jb, s + c->dec_cls_s, c->dec_cls_e - c->dec_cls_s);
+                            mbtsc_jb_puts(&jb, ".prototype,\"");
+                            mbtsc_jb_putn(&jb, s + ms, me - ms);
+                            mbtsc_jb_puts(&jb, "\"));");
+                        } else {
+                            mbtsc_jb_put_expr(&jb, s, c->memdec_s[k][j], c->memdec_e[k][j]);
+                            mbtsc_jb_puts(&jb, "(");
+                            mbtsc_jb_putn(&jb, s + c->dec_cls_s, c->dec_cls_e - c->dec_cls_s);
+                            mbtsc_jb_puts(&jb, ".prototype, \"");
+                            mbtsc_jb_putn(&jb, s + ms, me - ms);
+                            mbtsc_jb_puts(&jb, "\");");
+                        }
                     }
                 }
                 if (!jb.fail && mbtsc_splice(c, i + 1, i + 1, jb.p, jb.len) != 0)
@@ -2610,26 +2898,78 @@ static int mbtsc_scan(mbtsc_Ctx *c)
                 c->dec_has_cls = 0;
             }
             if (popped->is_ns) {
-                /* namespace body close -> `})(NAME || (NAME = {}));` */
-                size_t nm = popped->ns_e - popped->ns_s;
-                size_t cl = 3 + nm + (sizeof(" || (") - 1) + nm + (sizeof(" = {}));") - 1);
-                char  *h = (char *)malloc(cl + 1);
-                if (!h)
-                    return mbtsc_refuse(c, "out of memory", i);
-                {
-                    size_t q = 0;
-                    memcpy(h + q, "})(", sizeof("})(") - 1);   q += sizeof("})(") - 1;
-                    memcpy(h + q, s + popped->ns_s, nm); q += nm;
-                    memcpy(h + q, " || (", sizeof(" || (") - 1); q += sizeof(" || (") - 1;
-                    memcpy(h + q, s + popped->ns_s, nm); q += nm;
-                    memcpy(h + q, " = {}));", sizeof(" = {}));") - 1); q += sizeof(" = {}));") - 1;
-                    h[q] = '\0';
-                    if (mbtsc_splice(c, i, i + 1, h, q) != 0) {
-                        free(h);
+                size_t ps = 0, pe = 0;
+                if (popped->ns_export_parent && mbtsc_ns_name(c, &ps, &pe)) {
+                    /* nested `export namespace B` inside `namespace A`:
+                       close with `})(B = A.B || (A.B = {}));` so the inner
+                       namespace object is merged into the parent. */
+                    size_t nm = popped->ns_e - popped->ns_s;
+                    size_t pn = pe - ps;
+                    size_t cl = 3 + nm + 3 + pn + 1 + nm + 5 + pn + 1 + nm + 8;
+                    char  *h = (char *)malloc(cl + 1);
+                    if (!h)
                         return mbtsc_refuse(c, "out of memory", i);
+                    {
+                        size_t q = 0;
+                        memcpy(h + q, "})(", 3); q += 3;
+                        memcpy(h + q, s + popped->ns_s, nm); q += nm;   /* B */
+                        memcpy(h + q, " = ", 3); q += 3;
+                        memcpy(h + q, s + ps, pn); q += pn;             /* A */
+                        h[q++] = '.';
+                        memcpy(h + q, s + popped->ns_s, nm); q += nm;   /* B */
+                        memcpy(h + q, " || (", 5); q += 5;
+                        memcpy(h + q, s + ps, pn); q += pn;
+                        h[q++] = '.';
+                        memcpy(h + q, s + popped->ns_s, nm); q += nm;
+                        memcpy(h + q, " = {}));", 8); q += 8;
+                        h[q] = '\0';
+                        if (mbtsc_splice(c, i, i + 1, h, q) != 0) {
+                            free(h);
+                            return mbtsc_refuse(c, "out of memory", i);
+                        }
                     }
+                    free(h);
+                } else if (popped->ns_flat) {
+                    /* flattened `A.B.C` namespace: close with `})(A.B.C);` */
+                    size_t nm = popped->ns_full_e - popped->ns_full_s;
+                    size_t cl = 3 + nm + 2;
+                    char  *h = (char *)malloc(cl + 1);
+                    if (!h)
+                        return mbtsc_refuse(c, "out of memory", i);
+                    {
+                        size_t q = 0;
+                        memcpy(h + q, "})(", 3); q += 3;
+                        memcpy(h + q, s + popped->ns_full_s, nm); q += nm;
+                        memcpy(h + q, ");", 2); q += 2;
+                        h[q] = '\0';
+                        if (mbtsc_splice(c, i, i + 1, h, q) != 0) {
+                            free(h);
+                            return mbtsc_refuse(c, "out of memory", i);
+                        }
+                    }
+                    free(h);
+                } else {
+                    /* namespace body close -> `})(NAME || (NAME = {}));` */
+                    size_t nm = popped->ns_e - popped->ns_s;
+                    size_t cl = 3 + nm + (sizeof(" || (") - 1) + nm + (sizeof(" = {}));") - 1);
+                    char  *h = (char *)malloc(cl + 1);
+                    if (!h)
+                        return mbtsc_refuse(c, "out of memory", i);
+                    {
+                        size_t q = 0;
+                        memcpy(h + q, "})(", sizeof("})(") - 1);   q += sizeof("})(") - 1;
+                        memcpy(h + q, s + popped->ns_s, nm); q += nm;
+                        memcpy(h + q, " || (", sizeof(" || (") - 1); q += sizeof(" || (") - 1;
+                        memcpy(h + q, s + popped->ns_s, nm); q += nm;
+                        memcpy(h + q, " = {}));", sizeof(" = {}));") - 1); q += sizeof(" = {}));") - 1;
+                        h[q] = '\0';
+                        if (mbtsc_splice(c, i, i + 1, h, q) != 0) {
+                            free(h);
+                            return mbtsc_refuse(c, "out of memory", i);
+                        }
+                    }
+                    free(h);
                 }
-                free(h);
                 c->ns_depth--;
             }
             c->prev_sig = '}';
@@ -2704,6 +3044,16 @@ static int mbtsc_scan(mbtsc_Ctx *c)
                 c->at_stmt = 0;
                 prev_was_mod = 0;
                 i += 2;
+                continue;
+            }
+            /* optional member marker `m?()` / `m?() {}` (not a ternary) */
+            if (mbtsc_is_member_optional_q(c, i)) {
+                mbtsc_erase(c, i, i + 1);
+                c->prev_sig = '?';
+                c->prev_expr = 0;
+                c->at_stmt = 0;
+                prev_was_mod = 0;
+                i += 1;
                 continue;
             }
             /* ternary ? */
@@ -3005,6 +3355,8 @@ static int mbtsc_cb_putc(mbtsc_Cb *cb, char ch)
     int    prev_known = 1;       /* prev is a statically-known number      */
     int    saw_string = 0;       /* enum has a string member               */
     int    first = 1;
+    size_t prev_name_s = 0, prev_name_e = 0;  /* previous member name span */
+    int    prev_numeric_expr = 0; /* prev value is a (numeric) expression  */
 
     {
         size_t k = start;
@@ -3101,6 +3453,8 @@ static int mbtsc_cb_putc(mbtsc_Cb *cb, char ch)
                 mbtsc_cb_putn(cb, s + val_s, val_e - val_s);
                 saw_string = 1;
                 prev_known = 0;
+                prev_numeric_expr = 0;
+                prev_name_s = name_s; prev_name_e = name_e;
             } else {
                 /* numeric / computed member */
                 mbtsc_cb_putn(cb, name, nl);
@@ -3130,31 +3484,50 @@ static int mbtsc_cb_putc(mbtsc_Cb *cb, char ch)
                     } else {
                         is_num = 0;
                     }
-                    if (is_num) { prev = dv; prev_known = 1; }
-                    else { prev_known = 0; }
+                    if (is_num) { prev = dv; prev_known = 1; prev_numeric_expr = 0; }
+                    else { prev_known = 0; prev_numeric_expr = 1; }
+                    prev_name_s = name_s; prev_name_e = name_e;
                 }
             }
         } else {
             /* auto-increment */
             if (!prev_known) {
-                /* computed previous value: cannot statically auto-inc */
-                return -1;
+                if (!prev_numeric_expr || prev_name_e <= prev_name_s)
+                    return -1;      /* string enum: auto-inc is invalid */
+                /* previous value was a computed expression: derive the
+                   runtime value like tsc, `Name[Name["X"] = Name["Prev"] +
+                   1] = "X"` (keeps the reverse map correct). */
+                mbtsc_cb_putn(cb, name, nl);
+                mbtsc_cb_puts(cb, "[");
+                mbtsc_cb_putn(cb, name, nl);
+                mbtsc_cb_puts(cb, "[\"");
+                mbtsc_cb_putn(cb, s + name_s, name_e - name_s);
+                mbtsc_cb_puts(cb, "\"] = ");
+                mbtsc_cb_putn(cb, name, nl);
+                mbtsc_cb_puts(cb, "[\"");
+                mbtsc_cb_putn(cb, s + prev_name_s, prev_name_e - prev_name_s);
+                mbtsc_cb_puts(cb, "\"] + 1] = \"");
+                mbtsc_cb_putn(cb, s + name_s, name_e - name_s);
+                mbtsc_cb_puts(cb, "\"");
+            } else {
+                prev = prev + 1;
+                mbtsc_cb_putn(cb, name, nl);
+                mbtsc_cb_puts(cb, "[");
+                mbtsc_cb_putn(cb, name, nl);
+                mbtsc_cb_puts(cb, "[\"");
+                mbtsc_cb_putn(cb, s + name_s, name_e - name_s);
+                mbtsc_cb_puts(cb, "\"] = ");
+                {
+                    char num[32];
+                    int n = snprintf(num, sizeof(num), "%.15g", prev);
+                    mbtsc_cb_putn(cb, num, (size_t)n);
+                }
+                mbtsc_cb_puts(cb, "] = \"");
+                mbtsc_cb_putn(cb, s + name_s, name_e - name_s);
+                mbtsc_cb_puts(cb, "\"");
+                prev_numeric_expr = 0;
             }
-            prev = prev + 1;
-            mbtsc_cb_putn(cb, name, nl);
-            mbtsc_cb_puts(cb, "[");
-            mbtsc_cb_putn(cb, name, nl);
-            mbtsc_cb_puts(cb, "[\"");
-            mbtsc_cb_putn(cb, s + name_s, name_e - name_s);
-            mbtsc_cb_puts(cb, "\"] = ");
-            {
-                char num[32];
-                int n = snprintf(num, sizeof(num), "%.15g", prev);
-                mbtsc_cb_putn(cb, num, (size_t)n);
-            }
-            mbtsc_cb_puts(cb, "] = \"");
-            mbtsc_cb_putn(cb, s + name_s, name_e - name_s);
-            mbtsc_cb_puts(cb, "\"");
+            prev_name_s = name_s; prev_name_e = name_e;
         }
     }
     return 0;
@@ -3363,41 +3736,92 @@ static int mbtsc_lower_namespace(mbtsc_Ctx *c, size_t a, size_t *pi)
     const char *s = c->src;
     size_t len = c->len;
     size_t p = mbtsc_skip_ws(s, len, a + 9);   /* past "namespace" */
-    size_t ns_s, ns_e, brace;
-    size_t nm, hl, p2;
-    char  *h;
+    size_t seg_s[8], seg_e[8];
+    int nseg = 0, k;
+    size_t brace, path_s, path_e;
 
     if (p >= len || !mbtsc_is_ident_start((unsigned char)s[p]))
         return 0;
-    ns_s = p;
-    ns_e = mbtsc_scan_ident_end(s, len, p);
-    p = mbtsc_skip_ws(s, len, ns_e);
+    path_s = p;
+    seg_s[0] = p;
+    seg_e[0] = mbtsc_scan_ident_end(s, len, p);
+    nseg = 1;
+    p = mbtsc_skip_ws(s, len, seg_e[0]);
+    while (p < len && s[p] == '.' && nseg < 8) {
+        size_t q = mbtsc_skip_ws(s, len, p + 1);
+        if (q >= len || !mbtsc_is_ident_start((unsigned char)s[q]))
+            break;
+        seg_s[nseg] = q;
+        seg_e[nseg] = mbtsc_scan_ident_end(s, len, q);
+        nseg++;
+        p = mbtsc_skip_ws(s, len, seg_e[nseg - 1]);
+    }
+    path_e = seg_e[nseg - 1];
     if (p >= len || s[p] != '{')
         return 0;
     brace = p;
-    nm = ns_e - ns_s;
-    /* "var NAME; (function (NAME) {" */
-    hl = 4 + nm + (sizeof("; (function (") - 1) + nm + (sizeof(") {") - 1);
-    h = (char *)malloc(hl + 1);
-    if (!h)
-        return 0;
-    p2 = 0;
-    memcpy(h + p2, "var ", sizeof("var ") - 1);            p2 += sizeof("var ") - 1;
-    memcpy(h + p2, s + ns_s, nm);                          p2 += nm;
-    memcpy(h + p2, "; (function (", sizeof("; (function (") - 1); p2 += sizeof("; (function (") - 1;
-    memcpy(h + p2, s + ns_s, nm);                          p2 += nm;
-    memcpy(h + p2, ") {", sizeof(") {") - 1);              p2 += sizeof(") {") - 1;
-    h[p2] = '\0';
-    if (mbtsc_splice(c, a, brace + 1, h, p2) != 0) {
+
+    if (nseg == 1) {
+        size_t nm = seg_e[0] - seg_s[0];
+        size_t hl = 4 + nm + (sizeof("; (function (") - 1) + nm + (sizeof(") {") - 1);
+        char  *h = (char *)malloc(hl + 1);
+        size_t p2 = 0;
+        if (!h)
+            return 0;
+        memcpy(h + p2, "var ", sizeof("var ") - 1);            p2 += sizeof("var ") - 1;
+        memcpy(h + p2, s + seg_s[0], nm);                      p2 += nm;
+        memcpy(h + p2, "; (function (", sizeof("; (function (") - 1); p2 += sizeof("; (function (") - 1;
+        memcpy(h + p2, s + seg_s[0], nm);                      p2 += nm;
+        memcpy(h + p2, ") {", sizeof(") {") - 1);              p2 += sizeof(") {") - 1;
+        h[p2] = '\0';
+        if (mbtsc_splice(c, a, brace + 1, h, p2) != 0) {
+            free(h);
+            return 0;
+        }
         free(h);
-        return 0;
+        c->ns_name_s = seg_s[0];
+        c->ns_name_e = seg_e[0];
+        c->pending_ns = 1;
+        c->pending_ns_flat = 0;
+        *pi = brace;
+        return 1;
     }
-    free(h);
-    c->ns_name_s = ns_s;
-    c->ns_name_e = ns_e;
-    c->pending_ns = 1;
-    *pi = brace;              /* scanner continues at the body '{' */
-    return 1;
+
+    /* Dotted namespace `A.B.C`: flatten to
+       `var A = A || {}; A.B = A.B || {}; A.B.C = A.B.C || {};
+        (function (C) { ... })(A.B.C);`
+       The body's exports become `C.X = X` (innermost name), and the closing
+       '}' handler emits the `})(A.B.C);` tail for ns_flat frames. */
+    {
+        mbtsc_Cb cb;
+        memset(&cb, 0, sizeof(cb));
+        for (k = 0; k < nseg; k++) {
+            if (k == 0)
+                mbtsc_cb_puts(&cb, "var ");
+            mbtsc_cb_putn(&cb, s + path_s, seg_e[k] - path_s);
+            mbtsc_cb_puts(&cb, " = ");
+            mbtsc_cb_putn(&cb, s + path_s, seg_e[k] - path_s);
+            mbtsc_cb_puts(&cb, " || {}; ");
+        }
+        mbtsc_cb_puts(&cb, "(function (");
+        mbtsc_cb_putn(&cb, s + seg_s[nseg - 1], seg_e[nseg - 1] - seg_s[nseg - 1]);
+        mbtsc_cb_puts(&cb, ") {");
+        if (!cb.p)
+            return 0;
+        if (mbtsc_splice(c, a, brace + 1, cb.p, cb.len) != 0) {
+            free(cb.p);
+            return 0;
+        }
+        free(cb.p);
+        c->ns_name_s = seg_s[nseg - 1];
+        c->ns_name_e = seg_e[nseg - 1];
+        c->pending_ns = 1;
+        c->pending_ns_flat = 1;
+        c->pending_ns_full_s = path_s;
+        c->pending_ns_full_e = path_e;
+        *pi = brace;
+        return 1;
+    }
 }
 
 MBTSStatus mbts_strip(const char *src, size_t len, int is_tsx,

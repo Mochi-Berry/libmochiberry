@@ -385,39 +385,202 @@ static const char *strict_name(int lvl)
     }
 }
 
-/* Compile-time checks, run BEFORE the engine evaluates anything (no side
-   effects on failure). Returns a hard-error message, or NULL when the code
-   is accepted. Warnings go into warnbuf when non-NULL. */
-static const char *repl_strict_check(const char *src, int level,
-                                     char *warnbuf, size_t warnsz)
+#define STRICT_RULE_N(a) (sizeof(a) / sizeof((a)[0]))
+
+/* One rule in the strictness gate: the source token that is refused (matched
+   at identifier boundaries, see strict_token_match) plus the text the user is
+   shown. Keeping the message next to the token is what makes a block message
+   impossible to half-write: there is no way to add a token without giving it
+   real text. */
+typedef struct StrictRule {
+    const char *tok;     /* banned token, matched at identifier boundaries    */
+    const char *id;      /* stable, greppable rule id: MB-<area>-<what>       */
+    const char *reason;  /* one line: what is refused                        */
+    const char *why;     /* one line: why it matters (NULL: line omitted)     */
+    const char *hint;    /* one line: what to do instead (NULL: omitted)      */
+} StrictRule;
+
+/* JS identifiers may contain '$' and '_' as well as [A-Za-z0-9]. */
+static int strict_ident_char(char c)
 {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '$';
+}
+
+/* Whole-token match: `tok` counts only at an identifier boundary, so "fs"
+   hits `fs.readFile` but not `offset` / `myfs`, and "os" hits `os.platform`
+   but not `close` / `cost`. A side that is not itself an identifier char (the
+   '(' of "import(", the ' ' of "new Function(") already provides the
+   boundary, so only identifier-edged sides are checked. Comments and strings
+   are still scanned exactly as before: this changes the boundary rule only. */
+static int strict_token_match(const char *src, const char *tok)
+{
+    size_t len = strlen(tok);
+    const char *p = src;
+
+    if (!len)
+        return 0;
+    while ((p = strstr(p, tok)) != NULL) {
+        int before_ok = !strict_ident_char(tok[0]) || p == src ||
+                        !strict_ident_char(p[-1]);
+        int after_ok = !strict_ident_char(tok[len - 1]) ||
+                       !strict_ident_char(p[len]);
+        if (before_ok && after_ok)
+            return 1;
+        p++;
+    }
+    return 0;
+}
+
+/* Longest matching token wins (so `child_process` reports its own rule instead
+   of the shorter `process`, and `mochifs` instead of `fs`); ties fall back to
+   table order. */
+static const StrictRule *strict_first_match(const char *src,
+                                            const StrictRule *rules, size_t n)
+{
+    const StrictRule *best = NULL;
+    size_t best_len = 0;
+
+    for (size_t i = 0; i < n; i++) {
+        size_t len = strlen(rules[i].tok);
+        if (len <= best_len)
+            continue;
+        if (strict_token_match(src, rules[i].tok)) {
+            best = &rules[i];
+            best_len = len;
+        }
+    }
+    return best;
+}
+
+/* The ONLY formatter for a strictness verdict - blocks and warnings alike, so
+ * a message cannot drift out of shape again:
+ *
+ *   <level>: di blokir [<rule-id>] <reason> di level <n>      (is_block = 1)
+ *   <level>: peringatan [<rule-id>] <reason>                  (is_block = 0)
+ *     kenapa : <why>
+ *     ganti  : <hint>
+ *
+ * The "kenapa"/"ganti" lines appear only when the rule supplies them, so a
+ * rule without a real suggestion prints the reason line alone instead of an
+ * invented hint. No trailing newline: the caller prints the message. */
+static const char *format_block(int level, const char *rule_id,
+                                const char *reason, const char *why,
+                                const char *hint, int is_block,
+                                char *buf, size_t bufsz)
+{
+    int n;
+    if (!buf || !bufsz)
+        return "strict: di blokir";
+    if (is_block)
+        n = snprintf(buf, bufsz, "%s: di blokir [%s] %s di level %d",
+                     strict_name(level),
+                     rule_id ? rule_id : "MB-UNKNOWN",
+                     reason ? reason : "aturan ini menolak kode tersebut", level);
+    else
+        n = snprintf(buf, bufsz, "%s: peringatan [%s] %s",
+                     strict_name(level),
+                     rule_id ? rule_id : "MB-UNKNOWN",
+                     reason ? reason : "aturan ini akan diblokir nanti");
+    if (n < 0 || n >= (int)bufsz)
+        return buf;
+    if (why)
+        n += snprintf(buf + n, bufsz - (size_t)n, "\n  kenapa : %s", why);
+    if (hint && n >= 0 && n < (int)bufsz)
+        snprintf(buf + n, bufsz - (size_t)n, "\n  ganti  : %s", hint);
+    return buf;
+}
+
+/* Compile-time checks, run BEFORE the engine evaluates anything (no side
+   effects on failure). Returns a hard-error message (formatted into blkbuf),
+   or NULL when the code is accepted. Warnings go into warnbuf when non-NULL.
+   The token lists and their order are unchanged: this is a message fix only. */
+static const char *repl_strict_check(const char *src, int level,
+                                     char *warnbuf, size_t warnsz,
+                                     char *blkbuf, size_t blksz)
+{
+    /* host-escape tokens: rejected at level >= 1 (sandbox) */
+    static const StrictRule sandbox_rules[] = {
+        { "globalThis", "MB-SBX-GLOBALTHIS", "globalThis tidak diizinkan",
+          "globalThis membuka objek global host, jadi sandbox bisa diakali",
+          "pakai variabel lokal; kalau memang perlu globalThis, turunkan ke .typestricty 0" },
+        { "process", "MB-SBX-PROCESS", "process tidak diizinkan",
+          "process membocorkan env, PID, dan platform host ke dalam sandbox",
+          "minta nilainya di-inject dari host, jangan baca process di sandbox" },
+        { "require(", "MB-SBX-REQUIRE", "require() tidak diizinkan",
+          "require() memuat modul host (fs, net, os) ke dalam sandbox saat runtime",
+          "pakai nilai yang sudah disiapkan host, atau turunkan ke .typestricty 0" },
+        { "import(", "MB-DYN-IMPORT", "dynamic import() tidak diizinkan",
+          "import() memuat kode luar saat runtime, melanggar isolasi sandbox",
+          "pakai impor statis di mode modul (mbjs -m app.mjs): import x from 'modul', atau turunkan ke .typestricty 0" },
+        { "fs", "MB-SBX-FS", "modul fs tidak diizinkan",
+          "fs memberi akses berkas host: baca, tulis, dan hapus",
+          "berkas harus disiapkan host sebelum sandbox dijalankan" },
+        { "mochifs", "MB-SBX-FS", "modul mochifs tidak diizinkan",
+          "mochifs adalah binding berkas native yang menembus ke host",
+          "berkas harus disiapkan host sebelum sandbox dijalankan" },
+        { "os", "MB-SBX-OS", "modul os tidak diizinkan",
+          "os membocorkan jumlah CPU, memori, dan lingkungan host",
+          "minta nilainya di-inject dari host" },
+        { "worker_threads", "MB-SBX-WORKER", "worker_threads tidak diizinkan",
+          "worker menjalankan kode di thread host sehingga isolasi sandbox bocor",
+          "pakai satu thread di dalam sandbox" },
+        { "child_process", "MB-SBX-PROCESS", "child_process tidak diizinkan",
+          "child_process menjalankan program host di luar sandbox",
+          NULL },
+        { "execSync", "MB-SBX-EXECSYNC", "execSync() tidak diizinkan",
+          "execSync menjalankan perintah shell host secara sinkron",
+          NULL },
+        { "WebAssembly", "MB-SBX-WASM", "WebAssembly tidak diizinkan",
+          "WASM menjalankan bytecode biner di luar pemeriksaan gate ini",
+          "pakai JavaScript biasa, atau turunkan ke .typestricty 0" },
+    };
+    /* deprecated/sloppy patterns: warning at 2, hard error at 3 (lockwall) */
+    static const StrictRule lockwall_rules[] = {
+        { "eval(", "MB-LW-EVAL", "eval() tidak diizinkan",
+          "eval() menjalankan string sebagai kode dan melewati pemeriksaan gate ini",
+          "tulis kodenya langsung, atau turunkan ke .typestricty 2 (hanya peringatan)" },
+        { "new Function(", "MB-LW-FUNCTION", "new Function() tidak diizinkan",
+          "new Function() membangun kode dari string saat runtime",
+          "definisikan fungsi biasa, atau turunkan ke .typestricty 2" },
+        { "arguments.callee", "MB-LW-CALLEE", "arguments.callee tidak diizinkan",
+          "arguments.callee ilegal di mode strict dan mematikan optimasi",
+          "pakai nama fungsi atau arrow function" },
+        { "with(", "MB-LW-WITH", "with() tidak diizinkan",
+          "with() mengaburkan resolusi nama dan ilegal di mode strict",
+          "pakai destrukturisasi atau variabel lokal" },
+        { "debugger", "MB-LW-DEBUGGER", "debugger tidak diizinkan",
+          "statement debugger menghentikan eksekusi dan tidak boleh ada di kode produksi",
+          "hapus statement debugger" },
+    };
+
+    const StrictRule *hit;
+
     if (warnbuf && warnsz) warnbuf[0] = '\0';
     if (level < 1 || !src) return NULL;
 
-    /* host-escape tokens: rejected at level >= 1 (sandbox) */
-    static const char *banned1[] = {
-        "globalThis", "process", "require(", "import(", "fs", "mochifs",
-        "os", "worker_threads", "child_process", "execSync", "WebAssembly", 0
-    };
-    /* deprecated/sloppy patterns: warning at 2, hard error at 3 (lockwall) */
-    static const char *banned3[] = {
-        "eval(", "new Function(", "arguments.callee", "with(", "debugger", 0
-    };
-    if (level >= 3) {
-        /* lockwall also bans eval/Function even if it slipped past level 1 */
-        for (int i = 0; banned1[i]; i++)
-            if (strstr(src, banned1[i]))
-                return "lockwall: di blokir (a)";
-    }
-    for (int i = 0; banned1[i]; i++)
-        if (strstr(src, banned1[i]))
-            return "sandbox: di blokir (a)";
+    /* host-escape tokens: same list and levels as before, longest token wins
+       (the old level>=3 sandbox re-check is folded in: same outcome, because
+       every branch formats with the current level). */
+    hit = strict_first_match(src, sandbox_rules, STRICT_RULE_N(sandbox_rules));
+    if (hit)
+        return format_block(level, hit->id, hit->reason, hit->why, hit->hint, 1,
+                            blkbuf, blksz);
     if (level >= 2) {
-        for (int i = 0; banned3[i]; i++) {
-            if (!strstr(src, banned3[i])) continue;
-            if (level >= 3) return "lockwall: eval/Function/deprecated di blokir (b)";
-            if (warnbuf && warnsz)
-                snprintf(warnbuf, warnsz, "strict: warning: %s dipakai (hardened)", banned3[i]);
+        hit = strict_first_match(src, lockwall_rules, STRICT_RULE_N(lockwall_rules));
+        if (hit) {
+            if (level >= 3)
+                return format_block(level, hit->id, hit->reason, hit->why,
+                                    hit->hint, 1, blkbuf, blksz);
+            if (warnbuf && warnsz) {
+                char reason[192];
+                snprintf(reason, sizeof(reason),
+                         "%s dipakai di level %d, akan diblokir di level 3",
+                         hit->tok, level);
+                format_block(level, hit->id, reason, hit->why,
+                             "hapus sebelum naik ke .typestricty 3", 0,
+                             warnbuf, warnsz);
+            }
         }
     }
     return NULL;
@@ -454,8 +617,9 @@ static EvalStatus repl_eval(MBJSContext *ctx, const char *src, const ReplOpt *o,
 
     /* compile-time strictness gate: nothing is executed if it fails */
     if (src && src[0]) {
-        char warnbuf[160];
-        const char *blk = repl_strict_check(src, o->typestricty, warnbuf, sizeof(warnbuf));
+        char warnbuf[512], blkbuf[512];
+        const char *blk = repl_strict_check(src, o->typestricty, warnbuf, sizeof(warnbuf),
+                                            blkbuf, sizeof(blkbuf));
         if (blk) {
             if (o->show_colors) fputs(COL_RED, stdout);
             fputs(blk, stdout);

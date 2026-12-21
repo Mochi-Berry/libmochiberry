@@ -218,11 +218,6 @@ eq(JSON.stringify(new PDT(2020, 1, 2, 3, 4)), "\"2020-01-02T03:04:00\"", "dt toJ
 eq(new PDT(2020, 1, 2)[Symbol.toStringTag], "Temporal.PlainDateTime", "dt toStringTag");
 throwsName(() => new PDT(2020, 1, 2).valueOf(), "TypeError", "dt valueOf");
 
-/* ---- Duration with relativeTo (per-runtime) ---- */
-if (IS_NODE) {
-    eq(D.from("P1M").total({ unit: "day", relativeTo: "2020-01-01" }), 31, "node total month rel");
-    eq(D.from("P1Y").total({ unit: "month", relativeTo: "2020-01-01" }), 12, "node total year rel");
-} else {
-    throwsName(() => D.from("P1M").total({ unit: "day", relativeTo: "2020-01-01" }), "RangeError", "mbjs total month rel");
-    throwsName(() => D.from("P1Y").total({ unit: "month", relativeTo: "2020-01-01" }), "RangeError", "mbjs total year rel");
-}
+/* ---- Duration with relativeTo ---- */
+eq(D.from("P1M").total({ unit: "day", relativeTo: "2020-01-01" }), 31, "total month rel");
+eq(D.from("P1Y").total({ unit: "month", relativeTo: "2020-01-01" }), 12, "total year rel");

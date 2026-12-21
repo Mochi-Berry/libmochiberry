@@ -36,15 +36,25 @@ four parameters:
 Supported constructs:
 
 - `var x = <expr>;` and `return <expr>;`
-- `if`/`else`, `while`, classic `for` (no `break`/`continue`)
-- `+ - * / %`, comparisons, `&& || ?:`, unary `+ - !`
-- assignment operators and `++`/`--` on identifiers
+- `if`/`else`, `while`, `do`/`while`, classic `for`, `switch`/`case`/`default`
+- `break` and `continue` (targeting the nearest enclosing loop; `break` also
+  exits a `switch`)
+- `+ - * / %`, comparisons, `&& || ?:`, unary `+ - ! ~`
+- bitwise/shift: `& | ^ << >> >>>`
+- assignment operators (including `+= -= *= /= %= &= |= ^= <<= >>= >>>=`)
+  and `++`/`--` on identifiers
 - self recursion through the function name or `arguments.callee(...)`
 
+Bitwise and shift operators use the ECMAScript 32-bit semantics: operands are
+converted with ToInt32 (ToUint32 for `>>>`), shift counts are taken modulo 32,
+and `>>>` yields an unsigned 32-bit result (which may exceed `INT32_MAX` and
+therefore stays exact as a double when boxed). These results are always
+bounded, so they never deopt.
+
 Everything else (strings, objects, arrays, property access, calls to other
-functions, bitwise/shift operators, floating-point literals) is rejected at
-compile time. `mbjs_turbo_compile()` then returns `NULL` and the JIT layer
-keeps the CC backend or interpreter path.
+functions, floating-point literals) is rejected at compile time.
+`mbjs_turbo_compile()` then returns `NULL` and the JIT layer keeps the CC
+backend or interpreter path.
 
 ## Tier 1 guard and deoptimization
 

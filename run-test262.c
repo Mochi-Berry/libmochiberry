@@ -1738,6 +1738,44 @@ static int interrupt_handler(MBJSContext *ctx, void *opaque)
     return !--*interrupt_countdown;
 }
 
+/* Compile a JS source buffer to bytecode once and store it in prelude_bin.
+ * Returns true on success. */
+static bool prelude_compile_buf(const char *src, size_t src_len, const char *name)
+{
+    size_t bin_len;
+    uint8_t *bin;
+    MBJSRuntime *rt;
+    MBJSContext *ctx;
+    MBJSValue val;
+
+    rt = MBJS_NewRuntime();
+    ctx = rt ? MBJS_NewContext(rt) : NULL;
+    if (!ctx) {
+        if (rt)
+            MBJS_FreeRuntime(rt);
+        return false;
+    }
+    val = MBJS_Eval(ctx, src, src_len, name,
+                    MBJS_EVAL_TYPE_GLOBAL | MBJS_EVAL_FLAG_COMPILE_ONLY);
+    if (!MBJS_IsException(val)) {
+        bin = MBJS_WriteObject(ctx, &bin_len, val, MBJS_WRITE_OBJ_BYTECODE);
+        if (bin) {
+            prelude_bin = bin;
+            prelude_bin_len = bin_len;
+            MBJS_FreeValue(ctx, val);
+            MBJS_FreeContext(ctx);
+            MBJS_FreeRuntime(rt);
+            return true;
+        }
+    } else {
+        warning("error compiling prelude %s", name);
+    }
+    MBJS_FreeValue(ctx, val);
+    MBJS_FreeContext(ctx);
+    MBJS_FreeRuntime(rt);
+    return false;
+}
+
 /* Compile the prelude once and cache the bytecode next to the source file
  * (<prelude>.binc). Re-parsing a ~100 KB prelude for each of the 50k+
  * test262 tests dominates the runtime of a full conformance run. */
@@ -1745,12 +1783,8 @@ static void prelude_prepare(const char *path)
 {
     char *cache_path, *src;
     size_t src_len, bin_len;
-    uint8_t *bin, *copy;
-    time_t t_js, t_bin;
+    uint8_t *bin;
     struct stat st_js, st_bin;
-    MBJSRuntime *rt;
-    MBJSContext *ctx;
-    MBJSValue val;
 
     cache_path = malloc(strlen(path) + 6);
     if (!cache_path)
@@ -1779,41 +1813,30 @@ static void prelude_prepare(const char *path)
         free(cache_path);
         return;
     }
-    rt = MBJS_NewRuntime();
-    ctx = rt ? MBJS_NewContext(rt) : NULL;
-    if (!ctx) {
-        free(src);
-        if (rt)
-            MBJS_FreeRuntime(rt);
-        free(cache_path);
+    if (prelude_compile_buf(src, src_len, path)) {
+        /* Persist the compiled bytecode for the next run. */
+        FILE *f = fopen(cache_path, "wb");
+        if (f) {
+            fwrite(prelude_bin, 1, prelude_bin_len, f);
+            fclose(f);
+        }
+    }
+    free(src);
+    free(cache_path);
+}
+
+/* Compile the embedded boot prelude (the exact JS the shipped engine runs at
+ * startup) into prelude_bin, so the suite exercises the shipped engine surface
+ * even without a -P file. */
+static void prelude_prepare_boot(void)
+{
+    size_t src_len = 0;
+    const char *src = mbjs_boot_prelude_source(&src_len);
+    if (!src || !src_len) {
+        warning("empty boot prelude");
         return;
     }
-    val = MBJS_Eval(ctx, src, src_len, path,
-                    MBJS_EVAL_TYPE_GLOBAL | MBJS_EVAL_FLAG_COMPILE_ONLY);
-    free(src);
-    if (!MBJS_IsException(val)) {
-        bin = MBJS_WriteObject(ctx, &bin_len, val, MBJS_WRITE_OBJ_BYTECODE);
-        if (bin) {
-            copy = malloc(bin_len ? bin_len : 1);
-            if (copy) {
-                memcpy(copy, bin, bin_len);
-                FILE *f = fopen(cache_path, "wb");
-                if (f) {
-                    fwrite(copy, 1, bin_len, f);
-                    fclose(f);
-                }
-                prelude_bin = copy;
-                prelude_bin_len = bin_len;
-            }
-            mbjs_free(ctx, bin);
-        }
-    } else {
-        warning("error compiling prelude %s", path);
-    }
-    MBJS_FreeValue(ctx, val);
-    MBJS_FreeContext(ctx);
-    MBJS_FreeRuntime(rt);
-    free(cache_path);
+    prelude_compile_buf(src, src_len, "<boot-prelude>");
 }
 
 int run_test_buf(ThreadLocalStorage *tls, const char *filename, char *harness,
@@ -1831,8 +1854,12 @@ int run_test_buf(ThreadLocalStorage *tls, const char *filename, char *harness,
         fatal(1, "MBJS_NewRuntime failure");
     }
     MBJS_SetDumpFlags(rt, MBJS_DUMP_LEAKS);
+    /* Tests may be standalone scripts that end with std.exit(code) (e.g.
+     * test_patches.js). Without interception that exit() kills the runner
+     * mid-suite and every test after it goes unreported; with it, the code
+     * is recorded and turned into this test's verdict below. */
+    MBJS_SetExitIntercept(rt, 1);
     MBJS_SetRuntimeOpaque(rt, tls);
-    mbjs_std_init_handlers(rt);
     ctx = MBJS_NewCustomContext(rt);
     if (ctx == NULL) {
         MBJS_FreeRuntime(rt);
@@ -1856,7 +1883,7 @@ int run_test_buf(ThreadLocalStorage *tls, const char *filename, char *harness,
      * the prelude file (see test262_prelude.js) to avoid top-level clashes.
      * The prelude is compiled once and reused as cached bytecode (see
      * prelude_prepare) so a full 50k-test run does not re-parse it 50k times. */
-    if (prelude_file) {
+    if (prelude_file || prelude_bin) {
         if (prelude_bin) {
             MBJSValue pobj = MBJS_ReadObject(ctx, prelude_bin, prelude_bin_len,
                                              MBJS_READ_OBJ_BYTECODE);
@@ -1865,7 +1892,8 @@ int run_test_buf(ThreadLocalStorage *tls, const char *filename, char *harness,
             } else {
                 MBJSValue pres = MBJS_EvalFunction(ctx, pobj);
                 if (MBJS_IsException(pres))
-                    warning("error evaluating prelude %s", prelude_file);
+                    warning("error evaluating prelude %s",
+                            prelude_file ? prelude_file : "<boot-prelude>");
                 MBJS_FreeValue(ctx, pres);
             }
         } else {
@@ -1903,6 +1931,15 @@ int run_test_buf(ThreadLocalStorage *tls, const char *filename, char *harness,
     ret = eval_buf(ctx, buf, buf_len, filename, true, is_negative,
                    error_type, eval_flags, is_async, msec);
     ret = (ret != 0);
+
+    /* If the test called std.exit(code), the eval unwound through a JS
+       exception and ret is -1; the exit code is the verdict: 0 = pass,
+       non-zero = fail (or expected-failure for negative tests). */
+    {
+        int exit_status = MBJS_PendingExit(rt);
+        if (exit_status != -2)
+            ret = (exit_status == 0) ? 0 : (is_negative ? 0 : 1);
+    }
 
     if (dump_memory) {
         update_stats(rt, filename);
@@ -2119,6 +2156,7 @@ int run_test262_harness_test(ThreadLocalStorage *tls, const char *filename,
         fatal(1, "MBJS_NewRuntime failure");
     }
     MBJS_SetDumpFlags(rt, MBJS_DUMP_LEAKS);
+    MBJS_SetExitIntercept(rt, 1);
     MBJS_SetRuntimeOpaque(rt, tls);
     ctx = MBJS_NewContext(rt);
     if (ctx == NULL) {
@@ -2173,6 +2211,13 @@ int run_test262_harness_test(ThreadLocalStorage *tls, const char *filename,
              }
          }
          MBJS_FreeValue(ctx, promise);
+    }
+    /* std.exit(code) unwound through the eval above; the requested code is
+     * the verdict for this single test (0 = pass, non-zero = fail). */
+    {
+        int exit_status = MBJS_PendingExit(rt);
+        if (exit_status != -2)
+            ret_code = (exit_status == 0) ? 0 : 1;
     }
     free(buf);
     mbjs_agent_free(ctx);
@@ -2359,6 +2404,8 @@ int main(int argc, char **argv)
 
     if (prelude_file)
         prelude_prepare(prelude_file);
+    else
+        prelude_prepare_boot();
 
     if (is_test262_harness) {
         return run_test262_harness_test(tls, argv[optind], is_module, can_block);

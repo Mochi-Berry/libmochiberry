@@ -1076,11 +1076,29 @@ static MBJSTurboProgram *jit_turbo_get(MBJSJit *jit, const char *source,
     return prog;
 }
 
-/* Single entry point used by compile/call/observe: direct machine code first,
- * runtime C compilation second. */
+/* Optional external provider (mochijitty): asked before the embedded
+ * tiers, so the engine can hand JIT ownership to a module. */
+static MBJSExternalJitFn jit_external = NULL;
+
+void mbjs_jit_set_external(MBJSExternalJitFn fn)
+{
+    jit_external = fn;
+}
+
+/* Single entry point used by compile/call/observe: external provider first,
+ * then direct machine code, then runtime C compilation. */
 static MBJSJitFn jit_compile_any(MBJSJit *jit, MBJSContext *ctx,
                                  const char *source, const char *name)
 {
+    if (jit_external != NULL) {
+        char xerr[256];
+        MBJSJitFn xfn = jit_external(ctx, source, name, xerr, sizeof(xerr));
+        if (xfn != NULL) {
+            jit->stats.compile_attempts++;
+            jit->stats.compile_ok++;
+            return xfn;
+        }
+    }
     if (jit->allow_turbo) {
         MBJSTurboProgram *prog = jit_turbo_get(jit, source, name);
         if (prog != NULL)
@@ -1280,7 +1298,7 @@ MBJSJitFn mbjs_jit_compile(MBJSJit *jit, MBJSContext *ctx, const char *source,
 {
     if (jit == NULL)
         return NULL;
-    if (jit->backend != MBJS_JIT_BACKEND_CC) {
+    if (jit->backend != MBJS_JIT_BACKEND_CC && jit_external == NULL) {
         jit_seterr(jit, "jit: backend is \"none\" (interpreter only)");
         jit->stats.compile_failed++;
         return NULL;

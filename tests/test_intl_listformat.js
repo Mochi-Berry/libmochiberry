@@ -36,6 +36,20 @@ eq(fmt(["es", { type: "unit", style: "narrow" }], ["a", "b"]), "a b", "es unit n
 eq(fmt(["id"], ["a", "b"]), "a dan b", "id conjunction 2");
 eq(fmt(["id", { type: "disjunction" }], ["a", "b"]), "a atau b", "id disjunction 2");
 
+/* every type/style combination keeps its own separators */
+eq(fmt(["fr", { type: "disjunction", style: "narrow" }], ["a", "b"]), "a ou b", "fr disjunction narrow 2");
+eq(fmt(["fr", { type: "disjunction", style: "narrow" }], ["a", "b", "c"]), "a, b ou c", "fr disjunction narrow 3");
+eq(fmt(["de", { type: "unit", style: "narrow" }], ["a", "b"]), "a, b", "de unit narrow 2");
+eq(fmt(["de", { type: "unit", style: "narrow" }], ["a", "b", "c"]), "a, b und c", "de unit narrow 3");
+eq(fmt(["es", { type: "unit" }], ["a", "b", "c"]), "a, b y c", "es unit long 3");
+eq(fmt(["id", { type: "unit", style: "short" }], ["a", "b"]), "a, b", "id unit short 2");
+
+/* any iterable of strings, not just arrays */
+eq(fmt(["en"], "ab"), "a and b", "string iterable");
+eq(fmt(["en"], (function* () { yield "a"; yield "b"; })()), "a and b", "generator iterable");
+throwsName(() => L("en").format(null), "TypeError", "null list");
+throwsName(() => { const g = L("en").format; return g(["a"]); }, "TypeError", "detached format");
+
 eq(fmt(["fr"], ["a", "b"]), "a et b", "fr conjunction 2");
 eq(fmt(["de"], ["a", "b"]), "a und b", "de conjunction 2");
 
@@ -71,5 +85,9 @@ eq(L("en").format(), "", "undefined argument is empty list");
 arrEq(Intl.ListFormat.supportedLocalesOf(["es-MX", "xx", "en-US", "es"]), ["es-MX", "en-US", "es"], "supportedLocalesOf");
 arrEq(Intl.ListFormat.supportedLocalesOf([]), [], "supportedLocalesOf empty");
 arrEq(Intl.ListFormat.supportedLocalesOf("de-AT"), ["de-AT"], "supportedLocalesOf string");
+
+/* primitive options are rejected (GetOptionsObject) */
+for (const o of ["x", 5, true])
+    throwsName(() => new Intl.listformat("en", o), "TypeError", "primitive options");
 
 console.log("test_intl_listformat OK");

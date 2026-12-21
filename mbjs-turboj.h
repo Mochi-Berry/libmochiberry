@@ -74,6 +74,20 @@ MBJS_EXTERN void mbjs_turbo_cleanup(MBJSTurboProgram *prog, MBJSContext *ctx);
 
 MBJS_EXTERN void mbjs_turbo_free(MBJSTurboProgram *prog);
 
+/* Opt-in whole-program dispatch (enable with the MBJS_TURBO_WHOLE=1
+ * environment variable; off by default). When active, the interpreter may
+ * hand a bytecode function's own source text here; if it falls in the
+ * template subset and every argument is an int32, the function runs as
+ * native code and `*out` receives the result and the return value is 1.
+ * Otherwise (not active, outside the subset, deopt, or non-int argument)
+ * it returns 0 and the caller must run the ordinary bytecode path. The
+ * native subset is side-effect free, so returning 0 never needs undoing. */
+MBJS_EXTERN int mbjs_turbo_whole_active(void);
+MBJS_EXTERN int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source,
+                                          int source_len, int nparams,
+                                          MBJSValue this_val, int argc,
+                                          MBJSValueConst *argv, MBJSValue *out);
+
 #ifdef __cplusplus
 }
 #endif

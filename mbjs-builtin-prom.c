@@ -361,29 +361,24 @@ exception:
 MBJSValue mbjs_promise_try(MBJSContext *ctx, MBJSValueConst this_val,
                               int argc, MBJSValueConst *argv)
 {
-    MBJSValue result_promise, resolving_funcs[2], ret, ret2;
-    bool is_reject = 0;
+    MBJSValue ret, ret2;
+    int magic;
 
     if (!MBJS_IsObject(this_val))
         return MBJS_ThrowTypeErrorNotAnObject(ctx);
-    result_promise = mbjs_new_promise_capability(ctx, resolving_funcs, this_val);
-    if (MBJS_IsException(result_promise))
-        return result_promise;
     ret = MBJS_Call(ctx, argv[0], MBJS_UNDEFINED, argc - 1, argv + 1);
     if (MBJS_IsException(ret)) {
-        is_reject = 1;
         ret = MBJS_GetException(ctx);
+        magic = 1;                  /* reject */
+    } else {
+        magic = 0;                  /* resolve (PromiseResolve semantics) */
     }
-    ret2 = MBJS_Call(ctx, resolving_funcs[is_reject], MBJS_UNDEFINED, 1, vc(&ret));
-    MBJS_FreeValue(ctx, resolving_funcs[0]);
-    MBJS_FreeValue(ctx, resolving_funcs[1]);
+    /* PromiseResolve(C, value) returns `value` itself when it is already a
+       promise whose constructor is C, so a callback that returns a Promise
+       is not wrapped (test262: Promise.try/avoids-wrap). */
+    ret2 = mbjs_promise_resolve(ctx, this_val, 1, vc(&ret), magic);
     MBJS_FreeValue(ctx, ret);
-    if (MBJS_IsException(ret2)) {
-        MBJS_FreeValue(ctx, result_promise);
-        return ret2;
-    }
-    MBJS_FreeValue(ctx, ret2);
-    return result_promise;
+    return ret2;
 }
 
 __exception int remainingElementsCount_add(MBJSContext *ctx,

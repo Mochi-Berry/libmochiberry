@@ -143,6 +143,16 @@ MBJS_EXTERN const char *mbjs_jit_last_error(const MBJSJit *jit);
 MBJS_EXTERN MBJSJitFn mbjs_jit_compile(MBJSJit *jit, MBJSContext *ctx, const char *source,
                             const char *name);
 
+/* Optional external JIT provider (mochijitty). The embedder installs one
+ * with mbjs_jit_set_external(); the compile path asks it before the embedded
+ * Tier 0/1 emitter. The provider returns an MBJSJitFn-compatible entry that
+ * it owns (it must stay valid until the provider engine is freed), or NULL
+ * to fall through to the embedded tiers. */
+typedef MBJSJitFn (*MBJSExternalJitFn)(MBJSContext *ctx, const char *source,
+                                       const char *name, char *err,
+                                       size_t err_size);
+MBJS_EXTERN void mbjs_jit_set_external(MBJSExternalJitFn fn);
+
 /* Compile-or-fallback call: dispatch to native code when a compilation
  * succeeds, otherwise evaluate + call through the interpreter. Always
  * returns a valid call result (or an exception value).

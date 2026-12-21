@@ -1,9 +1,8 @@
 /* Intl.DisplayNames differential test (native C port).
-   The native implementation bundles no CLDR display strings (same as the
-   boot-prelude shim it replaces): of() validates the code and then falls
-   back to returning the code itself (fallback "code"), or undefined
-   (fallback "none"). node has full ICU data, so rows where node returns a
-   localized name are asserted per-runtime and documented as deviations. */
+   The native implementation carries a curated CLDR subset for en/id/de
+   (regions, languages, scripts, currencies, calendars, date-time fields).
+   Codes outside the subset fall back to the code itself (fallback "code")
+   or undefined (fallback "none"). Error message texts are not asserted. */
 function eq(a, b, msg) {
     if (a !== b)
         throw new Error(msg + ": " + JSON.stringify(a) + " !== " + JSON.stringify(b));
@@ -48,12 +47,13 @@ for (const row of [["region", "XX"], ["language", "xx"], ["script", "latn"]])
     eq(dn(row[0], { fallback: "none" }).of(row[1]), undefined,
        "fallback none " + row[0] + " " + row[1]);
 
-/* known codes: node localizes, the native port returns the code */
+/* localized names from the native CLDR subset */
 const KNOWN_ROWS = [
     ["region", "US", "United States"],
     ["region", "ID", "Indonesia"],
     ["region", "GB", "United Kingdom"],
     ["region", "001", "world"],
+    ["region", "ZZ", "Unknown Region"],
     ["language", "en", "English"],
     ["language", "id", "Indonesian"],
     ["language", "ja", "Japanese"],
@@ -68,21 +68,24 @@ const KNOWN_ROWS = [
     ["dateTimeField", "dayPeriod", "AM/PM"],
     ["dateTimeField", "timeZoneName", "time zone"],
 ];
-for (const row of KNOWN_ROWS) {
-    if (IS_NODE)
-        eq(dn(row[0]).of(row[1]), row[2], "node of " + row[0] + " " + row[1]);
-    else
-        eq(dn(row[0]).of(row[1]), row[1], "native of " + row[0] + " " + row[1]);
-}
+for (const row of KNOWN_ROWS)
+    eq(dn(row[0]).of(row[1]), row[2], "of " + row[0] + " " + row[1]);
 
-/* fallback "none" with a known code: node returns the name, the native
-   port has no name to return */
-if (IS_NODE)
-    eq(dn("region", { fallback: "none" }).of("US"), "United States",
-       "node fallback none US");
-else
-    eq(dn("region", { fallback: "none" }).of("US"), undefined,
-       "native fallback none US");
+/* styles and locales */
+eq(dn("region", { style: "short" }, "en").of("US"), "US", "region short en US");
+eq(dn("region", { style: "short" }, "de-DE").of("US"), "USA", "region short de US");
+eq(dn("region", {}, "id-ID").of("US"), "Amerika Serikat", "region id US");
+eq(dn("region", {}, "de-DE").of("US"), "Vereinigte Staaten", "region de US");
+eq(dn("language", {}, "id-ID").of("en"), "Inggris", "language id en");
+eq(dn("language", {}, "de-DE").of("fr"), "Französisch", "language de fr");
+eq(dn("currency", {}, "de-DE").of("USD"), "US-Dollar", "currency de USD");
+eq(dn("dateTimeField", { style: "narrow" }, "de-DE").of("weekday"), "Wochent.", "field de weekday narrow");
+eq(dn("language", { languageDisplay: "standard" }).of("en-US"), "English (United States)", "languageDisplay standard");
+eq(dn("language", { languageDisplay: "dialect" }).of("en-GB"), "British English", "languageDisplay dialect");
+
+/* fallback "none" with a known code returns the name */
+eq(dn("region", { fallback: "none" }).of("US"), "United States",
+   "fallback none US");
 
 /* structural: resolvedOptions */
 const roRegion = dn("region", { style: "short", fallback: "none" }, "id-ID").resolvedOptions();
