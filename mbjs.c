@@ -465,6 +465,13 @@ struct MBJSRuntime {
      * lookup/validation and runs its compiled program directly. */
     void *tj_fast_bc;
     void *tj_fast_prog;
+    /* OP_mod integer strength-reduction cache: after the same positive
+     * divisor is seen twice, nonnegative int32 remainders use a magic
+     * multiply/shift instead of idiv (classic Granlund-Montgomery). */
+    int mod_last_d;
+    int mod_magic_d;
+    uint32_t mod_magic_m;
+    int mod_magic_s;
 
     /* Exit interception (test hosts). When non-zero, mbjs_std_exit() must
        not terminate the process; the requested status is recorded here and
@@ -1747,6 +1754,22 @@ static MBJSValue mbjs_float64(double d)
 static int compare_u32(uint32_t a, uint32_t b)
 {
     return -(a < b) + (b < a); // -1, 0 or 1
+}
+
+/* Magic multiply/shift parameters for unsigned division by d > 0 when the
+ * dividend is in [0, 2^31): floor(a * M / 2^s) with s = 31 + ceil(log2 d). */
+static void mbjs_mod_magic(uint32_t d, uint32_t *out_m, int *out_s)
+{
+    uint64_t p = 1;
+    int b = 0, s;
+    while (p < (uint64_t)d) {
+        p <<= 1;
+        b++;
+    }
+    s = 31 + b;
+    *out_m = (uint32_t)((((uint64_t)1 << s) + (uint64_t)d - 1) /
+                        (uint64_t)d);
+    *out_s = s;
 }
 
 static MBJSValue mbjs_int32(int32_t v)
@@ -21631,7 +21654,26 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                        -1 and the cases where the result is -0. */
                     if (unlikely(v1 < 0 || v2 <= 0))
                         goto binary_arith_slow;
-                    r = v1 % v2;
+                    if (likely(rt->mod_magic_d == v2)) {
+                        uint32_t q;
+                        q = (uint32_t)(((uint64_t)(uint32_t)v1 *
+                                        rt->mod_magic_m) >> rt->mod_magic_s);
+                        r = (int)((uint32_t)v1 - q * (uint32_t)v2);
+                    } else if (rt->mod_last_d == v2) {
+                        mbjs_mod_magic((uint32_t)v2, &rt->mod_magic_m,
+                                       &rt->mod_magic_s);
+                        rt->mod_magic_d = v2;
+                        {
+                            uint32_t q;
+                            q = (uint32_t)(((uint64_t)(uint32_t)v1 *
+                                            rt->mod_magic_m) >>
+                                           rt->mod_magic_s);
+                            r = (int)((uint32_t)v1 - q * (uint32_t)v2);
+                        }
+                    } else {
+                        rt->mod_last_d = v2;
+                        r = v1 % v2;
+                    }
                     sp[-2] = mbjs_int32(r);
                     sp--;
                 } else {
