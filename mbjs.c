@@ -67,6 +67,8 @@ extern int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source,
 extern int mbjs_turbo_run_prog(MBJSContext *ctx, void *prog, int argc,
                                MBJSValueConst *argv, MBJSValue *out)
     __attribute__((weak));
+const char *mbjs_turbo_resolve_global_source(MBJSContext *ctx, const char *name,
+                                             int *out_len);
 #else
 extern int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source,
                                      int source_len, int nparams,
@@ -8885,6 +8887,52 @@ void MBJS_DumpMemoryUsage(FILE *fp, const MBJSMemoryUsage *s, MBJSRuntime *rt)
 MBJSValue MBJS_GetGlobalObject(MBJSContext *ctx)
 {
     return mbjs_dup(ctx->global_obj);
+}
+
+/* TurboJet resolver: return the source text of a global bytecode function
+ * for compile-time inlining (no JS runs while the compiler reads it), or NULL
+ * when the global is not a plain normal function in the subset. Looks up the
+ * own data property directly so no getter/proxy code or exception can run. */
+const char *mbjs_turbo_resolve_global_source(MBJSContext *ctx, const char *name,
+                                             int *out_len)
+{
+    MBJSAtom atom;
+    MBJSObject *p;
+    MBJSShapeProperty *prs;
+    MBJSProperty *prop;
+    MBJSValueConst fn;
+    MBJSObject *fp;
+    MBJSFunctionBytecode *b;
+
+    if (out_len != NULL)
+        *out_len = 0;
+    if (ctx == NULL || name == NULL || name[0] == '\0')
+        return NULL;
+    atom = MBJS_NewAtom(ctx, name);
+    if (atom == MBJS_ATOM_NULL)
+        return NULL;
+    p = MBJS_VALUE_GET_OBJ(ctx->global_obj);
+    prs = find_own_property(&prop, p, atom);
+    if (prs != NULL && (prs->flags & MBJS_PROP_TMASK) != 0)
+        prs = NULL;
+    MBJS_FreeAtom(ctx, atom);
+    if (prs == NULL)
+        return NULL;
+    fn = prop->u.value;
+    if (MBJS_VALUE_GET_TAG(fn) != MBJS_TAG_OBJECT)
+        return NULL;
+    fp = MBJS_VALUE_GET_OBJ(fn);
+    if (!mbjs_class_has_bytecode(fp->class_id))
+        return NULL;
+    b = fp->u.func.function_bytecode;
+    if (b->source == NULL || b->hide_source || b->source_len <= 0 ||
+        b->func_kind != MBJS_FUNC_NORMAL ||
+        !b->has_simple_parameter_list || b->arg_count > 4 ||
+        b->var_ref_count != 0)
+        return NULL;
+    if (out_len != NULL)
+        *out_len = (int)b->source_len;
+    return b->source;
 }
 
 /* WARNING: obj is freed */

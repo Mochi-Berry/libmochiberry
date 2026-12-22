@@ -94,6 +94,14 @@ MBJS_EXTERN int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source,
 MBJS_EXTERN int mbjs_turbo_run_prog(MBJSContext *ctx, void *prog, int argc,
                                     MBJSValueConst *argv, MBJSValue *out);
 
+/* Engine hook used by the TurboJet source compiler to inline a global helper
+ * function by name: returns the function's source text (valid while the
+ * global holds it) or NULL when the global is not a plain bytecode function.
+ * Also re-checked before every native call of a program with inlined deps. */
+MBJS_EXTERN const char *mbjs_turbo_resolve_global_source(MBJSContext *ctx,
+                                                         const char *name,
+                                                         int *out_len);
+
 #ifdef __cplusplus
 }
 #endif

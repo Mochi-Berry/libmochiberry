@@ -12,37 +12,37 @@ Host: Windows x64 (MinGW-w64 gcc 15.1). Workloads identik (checksum diverifikasi
 
 | Engine / mode | W1 int_acc | W2 arr_dense | W3 call_ret | W4 fib28 | W5 sumTo 10M |
 |---|---:|---:|---:|---:|---:|
-| Node --max-opt=0 (Ignition) | 23.36 | 58.13 | 48.18 | 35.35 | 213.31 |
-| Node --max-opt=1 (Sparkplug) | 14.42 | 40.97 | 29.90 | 15.25 | 140.35 |
-| Node --max-opt=2 (Maglev) | 7.69 | 8.50 | 4.40 | 4.00 | 9.43 |
-| Node default (TurboFan) | 4.68 | 5.18 | 4.06 | 4.49 | 34.27 |
-| Node --jitless (no exec mem) | 23.49 | 58.11 | 47.49 | 35.05 | 196.37 |
-| Bun BUN_JSC_useJIT=0 (LLInt) | 13.65 | 40.34 | 50.03 | 32.24 | 78.67 |
-| Bun default (JSC JIT) | 4.64 | 4.97 | 1.60 | 2.54 | 9.63 |
-| Lumen --tier=interp | 324.00 | 775.00 | 805.00 | 510.00 | 2667.00 |
-| Lumen --tier=bytecode | 105.00 | 264.00 | 285.00 | 244.00 | 641.00 |
-| Lumen --tier=jit (thr 8) | 6.00 | 26.00 | 16.00 | 44.00 | 14.00 |
-| Lumen --tier=jit (thr 0) | 7.00 | 26.00 | 16.00 | 43.00 | 13.00 |
-| QuickJS-ng 0.18.0 | 21.57 | 52.88 | 62.02 | 45.60 | 338.60 |
-| MochiBerry mbjs --mochilli=off (stack interp) | 24.25 | 54.46 | 74.87 | 52.62 | 306.38 |
-| MochiBerry interp + MochiLLI 0a threaded | 25.92 | 54.02 | 72.79 | 54.96 | 304.80 |
-| MochiBerry interp + MochiLLI 0b native | 10.65 | 54.22 | 77.21 | 54.36 | 305.10 |
-| MochiBerry default auto (MochiLLI -> TurboJet) | 10.69 | 54.30 | 54.53 | 2.92 | 22.23 |
-| MochiBerry mbvm AOT .mbc VM | 24.19 | 61.38 | 76.61 | 55.34 | 308.78 |
-| MochiBerry standalone native (interp) | 24.39 | 54.44 | 73.22 | 52.97 | 304.47 |
-| MochiBerry standalone native + JIT | 10.65 | 54.06 | 52.20 | 2.94 | 22.25 |
-| Lua 5.5 stock -O2 | 19.00 | 41.00 | 42.00 | 22.00 | 51.00 |
-| Lua 5.5 stock -Os | 19.00 | 45.00 | 47.00 | 26.00 | 47.00 |
-| C gcc -O0 | 6.88 | 10.00 | 3.56 | 1.91 | 24.50 |
-| C gcc -O1 | 4.19 | 5.00 | 0.84 | 1.72 | <0.001 |
-| C gcc -O2 | 4.13 | 5.00 | 0.84 | 0.67 | <0.001 |
-| C gcc -O3 | 4.19 | 5.13 | 0.83 | 0.66 | <0.001 |
-| C gcc -O3 -march=native | 4.19 | 4.94 | 0.83 | 0.66 | <0.001 |
-| mcc native -O0 | 9.50 | 12.00 | 3.56 | 2.38 | 24.50 |
-| mcc native -O1 | 9.63 | 12.25 | 3.63 | 2.34 | 25.00 |
-| mcc native -O2 | 9.50 | 12.00 | 3.69 | 2.38 | 24.50 |
-| mcc native -O3 | 9.75 | 12.25 | 3.63 | 2.34 | 24.50 |
-| mcc run (MBC bytecode VM) | 9.75 | 12.25 | 3.63 | 2.34 | 24.50 |
+| Node --max-opt=0 (Ignition) | 23.26 | 58.43 | 49.10 | 35.21 | 214.37 |
+| Node --max-opt=1 (Sparkplug) | 14.44 | 41.81 | 30.07 | 15.60 | 140.49 |
+| Node --max-opt=2 (Maglev) | 7.68 | 8.47 | 4.52 | 4.00 | 9.52 |
+| Node default (TurboFan) | 4.77 | 5.32 | 4.10 | 4.56 | 34.72 |
+| Node --jitless (no exec mem) | 23.76 | 61.37 | 49.21 | 36.40 | 197.14 |
+| Bun BUN_JSC_useJIT=0 (LLInt) | 13.79 | 40.96 | 50.22 | 32.68 | 80.88 |
+| Bun default (JSC JIT) | 4.62 | 4.85 | 1.66 | 2.64 | 9.72 |
+| Lumen --tier=interp | 345.00 | 786.00 | 904.00 | 579.00 | 2858.00 |
+| Lumen --tier=bytecode | 106.00 | 288.00 | 298.00 | 252.00 | 668.00 |
+| Lumen --tier=jit (thr 8) | 7.00 | 27.00 | 16.00 | 45.00 | 14.00 |
+| Lumen --tier=jit (thr 0) | 6.00 | 27.00 | 16.00 | 44.00 | 14.00 |
+| QuickJS-ng 0.18.0 | 21.42 | 53.06 | 62.89 | 45.76 | 336.13 |
+| MochiBerry mbjs --mochilli=off (stack interp) | 24.62 | 58.77 | 75.90 | 54.01 | 328.73 |
+| MochiBerry interp + MochiLLI 0a threaded | 27.68 | 57.49 | 73.63 | 52.34 | 308.48 |
+| MochiBerry interp + MochiLLI 0b native | 10.67 | 55.08 | 75.42 | 51.88 | 306.82 |
+| MochiBerry default auto (MochiLLI -> TurboJet) | 10.82 | 55.42 | 9.38 | 3.65 | 22.89 |
+| MochiBerry mbvm AOT .mbc VM | 25.30 | 63.53 | 80.75 | 57.30 | 315.69 |
+| MochiBerry standalone native (interp) | 24.44 | 55.08 | 75.45 | 53.65 | 307.78 |
+| MochiBerry standalone native + JIT | 10.66 | 55.13 | 9.69 | 2.93 | 22.32 |
+| Lua 5.5 stock -O2 | 19.00 | 41.00 | 44.00 | 23.00 | 51.00 |
+| Lua 5.5 stock -Os | 19.00 | 44.00 | 47.00 | 27.00 | 49.00 |
+| C gcc -O0 | 7.00 | 10.50 | 3.63 | 1.94 | 25.00 |
+| C gcc -O1 | 4.25 | 5.00 | 0.86 | 1.84 | <0.001 |
+| C gcc -O2 | 4.25 | 5.13 | 0.84 | 0.67 | <0.001 |
+| C gcc -O3 | 4.38 | 5.13 | 0.86 | 0.67 | <0.001 |
+| C gcc -O3 -march=native | 4.31 | 5.00 | 0.84 | 0.66 | <0.001 |
+| mcc native -O0 | 9.75 | 12.25 | 3.63 | 2.38 | 25.50 |
+| mcc native -O1 | 9.75 | 12.50 | 4.00 | 2.50 | 29.00 |
+| mcc native -O2 | 10.00 | 13.50 | 3.81 | 2.44 | 25.50 |
+| mcc native -O3 | 10.00 | 12.75 | 3.69 | 2.47 | 26.00 |
+| mcc run (MBC bytecode VM) | 10.38 | 13.00 | 3.75 | 2.53 | 26.00 |
 
 ## 2. Geomean W1-W4 vs MochiBerry interpreter (x lebih cepat; >1 = lebih cepat dari mbjs interp)
 
@@ -50,36 +50,36 @@ W5 dipisah dari geomean karena gcc mengoptimasi sumTo jadi closed-form (0 ms).
 
 | Engine / mode | Geomean W1-W4 | W1 | W2 | W3 | W4 | W5 (info) |
 |---|---:|---:|---:|---:|---:|---:|
-| C gcc -O3 -march=native | 26.09x | 5.79 | 11.03 | 90.42 | 80.22 | <0.001 |
-| C gcc -O3 | 25.85x | 5.79 | 10.63 | 90.42 | 80.22 | <0.001 |
-| C gcc -O2 | 25.82x | 5.88 | 10.89 | 88.71 | 78.31 | <0.001 |
-| C gcc -O1 | 20.34x | 5.79 | 10.89 | 88.71 | 30.61 | <0.001 |
-| Bun default (JSC JIT) | 15.33x | 5.23 | 10.96 | 46.65 | 20.70 | 31.82 |
-| Node default (TurboFan) | 10.42x | 5.18 | 10.50 | 18.45 | 11.73 | 8.94 |
-| C gcc -O0 | 10.27x | 3.53 | 5.45 | 21.01 | 27.61 | 12.51 |
-| mcc native -O0 | 8.57x | 2.55 | 4.54 | 21.01 | 22.16 | 12.51 |
-| mcc native -O2 | 8.50x | 2.55 | 4.54 | 20.30 | 22.16 | 12.51 |
-| mcc native -O1 | 8.49x | 2.52 | 4.45 | 20.65 | 22.45 | 12.26 |
-| mcc native -O3 | 8.46x | 2.49 | 4.45 | 20.65 | 22.45 | 12.51 |
-| mcc run (MBC bytecode VM) | 8.46x | 2.49 | 4.45 | 20.65 | 22.45 | 12.51 |
-| Node --max-opt=2 (Maglev) | 8.20x | 3.15 | 6.41 | 17.01 | 13.16 | 32.49 |
-| MochiBerry standalone native + JIT | 2.77x | 2.28 | 1.01 | 1.43 | 17.87 | 13.77 |
-| MochiBerry default auto (MochiLLI -> TurboJet) | 2.74x | 2.27 | 1.00 | 1.37 | 18.05 | 13.78 |
-| Lumen --tier=jit (thr 8) | 2.62x | 4.04 | 2.09 | 4.68 | 1.20 | 21.88 |
-| Lumen --tier=jit (thr 0) | 2.54x | 3.46 | 2.09 | 4.68 | 1.22 | 23.57 |
-| Node --max-opt=1 (Sparkplug) | 2.10x | 1.68 | 1.33 | 2.50 | 3.45 | 2.18 |
-| Lua 5.5 stock -O2 | 1.64x | 1.28 | 1.33 | 1.78 | 2.39 | 6.01 |
-| Bun BUN_JSC_useJIT=0 (LLInt) | 1.56x | 1.78 | 1.35 | 1.50 | 1.63 | 3.89 |
-| Lua 5.5 stock -Os | 1.49x | 1.28 | 1.21 | 1.59 | 2.02 | 6.52 |
-| Node --jitless (no exec mem) | 1.23x | 1.03 | 0.94 | 1.58 | 1.50 | 1.56 |
-| Node --max-opt=0 (Ignition) | 1.22x | 1.04 | 0.94 | 1.55 | 1.49 | 1.44 |
-| MochiBerry interp + MochiLLI 0b native | 1.21x | 2.28 | 1.00 | 0.97 | 0.97 | 1.00 |
-| QuickJS-ng 0.18.0 | 1.13x | 1.12 | 1.03 | 1.21 | 1.15 | 0.90 |
-| MochiBerry standalone native (interp) | 1.00x | 0.99 | 1.00 | 1.02 | 0.99 | 1.01 |
-| MochiBerry interp + MochiLLI 0a threaded | 0.98x | 0.94 | 1.01 | 1.03 | 0.96 | 1.01 |
-| MochiBerry mbvm AOT .mbc VM | 0.95x | 1.00 | 0.89 | 0.98 | 0.95 | 0.99 |
-| Lumen --tier=bytecode | 0.23x | 0.23 | 0.21 | 0.26 | 0.22 | 0.48 |
-| Lumen --tier=interp | 0.08x | 0.07 | 0.07 | 0.09 | 0.10 | 0.11 |
+| C gcc -O3 -march=native | 26.55x | 5.71 | 11.75 | 89.93 | 82.33 | <0.001 |
+| C gcc -O2 | 26.32x | 5.79 | 11.47 | 89.93 | 80.37 | <0.001 |
+| C gcc -O3 | 26.02x | 5.63 | 11.47 | 88.36 | 80.37 | <0.001 |
+| C gcc -O1 | 20.49x | 5.79 | 11.75 | 88.36 | 29.29 | <0.001 |
+| Bun default (JSC JIT) | 15.68x | 5.33 | 12.13 | 45.83 | 20.44 | 33.82 |
+| Node default (TurboFan) | 10.58x | 5.16 | 11.05 | 18.52 | 11.84 | 9.47 |
+| C gcc -O0 | 10.35x | 3.52 | 5.60 | 20.94 | 27.87 | 13.15 |
+| mcc native -O0 | 8.71x | 2.52 | 4.80 | 20.94 | 22.74 | 12.89 |
+| mcc native -O3 | 8.45x | 2.46 | 4.61 | 20.58 | 21.88 | 12.64 |
+| Node --max-opt=2 (Maglev) | 8.43x | 3.20 | 6.93 | 16.80 | 13.50 | 34.53 |
+| mcc native -O1 | 8.35x | 2.52 | 4.70 | 18.97 | 21.60 | 11.34 |
+| mcc native -O2 | 8.29x | 2.46 | 4.35 | 19.91 | 22.15 | 12.89 |
+| mcc run (MBC bytecode VM) | 8.25x | 2.37 | 4.52 | 20.24 | 21.34 | 12.64 |
+| MochiBerry standalone native + JIT | 4.34x | 2.31 | 1.07 | 7.83 | 18.44 | 14.73 |
+| MochiBerry default auto (MochiLLI -> TurboJet) | 4.12x | 2.28 | 1.06 | 8.09 | 14.82 | 14.36 |
+| Lumen --tier=jit (thr 0) | 2.69x | 4.10 | 2.18 | 4.74 | 1.23 | 23.48 |
+| Lumen --tier=jit (thr 8) | 2.57x | 3.52 | 2.18 | 4.74 | 1.20 | 23.48 |
+| Node --max-opt=1 (Sparkplug) | 2.14x | 1.70 | 1.41 | 2.52 | 3.46 | 2.34 |
+| Lua 5.5 stock -O2 | 1.66x | 1.30 | 1.43 | 1.72 | 2.35 | 6.45 |
+| Bun BUN_JSC_useJIT=0 (LLInt) | 1.59x | 1.78 | 1.43 | 1.51 | 1.65 | 4.06 |
+| Lua 5.5 stock -Os | 1.54x | 1.30 | 1.34 | 1.61 | 2.00 | 6.71 |
+| MochiBerry interp + MochiLLI 0b native | 1.27x | 2.31 | 1.07 | 1.01 | 1.04 | 1.07 |
+| Node --max-opt=0 (Ignition) | 1.26x | 1.06 | 1.01 | 1.55 | 1.53 | 1.53 |
+| Node --jitless (no exec mem) | 1.23x | 1.04 | 0.96 | 1.54 | 1.48 | 1.67 |
+| QuickJS-ng 0.18.0 | 1.16x | 1.15 | 1.11 | 1.21 | 1.18 | 0.98 |
+| MochiBerry standalone native (interp) | 1.02x | 1.01 | 1.07 | 1.01 | 1.01 | 1.07 |
+| MochiBerry interp + MochiLLI 0a threaded | 0.99x | 0.89 | 1.02 | 1.03 | 1.03 | 1.07 |
+| MochiBerry mbvm AOT .mbc VM | 0.95x | 0.97 | 0.93 | 0.94 | 0.94 | 1.04 |
+| Lumen --tier=bytecode | 0.23x | 0.23 | 0.20 | 0.25 | 0.21 | 0.49 |
+| Lumen --tier=interp | 0.08x | 0.07 | 0.07 | 0.08 | 0.09 | 0.12 |
 
 ## 3. MochiJIT tier ladder (affine 1M iter; compiler default gcc)
 
@@ -109,9 +109,9 @@ Cold = `.mbcd` kosong; warm = dictionary sudah ada (cache hit tanpa spawn compil
 
 ## 5. MochiLLI microbench (lli_test: 1M iter `(s*31+i)%1000003`)
 
-- switch reference: **32.584 ms**
-- tier 0a threaded: **22.468 ms**
-- tier 0b copy-and-patch native: **9.338 ms** (target <10 ms)
+- switch reference: **33.411 ms**
+- tier 0a threaded: **23.079 ms**
+- tier 0b copy-and-patch native: **9.619 ms** (target <10 ms)
 
 ## 6. Catatan optimasi
 
