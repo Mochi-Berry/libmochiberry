@@ -8117,6 +8117,15 @@ void MBJS_FreeValue(MBJSContext *ctx, MBJSValue v)
     MBJS_FreeValueRT(ctx->rt, v);
 }
 
+/* Object-only release used on stack values known to hold MBJS_TAG_OBJECT
+ * references (array element fast paths): avoids the generic tag switch. */
+static inline void mbjs_free_obj_fast(MBJSRuntime *rt, MBJSValue v)
+{
+    void *p = MBJS_VALUE_GET_PTR(v);
+    if (unlikely(--MBJS_REF_COUNT(p) <= 0))
+        mbjs_free_value_rt(rt, v);
+}
+
 /* garbage collection */
 
 static void add_gc_object(MBJSRuntime *rt, MBJSGCObjectHeader *h,
@@ -21113,20 +21122,19 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                            MBJS_VALUE_GET_TAG(sp[-1]) == MBJS_TAG_INT)) {
                     MBJSObject *p = MBJS_VALUE_GET_OBJ(sp[-2]);
                     uint32_t idx = MBJS_VALUE_GET_INT(sp[-1]);
-                    if (likely(p->class_id == MBJS_CLASS_ARRAY &&
-                               idx < p->u.array.count)) {
-                        val = mbjs_dup(p->u.array.u.values[idx]);
-                        MBJS_FreeValue(ctx, sp[-2]);
-                        sp[-2] = val;
-                        sp--;
-                        BREAK;
-                    }
-                    /* typed arrays: inline the two hottest classes before
-                     * falling into the out-of-line helper */
+                    /* typed arrays first (densest loop case), then plain arrays */
                     if (likely(p->class_id == MBJS_CLASS_INT32_ARRAY)) {
                         if (likely(idx < p->u.array.count)) {
                             val = mbjs_int32(p->u.array.u.int32_ptr[idx]);
-                            MBJS_FreeValue(ctx, sp[-2]);
+                            mbjs_free_obj_fast(rt, sp[-2]);
+                            sp[-2] = val;
+                            sp--;
+                            BREAK;
+                        }
+                    } else if (likely(p->class_id == MBJS_CLASS_ARRAY)) {
+                        if (likely(idx < p->u.array.count)) {
+                            val = mbjs_dup(p->u.array.u.values[idx]);
+                            mbjs_free_obj_fast(rt, sp[-2]);
                             sp[-2] = val;
                             sp--;
                             BREAK;
@@ -21134,14 +21142,14 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                     } else if (likely(p->class_id == MBJS_CLASS_FLOAT64_ARRAY)) {
                         if (likely(idx < p->u.array.count)) {
                             val = mbjs_float64(p->u.array.u.double_ptr[idx]);
-                            MBJS_FreeValue(ctx, sp[-2]);
+                            mbjs_free_obj_fast(rt, sp[-2]);
                             sp[-2] = val;
                             sp--;
                             BREAK;
                         }
                     }
                     if (mbjs_get_fast_array_element(ctx, p, idx, &val)) {
-                        MBJS_FreeValue(ctx, sp[-2]);
+                        mbjs_free_obj_fast(rt, sp[-2]);
                         sp[-2] = val;
                         sp--;
                         BREAK;
@@ -21166,14 +21174,14 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                            MBJS_VALUE_GET_TAG(sp[-1]) == MBJS_TAG_INT)) {
                     MBJSObject *p = MBJS_VALUE_GET_OBJ(sp[-2]);
                     uint32_t idx = MBJS_VALUE_GET_INT(sp[-1]);
-                    if (likely(p->class_id == MBJS_CLASS_ARRAY &&
-                               idx < p->u.array.count)) {
-                        sp[-1] = mbjs_dup(p->u.array.u.values[idx]);
-                        BREAK;
-                    }
                     if (likely(p->class_id == MBJS_CLASS_INT32_ARRAY)) {
                         if (likely(idx < p->u.array.count)) {
                             sp[-1] = mbjs_int32(p->u.array.u.int32_ptr[idx]);
+                            BREAK;
+                        }
+                    } else if (likely(p->class_id == MBJS_CLASS_ARRAY)) {
+                        if (likely(idx < p->u.array.count)) {
+                            sp[-1] = mbjs_dup(p->u.array.u.values[idx]);
                             BREAK;
                         }
                     } else if (likely(p->class_id == MBJS_CLASS_FLOAT64_ARRAY)) {
@@ -21268,13 +21276,6 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                     idx = MBJS_VALUE_GET_INT(sp[-2]);
                     if (likely(MBJS_VALUE_GET_TAG(sp[-3]) == MBJS_TAG_OBJECT)) {
                         p = MBJS_VALUE_GET_OBJ(sp[-3]);
-                        if (likely(p->class_id == MBJS_CLASS_ARRAY &&
-                                   idx < (uint32_t)p->u.array.count)) {
-                            set_value(ctx, &p->u.array.u.values[idx], val);
-                            MBJS_FreeValue(ctx, sp[-3]);
-                            sp -= 3;
-                            BREAK;
-                        }
                         /* typed array stores: INT32/FLOAT64 with an
                          * unboxed numeric value take the direct path instead
                          * of MBJS_SetPropertyValue */
@@ -21283,7 +21284,14 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                                    MBJS_VALUE_GET_TAG(val) == MBJS_TAG_INT)) {
                             p->u.array.u.int32_ptr[idx] =
                                 (int32_t)MBJS_VALUE_GET_INT(val);
-                            MBJS_FreeValue(ctx, sp[-3]);
+                            mbjs_free_obj_fast(rt, sp[-3]);
+                            sp -= 3;
+                            BREAK;
+                        }
+                        if (likely(p->class_id == MBJS_CLASS_ARRAY &&
+                                   idx < (uint32_t)p->u.array.count)) {
+                            set_value(ctx, &p->u.array.u.values[idx], val);
+                            mbjs_free_obj_fast(rt, sp[-3]);
                             sp -= 3;
                             BREAK;
                         }
@@ -21293,14 +21301,14 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                             if (vtag == MBJS_TAG_INT) {
                                 p->u.array.u.double_ptr[idx] =
                                     (double)MBJS_VALUE_GET_INT(val);
-                                MBJS_FreeValue(ctx, sp[-3]);
+                                mbjs_free_obj_fast(rt, sp[-3]);
                                 sp -= 3;
                                 BREAK;
                             }
                             if (vtag == MBJS_TAG_FLOAT64) {
                                 p->u.array.u.double_ptr[idx] =
                                     MBJS_VALUE_GET_FLOAT64(val);
-                                MBJS_FreeValue(ctx, sp[-3]);
+                                mbjs_free_obj_fast(rt, sp[-3]);
                                 sp -= 3;
                                 BREAK;
                             }
