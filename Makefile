@@ -79,13 +79,17 @@ fuzz:
 	clang -g -O1 -fsanitize=address,undefined,fuzzer -o fuzz fuzz.c
 	./fuzz
 
-$(BUILD_DIR):
+# The CMake cache file (not just the directory) is the real prerequisite: the
+# mbjs/mbjsc targets `mkdir -p build` for windres icon objects, which used to
+# leave an empty build/ that made `make` skip cmake configure and fail with
+# "could not load cache".
+$(BUILD_DIR)/CMakeCache.txt:
 	cmake -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DCMAKE_INSTALL_PREFIX=$(INSTALL_PREFIX)
 
-$(MBJS): $(BUILD_DIR)
+$(MBJS): $(BUILD_DIR)/CMakeCache.txt
 	cmake --build $(BUILD_DIR) -j $(JOBS)
 
-$(MBJSC): $(BUILD_DIR)
+$(MBJSC): $(BUILD_DIR)/CMakeCache.txt
 	cmake --build $(BUILD_DIR) --target mbjsc -j $(JOBS)
 
 install: $(MBJS) $(MBJSC)
@@ -243,6 +247,11 @@ mbcc-test:
 # Same suite plus the slow engine-AOT build (mbvm --emit-mbcc --engine).
 mbcc-engine-test:
 	MBCC_TEST_ENGINE=1 sh tests/test_mbcc_mbvm.sh
+
+# Verify every version-bearing file (rc/meson/json/BENCH_MATRIX) matches
+# mbjs-version.h; fails when a file is stuck on an old release.
+version-check:
+	sh scripts/check-version.sh
 
 # MochiLLI: the low-level interpreter (Tier 0). It is an internal part of the
 # engine, not a plugin - see mb-lli.h. This target builds and runs its

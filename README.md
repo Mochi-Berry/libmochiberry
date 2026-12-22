@@ -64,6 +64,7 @@ make purify    # purity gate: fails if any legacy QuickJS token leaks in
 make native    # AOT-compile the demo app to a native executable
 make cross     # cross-compile matrix report (see below)
 make baremetal-check  # verify the memory foundation has zero libc refs
+make version-check    # all version-bearing files match mbjs-version.h
 ```
 
 Run a script:
@@ -80,6 +81,7 @@ Never edit the version by hand in several places — bump and verify with:
 ```sh
 ./update-version.sh 0.0.5_beta     # updates header, meson, package/mochi json, rc files, BENCH_MATRIX
 sh scripts/check-version.sh        # fails if any version-bearing file is stuck on an old release
+make version-check                 # same check as a make target
 ```
 
 `update-version.sh` records the previous release in
