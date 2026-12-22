@@ -114,6 +114,9 @@ mbvm --jit app.mbc               # JIT tier: TurboJet whole-program + MochiLLI
 mbvm --aot app.mbc               # AOT image: runtime JIT tiers off
 mbvm --isolated a.mbc b.mbc      # own runtime/arena/context per module
 mbvm --no-isolated a.mbc b.mbc   # shared runtime/context + host modules
+mbvm --info app.mbc              # module info: size, fnv1a, functions, tiers
+mbvm --emit-mbcc app.mbcc app.mbc  # assemble a .mbc into a .mbcc listing
+mbvm -v app.mbc                  # verbose: mode/runtime on stderr
 ```
 
 - `--jit` forces the whole-program TurboJet hook on (`MBJS_TURBO_WHOLE=1`);
@@ -127,6 +130,13 @@ mbvm --no-isolated a.mbc b.mbc   # shared runtime/context + host modules
 - `--mochilli[=full|off|auto]` / `--no-mochilli`, `--mem-limit N`, `--stack N`,
   `--superset NAME` and `--no-await` work as before; the arena is still audited
   for leaked handles at exit.
+- `--info` prints the module without executing it: image bytes + fnv1a32
+  fingerprint, arch, per-function args/vars/stack/closures and whether
+  MochiLLI lowers it (`native-mlli` vs `bytecode-image`).
+- `--emit-mbcc FILE` turns a loaded `.mbc` straight into a `.mbcc` (same
+  emitter as `mbjsc --mbcc`), so the assembler listing can be produced from
+  either the source or the bytecode image. `-v/--verbose` prints the selected
+  mode/runtime; `--version` prints the runner version.
 
 ## `.mbcc` — MochiBerry Compiled Code
 
@@ -165,9 +175,29 @@ What a `.mbcc` carries:
   which is how the compiled MochiLLI functions are verified against the
   interpreter (e.g. `acc(1000000) = 256782`).
 
+The module record is enriched: `mbcc.image` carries the byte size and a
+`fnv1a32` fingerprint of the image, `mbcc.arch` the pointer width/OS,
+`mbcc.stats` the lowered/image-only split and total MochiLLI IR bytes, and each
+`mbcc.func` lists `args/vars/stack/closures` plus `native (N bytes)` or
+`bytecode-image (N bytes)`. Non-lowered functions get a decoded bytecode
+listing (operands, resolved branch targets `-> 0012`, constant-pool values
+such as `#3 <1.5>` or `#0 <"text">`) instead of raw hex.
+
+Convenience tools:
+
+```sh
+sh scripts/mbcc.sh app.js                  # dist/app.mbcc
+sh scripts/mbcc.sh app.js --obj --cc gcc   # + dist/app.o (gcc|clang|mcc|mochicc)
+sh scripts/mbcc.sh app.js --native         # + standalone MochiLLI runner
+sh scripts/build-native.sh app.js --mbcc   # native binary + <out>.mbcc
+sh scripts/build-native.sh app.js --mbcc-only
+make mbcc-test                             # tests/test_mbcc_mbvm.sh
+```
+
 Tests: `sh tests/test_mbcc_mbvm.sh` covers emission, the gcc/clang/mcc/mochicc
-compile matrix, mbvm `.mbc`-only input, JIT/AOT parity, MochiLLI mode parity and
-isolated vs non-isolated runs.
+compile matrix, mbvm `.mbc`-only input, JIT/AOT parity, MochiLLI mode parity,
+isolated vs non-isolated runs, `--info`, `--emit-mbcc`, `--verbose` and the
+`scripts/mbcc.sh` driver.
 
 ## JIT — native speed when you want it
 

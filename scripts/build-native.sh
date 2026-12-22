@@ -28,6 +28,9 @@
 #     --lto           enable link-time optimization (-flto).
 #     --o3            optimize hard (-O3) instead of the default -O2.
 #     --native        also tune for this machine (-march=native -mtune=native).
+#     --mbcc          also write the assembled .mbcc listing next to the binary
+#                     (<out>.mbcc, compilable by gcc/clang/mcc/mochicc).
+#     --mbcc-only     write dist/<app>.mbcc and stop (no native binary).
 #     --verbose       print the compiler commands.
 #
 # The produced binary is named <out> on Unix (ELF) and <out>.exe when the
@@ -45,6 +48,8 @@ LTO=0
 O3=0
 NATIVE_TUNE=0
 VERBOSE=0
+EMIT_MBCC=0
+EMIT_MBCC_ONLY=0
 
 for arg in "$@"; do
     case "$arg" in
@@ -55,6 +60,8 @@ for arg in "$@"; do
         --lto) LTO=1 ;;
         --o3) O3=1 ;;
         --native) NATIVE_TUNE=1 ;;
+        --mbcc) EMIT_MBCC=1 ;;
+        --mbcc-only) EMIT_MBCC_ONLY=1 ;;
         --verbose) VERBOSE=1 ;;
         -*) echo "build-native: unknown option: $arg" >&2; exit 2 ;;
         *)
@@ -68,6 +75,29 @@ done
 if [ "$OUT" = "" ]; then
     BASE="$(basename "$APP" .js)"
     OUT="dist/${BASE}-native"
+fi
+
+find_mbjsc() {
+    for c in "${MBJSC:-}" ./mbjsc.exe ./mbjsc build/mbjsc build/mbjsc.exe; do
+        [ -n "$c" ] && [ -x "$c" ] && { echo "$c"; return 0; }
+    done
+    return 1
+}
+
+if [ "$EMIT_MBCC_ONLY" -eq 1 ]; then
+    MBJSC_BIN="$(find_mbjsc)" || {
+        echo "build-native: mbjsc not found; run 'make mbjsc' first" >&2
+        exit 1
+    }
+    BASE="$(basename "$APP")"
+    BASE="${BASE%.*}"
+    OUT_MBCC="dist/${BASE}.mbcc"
+    mkdir -p dist
+    echo "== .mbcc assembly (MochiBerry Compiled Code): $APP -> $OUT_MBCC =="
+    "$MBJSC_BIN" --mbcc -o "$OUT_MBCC" "$APP" || exit 1
+    ls -la "$OUT_MBCC"
+    echo "done."
+    exit 0
 fi
 
 if [ ! -x build/mbjsc ] || [ ! -x build/mbjs ]; then
@@ -129,4 +159,10 @@ echo "== native binary ready =="
 ls -la "$OUT"
 file "$OUT" 2>/dev/null || true
 echo "run it with: $OUT"
+if [ "$EMIT_MBCC" -eq 1 ]; then
+    MBJSC_BIN="$(find_mbjsc)" || MBJSC_BIN=build/mbjsc
+    echo "== .mbcc assembly (MochiBerry Compiled Code): $APP -> $OUT.mbcc =="
+    "$MBJSC_BIN" --mbcc -o "$OUT.mbcc" "$APP" || exit 1
+    ls -la "$OUT.mbcc"
+fi
 echo "done."

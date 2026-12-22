@@ -130,6 +130,8 @@ typedef struct MbccFn {
     const uint8_t *bc;
     size_t bc_len;
     unsigned short arg_count, var_count, stack_size, closure_vars;
+    const MBJSValue *pool; /* constant pool (owned by the function value) */
+    size_t pool_count;
     uint8_t *lli;         /* translated MochiLLI IR, NULL when not lowerable */
     size_t lli_len;
     char name[32];        /* mbcc_fn_<n> */
@@ -168,6 +170,10 @@ static int mbcc_list_add(MbccList *ls, MBJSValue v)
         f->var_count = 0;
         f->stack_size = 0;
         f->closure_vars = 0;
+    }
+    if (MBJS_GetFunctionConstantPool(v, &f->pool, &f->pool_count) != 0) {
+        f->pool = NULL;
+        f->pool_count = 0;
     }
     snprintf(f->name, sizeof(f->name), "mbcc_fn_%d", ls->count);
     {
@@ -215,11 +221,37 @@ static void mbcc_walk(MBJSContext *ctx, MBJSValue v, MbccList *ls, int depth)
 
 /* ---- preamble: MLIR-ish header + inline MochiLLI C runtime ----------- */
 
+static uint32_t mbcc_fnv1a(const uint8_t *p, size_t n)
+{
+    uint32_t h = 2166136261u;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static const char *mbcc_host_os(void)
+{
+#if defined(_WIN32)
+    return "win32";
+#elif defined(__APPLE__)
+    return "darwin";
+#elif defined(__linux__)
+    return "linux";
+#else
+    return "host";
+#endif
+}
+
 static void mbcc_emit_preamble(FILE *fo, const char *filename,
                                const char *cname, const MbccList *ls,
-                               size_t image_len, int lowered, int pure)
+                               const uint8_t *img, size_t image_len,
+                               int lowered, int pure)
 {
     int i;
+    unsigned native_total = 0;
 
     fprintf(fo,
 "/*===--------------------------------------------------------------------===*/\n"
@@ -232,25 +264,33 @@ static void mbcc_emit_preamble(FILE *fo, const char *filename,
 "/*-------------------------------------------------------------------------*/\n"
 "/*   mbcc.module @%s {\n", filename ? filename : "<script>", cname);
     fprintf(fo,
-"       mbcc.image  : %lu bytes (MBC1 bytecode, embedded below)\n"
+"       mbcc.image  : %lu bytes (MBC1 bytecode, embedded below), fnv1a32 0x%08lx\n"
+"       mbcc.arch   : %d-bit %s\n"
 "       mbcc.funcs  : %d total, %d lowered to native C (MochiLLI tier 0a)\n"
-"     }\n", (unsigned long)image_len, ls->count, lowered);
+"     }\n",
+            (unsigned long)image_len,
+            (unsigned long)mbcc_fnv1a(img, image_len),
+            (int)(sizeof(void *) * 8), mbcc_host_os(), ls->count, lowered);
     for (i = 0; i < ls->count; i++) {
         fprintf(fo,
-"     mbcc.func @%s { args = %u, vars = %u, stack = %u, "
+"     mbcc.func @%s { args = %u, vars = %u, stack = %u, closures = %u, "
 "mlli = %s (%lu bytes) }\n",
                 ls->fn[i].name, (unsigned)ls->fn[i].arg_count,
                 (unsigned)ls->fn[i].var_count,
                 (unsigned)ls->fn[i].stack_size,
+                (unsigned)ls->fn[i].closure_vars,
                 ls->fn[i].lli ? "native" : "bytecode-image",
                 (unsigned long)(ls->fn[i].lli ? ls->fn[i].lli_len : ls->fn[i].bc_len));
+        if (ls->fn[i].lli)
+            native_total += (unsigned)ls->fn[i].lli_len;
     }
     fprintf(fo,
+"     mbcc.stats  : %d lowerable, %d image-only, %lu bytes of MochiLLI IR\n"
 "     mbcc.tier0  : MochiLLI opcodes (mb-lli.h) -- MBCC_OP_* below\n"
 "     mbcc.abi    : MBCC1 / MBABI1\n"
 "   }\n"
 "*===--------------------------------------------------------------------===*/\n"
-"\n");
+"\n", lowered, ls->count - lowered, (unsigned long)native_total);
     fputs("#include <stdint.h>\n"
 "#include <stddef.h>\n"
 "\n"
@@ -787,40 +827,155 @@ static void mbcc_emit_native_fn(FILE *fo, const MbccFn *f,
 "}\n");
 }
 
-static void mbcc_emit_bc_listing(FILE *fo, const MbccFn *f)
+static uint32_t mbcc_rd_u32(const uint8_t *p)
+{
+    uint32_t u = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                 ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    return u;
+}
+
+/* Print a constant-pool entry referenced by an operand: value for ints,
+ * doubles and strings, a tag name for everything else. */
+static void mbcc_print_const(FILE *fo, MBJSContext *ctx, const MbccFn *f,
+                             uint32_t idx)
+{
+    MBJSValueConst v;
+    int tag;
+
+    if (!f->pool || idx >= f->pool_count) {
+        fprintf(fo, "#%u", idx);
+        return;
+    }
+    v = f->pool[idx];
+    tag = MBJS_VALUE_GET_TAG(v);
+    if (tag == MBJS_TAG_INT) {
+        fprintf(fo, "#%u <%d>", idx, (int)MBJS_VALUE_GET_INT(v));
+    } else if (tag == MBJS_TAG_FLOAT64) {
+        double d = 0;
+        MBJS_ToFloat64(ctx, &d, v);
+        fprintf(fo, "#%u <%g>", idx, d);
+    } else if (MBJS_IsString(v)) {
+        size_t l = 0, i, n;
+        const char *s = MBJS_ToCStringLen(ctx, &l, v);
+        if (!s) {
+            fprintf(fo, "#%u <str>", idx);
+            return;
+        }
+        n = l < 28 ? l : 28;
+        fprintf(fo, "#%u <\"", idx);
+        for (i = 0; i < n; i++) {
+            unsigned char c = (unsigned char)s[i];
+            if (c == '\n') fputs("\\n", fo);
+            else if (c == '\t') fputs("\\t", fo);
+            else if (c == '"') fputs("\\\"", fo);
+            else if (c == '\\') fputs("\\\\", fo);
+            else if (c < 0x20 || c >= 0x7f) fprintf(fo, "\\x%02x", c);
+            else fputc(c, fo);
+        }
+        if (l > n) fputs("...", fo);
+        fputs("\">", fo);
+        MBJS_FreeCString(ctx, s);
+    } else if (tag == MBJS_TAG_FUNCTION_BYTECODE) {
+        fprintf(fo, "#%u <func>", idx);
+    } else if (tag == MBJS_TAG_OBJECT) {
+        fprintf(fo, "#%u <object>", idx);
+    } else if (tag == MBJS_TAG_BOOL) {
+        fprintf(fo, "#%u <%s>", idx, MBJS_VALUE_GET_BOOL(v) ? "true" : "false");
+    } else if (tag == MBJS_TAG_NULL) {
+        fprintf(fo, "#%u <null>", idx);
+    } else if (tag == MBJS_TAG_UNDEFINED) {
+        fprintf(fo, "#%u <undefined>", idx);
+    } else {
+        fprintf(fo, "#%u <tag %d>", idx, tag);
+    }
+}
+
+/* Decode one engine-bytecode operand into readable assembly form. */
+static void mbcc_print_operand(FILE *fo, MBJSContext *ctx, const MbccFn *f,
+                               size_t pc, const MbccOpInfo *oi)
+{
+    const uint8_t *p = f->bc + pc;
+    const char *fmt = oi->fmt;
+
+    if (!strcmp(fmt, "none") || !strncmp(fmt, "none_", 5))
+        return;
+    if (!strcmp(fmt, "i32")) {
+        fprintf(fo, " %d", mbcc_rd_i32(p + 1));
+    } else if (!strcmp(fmt, "u32")) {
+        fprintf(fo, " %u", mbcc_rd_u32(p + 1));
+    } else if (!strcmp(fmt, "i16")) {
+        fprintf(fo, " %d", (int)(int16_t)mbcc_rd_u16(p + 1));
+    } else if (!strcmp(fmt, "u16") || !strcmp(fmt, "npop") ||
+               !strcmp(fmt, "arg") || !strcmp(fmt, "loc") ||
+               !strcmp(fmt, "var_ref")) {
+        fprintf(fo, " %u", (unsigned)mbcc_rd_u16(p + 1));
+    } else if (!strcmp(fmt, "u8") || !strcmp(fmt, "loc8")) {
+        fprintf(fo, " %u", (unsigned)p[1]);
+    } else if (!strcmp(fmt, "const8")) {
+        fputc(' ', fo);
+        mbcc_print_const(fo, ctx, f, (uint32_t)p[1]);
+    } else if (!strcmp(fmt, "i8")) {
+        fprintf(fo, " %d", (int)(int8_t)p[1]);
+    } else if (!strcmp(fmt, "const")) {
+        fputc(' ', fo);
+        mbcc_print_const(fo, ctx, f, mbcc_rd_u32(p + 1));
+    } else if (!strcmp(fmt, "atom") || !strcmp(fmt, "private")) {
+        fprintf(fo, " #atom %u", mbcc_rd_u32(p + 1));
+    } else if (!strcmp(fmt, "atom_u8")) {
+        fprintf(fo, " #atom %u, %u", mbcc_rd_u32(p + 1), (unsigned)p[5]);
+    } else if (!strcmp(fmt, "label")) {
+        fprintf(fo, " -> %04ld", (long)pc + 1 + mbcc_rd_i32(p + 1));
+    } else if (!strcmp(fmt, "label8")) {
+        fprintf(fo, " -> %04ld", (long)pc + 1 + (int)(int8_t)p[1]);
+    } else if (!strcmp(fmt, "label16")) {
+        fprintf(fo, " -> %04ld", (long)pc + 1 + (int)(int16_t)mbcc_rd_u16(p + 1));
+    } else if (!strcmp(fmt, "label_u16")) {
+        fprintf(fo, " -> %04ld", (long)pc + 1 + (int)mbcc_rd_u16(p + 1));
+    } else {
+        unsigned i;
+        for (i = 1; i < oi->size; i++)
+            fprintf(fo, " %02x", p[i]);
+    }
+}
+
+static void mbcc_emit_bc_listing(FILE *fo, MBJSContext *ctx, const MbccFn *f)
 {
     size_t pc = 0;
+    unsigned insns = 0;
 
     fprintf(fo,
-"\n/*  .func %s  ; args=%u vars=%u stack=%u bc=%lu  [bytecode image only]\n"
+"\n/*  .func %s  ; args=%u vars=%u stack=%u closures=%u bc=%lu  [bytecode image only]\n"
 " *  MochiLLI tier 0a cannot lower this body (calls/globals/objects/strings/\n"
 " *  floats/... or bytecode > %d bytes); it stays in mbcc_image for the\n"
-" *  engine's interpreter and JIT tiers. Engine bytecode listing:\n",
+" *  engine's interpreter and JIT tiers. Engine bytecode listing:\n"
+" *\n"
+" *  .text.%s\n",
             f->name, (unsigned)f->arg_count, (unsigned)f->var_count,
-            (unsigned)f->stack_size, (unsigned long)f->bc_len, MB_LLI_MAX_BC);
+            (unsigned)f->stack_size, (unsigned)f->closure_vars,
+            (unsigned long)f->bc_len, MB_LLI_MAX_BC, f->name);
     while (pc < f->bc_len) {
         int op = f->bc[pc];
         const MbccOpInfo *oi;
-        unsigned i;
         if (op < 0 || op >= MBCC_OP_COUNT)
             break;
         oi = &mbcc_ops[op];
         if (oi->size <= 0 || pc + oi->size > f->bc_len)
             break;
         fprintf(fo, " *  %04lu: %-18s", (unsigned long)pc, oi->name);
-        for (i = 1; i < oi->size; i++)
-            fprintf(fo, " %02x", f->bc[pc + i]);
+        mbcc_print_operand(fo, ctx, f, pc, oi);
         fprintf(fo, "\n");
         pc += oi->size;
+        insns++;
     }
     fprintf(fo,
+" *  ; %u instruction(s)\n"
 " */\n"
 "static int %s(mbcc_vm *vm)\n"
 "{\n"
 "    (void)vm;\n"
 "    return 0; /* deopt: run this function from mbcc_image */\n"
 "}\n",
-            f->name);
+            insns, f->name);
 }
 
 static void mbcc_emit_image(FILE *fo, const uint8_t *img, size_t len)
@@ -1021,18 +1176,76 @@ int mbcc_emit_function(MBJSContext *ctx, FILE *fo, MBJSValue obj,
     }
 
     mbcc_emit_preamble(fo, filename ? filename : "<script>", mod, &ls,
-                       img_len, lowered, lowered == ls.count);
+                       img, img_len, lowered, lowered == ls.count);
     for (i = 0; i < ls.count; i++) {
         if (ls.fn[i].lli && ls.fn[i].lli_len < MB_LLI_MAX_BC &&
             mbcc_lli_lowerable(&ls.fn[i], targets))
             mbcc_emit_native_fn(fo, &ls.fn[i], targets);
         else
-            mbcc_emit_bc_listing(fo, &ls.fn[i]);
+            mbcc_emit_bc_listing(fo, ctx, &ls.fn[i]);
     }
     mbcc_emit_image(fo, img, img_len);
     mbcc_emit_descriptor(fo, mod, &ls, lowered);
     mbcc_emit_main(fo, mod);
 
+    for (i = 0; i < ls.count; i++)
+        free(ls.fn[i].lli);
+    free(ls.fn);
+    free(targets);
+    mbjs_free(ctx, img);
+    return 0;
+}
+
+/* Report module/function metadata for a compiled value (mbvm --info). */
+int mbcc_info_function(FILE *fo, MBJSContext *ctx, MBJSValue obj,
+                       const char *label)
+{
+    MbccList ls;
+    uint8_t *img = NULL;
+    size_t img_len = 0;
+    unsigned char *targets = NULL;
+    int i, lowered = 0;
+
+    memset(&ls, 0, sizeof(ls));
+    mbcc_walk(ctx, obj, &ls, 0);
+    img = MBJS_WriteObject(ctx, &img_len, obj, MBJS_WRITE_OBJ_BYTECODE);
+    if (!img) {
+        mbjs_std_dump_error(ctx);
+        free(ls.fn);
+        return -1;
+    }
+    targets = (unsigned char *)malloc((size_t)MB_LLI_MAX_BC + 2);
+    if (!targets) {
+        mbjs_free(ctx, img);
+        free(ls.fn);
+        return -1;
+    }
+    for (i = 0; i < ls.count; i++) {
+        if (ls.fn[i].lli && ls.fn[i].lli_len < MB_LLI_MAX_BC &&
+            mbcc_lli_lowerable(&ls.fn[i], targets))
+            lowered++;
+    }
+    fprintf(fo, "mbcc module @%s\n", label && *label ? label : "module");
+    fprintf(fo, "  image : %lu bytes (MBC1), fnv1a32 0x%08lx\n",
+            (unsigned long)img_len, (unsigned long)mbcc_fnv1a(img, img_len));
+    fprintf(fo, "  arch  : %d-bit %s\n", (int)(sizeof(void *) * 8),
+            mbcc_host_os());
+    fprintf(fo, "  funcs : %d total, %d MochiLLI-native, %d bytecode-image\n",
+            ls.count, lowered, ls.count - lowered);
+    for (i = 0; i < ls.count; i++) {
+        MbccFn *f = &ls.fn[i];
+        int native = (f->lli && f->lli_len < MB_LLI_MAX_BC &&
+                      mbcc_lli_lowerable(f, targets));
+        fprintf(fo,
+                "  [%d] %-11s args=%u vars=%u stack=%u closures=%u bc=%lu bytes  %s",
+                i, f->name, (unsigned)f->arg_count, (unsigned)f->var_count,
+                (unsigned)f->stack_size, (unsigned)f->closure_vars,
+                (unsigned long)f->bc_len,
+                native ? "native-mlli" : "bytecode-image");
+        if (native)
+            fprintf(fo, " (IR %lu bytes)", (unsigned long)f->lli_len);
+        fprintf(fo, "\n");
+    }
     for (i = 0; i < ls.count; i++)
         free(ls.fn[i].lli);
     free(ls.fn);

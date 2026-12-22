@@ -21,7 +21,8 @@ ok_msg()   { echo "ok: $*"; }
 cat >"$tmp/sample.js" <<'EOF'
 function acc(n) { let s = 0; for (let i = 0; i < n; i++) { s = (s * 31 + i) % 1000003; } return s; }
 function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }
-print('acc=' + acc(1000000), 'fib=' + fib(10));
+function addf(x) { return x + 1.5; }
+print('acc=' + acc(1000000), 'fib=' + fib(10), 'f=' + addf(2));
 EOF
 
 "$MBJSC" -b -o "$tmp/sample.mbc" "$tmp/sample.js" || fail_msg "mbjsc -b failed"
@@ -35,7 +36,21 @@ grep -q "MBCC_OP_checked_add()" "$tmp/sample.mbcc" || fail_msg ".mbcc has no Moc
 grep -q "MBCC_OP_get_loc_check" "$tmp/sample.mbcc" || fail_msg ".mbcc has no MochiLLI lowering (get_loc_check)"
 grep -q "mbcc_image\[" "$tmp/sample.mbcc" || fail_msg ".mbcc has no embedded bytecode image"
 grep -q "mbcc.module @" "$tmp/sample.mbcc" || fail_msg ".mbcc has no MLIR-ish module record"
-ok_msg ".mbcc emitted (banner, MochiLLI lowering, image, module record)"
+grep -q "mbcc.stats" "$tmp/sample.mbcc" || fail_msg ".mbcc has no stats record"
+grep -q "fnv1a32" "$tmp/sample.mbcc" || fail_msg ".mbcc has no image fnv1a fingerprint"
+grep -q "closures = " "$tmp/sample.mbcc" || fail_msg ".mbcc per-function record lacks closures"
+ok_msg ".mbcc emitted (banner, MochiLLI lowering, image, enriched module record)"
+# decoded bytecode listing for the non-lowered functions
+if grep -q "1.5" "$tmp/sample.mbcc"; then
+    ok_msg ".mbcc bytecode listing decodes constant-pool values (1.5)"
+else
+    fail_msg ".mbcc bytecode listing does not decode constant-pool values (no 1.5)"
+fi
+if grep -q -- "-> [0-9]" "$tmp/sample.mbcc"; then
+    ok_msg ".mbcc bytecode listing resolves branch targets (-> target)"
+else
+    fail_msg ".mbcc bytecode listing has no resolved branch targets"
+fi
 
 # lowered count must be >= 1 (acc); fib/top-level stay bytecode-image
 grep -q "lowered to native C" "$tmp/sample.mbcc" || fail_msg ".mbcc summary missing"
@@ -100,8 +115,34 @@ else
 fi
 
 out=$("$MBVM" "$tmp/sample.mbc" 2>&1)
-[ "$out" = "acc=256782 fib=55" ] || fail_msg "mbvm .mbc output '$out' (want 'acc=256782 fib=55')"
+[ "$out" = "acc=256782 fib=55 f=3.5" ] || fail_msg "mbvm .mbc output '$out' (want 'acc=256782 fib=55 f=3.5')"
 ok_msg "mbvm r(.mbc) = $out"
+
+# ── 3b. mbvm --info / --emit-mbcc / --version / --verbose ────────────────
+info=$("$MBVM" --info "$tmp/sample.mbc" 2>&1)
+echo "$info" | grep -q "MochiLLI-native" || fail_msg "mbvm --info has no MochiLLI-native count: $info"
+echo "$info" | grep -q "fnv1a32" || fail_msg "mbvm --info has no fnv1a32"
+echo "$info" | grep -q "native-mlli" || fail_msg "mbvm --info does not mark native-mlli functions"
+ok_msg "mbvm --info reports the module without running it"
+
+"$MBVM" --emit-mbcc "$tmp/from_mbc.mbcc" "$tmp/sample.mbc" 2>"$tmp/emit.err" \
+    || fail_msg "mbvm --emit-mbcc failed: $(cat "$tmp/emit.err")"
+grep -q "MochiBerry Compiled Code (MBCC1)" "$tmp/from_mbc.mbcc" || fail_msg "--emit-mbcc output has no banner"
+grep -q "MBCC_OP_checked_add()" "$tmp/from_mbc.mbcc" || fail_msg "--emit-mbcc output has no MochiLLI lowering"
+if command -v gcc >/dev/null 2>&1; then
+    gcc -x c -DMBCC_MAIN -O2 "$tmp/from_mbc.mbcc" -o "$tmp/from_mbc.exe" 2>"$tmp/from_mbc.err" \
+        || { fail_msg "gcc failed on --emit-mbcc output"; head -5 "$tmp/from_mbc.err"; }
+    v=$("$tmp/from_mbc.exe" 1 1000000 2>&1)
+    [ "$v" = "256782" ] || fail_msg "--emit-mbcc -> native acc(1000000) = '$v' (want 256782)"
+fi
+ok_msg "mbvm --emit-mbcc assembles .mbc -> compilable .mbcc with working native acc"
+
+"$MBVM" --version 2>&1 | grep -q "MochiVM (mbvm) version" || fail_msg "mbvm --version missing"
+"$MBVM" --verbose "$tmp/sample.mbc" 2>"$tmp/vb.err" >/dev/null
+ grep -q "mode=image" "$tmp/vb.err" || fail_msg "mbvm --verbose has no mode line: $(cat "$tmp/vb.err")"
+"$MBVM" --verbose --jit --isolated "$tmp/sample.mbc" 2>"$tmp/vb2.err" >/dev/null
+ grep -q "mode=jit runtime=isolated" "$tmp/vb2.err" || fail_msg "mbvm --verbose --jit --isolated mode line wrong: $(cat "$tmp/vb2.err")"
+ok_msg "mbvm --version and --verbose report mode/runtime"
 
 # ── 4. --aot and --jit produce identical results ─────────────────────────
 out_aot=$("$MBVM" --aot "$tmp/sample.mbc" 2>&1)
@@ -141,6 +182,17 @@ echo "$iso" | grep -q "a set shared" || fail_msg "isolated run did not execute f
 "$MBVM" --help 2>&1 | grep -q -- "--isolated" || fail_msg "mbvm --help has no --isolated"
 "$MBVM" --help 2>&1 | grep -q -- "--no-isolated" || fail_msg "mbvm --help has no --no-isolated"
 "$MBJSC" --help 2>&1 | grep -q -- "--mbcc" || fail_msg "mbjsc --help has no --mbcc"
+
+# ── 8. scripts/mbcc.sh driver ───────────────────────────────────────────
+if [ -f scripts/mbcc.sh ] && command -v gcc >/dev/null 2>&1; then
+    MBJSC="$MBJSC" sh scripts/mbcc.sh "$tmp/sample.js" --out "$tmp/drv.mbcc" --obj >"$tmp/drv.log" 2>&1 \
+        || { fail_msg "scripts/mbcc.sh failed"; tail -5 "$tmp/drv.log"; }
+    test -s "$tmp/drv.mbcc" || fail_msg "scripts/mbcc.sh produced no .mbcc"
+    test -s "$tmp/drv.o" || fail_msg "scripts/mbcc.sh --obj produced no object"
+    ok_msg "scripts/mbcc.sh emits .mbcc and compiles the object"
+else
+    echo "skip: scripts/mbcc.sh (no gcc)"
+fi
 
 if [ "$fail" = 0 ]; then
     echo "ALL MBCC/MBVM TESTS PASSED"

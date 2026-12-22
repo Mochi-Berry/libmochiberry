@@ -36,6 +36,7 @@
 #include "mbjs.h"
 #include "mbjs-libc.h"
 #include "mbjs-mem.h"
+#include "mbcc.h"
 
 #define PROG_NAME "mbvm"
 
@@ -71,6 +72,13 @@ static void help(void)
            "  --superset N  select a MochiBerry language superset (Takegawa TGPM)\n"
            "  --stack N     set the JS stack limit to N bytes\n"
            "  --no-await    do not await top-level promises\n"
+           "  --info        print module info (image size/fnv1a, functions,\n"
+           "                MochiLLI-native vs bytecode-image) and exit\n"
+           "  --emit-mbcc FILE\n"
+           "                assemble the loaded .mbc into a .mbcc (MochiBerry\n"
+           "                Compiled Code) C99 listing and exit (one input)\n"
+           "  -v --verbose  print the selected mode/runtime to stderr\n"
+           "  --version     print the mbvm version\n"
            "  -h --help     show this help\n",
            MBJS_GetVersion());
 }
@@ -198,6 +206,114 @@ static int env_close(VmEnv *env)
     return ret;
 }
 
+/* Load one .mbc image and return the deserialized value + buffer. */
+static int load_mbc(VmEnv *env, const char *path, uint8_t **out_buf,
+                    MBJSValue *out_val)
+{
+    uint8_t *buf;
+    size_t buf_len = 0;
+    MBJSValue val;
+
+    *out_buf = NULL;
+    *out_val = MBJS_UNDEFINED;
+    buf = read_file(path, &buf_len);
+    if (!buf)
+        return 1;
+    if (buf_len < 8) {
+        fprintf(stderr, PROG_NAME ": '%s' is too small to be an .mbc image\n", path);
+        free(buf);
+        return 1;
+    }
+    val = MBJS_ReadObject(env->ctx, buf, buf_len, MBJS_READ_OBJ_BYTECODE);
+    if (MBJS_IsException(val)) {
+        mbjs_std_dump_error(env->ctx);
+        free(buf);
+        return 1;
+    }
+    if (!MBJS_IsFunction(env->ctx, val) &&
+        MBJS_VALUE_GET_TAG(val) != MBJS_TAG_FUNCTION_BYTECODE &&
+        MBJS_VALUE_GET_TAG(val) != MBJS_TAG_MODULE) {
+        fprintf(stderr, PROG_NAME ": '%s' is not a function/module image\n", path);
+        MBJS_FreeValue(env->ctx, val);
+        free(buf);
+        return 1;
+    }
+    *out_buf = buf;
+    *out_val = val;
+    return 0;
+}
+
+/* --info: describe the .mbc module without running it. */
+static int info_mbc(VmEnv *env, const char *path)
+{
+    uint8_t *buf = NULL;
+    MBJSValue val;
+
+    if (load_mbc(env, path, &buf, &val) != 0)
+        return 1;
+    mbcc_info_function(stdout, env->ctx, val, path);
+    MBJS_FreeValue(env->ctx, val);
+    free(buf);
+    return 0;
+}
+
+/* Turn a path into a C identifier prefix for the .mbcc module name. */
+static void cname_from_path(const char *path, char *out, size_t n)
+{
+    const char *base = path, *p;
+    size_t o = 0;
+
+    for (p = path; *p; p++) {
+        if (*p == '/' || *p == '\\')
+            base = p + 1;
+    }
+    while (*base && *base != '.' && o + 1 < n) {
+        unsigned char c = (unsigned char)*base++;
+        if (c >= 'A' && c <= 'Z')
+            c = (unsigned char)(c - 'A' + 'a');
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+            c = '_';
+        out[o++] = (char)c;
+    }
+    out[o] = 0;
+    if (o == 0 || (out[0] >= '0' && out[0] <= '9')) {
+        memmove(out + 2, out, o + 1);
+        out[0] = 'm';
+        out[1] = '_';
+    }
+}
+
+/* --emit-mbcc: assemble the .mbc into a compilable .mbcc C99 listing. */
+static int emit_mbcc_mbc(VmEnv *env, const char *path, const char *out_path)
+{
+    uint8_t *buf = NULL;
+    MBJSValue val;
+    FILE *fo;
+    char cname[128];
+    int rc;
+
+    if (load_mbc(env, path, &buf, &val) != 0)
+        return 1;
+    cname_from_path(path, cname, sizeof(cname));
+    fo = fopen(out_path, "w");
+    if (!fo) {
+        fprintf(stderr, PROG_NAME ": cannot write '%s'\n", out_path);
+        MBJS_FreeValue(env->ctx, val);
+        free(buf);
+        return 1;
+    }
+    rc = mbcc_emit_function(env->ctx, fo, val, path, cname);
+    fclose(fo);
+    MBJS_FreeValue(env->ctx, val);
+    free(buf);
+    if (rc != 0) {
+        fprintf(stderr, PROG_NAME ": failed to emit %s\n", out_path);
+        return 1;
+    }
+    fprintf(stderr, PROG_NAME ": wrote %s\n", out_path);
+    return 0;
+}
+
 /* Load one .mbc image and run it in env. Returns 0 on success. */
 static int run_mbc(VmEnv *env, const char *path, RunMode mode, bool do_await,
                    int script_argc, char **script_argv)
@@ -278,6 +394,8 @@ int main(int argc, char **argv)
     RunMode mode = RUN_IMAGE;
     int mode_jit = 0, mode_aot = 0;
     int isolated = 0;        /* default: non-isolated (shared runtime) */
+    int flag_info = 0, verbose = 0;
+    const char *emit_mbcc_path = NULL;
     int mochilli_mode = -1;
     const char *superset = NULL;
     size_t mem_limit = 0, stack_size = MBJS_DEFAULT_STACK_SIZE;
@@ -291,6 +409,16 @@ int main(int argc, char **argv)
         if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
             help();
             return 0;
+        } else if (!strcmp(arg, "--version")) {
+            printf("MochiVM (mbvm) version %s\n", MBJS_GetVersion());
+            return 0;
+        } else if (!strcmp(arg, "--info")) {
+            flag_info = 1;
+        } else if (!strcmp(arg, "-v") || !strcmp(arg, "--verbose")) {
+            verbose = 1;
+        } else if (!strcmp(arg, "--emit-mbcc")) {
+            if (optind >= argc) { fprintf(stderr, PROG_NAME ": missing file for --emit-mbcc\n"); return 1; }
+            emit_mbcc_path = argv[optind++];
         } else if (!strcmp(arg, "--jit")) {
             mode_jit = 1;
         } else if (!strcmp(arg, "--aot")) {
@@ -370,6 +498,20 @@ int main(int argc, char **argv)
             }
         }
 
+        if (emit_mbcc_path && nfiles != 1) {
+            fprintf(stderr, PROG_NAME ": --emit-mbcc takes exactly one .mbc input\n");
+            return 1;
+        }
+        if (verbose) {
+            const char *mname = mode == RUN_JIT ? "jit" :
+                                mode == RUN_AOT ? "aot" : "image";
+            fprintf(stderr,
+                    PROG_NAME ": mode=%s runtime=%s files=%d mochilli=%s%s\n",
+                    mname, isolated ? "isolated" : "shared", nfiles,
+                    mochilli_mode >= 0 ? MBJS_MochiLLIName(mochilli_mode) : "auto",
+                    flag_info ? " info" : (emit_mbcc_path ? " emit-mbcc" : ""));
+        }
+
         memset(&shared, 0, sizeof(shared));
         shared.mochilli_mode = mochilli_mode;
         shared.superset = superset;
@@ -397,13 +539,27 @@ int main(int argc, char **argv)
                     ret = 1;
                     break;
                 }
-                if (run_mbc(&own, path, mode, do_await, 0, NULL) != 0)
+                if (flag_info) {
+                    if (info_mbc(&own, path) != 0)
+                        ret = 1;
+                } else if (emit_mbcc_path) {
+                    if (emit_mbcc_mbc(&own, path, emit_mbcc_path) != 0)
+                        ret = 1;
+                } else if (run_mbc(&own, path, mode, do_await, 0, NULL) != 0) {
                     ret = 1;
+                }
                 if (env_close(&own) != 0)
                     ret = 1;
             } else {
-                if (run_mbc(&shared, path, mode, do_await, 0, NULL) != 0)
+                if (flag_info) {
+                    if (info_mbc(&shared, path) != 0)
+                        ret = 1;
+                } else if (emit_mbcc_path) {
+                    if (emit_mbcc_mbc(&shared, path, emit_mbcc_path) != 0)
+                        ret = 1;
+                } else if (run_mbc(&shared, path, mode, do_await, 0, NULL) != 0) {
                     ret = 1;
+                }
             }
         }
 

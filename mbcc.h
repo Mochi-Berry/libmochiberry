@@ -33,6 +33,12 @@ extern "C" {
 int mbcc_emit_function(MBJSContext *ctx, FILE *fo, MBJSValue obj,
                        const char *filename, const char *cname);
 
+/* Print module/function metadata (image size, fnv1a, per-function args/vars/
+ * stack/closures and whether MochiLLI lowers it) to `fo`. Used by
+ * `mbvm --info`. Returns 0 on success. */
+int mbcc_info_function(FILE *fo, MBJSContext *ctx, MBJSValue obj,
+                       const char *label);
+
 #ifdef __cplusplus
 }
 #endif
