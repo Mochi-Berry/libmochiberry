@@ -144,10 +144,11 @@ mbvm -v app.mbc                  # verbose: mode/runtime on stderr
   `--engine` builds the engine AOT binary `<base>-engine[.exe]`
   (`-DMBCC_MAIN -DMBCC_ENGINE`, linked against the engine sources in
   `$MBJS_ENGINE_DIR` or the current directory, or against `$MBJS_LIB` when
-  set). Engine builds are cached: `<base>-engine[.exe].cache` stores an
-  fnv1a64 over the compiler name, `.mbcc` bytes and every engine source used,
-  so a repeat run prints `--engine cache hit` and skips the ~1 minute
-  compile. `--no-cache` (or `MBVM_NO_CACHE=1`) forces a rebuild. `--run`
+  set). All three builds are cached with a sidecar `.cache` stamp holding an
+  fnv1a64 over the compiler name, `.mbcc` bytes and (for `--engine`) every
+  engine source used. A repeat run prints `--obj cache hit` / `--native cache
+  hit` / `--engine cache hit` and skips the compile (the engine build saves
+  ~1 minute). `--no-cache` (or `MBVM_NO_CACHE=1`) forces a rebuild. `--run`
   executes the built binary right after `--native`/`--engine` (engine binary
   wins when both are given):
 

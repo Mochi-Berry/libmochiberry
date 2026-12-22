@@ -153,11 +153,28 @@ if command -v gcc >/dev/null 2>&1; then
     v=$("$tmp/pipe.exe" 1 1000000 2>&1)
     [ "$v" = "256782" ] || fail_msg "--native runner acc(1000000) = '$v' (want 256782)"
     ok_msg "mbvm --emit-mbcc --native builds a working standalone MochiLLI runner"
+    # second --native run must hit the cache and still produce a working runner
+    "$MBVM" --emit-mbcc "$tmp/pipe.mbcc" --native "$tmp/sample.mbc" >/dev/null 2>"$tmp/pipe2.err" \
+        || { fail_msg "--native cache-hit run failed"; tail -5 "$tmp/pipe2.err"; }
+    grep -q -- "--native cache hit" "$tmp/pipe2.err" || fail_msg "second --native run did not hit cache: $(cat "$tmp/pipe2.err")"
+    v=$("$tmp/pipe.exe" 1 1000000 2>&1)
+    [ "$v" = "256782" ] || fail_msg "cached --native runner acc(1000000) = '$v'"
+    # --no-cache must bypass the cache
+    "$MBVM" --no-cache --emit-mbcc "$tmp/pipe.mbcc" --native "$tmp/sample.mbc" >/dev/null 2>"$tmp/pipe3.err" \
+        || { fail_msg "--native --no-cache failed"; tail -5 "$tmp/pipe3.err"; }
+    grep -q -- "cache hit" "$tmp/pipe3.err" && fail_msg "--native --no-cache still hit cache"
+    ok_msg "mbvm --native cache hit + --no-cache bypass"
 
     "$MBVM" --emit-mbcc "$tmp/pobj.mbcc" --obj --cc gcc "$tmp/sample.mbc" >/dev/null 2>"$tmp/pobj.err" \
         || { fail_msg "mbvm --emit-mbcc --obj --cc gcc failed"; tail -5 "$tmp/pobj.err"; }
     test -s "$tmp/pobj.o" || fail_msg "--obj --cc gcc produced no object"
-    ok_msg "mbvm --emit-mbcc --obj --cc gcc"
+    "$MBVM" --emit-mbcc "$tmp/pobj.mbcc" --obj --cc gcc "$tmp/sample.mbc" >/dev/null 2>"$tmp/pobj2.err" \
+        || { fail_msg "--obj cache-hit run failed"; tail -5 "$tmp/pobj2.err"; }
+    grep -q -- "--obj cache hit" "$tmp/pobj2.err" || fail_msg "second --obj run did not hit cache: $(cat "$tmp/pobj2.err")"
+    "$MBVM" --no-cache --emit-mbcc "$tmp/pobj.mbcc" --obj --cc gcc "$tmp/sample.mbc" >/dev/null 2>"$tmp/pobj3.err" \
+        || { fail_msg "--obj --no-cache failed"; tail -5 "$tmp/pobj3.err"; }
+    grep -q -- "cache hit" "$tmp/pobj3.err" && fail_msg "--obj --no-cache still hit cache"
+    ok_msg "mbvm --emit-mbcc --obj --cc gcc (+ cache hit, --no-cache)"
 fi
 if [ -x /e/mochicc/mcc.exe ]; then
     "$MBVM" --emit-mbcc "$tmp/pmcc.mbcc" --obj --cc mcc "$tmp/sample.mbc" >/dev/null 2>"$tmp/pmcc.err" \
