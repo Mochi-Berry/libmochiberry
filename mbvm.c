@@ -101,6 +101,9 @@ static void help(void)
            "  --cc NAME     compiler for --obj/--native: gcc (default), clang,\n"
            "                mcc, mochicc (mcc/mochicc from $MCC/$MOCHICC or\n"
            "                /e/mochicc)\n"
+           "  --run         after --native/--engine, execute the built binary\n"
+           "  --no-cache    force --engine to rebuild even on a cache hit\n"
+           "                (env MBVM_NO_CACHE=1 has the same effect)\n"
            "  -v --verbose  print the selected mode/runtime to stderr\n"
            "  --version     print the mbvm version\n"
            "  -h --help     show this help\n",
@@ -585,8 +588,101 @@ static const char *const mbcc_engine_srcs[] = {
     "mb-lli-mbjs.c"
 };
 
+/* ---- engine-AOT cache -------------------------------------------------
+ * <out>-engine.exe.cache holds fnv1a64 of: compiler name, .mbcc bytes,
+ * engine dir, and every engine source file (or $MBJS_LIB) used to link. */
+static uint64_t mbvm_hash_bytes(uint64_t h, const void *data, size_t n)
+{
+    const unsigned char *p = (const unsigned char *)data;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int mbvm_hash_file(const char *path, uint64_t *h)
+{
+    FILE *f = fopen(path, "rb");
+    char buf[8192];
+    size_t n;
+    long sz;
+
+    if (!f)
+        return 1;
+    fseek(f, 0, SEEK_END);
+    sz = ftell(f);
+    rewind(f);
+    *h = mbvm_hash_bytes(*h, &sz, sizeof(sz));
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+        *h = mbvm_hash_bytes(*h, buf, n);
+    fclose(f);
+    return 0;
+}
+
+static uint64_t engine_cache_key(const char *mbcc, const char *cc,
+                                 const char *dir, const char *lib)
+{
+    uint64_t h = 1469598103934665603ULL;
+    int i, nsrc = (int)(sizeof(mbcc_engine_srcs) / sizeof(mbcc_engine_srcs[0]));
+
+    h = mbvm_hash_bytes(h, "mbcc-engine-cache-v1", 20);
+    h = mbvm_hash_bytes(h, cc, strlen(cc) + 1);
+    h = mbvm_hash_bytes(h, dir, strlen(dir) + 1);
+    if (mbvm_hash_file(mbcc, &h) != 0)
+        return 0;
+    if (lib && *lib) {
+        if (mbvm_hash_file(lib, &h) != 0)
+            return 0;
+    } else {
+        for (i = 0; i < nsrc; i++) {
+            char p[1400];
+            snprintf(p, sizeof(p), "%s/%s", dir, mbcc_engine_srcs[i]);
+            if (mbvm_hash_file(p, &h) != 0)
+                continue; /* optional/missing source */
+        }
+    }
+    return h ? h : 1;
+}
+
+static int engine_cache_lookup(const char *out_exe, uint64_t key)
+{
+    char sp[1400], line[128];
+    unsigned long long v;
+    FILE *f;
+
+    if (!file_exists(out_exe))
+        return 0;
+    snprintf(sp, sizeof(sp), "%s.cache", out_exe);
+    f = fopen(sp, "r");
+    if (!f)
+        return 0;
+    if (!fgets(line, sizeof(line), f)) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    if (sscanf(line, "mbcc-cache-v1 %llx", &v) != 1)
+        return 0;
+    return (uint64_t)v == key;
+}
+
+static void engine_cache_store(const char *out_exe, uint64_t key)
+{
+    char sp[1400];
+    FILE *f;
+
+    snprintf(sp, sizeof(sp), "%s.cache", out_exe);
+    f = fopen(sp, "w");
+    if (!f)
+        return;
+    fprintf(f, "mbcc-cache-v1 %016llx\n", (unsigned long long)key);
+    fclose(f);
+}
+
 static int compile_mbcc_engine(const char *mbcc, const char *out_exe,
-                               const char *cc, int verbose)
+                               const char *cc, int verbose, int no_cache)
 {
     const char *dir = getenv("MBJS_ENGINE_DIR");
     const char *lib = getenv("MBJS_LIB");
@@ -596,6 +692,7 @@ static int compile_mbcc_engine(const char *mbcc, const char *out_exe,
     char *pool[32];
     int argc = 0, np = 0, i, nsrc;
     int rc;
+    uint64_t cache_key = 0;
 
     if (!dir || !*dir)
         dir = ".";
@@ -616,6 +713,12 @@ static int compile_mbcc_engine(const char *mbcc, const char *out_exe,
             return 1;
         }
         fclose(h);
+    }
+    if (!no_cache)
+        cache_key = engine_cache_key(mbcc, cc, dir, lib);
+    if (cache_key && engine_cache_lookup(out_exe, cache_key)) {
+        fprintf(stderr, PROG_NAME ": --engine cache hit (%s)\n", out_exe);
+        return 0;
     }
     snprintf(include_arg, sizeof(include_arg), "-I%s", dir);
     argv[argc++] = (char *)cc;
@@ -663,17 +766,29 @@ static int compile_mbcc_engine(const char *mbcc, const char *out_exe,
     argv[argc++] = (char *)out_exe;
     argv[argc] = NULL;
     rc = run_argv(argv, verbose);
+    if (rc == 0 && cache_key)
+        engine_cache_store(out_exe, cache_key);
     return rc;
 }
 
-/* --emit-mbcc [+ --obj / --native / --engine]: assemble and optionally
- * compile. */
+/* Execute a freshly built binary, inheriting stdout/stderr. */
+static int run_built(const char *exe, int verbose)
+{
+    char *argv[2];
+    argv[0] = (char *)exe;
+    argv[1] = NULL;
+    return run_argv(argv, verbose);
+}
+
+/* --emit-mbcc [+ --obj / --native / --engine] [+ --run]: assemble and
+ * optionally compile/run. */
 static int mbcc_pipeline(VmEnv *env, const char *mbc, const char *mbcc_out,
                          int do_obj, int do_native, int do_engine,
-                         const char *cc, int verbose)
+                         int do_run, int no_cache, const char *cc, int verbose)
 {
-    char base[1024], out[1200];
+    char base[1024], out[1200], run_path[1200];
 
+    run_path[0] = 0;
     if (emit_mbcc_mbc(env, mbc, mbcc_out) != 0)
         return 1;
     if (!do_obj && !do_native && !do_engine)
@@ -699,16 +814,21 @@ static int mbcc_pipeline(VmEnv *env, const char *mbc, const char *mbcc_out,
         }
         fprintf(stderr, PROG_NAME ": wrote %s (standalone MochiLLI runner: %s <fn> [int args])\n",
                 out, out);
+        snprintf(run_path, sizeof(run_path), "%s", out);
     }
     if (do_engine) {
         snprintf(out, sizeof(out), "%s-engine%s", base, MBVM_EXE_SUFFIX);
-        if (compile_mbcc_engine(mbcc_out, out, cc, verbose) != 0 || !file_exists(out)) {
+        if (compile_mbcc_engine(mbcc_out, out, cc, verbose, no_cache) != 0 ||
+            !file_exists(out)) {
             fprintf(stderr, PROG_NAME ": engine AOT compile failed for %s\n", mbcc_out);
             return 1;
         }
         fprintf(stderr, PROG_NAME ": wrote %s (engine AOT binary, %s)\n",
                 out, out);
+        snprintf(run_path, sizeof(run_path), "%s", out);
     }
+    if (do_run && run_path[0])
+        return run_built(run_path, verbose);
     return 0;
 }
 
@@ -794,6 +914,7 @@ int main(int argc, char **argv)
     int isolated = 0;        /* default: non-isolated (shared runtime) */
     int flag_info = 0, verbose = 0;
     int compile_obj = 0, compile_native = 0, compile_engine = 0;
+    int flag_run = 0, no_cache = 0;
     const char *cc = "gcc";
     const char *emit_mbcc_path = NULL;
     char default_mbcc[1200];
@@ -826,6 +947,10 @@ int main(int argc, char **argv)
             compile_native = 1;
         } else if (!strcmp(arg, "--engine")) {
             compile_engine = 1;
+        } else if (!strcmp(arg, "--run")) {
+            flag_run = 1;
+        } else if (!strcmp(arg, "--no-cache")) {
+            no_cache = 1;
         } else if (!strcmp(arg, "--cc")) {
             if (optind >= argc) { fprintf(stderr, PROG_NAME ": missing value for --cc\n"); return 1; }
             cc = argv[optind++];
@@ -918,6 +1043,13 @@ int main(int argc, char **argv)
             fprintf(stderr, PROG_NAME ": --obj/--native/--engine take exactly one .mbc input\n");
             return 1;
         }
+        if (flag_run && !(compile_native || compile_engine)) {
+            fprintf(stderr, PROG_NAME ": --run needs --native or --engine\n");
+            return 1;
+        }
+        if ((no_cache = no_cache || (getenv("MBVM_NO_CACHE") && getenv("MBVM_NO_CACHE")[0] == '1'))) {
+            /* env switch folded into the flag */
+        }
         if ((compile_obj || compile_native || compile_engine) && !emit_mbcc_path) {
             /* default: assemble next to the .mbc (<name>.mbc -> <name>.mbcc) */
             path_swap_ext(argv[optind], ".mbc", ".mbcc", default_mbcc,
@@ -967,8 +1099,8 @@ int main(int argc, char **argv)
                         ret = 1;
                 } else if (emit_mbcc_path) {
                     if (mbcc_pipeline(&own, path, emit_mbcc_path, compile_obj,
-                                      compile_native, compile_engine, cc,
-                                      verbose) != 0)
+                                      compile_native, compile_engine, flag_run,
+                                      no_cache, cc, verbose) != 0)
                         ret = 1;
                 } else if (run_mbc(&own, path, mode, do_await, 0, NULL) != 0) {
                     ret = 1;
@@ -981,8 +1113,8 @@ int main(int argc, char **argv)
                         ret = 1;
                 } else if (emit_mbcc_path) {
                     if (mbcc_pipeline(&shared, path, emit_mbcc_path, compile_obj,
-                                      compile_native, compile_engine, cc,
-                                      verbose) != 0)
+                                      compile_native, compile_engine, flag_run,
+                                      no_cache, cc, verbose) != 0)
                         ret = 1;
                 } else if (run_mbc(&shared, path, mode, do_await, 0, NULL) != 0) {
                     ret = 1;

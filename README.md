@@ -144,12 +144,18 @@ mbvm -v app.mbc                  # verbose: mode/runtime on stderr
   `--engine` builds the engine AOT binary `<base>-engine[.exe]`
   (`-DMBCC_MAIN -DMBCC_ENGINE`, linked against the engine sources in
   `$MBJS_ENGINE_DIR` or the current directory, or against `$MBJS_LIB` when
-  set):
+  set). Engine builds are cached: `<base>-engine[.exe].cache` stores an
+  fnv1a64 over the compiler name, `.mbcc` bytes and every engine source used,
+  so a repeat run prints `--engine cache hit` and skips the ~1 minute
+  compile. `--no-cache` (or `MBVM_NO_CACHE=1`) forces a rebuild. `--run`
+  executes the built binary right after `--native`/`--engine` (engine binary
+  wins when both are given):
 
   ```sh
   mbvm --emit-mbcc app.mbcc --native app.mbc   # app.mbcc + app.exe (run: app 1 1000000)
   mbvm --emit-mbcc app.mbcc --obj --cc mcc app.mbc  # app.mbcc + app.o (MochiCC)
   mbvm --emit-mbcc app.mbcc --engine app.mbc   # app.mbcc + app-engine.exe (engine AOT)
+  mbvm --emit-mbcc app.mbcc --engine --run app.mbc  # build + run; 2nd run: cache hit
   mbvm --emit-mbcc - app.mbc > app.mbcc        # listing on stdout
   ```
   `-v/--verbose` prints the selected mode/runtime and compiler commands;
