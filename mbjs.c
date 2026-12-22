@@ -12883,6 +12883,31 @@ int MBJS_GetFunctionBytecodeBuffer(MBJSValueConst val, const uint8_t **buf,
     return 0;
 }
 
+/* Assembler/debug name of a compiled bytecode function (`func_name` atom as
+ * UTF-8). Returns a string owned by the caller (free with MBJS_FreeCString),
+ * or NULL for anonymous functions / non-bytecode values. Used by the .mbcc
+ * assembler (mbcc.c) to label mbcc.func records with the JS name. */
+char *MBJS_GetFunctionBytecodeName(MBJSContext *ctx, MBJSValueConst val)
+{
+    MBJSFunctionBytecode *b = mbjs_resolve_function_bytecode(val);
+    const char *s;
+    char *dup;
+
+    if (!ctx || !b || !b->func_name)
+        return NULL;
+    s = MBJS_AtomToCString(ctx, b->func_name);
+    if (!s)
+        return NULL;
+    dup = mbjs_strdup(ctx, s);
+    MBJS_FreeCString(ctx, s);
+    if (!dup || !dup[0]) {
+        if (dup)
+            MBJS_FreeCString(ctx, dup);
+        return NULL;
+    }
+    return dup;
+}
+
 /* MochiAOT/LLVM accessor: return the constant pool of a compiled bytecode
  * function. The pool holds the MBJSValue's referenced by `push_const`
  * opcodes (numbers, strings, atoms). `count` receives the number of
@@ -20974,6 +20999,25 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                         sp--;
                         BREAK;
                     }
+                    /* typed arrays: inline the two hottest classes before
+                     * falling into the out-of-line helper */
+                    if (likely(p->class_id == MBJS_CLASS_INT32_ARRAY)) {
+                        if (likely(idx < p->u.array.count)) {
+                            val = mbjs_int32(p->u.array.u.int32_ptr[idx]);
+                            MBJS_FreeValue(ctx, sp[-2]);
+                            sp[-2] = val;
+                            sp--;
+                            BREAK;
+                        }
+                    } else if (likely(p->class_id == MBJS_CLASS_FLOAT64_ARRAY)) {
+                        if (likely(idx < p->u.array.count)) {
+                            val = mbjs_float64(p->u.array.u.double_ptr[idx]);
+                            MBJS_FreeValue(ctx, sp[-2]);
+                            sp[-2] = val;
+                            sp--;
+                            BREAK;
+                        }
+                    }
                     if (mbjs_get_fast_array_element(ctx, p, idx, &val)) {
                         MBJS_FreeValue(ctx, sp[-2]);
                         sp[-2] = val;
@@ -21004,6 +21048,17 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                                idx < p->u.array.count)) {
                         sp[-1] = mbjs_dup(p->u.array.u.values[idx]);
                         BREAK;
+                    }
+                    if (likely(p->class_id == MBJS_CLASS_INT32_ARRAY)) {
+                        if (likely(idx < p->u.array.count)) {
+                            sp[-1] = mbjs_int32(p->u.array.u.int32_ptr[idx]);
+                            BREAK;
+                        }
+                    } else if (likely(p->class_id == MBJS_CLASS_FLOAT64_ARRAY)) {
+                        if (likely(idx < p->u.array.count)) {
+                            sp[-1] = mbjs_float64(p->u.array.u.double_ptr[idx]);
+                            BREAK;
+                        }
                     }
                     if (mbjs_get_fast_array_element(ctx, p, idx, &val)) {
                         sp[-1] = val;
@@ -21097,6 +21152,36 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                             MBJS_FreeValue(ctx, sp[-3]);
                             sp -= 3;
                             BREAK;
+                        }
+                        /* typed array stores: INT32/FLOAT64 with an
+                         * unboxed numeric value take the direct path instead
+                         * of MBJS_SetPropertyValue */
+                        if (likely(p->class_id == MBJS_CLASS_INT32_ARRAY &&
+                                   idx < (uint32_t)p->u.array.count &&
+                                   MBJS_VALUE_GET_TAG(val) == MBJS_TAG_INT)) {
+                            p->u.array.u.int32_ptr[idx] =
+                                (int32_t)MBJS_VALUE_GET_INT(val);
+                            MBJS_FreeValue(ctx, sp[-3]);
+                            sp -= 3;
+                            BREAK;
+                        }
+                        if (likely(p->class_id == MBJS_CLASS_FLOAT64_ARRAY &&
+                                   idx < (uint32_t)p->u.array.count)) {
+                            int vtag = MBJS_VALUE_GET_TAG(val);
+                            if (vtag == MBJS_TAG_INT) {
+                                p->u.array.u.double_ptr[idx] =
+                                    (double)MBJS_VALUE_GET_INT(val);
+                                MBJS_FreeValue(ctx, sp[-3]);
+                                sp -= 3;
+                                BREAK;
+                            }
+                            if (vtag == MBJS_TAG_FLOAT64) {
+                                p->u.array.u.double_ptr[idx] =
+                                    MBJS_VALUE_GET_FLOAT64(val);
+                                MBJS_FreeValue(ctx, sp[-3]);
+                                sp -= 3;
+                                BREAK;
+                            }
                         }
                         if (likely(p->class_id == MBJS_CLASS_ARRAY &&
                                    idx == (uint32_t)p->u.array.count &&
@@ -26758,8 +26843,21 @@ static __exception int mbjs_parse_decorator_list(MBJSParseState *s)
     int count = 0;
 
     while (s->token.val == '@') {
+        int at_line = s->token.line_num;
+        int at_col = s->token.col_num;
+        const uint8_t *at_ptr = s->token.ptr;
+        const uint8_t *at_line_start = s->token.line_start;
         if (next_token(s))
             return -1;
+        if (s->token.val == TOK_EOF || s->token.val == ';' ||
+            s->token.val == '}' || s->token.val == ')' ||
+            s->token.val == ',' || s->token.val == ']') {
+            s->token.line_num = at_line;
+            s->token.col_num = at_col;
+            s->token.ptr = at_ptr;
+            s->token.line_start = at_line_start;
+            return mbjs_parse_error(s, "unexpected token '@'");
+        }
         if (mbjs_parse_left_hand_side_expr(s))
             return -1;
         count++;
@@ -29048,6 +29146,8 @@ static void optional_chain_test(MBJSParseState *s, int *poptional_chaining_label
     emit_label(s, label_next);
 }
 
+static __exception int mbjs_parse_module_expr(MBJSParseState *s);
+
 /* allowed parse_flags: PF_POSTFIX_CALL */
 static __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flags)
 {
@@ -29227,6 +29327,21 @@ static __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flag
                         return -1;
                     break;
                 }
+            }
+            if (mbjs_ident_is(s, "module")) {
+                MBJSParsePos pos;
+                mbjs_parse_get_pos(s, &pos);
+                if (next_token(s))
+                    return -1;
+                if (s->token.val == '{') {
+                    if (mbjs_parse_seek_token(s, &pos))
+                        return -1;
+                    if (mbjs_parse_module_expr(s))
+                        return -1;
+                    break;
+                }
+                if (mbjs_parse_seek_token(s, &pos))
+                    return -1;
             }
             if (token_is_pseudo_keyword(s, MBJS_ATOM_async) &&
                 peek_token(s, true) != '\n') {
@@ -30978,6 +31093,166 @@ static void emit_return(MBJSParseState *s, bool hasval)
 static __exception int mbjs_parse_statement_or_decl(MBJSParseState *s,
                                                   int decl_mask);
 
+/* Set a property on the namespace object held in temp local ns_idx. Value is
+   on the stack top; consumed. */
+static void mbjs_parse_module_put_prop(MBJSParseState *s, int ns_idx,
+                                       MBJSAtom name)
+{
+    emit_op(s, OP_get_loc);
+    emit_u16(s, ns_idx);
+    emit_op(s, OP_swap);
+    emit_op(s, OP_put_field);
+    emit_atom(s, name);
+}
+
+/* Module expression/declaration body (stage 2): parses `{ ... }` and pushes
+   a namespace object with the exported bindings. Supports export var/let/
+   const, export function/class, export default, and plain statements. */
+static __exception int mbjs_parse_module_body_expr(MBJSParseState *s)
+{
+    MBJSContext *ctx = s->ctx;
+    int ns_idx;
+    if (s->token.val != '{')
+        return mbjs_parse_error(s, "expected '{' in module expression");
+    ns_idx = mbjs_add_tmp_var(s);
+    if (ns_idx < 0)
+        return -1;
+    emit_op(s, OP_object);
+    emit_op(s, OP_put_loc);
+    emit_u16(s, ns_idx);
+    push_scope(s);
+    if (next_token(s))
+        return -1;
+    while (s->token.val != '}') {
+        if (s->token.val == TOK_EXPORT) {
+            MBJSAtom vname;
+            int tok;
+            if (next_token(s))
+                return -1;
+            if (s->token.val == TOK_DEFAULT) {
+                if (next_token(s))
+                    return -1;
+                if (mbjs_parse_assign_expr(s))
+                    return -1;
+                mbjs_parse_module_put_prop(s, ns_idx, MBJS_ATOM_default);
+                if (mbjs_parse_expect_semi(s))
+                    return -1;
+            } else if (s->token.val == TOK_CONST ||
+                       s->token.val == TOK_LET ||
+                       s->token.val == TOK_VAR) {
+                tok = s->token.val;
+                if (next_token(s))
+                    return -1;
+                for (;;) {
+                    if (s->token.val != TOK_IDENT)
+                        return mbjs_parse_error(s, "identifier expected after export");
+                    vname = MBJS_DupAtom(ctx, s->token.u.ident.atom);
+                    if (next_token(s)) {
+                        MBJS_FreeAtom(ctx, vname);
+                        return -1;
+                    }
+                    if (mbjs_define_var(s, vname, tok)) {
+                        MBJS_FreeAtom(ctx, vname);
+                        return -1;
+                    }
+                    if (s->token.val == '=') {
+                        if (next_token(s)) {
+                            MBJS_FreeAtom(ctx, vname);
+                            return -1;
+                        }
+                        if (mbjs_parse_assign_expr(s)) {
+                            MBJS_FreeAtom(ctx, vname);
+                            return -1;
+                        }
+                    } else {
+                        emit_op(s, OP_undefined);
+                    }
+                    emit_op(s, OP_dup);
+                    emit_op(s, OP_scope_put_var_init);
+                    emit_atom(s, vname);
+                    emit_u16(s, s->cur_func->scope_level);
+                    mbjs_parse_module_put_prop(s, ns_idx, vname);
+                    MBJS_FreeAtom(ctx, vname);
+                    if (s->token.val == ',') {
+                        if (next_token(s))
+                            return -1;
+                        continue;
+                    }
+                    break;
+                }
+                if (mbjs_parse_expect_semi(s))
+                    return -1;
+            } else if (s->token.val == TOK_FUNCTION) {
+                MBJSParsePos pos;
+                MBJSAtom fname = MBJS_ATOM_NULL;
+                mbjs_parse_get_pos(s, &pos);
+                if (next_token(s))
+                    return -1;
+                if (s->token.val == TOK_IDENT)
+                    fname = MBJS_DupAtom(ctx, s->token.u.ident.atom);
+                if (mbjs_parse_seek_token(s, &pos))
+                    return -1;
+                if (mbjs_parse_function_decl2(s, MBJS_PARSE_FUNC_STATEMENT,
+                                              MBJS_FUNC_NORMAL, MBJS_ATOM_NULL,
+                                              s->token.ptr, s->token.line_num,
+                                              s->token.col_num,
+                                              MBJS_PARSE_EXPORT_NONE, NULL)) {
+                    if (fname != MBJS_ATOM_NULL)
+                        MBJS_FreeAtom(ctx, fname);
+                    return -1;
+                }
+                if (fname != MBJS_ATOM_NULL) {
+                    emit_op(s, OP_scope_get_var);
+                    emit_atom(s, fname);
+                    emit_u16(s, s->cur_func->scope_level);
+                    mbjs_parse_module_put_prop(s, ns_idx, fname);
+                    MBJS_FreeAtom(ctx, fname);
+                }
+            } else if (s->token.val == TOK_CLASS) {
+                MBJSParsePos pos;
+                MBJSAtom cname = MBJS_ATOM_NULL;
+                mbjs_parse_get_pos(s, &pos);
+                if (next_token(s))
+                    return -1;
+                if (s->token.val == TOK_IDENT)
+                    cname = MBJS_DupAtom(ctx, s->token.u.ident.atom);
+                if (mbjs_parse_seek_token(s, &pos))
+                    return -1;
+                if (mbjs_parse_class(s, false, MBJS_PARSE_EXPORT_NONE, false)) {
+                    if (cname != MBJS_ATOM_NULL)
+                        MBJS_FreeAtom(ctx, cname);
+                    return -1;
+                }
+                if (cname != MBJS_ATOM_NULL) {
+                    emit_op(s, OP_scope_get_var);
+                    emit_atom(s, cname);
+                    emit_u16(s, s->cur_func->scope_level);
+                    mbjs_parse_module_put_prop(s, ns_idx, cname);
+                    MBJS_FreeAtom(ctx, cname);
+                }
+            } else {
+                return mbjs_parse_error(s, "unsupported export in module block");
+            }
+        } else {
+            if (mbjs_parse_statement_or_decl(s, DECL_MASK_ALL))
+                return -1;
+        }
+    }
+    pop_scope(s);
+    if (next_token(s)) /* consume '}' */
+        return -1;
+    emit_op(s, OP_get_loc);
+    emit_u16(s, ns_idx);
+    return 0;
+}
+
+static __exception int mbjs_parse_module_expr(MBJSParseState *s)
+{
+    if (next_token(s)) /* consume 'module' */
+        return -1;
+    return mbjs_parse_module_body_expr(s);
+}
+
 static __exception int mbjs_parse_statement(MBJSParseState *s)
 {
     return mbjs_parse_statement_or_decl(s, 0);
@@ -31651,6 +31926,43 @@ static __exception int mbjs_parse_statement_or_decl(MBJSParseState *s,
             pop_break_entry(fd);
             goto done;
         }
+    }
+
+    /* module declaration: `module name { ... }` (stage 2) */
+    if (mbjs_ident_is(s, "module")) {
+        MBJSParsePos pos;
+        MBJSAtom mname = MBJS_ATOM_NULL;
+        mbjs_parse_get_pos(s, &pos);
+        if (next_token(s))
+            goto fail;
+        if (s->token.val == TOK_IDENT && !s->token.u.ident.is_reserved) {
+            mname = MBJS_DupAtom(ctx, s->token.u.ident.atom);
+            if (next_token(s)) {
+                MBJS_FreeAtom(ctx, mname);
+                goto fail;
+            }
+            if (s->token.val == '{') {
+                if (mbjs_define_var(s, mname, TOK_LET)) {
+                    MBJS_FreeAtom(ctx, mname);
+                    goto fail;
+                }
+                if (mbjs_parse_module_body_expr(s)) {
+                    MBJS_FreeAtom(ctx, mname);
+                    goto fail;
+                }
+                emit_op(s, OP_scope_put_var_init);
+                emit_atom(s, mname);
+                emit_u16(s, s->cur_func->scope_level);
+                MBJS_FreeAtom(ctx, mname);
+                if (mbjs_parse_expect_semi(s))
+                    goto fail;
+                goto done;
+            }
+        }
+        if (mname != MBJS_ATOM_NULL)
+            MBJS_FreeAtom(ctx, mname);
+        if (mbjs_parse_seek_token(s, &pos))
+            goto fail;
     }
 
     switch(tok = s->token.val) {
@@ -41332,6 +41644,26 @@ static bool mbts_source_looks_ts(const char *s, size_t len)
             continue;
         }
         if (c == ')' || c == '}' || c == ']') {
+            if (c == ')') {
+                size_t p = i + 1;
+                while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
+                if (p < len && s[p] == ':') {
+                    p++;
+                    while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n')) p++;
+                    {
+                        int kk;
+                        for (kk = 0; ty[kk] && kk < 9; kk++) {
+                            size_t tl = strlen(ty[kk]);
+                            if (p + tl <= len && !memcmp(s + p, ty[kk], tl) &&
+                                (p + tl == len || !((s[p + tl] >= 'a' && s[p + tl] <= 'z') ||
+                                                    (s[p + tl] >= 'A' && s[p + tl] <= 'Z') ||
+                                                    (s[p + tl] >= '0' && s[p + tl] <= '9') ||
+                                                    s[p + tl] == '_' || s[p + tl] == '$')))
+                                return true;
+                        }
+                    }
+                }
+            }
             if (dsp > 0)
                 dsp--;
             continue;
@@ -41393,9 +41725,9 @@ static bool mbts_source_looks_ts(const char *s, size_t len)
                                 p++;
                             if (p < len && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || s[p] == '_' || s[p] == '$'))
                                 return true;
-                        } else if (k == 4) {
-                            return true; /* satisfies */
                         }
+                        /* 'satisfies' is commonly a normal identifier/method
+                           name; do not trigger the eraser on it. */
                     }
                 }
             }
@@ -41421,6 +41753,21 @@ static bool mbts_source_looks_ts(const char *s, size_t len)
                         if (p < len && ((s[p] >= 'a' && s[p] <= 'z') ||
                                         (s[p] >= 'A' && s[p] <= 'Z') ||
                                         s[p] == '_' || s[p] == '$'))
+                            return true;
+                    }
+                }
+                /* class field / property annotation with a known TS scalar
+                   type: `class C { x: number = 1 }`, `let x: string` */
+                if (p < len && s[p] == ':' && p + 1 < len) {
+                    p++;
+                    while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n')) p++;
+                    for (k = 0; ty[k] && k < 9; k++) {
+                        size_t tl = strlen(ty[k]);
+                        if (p + tl <= len && !memcmp(s + p, ty[k], tl) &&
+                            (p + tl == len || !((s[p + tl] >= 'a' && s[p + tl] <= 'z') ||
+                                                (s[p + tl] >= 'A' && s[p + tl] <= 'Z') ||
+                                                (s[p + tl] >= '0' && s[p + tl] <= '9') ||
+                                                s[p + tl] == '_' || s[p + tl] == '$')))
                             return true;
                     }
                 }
@@ -44429,8 +44776,9 @@ static int mbjs_obj_to_desc(MBJSContext *ctx, MBJSPropertyDescriptor *d,
     if (present) {
         flags |= MBJS_PROP_HAS_GET;
         getter = MBJS_GetProperty(ctx, desc, MBJS_ATOM_get);
-        if (MBJS_IsException(getter) ||
-            !(MBJS_IsUndefined(getter) || MBJS_IsFunction(ctx, getter))) {
+        if (MBJS_IsException(getter))
+            goto fail;
+        if (!(MBJS_IsUndefined(getter) || MBJS_IsFunction(ctx, getter))) {
             MBJS_ThrowTypeError(ctx, "Getter must be a function");
             goto fail;
         }
@@ -44441,8 +44789,9 @@ static int mbjs_obj_to_desc(MBJSContext *ctx, MBJSPropertyDescriptor *d,
     if (present) {
         flags |= MBJS_PROP_HAS_SET;
         setter = MBJS_GetProperty(ctx, desc, MBJS_ATOM_set);
-        if (MBJS_IsException(setter) ||
-            !(MBJS_IsUndefined(setter) || MBJS_IsFunction(ctx, setter))) {
+        if (MBJS_IsException(setter))
+            goto fail;
+        if (!(MBJS_IsUndefined(setter) || MBJS_IsFunction(ctx, setter))) {
             MBJS_ThrowTypeError(ctx, "Setter must be a function");
             goto fail;
         }
@@ -56250,8 +56599,11 @@ static int mbjs_proxy_has(MBJSContext *ctx, MBJSValueConst obj, MBJSAtom atom)
         if (res < 0)
             return -1;
         if (res) {
+            int ext = MBJS_IsExtensible(ctx, s->target);
+            if (ext < 0)
+                return -1;
             res2 = !(desc_flags & MBJS_PROP_CONFIGURABLE);
-            if (res2 || !p->extensible) {
+            if (res2 || !ext) {
                 MBJS_ThrowTypeError(ctx, "proxy: inconsistent has");
                 return -1;
             }
@@ -56447,7 +56799,10 @@ static int mbjs_proxy_get_own_property(MBJSContext *ctx, MBJSPropertyDescriptor 
         mbjs_free_desc(ctx, &target_desc);
     if (MBJS_IsUndefined(trap_result_obj)) {
         if (target_desc_ret) {
-            if (!(target_desc.flags & MBJS_PROP_CONFIGURABLE) || !p->extensible)
+            int ext = MBJS_IsExtensible(ctx, s->target);
+            if (ext < 0)
+                return -1;
+            if (!(target_desc.flags & MBJS_PROP_CONFIGURABLE) || !ext)
                 goto fail;
         }
         ret = false;
@@ -56557,10 +56912,16 @@ static int mbjs_proxy_define_own_property(MBJSContext *ctx, MBJSValueConst obj,
     setting_not_configurable = ((flags & (MBJS_PROP_HAS_CONFIGURABLE |
                                           MBJS_PROP_CONFIGURABLE)) ==
                                 MBJS_PROP_HAS_CONFIGURABLE);
-    if (!res) {
-        if (!p->extensible || setting_not_configurable)
-            goto fail;
-    } else {
+    {
+        int ext = MBJS_IsExtensible(ctx, s->target);
+        if (ext < 0)
+            return -1;
+        if (!res) {
+            if (!ext || setting_not_configurable)
+                goto fail;
+        } else {
+        if (ext < 0)
+            return -1;
         if (!check_define_prop_flags(desc.flags, flags) ||
             ((desc.flags & MBJS_PROP_CONFIGURABLE) && setting_not_configurable)) {
             goto fail1;
@@ -56599,6 +56960,7 @@ static int mbjs_proxy_define_own_property(MBJSContext *ctx, MBJSValueConst obj,
             }
         }
         mbjs_free_desc(ctx, &desc);
+        }
     }
     return 1;
 }
@@ -87665,6 +88027,10 @@ static MBJSValue mbjs_typed_array_with(MBJSContext *ctx, MBJSValueConst this_val
 
     /* spec step 9: IsValidIntegerIndex after all coercions (the buffer may
        have been resized or detached by user code) */
+    if (p->u.typed_array->buffer->u.array_buffer->detached) {
+        MBJS_FreeValue(ctx, val);
+        return MBJS_ThrowTypeErrorDetachedArrayBuffer(ctx);
+    }
     if (typed_array_is_oob(p) || idx < 0 || idx >= p->u.array.count) {
         MBJS_FreeValue(ctx, val);
         return MBJS_ThrowRangeError(ctx, "invalid typed array index");
