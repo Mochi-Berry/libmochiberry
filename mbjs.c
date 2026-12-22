@@ -19166,7 +19166,9 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
      * Negative decisions are cached on the bytecode function (jit_skip) so
      * rejected functions cost one branch per call, not a re-probe. */
     {
-        int lli_mode = MBJS_GetMochiLLI(rt);
+        int lli_mode = rt->lli_mode;
+        if (unlikely(lli_mode < 0))
+            lli_mode = MBJS_GetMochiLLI(rt);
 
         if (lli_mode != MBJS_MOCHILLI_OFF && !(b->jit_skip & MBJS_JIT_SKIP_LLI)) {
             MBJSValue lli_ret;
@@ -41351,6 +41353,7 @@ static bool mbts_source_looks_ts(const char *s, size_t len)
                 size_t p = j;
                 while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
                 if (p < len && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || s[p] == '_' || s[p] == '$')) {
+                    while (p < len && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || (s[p] >= '0' && s[p] <= '9') || s[p] == '_' || s[p] == '$')) p++;
                     while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
                     if (p < len && s[p] == '?') { p++; while (p < len && (s[p] == ' ' || s[p] == '\t')) p++; }
                     if (p < len && s[p] == ':') return true;
@@ -41360,6 +41363,7 @@ static bool mbts_source_looks_ts(const char *s, size_t len)
                 size_t p = j;
                 while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
                 if (p < len && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || s[p] == '_' || s[p] == '$')) {
+                    while (p < len && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || (s[p] >= '0' && s[p] <= '9') || s[p] == '_' || s[p] == '$')) p++;
                     while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
                     if (p < len && s[p] == '?') { p++; while (p < len && (s[p] == ' ' || s[p] == '\t')) p++; }
                     if (p < len && s[p] == ':') return true;
@@ -41369,22 +41373,29 @@ static bool mbts_source_looks_ts(const char *s, size_t len)
                 size_t p = j;
                 while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
                 if (p < len && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || s[p] == '_' || s[p] == '$')) {
+                    while (p < len && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || (s[p] >= '0' && s[p] <= '9') || s[p] == '_' || s[p] == '$')) p++;
                     while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
                     if (p < len && s[p] == '?') { p++; while (p < len && (s[p] == ' ' || s[p] == '\t')) p++; }
                     if (p < len && s[p] == ':') return true;
                 }
             }
-            for (k = 0; kw[k]; k++) {
-                if (strlen(kw[k]) == wl && !memcmp(s + i, kw[k], wl)) {
-                    /* enum/interface/namespace/declare need whitespace after */
-                    if (k < 4) {
-                        size_t p = j;
-                        while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r'))
-                            p++;
-                        if (p < len && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || s[p] == '_' || s[p] == '$'))
-                            return true;
-                    } else if (k == 4) {
-                        return true; /* satisfies */
+            {
+                size_t q = i;
+                while (q > 0 && (s[q - 1] == ' ' || s[q - 1] == '\t')) q--;
+                char prevc = q > 0 ? s[q - 1] : 0;
+                int member_access = (prevc == '.');
+                for (k = 0; kw[k]; k++) {
+                    if (!member_access && strlen(kw[k]) == wl && !memcmp(s + i, kw[k], wl)) {
+                        /* enum/interface/namespace/declare need whitespace after */
+                        if (k < 4) {
+                            size_t p = j;
+                            while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r'))
+                                p++;
+                            if (p < len && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || s[p] == '_' || s[p] == '$'))
+                                return true;
+                        } else if (k == 4) {
+                            return true; /* satisfies */
+                        }
                     }
                 }
             }
@@ -41393,24 +41404,29 @@ static bool mbts_source_looks_ts(const char *s, size_t len)
                 size_t p = j;
                 while (p < len && (s[p] == ' ' || s[p] == '\t'))
                     p++;
-                if (dsp > 0 && dstack[dsp - 1] == '(' &&
-                    p < len && s[p] == ':' && p + 1 < len) {
-                    p++;
-                    while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n'))
+                if (dsp > 0 && dstack[dsp - 1] == '(') {
+                    size_t q = i;
+                    while (q > 0 && (s[q - 1] == ' ' || s[q - 1] == '\t')) q--;
+                    char prevc = q > 0 ? s[q - 1] : 0;
+                    if ((prevc == '(' || prevc == ',' || prevc == '.' || prevc == '*') &&
+                        p < len && s[p] == '?' && p + 1 < len) {
                         p++;
-                    for (k = 0; ty[k]; k++) {
-                        size_t tl = strlen(ty[k]);
-                        if (p + tl <= len && !memcmp(s + p, ty[k], tl) &&
-                            (p + tl == len || !((s[p + tl] >= 'a' && s[p + tl] <= 'z') ||
-                                                (s[p + tl] >= 'A' && s[p + tl] <= 'Z') ||
-                                                (s[p + tl] >= '0' && s[p + tl] <= '9') ||
-                                                s[p + tl] == '_' || s[p + tl] == '$')))
+                        while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
+                    }
+                    if ((prevc == '(' || prevc == ',' || prevc == '.' || prevc == '*') &&
+                        p < len && s[p] == ':' && p + 1 < len) {
+                        p++;
+                        while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n'))
+                            p++;
+                        if (p < len && ((s[p] >= 'a' && s[p] <= 'z') ||
+                                        (s[p] >= 'A' && s[p] <= 'Z') ||
+                                        s[p] == '_' || s[p] == '$'))
                             return true;
                     }
                 }
             }
         }
-        i = j;
+        i = j - 1; /* for-loop i++ advances to j */
     }
     return false;
 }

@@ -1,0 +1,4 @@
+block=1 tier=10 (TurboJet(5)) fields=3 iterations=1000000 result=-3066700340676458226 startup=2.092 ms latency avg=0.341 ms min=0.338 ms max=0.353 ms budget=1.000 ms PASS
+  i=1000001
+  n=1000000
+  s=-3066700340676458226
