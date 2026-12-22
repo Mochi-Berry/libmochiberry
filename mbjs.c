@@ -445,6 +445,12 @@ struct MBJSRuntime {
     int lli_trace;  /* -1 = follow MBJS_MOCHILLI_TRACE; else 0/1 */
     struct MBJSLLICacheEntry lli_cache[8];
     int lli_cache_next;
+    /* Last-hit cache for MochiLLI: pointer+length of the bytecode maps to
+     * its entry without hashing or scanning on every call. */
+    const uint8_t *lli_last_ptr;
+    int lli_last_len;
+    int lli_last_argc;
+    struct MBJSLLICacheEntry *lli_last;
 
     /* Exit interception (test hosts). When non-zero, mbjs_std_exit() must
        not terminate the process; the requested status is recorded here and
@@ -2576,6 +2582,7 @@ MBJSRuntime *MBJS_NewRuntime2(const MBJSMallocFunctions *mf, void *opaque)
     rt->lli_mode = -1;
     rt->lli_trace = -1;
     rt->lli_cache_next = 0;
+    rt->lli_last = NULL;
     rt->mf = *mf;
     if (!rt->mf.mbjs_malloc_usable_size) {
         /* use dummy function if none provided */
@@ -2946,6 +2953,7 @@ static void mbjs_lli_cache_free_all(MBJSRuntime *rt)
         }
     }
     rt->lli_cache_next = 0;
+    rt->lli_last = NULL;
 }
 
 /* Prepare tier 0 for one function in a single cache pass: returns 1 with
@@ -2956,15 +2964,31 @@ static int mbjs_lli_prepare(MBJSRuntime *rt, MBJSFunctionBytecode *b,
                             const uint8_t **out_code, int *out_len,
                             void **out_cp)
 {
-    uint32_t hash = mbjs_lli_hash(b->byte_code_buf, b->byte_code_len);
     int nslot = (int)(sizeof(rt->lli_cache) / sizeof(rt->lli_cache[0]));
     int i, slot = -1;
-    struct MBJSLLICacheEntry *e = NULL;
+    struct MBJSLLICacheEntry *e = rt->lli_last;
+    uint32_t hash;
 
     *out_code = NULL;
     *out_len = 0;
     *out_cp = NULL;
 
+    /* Hot path: the same function called again (1M-call workloads). The
+     * bc pointer+len+argc triple identifies the entry; the hash is only
+     * needed when inserting/looking up a different function. */
+    if (e != NULL &&
+        rt->lli_last_ptr == b->byte_code_buf &&
+        rt->lli_last_len == b->byte_code_len &&
+        rt->lli_last_argc == b->arg_count) {
+        if (e->state != 1 || e->deopt_skip)
+            return 0;
+        *out_code = e->code;
+        *out_len = e->code_len;
+        *out_cp = (e->cp_state == 1) ? e->cp_fn : NULL;
+        return 1;
+    }
+
+    hash = mbjs_lli_hash(b->byte_code_buf, b->byte_code_len);
     for (i = 0; i < nslot; i++) {
         e = &rt->lli_cache[i];
         if (e->state == 0)
@@ -2993,6 +3017,8 @@ static int mbjs_lli_prepare(MBJSRuntime *rt, MBJSFunctionBytecode *b,
             rt->lli_cache[slot].cp_size = 0;
             rt->lli_cache[slot].cp_state = 0;
         }
+        if (rt->lli_last == &rt->lli_cache[slot])
+            rt->lli_last = NULL;
     }
     e = &rt->lli_cache[slot];
     {
@@ -3025,6 +3051,10 @@ static int mbjs_lli_prepare(MBJSRuntime *rt, MBJSFunctionBytecode *b,
     }
 
 have_entry:
+    rt->lli_last = e;
+    rt->lli_last_ptr = b->byte_code_buf;
+    rt->lli_last_len = b->byte_code_len;
+    rt->lli_last_argc = b->arg_count;
     if (e->deopt_skip)
         return 0;
     if (e->cp_state == 0) {
