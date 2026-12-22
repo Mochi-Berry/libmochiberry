@@ -141,9 +141,15 @@ mbvm -v app.mbc                  # verbose: mode/runtime on stderr
   `--cc NAME` selecting gcc (default), clang, mcc or mochicc. Without
   `--emit-mbcc`, `--obj`/`--native` default to `<input>.mbcc`:
 
+  `--engine` builds the engine AOT binary `<base>-engine[.exe]`
+  (`-DMBCC_MAIN -DMBCC_ENGINE`, linked against the engine sources in
+  `$MBJS_ENGINE_DIR` or the current directory, or against `$MBJS_LIB` when
+  set):
+
   ```sh
   mbvm --emit-mbcc app.mbcc --native app.mbc   # app.mbcc + app.exe (run: app 1 1000000)
   mbvm --emit-mbcc app.mbcc --obj --cc mcc app.mbc  # app.mbcc + app.o (MochiCC)
+  mbvm --emit-mbcc app.mbcc --engine app.mbc   # app.mbcc + app-engine.exe (engine AOT)
   mbvm --emit-mbcc - app.mbc > app.mbcc        # listing on stdout
   ```
   `-v/--verbose` prints the selected mode/runtime and compiler commands;
@@ -207,6 +213,7 @@ sh scripts/mbcc.sh app.js --native         # + standalone MochiLLI runner
 sh scripts/build-native.sh app.js --mbcc   # native binary + <out>.mbcc
 sh scripts/build-native.sh app.js --mbcc-only
 make mbcc-test                             # tests/test_mbcc_mbvm.sh
+make mbcc-engine-test                      # + slow engine-AOT build check
 ```
 
 Tests: `sh tests/test_mbcc_mbvm.sh` covers emission, the gcc/clang/mcc/mochicc

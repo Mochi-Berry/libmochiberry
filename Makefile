@@ -240,6 +240,10 @@ mbvm: mbjsc_src_check mbvm.c mbcc.c $(MBJS_ENGINE_SRC)
 mbcc-test:
 	sh tests/test_mbcc_mbvm.sh
 
+# Same suite plus the slow engine-AOT build (mbvm --emit-mbcc --engine).
+mbcc-engine-test:
+	MBCC_TEST_ENGINE=1 sh tests/test_mbcc_mbvm.sh
+
 # MochiLLI: the low-level interpreter (Tier 0). It is an internal part of the
 # engine, not a plugin - see mb-lli.h. This target builds and runs its
 # correctness + dispatch benchmark standalone so the module can be verified

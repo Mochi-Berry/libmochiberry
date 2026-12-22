@@ -93,6 +93,11 @@ static void help(void)
            "  --obj         also compile the emitted .mbcc to <base>.o (--cc)\n"
            "  --native      also compile the emitted .mbcc to a standalone\n"
            "                MochiLLI-native runner <base>[.exe] (gcc/clang)\n"
+           "  --engine      also compile the emitted .mbcc into an engine AOT\n"
+           "                binary <base>-engine[.exe] (-DMBCC_MAIN\n"
+           "                -DMBCC_ENGINE, linked against the engine sources in\n"
+           "                $MBJS_ENGINE_DIR or the current directory, or\n"
+           "                $MBJS_LIB when set)\n"
            "  --cc NAME     compiler for --obj/--native: gcc (default), clang,\n"
            "                mcc, mochicc (mcc/mochicc from $MCC/$MOCHICC or\n"
            "                /e/mochicc)\n"
@@ -571,15 +576,107 @@ static int compile_mbcc_native(const char *mbcc, const char *out_exe,
     return run_argv(argv, verbose);
 }
 
-/* --emit-mbcc [+ --obj / --native]: assemble and optionally compile. */
+/* Engine AOT: compile a .mbcc with -DMBCC_MAIN -DMBCC_ENGINE, linked either
+ * against $MBJS_LIB or the engine sources in $MBJS_ENGINE_DIR / cwd. */
+static const char *const mbcc_engine_srcs[] = {
+    "dtoa.c", "libregexp.c", "libunicode.c", "mbjs.c", "mbjs-libc.c",
+    "mbjs-mem.c", "mbjs-jit.c", "mbjs-turboj.c", "mbjs-llvm.c",
+    "mbjs-superset.c", "mbts.c", "mbjs-opt.c", "mb-lli.c", "mb-lli-cp.c",
+    "mb-lli-mbjs.c"
+};
+
+static int compile_mbcc_engine(const char *mbcc, const char *out_exe,
+                               const char *cc, int verbose)
+{
+    const char *dir = getenv("MBJS_ENGINE_DIR");
+    const char *lib = getenv("MBJS_LIB");
+    char include_arg[1200];
+    char *argv[64];
+    char paths[32][1200];
+    char *pool[32];
+    int argc = 0, np = 0, i, nsrc;
+    int rc;
+
+    if (!dir || !*dir)
+        dir = ".";
+    if (!strcmp(cc, "mcc") || !strcmp(cc, "mochicc")) {
+        fprintf(stderr, PROG_NAME ": --engine needs a gcc-style compiler\n");
+        return 1;
+    }
+    /* the engine headers must be reachable */
+    {
+        FILE *h;
+        char hdr[1400];
+        snprintf(hdr, sizeof(hdr), "%s/mbjs-libc.h", dir);
+        h = fopen(hdr, "rb");
+        if (!h) {
+            fprintf(stderr,
+                    PROG_NAME ": --engine: no engine sources in '%s' "
+                    "(set MBJS_ENGINE_DIR or run from the engine repo)\n", dir);
+            return 1;
+        }
+        fclose(h);
+    }
+    snprintf(include_arg, sizeof(include_arg), "-I%s", dir);
+    argv[argc++] = (char *)cc;
+    argv[argc++] = "-std=c11";
+    argv[argc++] = "-O1";
+    argv[argc++] = "-D_GNU_SOURCE";
+    argv[argc++] = "-DMBCC_MAIN";
+    argv[argc++] = "-DMBCC_ENGINE";
+    argv[argc++] = include_arg;
+    argv[argc++] = "-x";
+    argv[argc++] = "c";
+    argv[argc++] = (char *)mbcc;
+    argv[argc++] = "-x";
+    argv[argc++] = "none";
+    if (lib && *lib) {
+        argv[argc++] = (char *)lib;
+        argv[argc++] = "-lm";
+    } else {
+        nsrc = (int)(sizeof(mbcc_engine_srcs) / sizeof(mbcc_engine_srcs[0]));
+        for (i = 0; i < nsrc; i++) {
+            char p[1200];
+            FILE *f;
+            snprintf(p, sizeof(p), "%s/%s", dir, mbcc_engine_srcs[i]);
+            f = fopen(p, "rb");
+            if (!f) {
+                if (!strcmp(mbcc_engine_srcs[i], "mbjs-mulch.c"))
+                    continue;
+                fprintf(stderr, PROG_NAME ": --engine: missing engine source '%s'\n", p);
+                return 1;
+            }
+            fclose(f);
+            if (np >= 32 || argc + 4 >= 64)
+                break;
+            snprintf(paths[np], sizeof(paths[np]), "%s", p);
+            pool[np] = paths[np];
+            argv[argc++] = pool[np];
+            np++;
+        }
+        argv[argc++] = "-lm";
+#ifdef _WIN32
+        argv[argc++] = "-lws2_32";
+#endif
+    }
+    argv[argc++] = "-o";
+    argv[argc++] = (char *)out_exe;
+    argv[argc] = NULL;
+    rc = run_argv(argv, verbose);
+    return rc;
+}
+
+/* --emit-mbcc [+ --obj / --native / --engine]: assemble and optionally
+ * compile. */
 static int mbcc_pipeline(VmEnv *env, const char *mbc, const char *mbcc_out,
-                         int do_obj, int do_native, const char *cc, int verbose)
+                         int do_obj, int do_native, int do_engine,
+                         const char *cc, int verbose)
 {
     char base[1024], out[1200];
 
     if (emit_mbcc_mbc(env, mbc, mbcc_out) != 0)
         return 1;
-    if (!do_obj && !do_native)
+    if (!do_obj && !do_native && !do_engine)
         return 0;
     if (!strcmp(mbcc_out, "-")) {
         fprintf(stderr, PROG_NAME ": --obj/--native need a file for --emit-mbcc, not '-'\n");
@@ -601,6 +698,15 @@ static int mbcc_pipeline(VmEnv *env, const char *mbc, const char *mbcc_out,
             return 1;
         }
         fprintf(stderr, PROG_NAME ": wrote %s (standalone MochiLLI runner: %s <fn> [int args])\n",
+                out, out);
+    }
+    if (do_engine) {
+        snprintf(out, sizeof(out), "%s-engine%s", base, MBVM_EXE_SUFFIX);
+        if (compile_mbcc_engine(mbcc_out, out, cc, verbose) != 0 || !file_exists(out)) {
+            fprintf(stderr, PROG_NAME ": engine AOT compile failed for %s\n", mbcc_out);
+            return 1;
+        }
+        fprintf(stderr, PROG_NAME ": wrote %s (engine AOT binary, %s)\n",
                 out, out);
     }
     return 0;
@@ -687,7 +793,7 @@ int main(int argc, char **argv)
     int mode_jit = 0, mode_aot = 0;
     int isolated = 0;        /* default: non-isolated (shared runtime) */
     int flag_info = 0, verbose = 0;
-    int compile_obj = 0, compile_native = 0;
+    int compile_obj = 0, compile_native = 0, compile_engine = 0;
     const char *cc = "gcc";
     const char *emit_mbcc_path = NULL;
     char default_mbcc[1200];
@@ -718,6 +824,8 @@ int main(int argc, char **argv)
             compile_obj = 1;
         } else if (!strcmp(arg, "--native")) {
             compile_native = 1;
+        } else if (!strcmp(arg, "--engine")) {
+            compile_engine = 1;
         } else if (!strcmp(arg, "--cc")) {
             if (optind >= argc) { fprintf(stderr, PROG_NAME ": missing value for --cc\n"); return 1; }
             cc = argv[optind++];
@@ -806,11 +914,11 @@ int main(int argc, char **argv)
             fprintf(stderr, PROG_NAME ": --emit-mbcc takes exactly one .mbc input\n");
             return 1;
         }
-        if ((compile_obj || compile_native) && nfiles != 1) {
-            fprintf(stderr, PROG_NAME ": --obj/--native take exactly one .mbc input\n");
+        if ((compile_obj || compile_native || compile_engine) && nfiles != 1) {
+            fprintf(stderr, PROG_NAME ": --obj/--native/--engine take exactly one .mbc input\n");
             return 1;
         }
-        if ((compile_obj || compile_native) && !emit_mbcc_path) {
+        if ((compile_obj || compile_native || compile_engine) && !emit_mbcc_path) {
             /* default: assemble next to the .mbc (<name>.mbc -> <name>.mbcc) */
             path_swap_ext(argv[optind], ".mbc", ".mbcc", default_mbcc,
                           sizeof(default_mbcc));
@@ -859,7 +967,8 @@ int main(int argc, char **argv)
                         ret = 1;
                 } else if (emit_mbcc_path) {
                     if (mbcc_pipeline(&own, path, emit_mbcc_path, compile_obj,
-                                      compile_native, cc, verbose) != 0)
+                                      compile_native, compile_engine, cc,
+                                      verbose) != 0)
                         ret = 1;
                 } else if (run_mbc(&own, path, mode, do_await, 0, NULL) != 0) {
                     ret = 1;
@@ -872,7 +981,8 @@ int main(int argc, char **argv)
                         ret = 1;
                 } else if (emit_mbcc_path) {
                     if (mbcc_pipeline(&shared, path, emit_mbcc_path, compile_obj,
-                                      compile_native, cc, verbose) != 0)
+                                      compile_native, compile_engine, cc,
+                                      verbose) != 0)
                         ret = 1;
                 } else if (run_mbc(&shared, path, mode, do_await, 0, NULL) != 0) {
                     ret = 1;

@@ -182,6 +182,18 @@ if command -v gcc >/dev/null 2>&1; then
     [ "$v" = "256782" ] || fail_msg "auto runner acc(1000000) = '$v' (want 256782)"
     ok_msg "mbvm --native defaults to <name>.mbcc + <name>.exe"
 fi
+# engine AOT binary: slow (compiles the engine sources), opt-in
+if [ "${MBCC_TEST_ENGINE:-0}" = "1" ] && command -v gcc >/dev/null 2>&1; then
+    "$MBVM" --emit-mbcc "$tmp/aot.mbcc" --engine "$tmp/sample.mbc" >"$tmp/aot.out" 2>"$tmp/aot.err" \
+        || { fail_msg "mbvm --emit-mbcc --engine failed"; tail -5 "$tmp/aot.err"; }
+    test -x "$tmp/aot-engine.exe" || fail_msg "--engine produced no binary"
+    eout=$("$tmp/aot-engine.exe" 2>&1)
+    [ "$eout" = "acc=256782 fib=55 f=3.5" ] || fail_msg "engine AOT output '$eout' (want 'acc=256782 fib=55 f=3.5')"
+    ok_msg "mbvm --emit-mbcc --engine builds an engine AOT binary (output matches)"
+else
+    echo "skip: mbvm --engine AOT build (set MBCC_TEST_ENGINE=1 to run)"
+fi
+
 # --emit-mbcc - writes the listing to stdout
 "$MBVM" --emit-mbcc - "$tmp/sample.mbc" >"$tmp/stdout.mbcc" 2>"$tmp/stdout.err" \
     || fail_msg "mbvm --emit-mbcc - failed: $(cat "$tmp/stdout.err")"
@@ -235,6 +247,7 @@ echo "$iso" | grep -q "a set shared" || fail_msg "isolated run did not execute f
 "$MBVM" --help 2>&1 | grep -q -- "--obj" || fail_msg "mbvm --help has no --obj"
 "$MBVM" --help 2>&1 | grep -q -- "--native" || fail_msg "mbvm --help has no --native"
 "$MBVM" --help 2>&1 | grep -q -- "--cc" || fail_msg "mbvm --help has no --cc"
+"$MBVM" --help 2>&1 | grep -q -- "--engine" || fail_msg "mbvm --help has no --engine"
 "$MBJSC" --help 2>&1 | grep -q -- "--mbcc" || fail_msg "mbjsc --help has no --mbcc"
 
 # ── 8. scripts/mbcc.sh driver ───────────────────────────────────────────
