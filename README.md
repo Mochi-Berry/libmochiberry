@@ -44,7 +44,7 @@ with the reverse-domain package name:
 #define MBJS_PACKAGE_ORG     "my.berrylabfoundation"
 #define MBJS_PACKAGE_ARTIFACT "mochiberry"
 #define MBJS_PACKAGE_LIBRARY  "libmochiberry"
-#define MBJS_ECMA_LEVEL       2026
+#define MBJS_ECMA_LEVEL       2027
 ```
 
 `MBJS_GetPackageName()` returns it at runtime; package.json carries
@@ -131,8 +131,8 @@ mbvm -v app.mbc                  # verbose: mode/runtime on stderr
   `--superset NAME` and `--no-await` work as before; the arena is still audited
   for leaked handles at exit.
 - `--info` prints the module without executing it: image bytes + fnv1a32
-  fingerprint, arch, per-function args/vars/stack/closures and whether
-  MochiLLI lowers it (`native-mlli` vs `bytecode-image`).
+  fingerprint, arch, per-function JS name (`@acc`), args/vars/stack/closures
+  and whether MochiLLI lowers it (`native-mlli` vs `bytecode-image`).
 - `--emit-mbcc FILE` turns a loaded `.mbc` straight into a `.mbcc` (same
   emitter as `mbjsc --mbcc`), so the assembler listing can be produced from
   either the source or the bytecode image. `-v/--verbose` prints the selected
@@ -177,9 +177,13 @@ What a `.mbcc` carries:
 
 The module record is enriched: `mbcc.image` carries the byte size and a
 `fnv1a32` fingerprint of the image, `mbcc.arch` the pointer width/OS,
-`mbcc.stats` the lowered/image-only split and total MochiLLI IR bytes, and each
-`mbcc.func` lists `args/vars/stack/closures` plus `native (N bytes)` or
-`bytecode-image (N bytes)`. Non-lowered functions get a decoded bytecode
+`mbcc.stats` the lowered/image-only split and total MochiLLI IR bytes,
+`mbcc.ops` the aggregated MochiLLI opcode histogram (`push_i32 x3,
+checked_add x1, ...`), and each `mbcc.func @name { symbol = mbcc_fn_name,
+args/vars/stack/closures, mlli = native|bytecode-image (N bytes) }` uses the
+the real JS function name (`@acc`, `@fib`) when the bytecode carries one (via
+`MBJS_GetFunctionBytecodeName`), falling back to `mbcc_fn_<i>` for anonymous
+bodies. Non-lowered functions get a decoded bytecode
 listing (operands, resolved branch targets `-> 0012`, constant-pool values
 such as `#3 <1.5>` or `#0 <"text">`) instead of raw hex.
 
@@ -537,8 +541,21 @@ patches on older builds:
 | `Array.fromAsync` | ES2026 | native |
 | `JSON.parse` source-access (`JSON.rawJSON` etc.) | ES2026 | patched |
 
-Not in ES2026: `Temporal` and `using` are ES2027; `import defer` is still
-Stage 3. `String.dedent` (Stage 3) and an `Intl` shim are also patched in
+Not in ES2026: `Temporal`, `using`, `Iterator.zip`, `Atomics.pause` and the
+other ES2027 features landed for the ES2027 edition. TC39 Stage 1-3 runtime
+surfaces (Signal, Decimal, ShadowRealm, Observable, Compartments, Shared
+Structs, Promise.allKeyed, Map/Set normalization, bitwise counting) are
+installed by `patchess/patch_ecma_stage.js`; module/decorator/pipeline/match
+syntax is native in the engine.
+
+### test262.js sweep
+
+`test262.js` (also reachable through `tests/test262.js`) is a self-checking
+ECMAScript 1..2027+ sweep covering every edition and the Stage 1-3 proposals:
+
+```sh
+build/mbjs -m test262.js     # 240 assertions
+``` `String.dedent` (Stage 3) and an `Intl` shim are also patched in
 for completeness. `make patchtest` runs the full ES2026 conformance suite
 (84 checks, including every proposal above).
 

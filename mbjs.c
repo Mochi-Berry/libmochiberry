@@ -12884,28 +12884,16 @@ int MBJS_GetFunctionBytecodeBuffer(MBJSValueConst val, const uint8_t **buf,
 }
 
 /* Assembler/debug name of a compiled bytecode function (`func_name` atom as
- * UTF-8). Returns a string owned by the caller (free with MBJS_FreeCString),
- * or NULL for anonymous functions / non-bytecode values. Used by the .mbcc
- * assembler (mbcc.c) to label mbcc.func records with the JS name. */
-char *MBJS_GetFunctionBytecodeName(MBJSContext *ctx, MBJSValueConst val)
+ * UTF-8). Returns a C string owned by the engine (release it with
+ * MBJS_FreeCString), or NULL for anonymous functions / non-bytecode values.
+ * Used by the .mbcc assembler (mbcc.c) to label mbcc.func records. */
+const char *MBJS_GetFunctionBytecodeName(MBJSContext *ctx, MBJSValueConst val)
 {
     MBJSFunctionBytecode *b = mbjs_resolve_function_bytecode(val);
-    const char *s;
-    char *dup;
 
     if (!ctx || !b || !b->func_name)
         return NULL;
-    s = MBJS_AtomToCString(ctx, b->func_name);
-    if (!s)
-        return NULL;
-    dup = mbjs_strdup(ctx, s);
-    MBJS_FreeCString(ctx, s);
-    if (!dup || !dup[0]) {
-        if (dup)
-            MBJS_FreeCString(ctx, dup);
-        return NULL;
-    }
-    return dup;
+    return MBJS_AtomToCString(ctx, b->func_name);
 }
 
 /* MochiAOT/LLVM accessor: return the constant pool of a compiled bytecode

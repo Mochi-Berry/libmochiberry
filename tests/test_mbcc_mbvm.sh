@@ -39,7 +39,12 @@ grep -q "mbcc.module @" "$tmp/sample.mbcc" || fail_msg ".mbcc has no MLIR-ish mo
 grep -q "mbcc.stats" "$tmp/sample.mbcc" || fail_msg ".mbcc has no stats record"
 grep -q "fnv1a32" "$tmp/sample.mbcc" || fail_msg ".mbcc has no image fnv1a fingerprint"
 grep -q "closures = " "$tmp/sample.mbcc" || fail_msg ".mbcc per-function record lacks closures"
-ok_msg ".mbcc emitted (banner, MochiLLI lowering, image, enriched module record)"
+grep -q "mbcc.func @acc" "$tmp/sample.mbcc" || fail_msg ".mbcc does not label functions with JS names (@acc)"
+grep -q "symbol = mbcc_fn_acc" "$tmp/sample.mbcc" || fail_msg ".mbcc has no mbcc_fn_acc symbol"
+grep -q "mbcc.func @fib" "$tmp/sample.mbcc" || fail_msg ".mbcc does not label @fib"
+grep -q "mbcc.ops    : " "$tmp/sample.mbcc" || fail_msg ".mbcc has no MochiLLI opcode histogram"
+grep -q "checked_add x" "$tmp/sample.mbcc" || fail_msg ".mbcc opcode histogram lacks checked_add"
+ok_msg ".mbcc emitted (banner, JS names @acc/@fib, MochiLLI lowering, ops histogram, image)"
 # decoded bytecode listing for the non-lowered functions
 if grep -q "1.5" "$tmp/sample.mbcc"; then
     ok_msg ".mbcc bytecode listing decodes constant-pool values (1.5)"
@@ -123,12 +128,14 @@ info=$("$MBVM" --info "$tmp/sample.mbc" 2>&1)
 echo "$info" | grep -q "MochiLLI-native" || fail_msg "mbvm --info has no MochiLLI-native count: $info"
 echo "$info" | grep -q "fnv1a32" || fail_msg "mbvm --info has no fnv1a32"
 echo "$info" | grep -q "native-mlli" || fail_msg "mbvm --info does not mark native-mlli functions"
+echo "$info" | grep -q "@acc" || fail_msg "mbvm --info does not show the JS name @acc"
 ok_msg "mbvm --info reports the module without running it"
 
 "$MBVM" --emit-mbcc "$tmp/from_mbc.mbcc" "$tmp/sample.mbc" 2>"$tmp/emit.err" \
     || fail_msg "mbvm --emit-mbcc failed: $(cat "$tmp/emit.err")"
 grep -q "MochiBerry Compiled Code (MBCC1)" "$tmp/from_mbc.mbcc" || fail_msg "--emit-mbcc output has no banner"
 grep -q "MBCC_OP_checked_add()" "$tmp/from_mbc.mbcc" || fail_msg "--emit-mbcc output has no MochiLLI lowering"
+grep -q "mbcc.func @acc" "$tmp/from_mbc.mbcc" || fail_msg "--emit-mbcc output lost the JS function name @acc"
 if command -v gcc >/dev/null 2>&1; then
     gcc -x c -DMBCC_MAIN -O2 "$tmp/from_mbc.mbcc" -o "$tmp/from_mbc.exe" 2>"$tmp/from_mbc.err" \
         || { fail_msg "gcc failed on --emit-mbcc output"; head -5 "$tmp/from_mbc.err"; }

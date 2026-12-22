@@ -1029,6 +1029,9 @@ MBJS_EXTERN bool MBJS_IsFunction(MBJSContext* ctx, MBJSValueConst val);
 MBJS_EXTERN bool MBJS_IsAsyncFunction(MBJSValueConst val);
 MBJS_EXTERN bool MBJS_IsConstructor(MBJSContext* ctx, MBJSValueConst val);
 MBJS_EXTERN int MBJS_GetFunctionBytecodeBuffer(MBJSValueConst val, const uint8_t **buf, size_t *plen);
+/* Name of a compiled bytecode function as UTF-8 (release with
+ * MBJS_FreeCString); NULL for anonymous functions. Used by .mbcc/mbvm. */
+MBJS_EXTERN const char *MBJS_GetFunctionBytecodeName(MBJSContext *ctx, MBJSValueConst val);
 MBJS_EXTERN int MBJS_GetFunctionConstantPool(MBJSValueConst val, const MBJSValue **pool, size_t *count);
 MBJS_EXTERN bool MBJS_SetConstructorBit(MBJSContext *ctx, MBJSValueConst func_obj, bool val);
 
