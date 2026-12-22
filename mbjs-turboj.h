@@ -86,7 +86,13 @@ MBJS_EXTERN int mbjs_turbo_whole_active(void);
 MBJS_EXTERN int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source,
                                           int source_len, int nparams,
                                           MBJSValue this_val, int argc,
-                                          MBJSValueConst *argv, MBJSValue *out);
+                                          MBJSValueConst *argv, MBJSValue *out,
+                                          void **out_prog);
+/* Run an already-compiled whole-call program (from out_prog). Same return
+ * contract as try_whole_call minus the source lookup; used by the engine's
+ * one-entry fast cache for hot call sites. */
+MBJS_EXTERN int mbjs_turbo_run_prog(MBJSContext *ctx, void *prog, int argc,
+                                    MBJSValueConst *argv, MBJSValue *out);
 
 #ifdef __cplusplus
 }

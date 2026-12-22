@@ -13,13 +13,13 @@ PASS cp: halted at return
 PASS cp: result is an integer
 PASS cp matches node oracle (256782)
 PASS cp agrees with threaded
-  cp       : 9.281 ms  (9.28 ns/iter)
+  cp       : 9.338 ms  (9.34 ns/iter)
 PASS instruction budget is enforced
 PASS invalid opcode is reported
 
 1M iterations of (s*31+i)%1000003
-  threaded : 22.484 ms  (22.48 ns/iter)
-  switch   : 32.705 ms  (32.70 ns/iter)
+  threaded : 22.468 ms  (22.47 ns/iter)
+  switch   : 32.584 ms  (32.58 ns/iter)
   ratio    : 1.45x (threaded faster)
   musttail : active
 

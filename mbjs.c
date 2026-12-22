@@ -61,13 +61,20 @@
 extern int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source,
                                      int source_len, int nparams,
                                      MBJSValue this_val, int argc,
-                                     MBJSValueConst *argv, MBJSValue *out)
+                                     MBJSValueConst *argv, MBJSValue *out,
+                                     void **out_prog)
+    __attribute__((weak));
+extern int mbjs_turbo_run_prog(MBJSContext *ctx, void *prog, int argc,
+                               MBJSValueConst *argv, MBJSValue *out)
     __attribute__((weak));
 #else
 extern int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source,
                                      int source_len, int nparams,
                                      MBJSValue this_val, int argc,
-                                     MBJSValueConst *argv, MBJSValue *out);
+                                     MBJSValueConst *argv, MBJSValue *out,
+                                     void **out_prog);
+extern int mbjs_turbo_run_prog(MBJSContext *ctx, void *prog, int argc,
+                               MBJSValueConst *argv, MBJSValue *out);
 #endif
 
 #ifdef MBJS_SUNAT_GC
@@ -451,6 +458,11 @@ struct MBJSRuntime {
     int lli_last_len;
     int lli_last_argc;
     struct MBJSLLICacheEntry *lli_last;
+    /* One-entry fast cache for whole-call TurboJet programs: after the first
+     * successful native call, the same bytecode function skips the source
+     * lookup/validation and runs its compiled program directly. */
+    void *tj_fast_bc;
+    void *tj_fast_prog;
 
     /* Exit interception (test hosts). When non-zero, mbjs_std_exit() must
        not terminate the process; the requested status is recorded here and
@@ -2583,6 +2595,8 @@ MBJSRuntime *MBJS_NewRuntime2(const MBJSMallocFunctions *mf, void *opaque)
     rt->lli_trace = -1;
     rt->lli_cache_next = 0;
     rt->lli_last = NULL;
+    rt->tj_fast_bc = NULL;
+    rt->tj_fast_prog = NULL;
     rt->mf = *mf;
     if (!rt->mf.mbjs_malloc_usable_size) {
         /* use dummy function if none provided */
@@ -19220,6 +19234,20 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                 return lli_ret;
         }
 
+        if (lli_mode == MBJS_MOCHILLI_AUTO &&
+            rt->tj_fast_bc == (void *)b && mbjs_turbo_run_prog != NULL &&
+            !(flags & (MBJS_CALL_FLAG_CONSTRUCTOR | MBJS_CALL_FLAG_GENERATOR))) {
+            MBJSValue tj_ret;
+            int rr = mbjs_turbo_run_prog(caller_ctx, rt->tj_fast_prog, argc,
+                                         argv, &tj_ret);
+            if (likely(rr == 1))
+                return tj_ret;
+            rt->tj_fast_bc = NULL;
+            rt->tj_fast_prog = NULL;
+            if (rr == 2)
+                b->jit_skip |= MBJS_JIT_SKIP_TJ;
+        }
+
         if (lli_mode == MBJS_MOCHILLI_AUTO && mbjs_turbo_try_whole_call != NULL &&
             !(b->jit_skip & MBJS_JIT_SKIP_TJ) &&
             b->source != NULL && b->source_len > 0 &&
@@ -19227,11 +19255,16 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
             b->has_simple_parameter_list && b->arg_count <= 4 &&
             !(flags & (MBJS_CALL_FLAG_CONSTRUCTOR | MBJS_CALL_FLAG_GENERATOR))) {
             MBJSValue tj_ret;
+            void *tj_prog = NULL;
             int tr = mbjs_turbo_try_whole_call(caller_ctx, b->source,
                                                b->source_len, b->arg_count,
-                                               this_obj, argc, argv, &tj_ret);
-            if (tr == 1)
+                                               this_obj, argc, argv, &tj_ret,
+                                               &tj_prog);
+            if (tr == 1) {
+                rt->tj_fast_bc = (void *)b;
+                rt->tj_fast_prog = tj_prog;
                 return tj_ret;
+            }
             if (tr == 2)
                 b->jit_skip |= MBJS_JIT_SKIP_TJ;
         }
