@@ -1,6 +1,6 @@
 {
   "name": "libmochiberry",
-  "version": "0.1.0",
+  "version": "0.0.5_beta",
   "description": "MochiBerry engine \u2014 embeddable C runtime with the JS engine, module loader and builtin library",
   "license": "MIT",
   "private": true,

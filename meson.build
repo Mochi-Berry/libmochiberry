@@ -1,7 +1,7 @@
 project(
   'libmochiberry',
   'c',
-  version: '0.0.3_alpha',
+  version: '0.0.5_beta',
   default_options: [
     'c_std=gnu11,c11',
     'warning_level=3',

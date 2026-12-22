@@ -1,4 +1,4 @@
-import "./test262_prelude.js";
+import "../test262_prelude.js";
 
 print("Temporal=" + typeof Temporal);
 print("PlainDate=" + typeof Temporal.PlainDate);

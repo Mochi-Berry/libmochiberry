@@ -72,6 +72,30 @@ Run a script:
 build/mbjs examples/app_mochiberry.js
 ```
 
+### Versioning
+
+The single source of truth is `mbjs-version.h` (`MOCHIBERRY_VERSION_*`).
+Never edit the version by hand in several places — bump and verify with:
+
+```sh
+./update-version.sh 0.0.5_beta     # updates header, meson, package/mochi json, rc files, BENCH_MATRIX
+sh scripts/check-version.sh        # fails if any version-bearing file is stuck on an old release
+```
+
+`update-version.sh` records the previous release in
+`MOCHIBERRY_VERSION_PREVIOUS`, updates `mbjs.rc`/`mbjsc.rc`
+(`FILEVERSION`, `PRODUCTVERSION`, `FileVersion`, `ProductVersion`),
+`meson.build`, `package.json`, `mochi.json` and the version line in
+`benchmarks/BENCH_MATRIX.md`; it is idempotent when run with the current
+version.
+
+### Probes
+
+Ad-hoc development probes live in `probe/` (scripts `probe*.js`/`probe*.mjs`,
+a small test262-style harness root in `probe/probe_root/`, and a short
+README). Keep scratch probes out of the repository root and out of `tests/`;
+`tests/` is reserved for real regression tests.
+
 ## AOT — compile a JS app to a native binary (Bun/Clang style)
 
 `scripts/build-native.sh <app.js> [out] [--static|--shared|--fully-static]`
