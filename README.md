@@ -31,7 +31,7 @@ quickjs    →  mbjs             (files, docs, module specifiers)
 | **Berry OS port** | `platform/berry/` | embed adapter with hard memory budgets for ESP32-class devices |
 | **Bare-metal / custom OS port** | `platform/baremetal/` | boot the engine inside one RAM region, no malloc, no OS (`make baremetal-check` proves zero libc refs) |
 | **OTA packaging** | `ota/`, `scripts/make-ota.sh` | versioned bundles: engine `.so` + app bytecode + patches + manifest |
-| **ES2025/2026 + V8 patches** | `patches/patch_*.js` | pure-JS feature patches applied at boot, no engine recompile |
+| **ES2025/2026 + V8 patches** | `patchess/patch_*.js` | pure-JS feature patches applied at boot, no engine recompile |
 | **Shared library** | `scripts/build-libmochiberry.sh` | builds `dist/libmochiberry.{so,a,o,pc}` + a minimal C host |
 
 ## Package identity (reverse domain)
@@ -135,8 +135,19 @@ mbvm -v app.mbc                  # verbose: mode/runtime on stderr
   and whether MochiLLI lowers it (`native-mlli` vs `bytecode-image`).
 - `--emit-mbcc FILE` turns a loaded `.mbc` straight into a `.mbcc` (same
   emitter as `mbjsc --mbcc`), so the assembler listing can be produced from
-  either the source or the bytecode image. `-v/--verbose` prints the selected
-  mode/runtime; `--version` prints the runner version.
+  either the source or the bytecode image (`FILE` may be `-` for stdout).
+  Add `--obj` to compile the emitted `.mbcc` to `<base>.o`, or `--native` to
+  build the standalone MochiLLI-native runner `<base>[.exe]` (gcc/clang), with
+  `--cc NAME` selecting gcc (default), clang, mcc or mochicc. Without
+  `--emit-mbcc`, `--obj`/`--native` default to `<input>.mbcc`:
+
+  ```sh
+  mbvm --emit-mbcc app.mbcc --native app.mbc   # app.mbcc + app.exe (run: app 1 1000000)
+  mbvm --emit-mbcc app.mbcc --obj --cc mcc app.mbc  # app.mbcc + app.o (MochiCC)
+  mbvm --emit-mbcc - app.mbc > app.mbcc        # listing on stdout
+  ```
+  `-v/--verbose` prints the selected mode/runtime and compiler commands;
+  `--version` prints the runner version.
 
 ## `.mbcc` — MochiBerry Compiled Code
 
@@ -515,7 +526,7 @@ manifest.json          # contract (see ota/manifest.schema.json)
 SHA256SUMS             # checksums for every artifact
 libmochiberry.so       # the engine
 app.mbc                # the app, compiled to bytecode (mbjsc -b)
-patches/patch_*.js     # pure-JS ES2025/2026 + V8-compat feature patches
+patchess/patch_*.js     # pure-JS ES2025/2026 + V8-compat feature patches
 ```
 
 plus a single zip. The device verifies hashes, checks the `abi` tag, swaps
@@ -561,12 +572,12 @@ for completeness. `make patchtest` runs the full ES2026 conformance suite
 
 ### The patch layer
 
-`patches/patch_*.js` are pure-JS (helpers use the `js_` prefix) and
+`patchess/patch_*.js` are pure-JS (helpers use the `js_` prefix) and
 self-skipping: features the engine already has natively are reported as
 `native` and left untouched. Current report:
 
 ```
-$ build/mbjs -m patches/patch_loader.js
+$ build/mbjs -m patchess/patch_loader.js
   native   Promise.try, RegExp.escape, Set.prototype.*, Math.f16round
   native   Error.isError, Array.fromAsync, Iterator helpers, ...
   patched  JSON.parse source-access, String.dedent

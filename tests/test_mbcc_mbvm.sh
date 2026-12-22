@@ -144,6 +144,50 @@ if command -v gcc >/dev/null 2>&1; then
 fi
 ok_msg "mbvm --emit-mbcc assembles .mbc -> compilable .mbcc with working native acc"
 
+# one-shot pipeline: --emit-mbcc + --native / --obj (+ --cc)
+if command -v gcc >/dev/null 2>&1; then
+    "$MBVM" --emit-mbcc "$tmp/pipe.mbcc" --native "$tmp/sample.mbc" >"$tmp/pipe.out" 2>"$tmp/pipe.err" \
+        || { fail_msg "mbvm --emit-mbcc --native failed"; tail -5 "$tmp/pipe.err"; }
+    test -s "$tmp/pipe.mbcc" || fail_msg "--native pipeline produced no .mbcc"
+    test -x "$tmp/pipe.exe" || fail_msg "--native pipeline produced no runner .exe"
+    v=$("$tmp/pipe.exe" 1 1000000 2>&1)
+    [ "$v" = "256782" ] || fail_msg "--native runner acc(1000000) = '$v' (want 256782)"
+    ok_msg "mbvm --emit-mbcc --native builds a working standalone MochiLLI runner"
+
+    "$MBVM" --emit-mbcc "$tmp/pobj.mbcc" --obj --cc gcc "$tmp/sample.mbc" >/dev/null 2>"$tmp/pobj.err" \
+        || { fail_msg "mbvm --emit-mbcc --obj --cc gcc failed"; tail -5 "$tmp/pobj.err"; }
+    test -s "$tmp/pobj.o" || fail_msg "--obj --cc gcc produced no object"
+    ok_msg "mbvm --emit-mbcc --obj --cc gcc"
+fi
+if [ -x /e/mochicc/mcc.exe ]; then
+    "$MBVM" --emit-mbcc "$tmp/pmcc.mbcc" --obj --cc mcc "$tmp/sample.mbc" >/dev/null 2>"$tmp/pmcc.err" \
+        || { fail_msg "mbvm --emit-mbcc --obj --cc mcc failed"; tail -5 "$tmp/pmcc.err"; }
+    test -s "$tmp/pmcc.o" || fail_msg "--obj --cc mcc produced no object"
+    ok_msg "mbvm --emit-mbcc --obj --cc mcc"
+fi
+if [ -x /e/mochicc/mochicc.exe ]; then
+    "$MBVM" --emit-mbcc "$tmp/pmochicc.mbcc" --obj --cc mochicc "$tmp/sample.mbc" >/dev/null 2>"$tmp/pmochicc.err" \
+        || { fail_msg "mbvm --emit-mbcc --obj --cc mochicc failed"; tail -5 "$tmp/pmochicc.err"; }
+    test -s "$tmp/pmochicc.o" || fail_msg "--obj --cc mochicc produced no object"
+    ok_msg "mbvm --emit-mbcc --obj --cc mochicc"
+fi
+# --native without --emit-mbcc: default out path <name>.mbcc next to the .mbc
+if command -v gcc >/dev/null 2>&1; then
+    cp "$tmp/sample.mbc" "$tmp/auto.mbc"
+    "$MBVM" --native "$tmp/auto.mbc" >/dev/null 2>"$tmp/auto.err" \
+        || { fail_msg "mbvm --native default-path failed"; tail -5 "$tmp/auto.err"; }
+    test -s "$tmp/auto.mbcc" || fail_msg "--native default path produced no .mbcc"
+    test -x "$tmp/auto.exe" || fail_msg "--native default path produced no runner"
+    v=$("$tmp/auto.exe" 1 1000000 2>&1)
+    [ "$v" = "256782" ] || fail_msg "auto runner acc(1000000) = '$v' (want 256782)"
+    ok_msg "mbvm --native defaults to <name>.mbcc + <name>.exe"
+fi
+# --emit-mbcc - writes the listing to stdout
+"$MBVM" --emit-mbcc - "$tmp/sample.mbc" >"$tmp/stdout.mbcc" 2>"$tmp/stdout.err" \
+    || fail_msg "mbvm --emit-mbcc - failed: $(cat "$tmp/stdout.err")"
+grep -q "MochiBerry Compiled Code (MBCC1)" "$tmp/stdout.mbcc" || fail_msg "--emit-mbcc - did not write .mbcc to stdout"
+ok_msg "mbvm --emit-mbcc - writes the .mbcc to stdout"
+
 "$MBVM" --version 2>&1 | grep -q "MochiVM (mbvm) version" || fail_msg "mbvm --version missing"
 "$MBVM" --verbose "$tmp/sample.mbc" 2>"$tmp/vb.err" >/dev/null
  grep -q "mode=image" "$tmp/vb.err" || fail_msg "mbvm --verbose has no mode line: $(cat "$tmp/vb.err")"
@@ -188,6 +232,9 @@ echo "$iso" | grep -q "a set shared" || fail_msg "isolated run did not execute f
 "$MBVM" --help 2>&1 | grep -q -- "--aot" || fail_msg "mbvm --help has no --aot"
 "$MBVM" --help 2>&1 | grep -q -- "--isolated" || fail_msg "mbvm --help has no --isolated"
 "$MBVM" --help 2>&1 | grep -q -- "--no-isolated" || fail_msg "mbvm --help has no --no-isolated"
+"$MBVM" --help 2>&1 | grep -q -- "--obj" || fail_msg "mbvm --help has no --obj"
+"$MBVM" --help 2>&1 | grep -q -- "--native" || fail_msg "mbvm --help has no --native"
+"$MBVM" --help 2>&1 | grep -q -- "--cc" || fail_msg "mbvm --help has no --cc"
 "$MBJSC" --help 2>&1 | grep -q -- "--mbcc" || fail_msg "mbjsc --help has no --mbcc"
 
 # ── 8. scripts/mbcc.sh driver ───────────────────────────────────────────

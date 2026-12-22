@@ -32,6 +32,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "mbjs.h"
 #include "mbjs-libc.h"
@@ -39,6 +46,11 @@
 #include "mbcc.h"
 
 #define PROG_NAME "mbvm"
+#ifdef _WIN32
+#define MBVM_EXE_SUFFIX ".exe"
+#else
+#define MBVM_EXE_SUFFIX ""
+#endif
 
 typedef enum RunMode {
     RUN_IMAGE, /* default: bytecode image, engine per-function tiers */
@@ -76,7 +88,14 @@ static void help(void)
            "                MochiLLI-native vs bytecode-image) and exit\n"
            "  --emit-mbcc FILE\n"
            "                assemble the loaded .mbc into a .mbcc (MochiBerry\n"
-           "                Compiled Code) C99 listing and exit (one input)\n"
+           "                Compiled Code) C99 listing and exit (one input;\n"
+           "                FILE may be '-' for stdout)\n"
+           "  --obj         also compile the emitted .mbcc to <base>.o (--cc)\n"
+           "  --native      also compile the emitted .mbcc to a standalone\n"
+           "                MochiLLI-native runner <base>[.exe] (gcc/clang)\n"
+           "  --cc NAME     compiler for --obj/--native: gcc (default), clang,\n"
+           "                mcc, mochicc (mcc/mochicc from $MCC/$MOCHICC or\n"
+           "                /e/mochicc)\n"
            "  -v --verbose  print the selected mode/runtime to stderr\n"
            "  --version     print the mbvm version\n"
            "  -h --help     show this help\n",
@@ -283,19 +302,20 @@ static void cname_from_path(const char *path, char *out, size_t n)
     }
 }
 
-/* --emit-mbcc: assemble the .mbc into a compilable .mbcc C99 listing. */
+/* --emit-mbcc: assemble the .mbc into a compilable .mbcc C99 listing.
+ * out_path "-" writes to stdout (no progress line). */
 static int emit_mbcc_mbc(VmEnv *env, const char *path, const char *out_path)
 {
     uint8_t *buf = NULL;
     MBJSValue val;
     FILE *fo;
     char cname[128];
-    int rc;
+    int rc, to_stdout = !strcmp(out_path, "-");
 
     if (load_mbc(env, path, &buf, &val) != 0)
         return 1;
     cname_from_path(path, cname, sizeof(cname));
-    fo = fopen(out_path, "w");
+    fo = to_stdout ? stdout : fopen(out_path, "w");
     if (!fo) {
         fprintf(stderr, PROG_NAME ": cannot write '%s'\n", out_path);
         MBJS_FreeValue(env->ctx, val);
@@ -303,14 +323,286 @@ static int emit_mbcc_mbc(VmEnv *env, const char *path, const char *out_path)
         return 1;
     }
     rc = mbcc_emit_function(env->ctx, fo, val, path, cname);
-    fclose(fo);
+    if (!to_stdout)
+        fclose(fo);
     MBJS_FreeValue(env->ctx, val);
     free(buf);
     if (rc != 0) {
         fprintf(stderr, PROG_NAME ": failed to emit %s\n", out_path);
         return 1;
     }
-    fprintf(stderr, PROG_NAME ": wrote %s\n", out_path);
+    if (!to_stdout)
+        fprintf(stderr, PROG_NAME ": wrote %s\n", out_path);
+    return 0;
+}
+
+/* ---- compile helpers for --obj / --native ----------------------------- */
+
+static int file_exists(const char *p)
+{
+    FILE *f = fopen(p, "rb");
+    if (!f)
+        return 0;
+    fclose(f);
+    return 1;
+}
+
+static int copy_file(const char *src, const char *dst)
+{
+    FILE *in = fopen(src, "rb"), *out;
+    char buf[8192];
+    size_t n;
+
+    if (!in)
+        return 1;
+    out = fopen(dst, "wb");
+    if (!out) {
+        fclose(in);
+        return 1;
+    }
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) {
+            fclose(in);
+            fclose(out);
+            return 1;
+        }
+    }
+    fclose(in);
+    fclose(out);
+    return 0;
+}
+
+/* Replace a trailing suffix of `path` with `suffix` into `out`. */
+static void path_swap_ext(const char *path, const char *ext, const char *suffix,
+                          char *out, size_t cap)
+{
+    size_t n = strlen(path), el = strlen(ext);
+    if (n > el && !strcmp(path + n - el, ext))
+        n -= el;
+    if (n >= cap)
+        n = cap - 1;
+    memcpy(out, path, n);
+    out[n] = 0;
+    if (strlen(out) + strlen(suffix) + 1 < cap)
+        strcat(out, suffix);
+}
+
+#ifdef _WIN32
+/* Find `name` on PATH (Windows ';' separated); writes the full path. */
+static int resolve_on_path(const char *name, char *out, size_t cap)
+{
+    const char *path, *p;
+
+    if (strchr(name, '/') || strchr(name, '\\')) {
+        snprintf(out, cap, "%s", name);
+        return file_exists(name) ? 0 : 1;
+    }
+    path = getenv("PATH");
+    p = path;
+    while (p && *p) {
+        const char *semi = strchr(p, ';');
+        const char *start = p;
+        size_t len = semi ? (size_t)(semi - p) : strlen(p);
+        char cand[1024];
+
+        while (len > 0 && (*start == '"' || *start == ' ')) { start++; len--; }
+        while (len > 0 && (start[len - 1] == '"' || start[len - 1] == ' ')) len--;
+        if (len > 0 && len < sizeof(cand) - 16) {
+            snprintf(cand, sizeof(cand), "%.*s/%s", (int)len, start, name);
+            if (file_exists(cand)) {
+                snprintf(out, cap, "%s", cand);
+                return 0;
+            }
+            snprintf(cand, sizeof(cand), "%.*s/%s.exe", (int)len, start, name);
+            if (file_exists(cand)) {
+                snprintf(out, cap, "%s", cand);
+                return 0;
+            }
+        }
+        if (!semi)
+            break;
+        p = semi + 1;
+    }
+    return 1;
+}
+#endif
+
+/* Run a child process by argv (no shell): args go to the compiler verbatim,
+ * so spaces, Windows paths and MSYS paths all survive. PATH lookup is done by
+ * the OS, which sees the Windows-form PATH the runtime handed us. */
+static int run_argv(char *const argv[], int verbose)
+{
+    int i;
+
+    if (verbose) {
+        fprintf(stderr, PROG_NAME ": $");
+        for (i = 0; argv[i]; i++)
+            fprintf(stderr, " %s", argv[i]);
+        fprintf(stderr, "\n");
+    }
+#ifdef _WIN32
+    {
+        /* Resolve the executable ourselves: the CRT _spawnvp lookup returns
+         * -1 for PATH entries on this toolchain, while fopen/_spawnv on the
+         * resolved path works. */
+        char resolved[1200];
+        const char *exe = argv[0];
+        intptr_t rc;
+        if (resolve_on_path(argv[0], resolved, sizeof(resolved)) == 0)
+            exe = resolved;
+        rc = _spawnv(_P_WAIT, exe, (const char *const *)argv);
+        if (rc == 0)
+            return 0;
+        if (rc < 0) {
+            fprintf(stderr, PROG_NAME ": cannot execute '%s'\n", argv[0]);
+            return 1;
+        }
+        return (int)rc;
+    }
+#else
+    {
+        pid_t pid = fork();
+        int st = 0;
+        if (pid == 0) {
+            execvp(argv[0], argv);
+            _exit(127);
+        }
+        if (pid < 0) {
+            fprintf(stderr, PROG_NAME ": cannot fork for '%s'\n", argv[0]);
+            return 1;
+        }
+        if (waitpid(pid, &st, 0) < 0)
+            return 1;
+        return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 1;
+    }
+#endif
+}
+
+/* Compile a .mbcc into an object file with the selected C compiler. */
+static int compile_mbcc_obj(const char *mbcc, const char *out_o, const char *cc,
+                            int verbose)
+{
+    if (!strcmp(cc, "mcc") || !strcmp(cc, "mochicc")) {
+        char tmp[2048];
+        const char *exe;
+        int rc;
+
+        /* mcc/mochicc expect a .c input file name. */
+        snprintf(tmp, sizeof(tmp), "%s.mbcc_unit.c", out_o);
+        if (copy_file(mbcc, tmp) != 0) {
+            fprintf(stderr, PROG_NAME ": cannot stage %s for %s\n", mbcc, cc);
+            return 1;
+        }
+        if (!strcmp(cc, "mcc")) {
+            char *argv[8];
+            exe = getenv("MCC");
+            if (!exe || !*exe)
+#ifdef _WIN32
+                exe = "E:/mochicc/mcc.exe";
+#else
+                exe = "mcc";
+#endif
+            argv[0] = (char *)exe;
+            argv[1] = tmp;
+            argv[2] = "-ofmt";
+            argv[3] = "obj";
+            argv[4] = "-o";
+            argv[5] = (char *)out_o;
+            argv[6] = NULL;
+            rc = run_argv(argv, verbose);
+        } else {
+            char *argv[9];
+            exe = getenv("MOCHICC");
+            if (!exe || !*exe)
+#ifdef _WIN32
+                exe = "E:/mochicc/mochicc.exe";
+#else
+                exe = "mochicc";
+#endif
+            argv[0] = (char *)exe;
+            argv[1] = "cc";
+            argv[2] = tmp;
+            argv[3] = "-o";
+            argv[4] = (char *)out_o;
+            argv[5] = "-c";
+            argv[6] = NULL;
+            rc = run_argv(argv, verbose);
+        }
+        remove(tmp);
+        return rc;
+    }
+    /* gcc, clang or any gcc-style compiler path given via --cc. */
+    {
+        char *argv[12];
+        argv[0] = (char *)cc;
+        argv[1] = "-x";
+        argv[2] = "c";
+        argv[3] = "-O2";
+        argv[4] = "-c";
+        argv[5] = (char *)mbcc;
+        argv[6] = "-o";
+        argv[7] = (char *)out_o;
+        argv[8] = NULL;
+        return run_argv(argv, verbose);
+    }
+}
+
+/* Compile a .mbcc into the standalone MochiLLI-native runner. */
+static int compile_mbcc_native(const char *mbcc, const char *out_exe,
+                               const char *cc, int verbose)
+{
+    char *argv[12];
+
+    if (!strcmp(cc, "mcc") || !strcmp(cc, "mochicc")) {
+        fprintf(stderr,
+                PROG_NAME ": --native needs a gcc-style compiler (mcc/mochicc "
+                "cannot pass -DMBCC_MAIN); use --obj\n");
+        return 1;
+    }
+    argv[0] = (char *)cc;
+    argv[1] = "-x";
+    argv[2] = "c";
+    argv[3] = "-DMBCC_MAIN";
+    argv[4] = "-O2";
+    argv[5] = (char *)mbcc;
+    argv[6] = "-o";
+    argv[7] = (char *)out_exe;
+    argv[8] = NULL;
+    return run_argv(argv, verbose);
+}
+
+/* --emit-mbcc [+ --obj / --native]: assemble and optionally compile. */
+static int mbcc_pipeline(VmEnv *env, const char *mbc, const char *mbcc_out,
+                         int do_obj, int do_native, const char *cc, int verbose)
+{
+    char base[1024], out[1200];
+
+    if (emit_mbcc_mbc(env, mbc, mbcc_out) != 0)
+        return 1;
+    if (!do_obj && !do_native)
+        return 0;
+    if (!strcmp(mbcc_out, "-")) {
+        fprintf(stderr, PROG_NAME ": --obj/--native need a file for --emit-mbcc, not '-'\n");
+        return 1;
+    }
+    path_swap_ext(mbcc_out, ".mbcc", "", base, sizeof(base));
+    if (do_obj) {
+        snprintf(out, sizeof(out), "%s.o", base);
+        if (compile_mbcc_obj(mbcc_out, out, cc, verbose) != 0 || !file_exists(out)) {
+            fprintf(stderr, PROG_NAME ": %s compile failed for %s\n", cc, mbcc_out);
+            return 1;
+        }
+        fprintf(stderr, PROG_NAME ": wrote %s\n", out);
+    }
+    if (do_native) {
+        snprintf(out, sizeof(out), "%s%s", base, MBVM_EXE_SUFFIX);
+        if (compile_mbcc_native(mbcc_out, out, cc, verbose) != 0 || !file_exists(out)) {
+            fprintf(stderr, PROG_NAME ": native compile failed for %s\n", mbcc_out);
+            return 1;
+        }
+        fprintf(stderr, PROG_NAME ": wrote %s (standalone MochiLLI runner: %s <fn> [int args])\n",
+                out, out);
+    }
     return 0;
 }
 
@@ -395,7 +687,10 @@ int main(int argc, char **argv)
     int mode_jit = 0, mode_aot = 0;
     int isolated = 0;        /* default: non-isolated (shared runtime) */
     int flag_info = 0, verbose = 0;
+    int compile_obj = 0, compile_native = 0;
+    const char *cc = "gcc";
     const char *emit_mbcc_path = NULL;
+    char default_mbcc[1200];
     int mochilli_mode = -1;
     const char *superset = NULL;
     size_t mem_limit = 0, stack_size = MBJS_DEFAULT_STACK_SIZE;
@@ -419,6 +714,15 @@ int main(int argc, char **argv)
         } else if (!strcmp(arg, "--emit-mbcc")) {
             if (optind >= argc) { fprintf(stderr, PROG_NAME ": missing file for --emit-mbcc\n"); return 1; }
             emit_mbcc_path = argv[optind++];
+        } else if (!strcmp(arg, "--obj")) {
+            compile_obj = 1;
+        } else if (!strcmp(arg, "--native")) {
+            compile_native = 1;
+        } else if (!strcmp(arg, "--cc")) {
+            if (optind >= argc) { fprintf(stderr, PROG_NAME ": missing value for --cc\n"); return 1; }
+            cc = argv[optind++];
+        } else if (!strncmp(arg, "--cc=", 5)) {
+            cc = arg + 5;
         } else if (!strcmp(arg, "--jit")) {
             mode_jit = 1;
         } else if (!strcmp(arg, "--aot")) {
@@ -502,6 +806,16 @@ int main(int argc, char **argv)
             fprintf(stderr, PROG_NAME ": --emit-mbcc takes exactly one .mbc input\n");
             return 1;
         }
+        if ((compile_obj || compile_native) && nfiles != 1) {
+            fprintf(stderr, PROG_NAME ": --obj/--native take exactly one .mbc input\n");
+            return 1;
+        }
+        if ((compile_obj || compile_native) && !emit_mbcc_path) {
+            /* default: assemble next to the .mbc (<name>.mbc -> <name>.mbcc) */
+            path_swap_ext(argv[optind], ".mbc", ".mbcc", default_mbcc,
+                          sizeof(default_mbcc));
+            emit_mbcc_path = default_mbcc;
+        }
         if (verbose) {
             const char *mname = mode == RUN_JIT ? "jit" :
                                 mode == RUN_AOT ? "aot" : "image";
@@ -509,7 +823,8 @@ int main(int argc, char **argv)
                     PROG_NAME ": mode=%s runtime=%s files=%d mochilli=%s%s\n",
                     mname, isolated ? "isolated" : "shared", nfiles,
                     mochilli_mode >= 0 ? MBJS_MochiLLIName(mochilli_mode) : "auto",
-                    flag_info ? " info" : (emit_mbcc_path ? " emit-mbcc" : ""));
+                    flag_info ? " info" :
+                    (emit_mbcc_path ? " emit-mbcc" : ""));
         }
 
         memset(&shared, 0, sizeof(shared));
@@ -543,7 +858,8 @@ int main(int argc, char **argv)
                     if (info_mbc(&own, path) != 0)
                         ret = 1;
                 } else if (emit_mbcc_path) {
-                    if (emit_mbcc_mbc(&own, path, emit_mbcc_path) != 0)
+                    if (mbcc_pipeline(&own, path, emit_mbcc_path, compile_obj,
+                                      compile_native, cc, verbose) != 0)
                         ret = 1;
                 } else if (run_mbc(&own, path, mode, do_await, 0, NULL) != 0) {
                     ret = 1;
@@ -555,7 +871,8 @@ int main(int argc, char **argv)
                     if (info_mbc(&shared, path) != 0)
                         ret = 1;
                 } else if (emit_mbcc_path) {
-                    if (emit_mbcc_mbc(&shared, path, emit_mbcc_path) != 0)
+                    if (mbcc_pipeline(&shared, path, emit_mbcc_path, compile_obj,
+                                      compile_native, cc, verbose) != 0)
                         ret = 1;
                 } else if (run_mbc(&shared, path, mode, do_await, 0, NULL) != 0) {
                     ret = 1;
