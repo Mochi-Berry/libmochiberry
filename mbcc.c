@@ -1,0 +1,1042 @@
+/*
+ * mbcc.c - MochiBerry Compiled Code (.mbcc) emitter.
+ *
+ * See mbcc.h. The emitted file is C99 (compiles with gcc, clang, mcc and
+ * mochicc) styled as a mixed assembly listing:
+ *
+ *   - an MLIR-like module header (comments + real C descriptors),
+ *   - per-function basic blocks (labels / goto) with MochiLLI opcodes
+ *     (mb-lli.h) as statements: MBCC_OP_get_loc(1) and friends,
+ *   - the embedded MBC1 bytecode image (AOT payload for the engine),
+ *   - an optional main(): engine AOT (MBCC_MAIN + MBCC_ENGINE) or the
+ *     standalone MochiLLI-callable runner (MBCC_MAIN only).
+ *
+ * Copyright (c) 2026 MochiBerry. MIT license.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#include "mbcc.h"
+#include "mb-lli.h"
+#include "mbjs-libc.h"
+
+/* ---- engine bytecode opcode metadata (mbjs-opcode.h X-macro) ---------- */
+typedef struct MbccOpInfo {
+    const char *name;
+    unsigned char size;
+    unsigned char n_pop;
+    unsigned char n_push;
+    const char *fmt;
+} MbccOpInfo;
+
+static const MbccOpInfo mbcc_ops[] = {
+#define FMT(f)
+#define DEF(id, size, n_pop, n_push, f) { #id, (unsigned char)(size), (unsigned char)(n_pop), (unsigned char)(n_push), #f },
+#define def(id, size, n_pop, n_push, f)
+#include "mbjs-opcode.h"
+#undef def
+#undef DEF
+#undef FMT
+};
+#define MBCC_OP_COUNT ((int)(sizeof(mbcc_ops) / sizeof(mbcc_ops[0])))
+
+/* ---- MochiLLI IR opcode metadata (mb-lli.h) --------------------------- */
+typedef enum { MBCC_FMT_NONE = 0, MBCC_FMT_U8, MBCC_FMT_U16, MBCC_FMT_I32REL } MbccLliFmt;
+
+typedef struct MbccLliOpInfo {
+    const char *name;
+    unsigned char size;
+    unsigned char fmt;
+    unsigned char checked; /* may deopt -> MBCC_OP_GUARD() */
+} MbccLliOpInfo;
+
+static const MbccLliOpInfo mbcc_lli_ops[MB_LLI_OP_COUNT] = {
+    [MB_LLI_OP_invalid]      = { "invalid", 1, MBCC_FMT_NONE, 0 },
+    [MB_LLI_OP_push_i32]     = { "push_i32", 5, MBCC_FMT_I32REL, 0 },
+    [MB_LLI_OP_get_loc]      = { "get_loc", 3, MBCC_FMT_U16, 0 },
+    [MB_LLI_OP_put_loc]      = { "put_loc", 3, MBCC_FMT_U16, 0 },
+    [MB_LLI_OP_if_false]     = { "if_false", 5, MBCC_FMT_I32REL, 0 },
+    [MB_LLI_OP_goto]         = { "goto", 5, MBCC_FMT_I32REL, 0 },
+    [MB_LLI_OP_inc_loc]      = { "inc_loc", 2, MBCC_FMT_U8, 0 },
+    [MB_LLI_OP_add]          = { "add", 1, MBCC_FMT_NONE, 0 },
+    [MB_LLI_OP_mul]          = { "mul", 1, MBCC_FMT_NONE, 0 },
+    [MB_LLI_OP_mod]          = { "mod", 1, MBCC_FMT_NONE, 0 },
+    [MB_LLI_OP_lt]           = { "lt", 1, MBCC_FMT_NONE, 0 },
+    [MB_LLI_OP_return]       = { "return", 1, MBCC_FMT_NONE, 0 },
+    [MB_LLI_OP_drop]         = { "drop", 1, MBCC_FMT_NONE, 0 },
+    [MB_LLI_OP_dup]          = { "dup", 1, MBCC_FMT_NONE, 0 },
+    [MB_LLI_OP_undefined]    = { "undefined", 1, MBCC_FMT_NONE, 0 },
+    [MB_LLI_OP_sub]          = { "sub", 1, MBCC_FMT_NONE, 0 },
+    [MB_LLI_OP_nop]          = { "nop", 1, MBCC_FMT_NONE, 0 },
+    [MB_LLI_OP_checked_nop]  = { "checked_nop", 1, MBCC_FMT_NONE, 0 },
+    [MB_LLI_OP_get_arg]      = { "get_arg", 3, MBCC_FMT_U16, 0 },
+    [MB_LLI_OP_put_arg]      = { "put_arg", 3, MBCC_FMT_U16, 0 },
+    [MB_LLI_OP_set_arg]      = { "set_arg", 3, MBCC_FMT_U16, 0 },
+    [MB_LLI_OP_set_loc]      = { "set_loc", 3, MBCC_FMT_U16, 0 },
+    [MB_LLI_OP_dec_loc]      = { "dec_loc", 2, MBCC_FMT_U8, 1 },
+    [MB_LLI_OP_add_loc]      = { "add_loc", 2, MBCC_FMT_U8, 1 },
+    [MB_LLI_OP_post_inc]     = { "post_inc", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_post_dec]     = { "post_dec", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_get_loc_check] = { "get_loc_check", 3, MBCC_FMT_U16, 1 },
+    [MB_LLI_OP_put_loc_check] = { "put_loc_check", 3, MBCC_FMT_U16, 1 },
+    [MB_LLI_OP_put_loc_check_init] = { "put_loc_check_init", 3, MBCC_FMT_U16, 1 },
+    [MB_LLI_OP_set_loc_uninit] = { "set_loc_uninit", 3, MBCC_FMT_U16, 0 },
+    [MB_LLI_OP_lte]          = { "lte", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_gt]           = { "gt", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_gte]          = { "gte", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_eq]           = { "eq", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_neq]          = { "neq", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_strict_eq]    = { "strict_eq", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_strict_neq]   = { "strict_neq", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_shl]          = { "shl", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_sar]          = { "sar", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_shr]          = { "shr", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_and]          = { "and", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_xor]          = { "xor", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_or]           = { "or", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_neg]          = { "neg", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_bitnot]       = { "bitnot", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_lnot]         = { "lnot", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_if_true]      = { "if_true", 5, MBCC_FMT_I32REL, 1 },
+    [MB_LLI_OP_true]         = { "true", 1, MBCC_FMT_NONE, 0 },
+    [MB_LLI_OP_false]        = { "false", 1, MBCC_FMT_NONE, 0 },
+    [MB_LLI_OP_null]         = { "null", 1, MBCC_FMT_NONE, 0 },
+    [MB_LLI_OP_checked_if_false] = { "checked_if_false", 5, MBCC_FMT_I32REL, 1 },
+    [MB_LLI_OP_checked_add]  = { "checked_add", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_checked_sub]  = { "checked_sub", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_checked_mul]  = { "checked_mul", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_checked_mod]  = { "checked_mod", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_checked_lt]   = { "checked_lt", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_checked_return] = { "checked_return", 1, MBCC_FMT_NONE, 1 },
+    [MB_LLI_OP_checked_inc_loc] = { "checked_inc_loc", 2, MBCC_FMT_U8, 1 },
+};
+
+static uint16_t mbcc_rd_u16(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+
+static int32_t mbcc_rd_i32(const uint8_t *p)
+{
+    uint32_t u = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                 ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    return (int32_t)u;
+}
+
+/* ---- collected function info ----------------------------------------- */
+typedef struct MbccFn {
+    const uint8_t *bc;
+    size_t bc_len;
+    unsigned short arg_count, var_count, stack_size, closure_vars;
+    uint8_t *lli;         /* translated MochiLLI IR, NULL when not lowerable */
+    size_t lli_len;
+    char name[32];        /* mbcc_fn_<n> */
+} MbccFn;
+
+typedef struct MbccList {
+    MbccFn *fn;
+    int count;
+    int cap;
+} MbccList;
+
+static int mbcc_list_add(MbccList *ls, MBJSValue v)
+{
+    const uint8_t *bc;
+    size_t len;
+    MbccFn *f;
+
+    if (MBJS_GetFunctionBytecodeBuffer(v, &bc, &len) < 0 || len == 0)
+        return -1;
+    if (ls->count >= ls->cap) {
+        int ncap = ls->cap ? ls->cap * 2 : 8;
+        MbccFn *nf = (MbccFn *)realloc(ls->fn, (size_t)ncap * sizeof(*nf));
+        if (!nf)
+            return -1;
+        ls->fn = nf;
+        ls->cap = ncap;
+    }
+    f = &ls->fn[ls->count];
+    memset(f, 0, sizeof(*f));
+    f->bc = bc;
+    f->bc_len = len;
+    if (MBJS_GetFunctionFrameInfo(v, &f->arg_count, &f->var_count,
+                                  &f->stack_size, &f->closure_vars,
+                                  NULL, 0) < 0) {
+        f->arg_count = 0;
+        f->var_count = 0;
+        f->stack_size = 0;
+        f->closure_vars = 0;
+    }
+    snprintf(f->name, sizeof(f->name), "mbcc_fn_%d", ls->count);
+    {
+        size_t cap = len * 8 + 64;
+        uint8_t *code = (uint8_t *)malloc(cap);
+        if (code) {
+            size_t n = mb_lli_compile_mbjs(bc, len, f->arg_count, code, cap);
+            if (n > 0) {
+                f->lli = code;
+                f->lli_len = n;
+            } else {
+                free(code);
+            }
+        }
+    }
+    ls->count++;
+    return 0;
+}
+
+/* Recurse through the constant pool; nested bytecode functions are the
+ * closure bodies defined inside this program. */
+static void mbcc_walk(MBJSContext *ctx, MBJSValue v, MbccList *ls, int depth)
+{
+    const MBJSValue *pool = NULL;
+    size_t n = 0, i;
+
+    if (depth > 16)
+        return;
+    if (mbcc_list_add(ls, v) < 0)
+        return;
+    if (MBJS_GetFunctionConstantPool(v, &pool, &n) != 0)
+        return;
+    for (i = 0; i < n; i++) {
+        int tag = MBJS_VALUE_GET_TAG(pool[i]);
+        if (tag == MBJS_TAG_FUNCTION_BYTECODE) {
+            mbcc_walk(ctx, pool[i], ls, depth + 1);
+        } else if (tag == MBJS_TAG_OBJECT && MBJS_IsFunction(ctx, pool[i])) {
+            const uint8_t *bc;
+            size_t blen;
+            if (MBJS_GetFunctionBytecodeBuffer(pool[i], &bc, &blen) == 0)
+                mbcc_walk(ctx, pool[i], ls, depth + 1);
+        }
+    }
+}
+
+/* ---- preamble: MLIR-ish header + inline MochiLLI C runtime ----------- */
+
+static void mbcc_emit_preamble(FILE *fo, const char *filename,
+                               const char *cname, const MbccList *ls,
+                               size_t image_len, int lowered, int pure)
+{
+    int i;
+
+    fprintf(fo,
+"/*===--------------------------------------------------------------------===*/\n"
+"/*  .mbcc - MochiBerry Compiled Code (MBCC1)                               */\n"
+"/*  module : %s\n", cname);
+    fprintf(fo,
+"    source : %s\n"
+"    layout : mbcc.image -> MBC1 bytecode + per-function MochiLLI lowering\n"
+"    style  : MLIR-ish module/type records + C--/LLVM basic blocks          */\n"
+"/*-------------------------------------------------------------------------*/\n"
+"/*   mbcc.module @%s {\n", filename ? filename : "<script>", cname);
+    fprintf(fo,
+"       mbcc.image  : %lu bytes (MBC1 bytecode, embedded below)\n"
+"       mbcc.funcs  : %d total, %d lowered to native C (MochiLLI tier 0a)\n"
+"     }\n", (unsigned long)image_len, ls->count, lowered);
+    for (i = 0; i < ls->count; i++) {
+        fprintf(fo,
+"     mbcc.func @%s { args = %u, vars = %u, stack = %u, "
+"mlli = %s (%lu bytes) }\n",
+                ls->fn[i].name, (unsigned)ls->fn[i].arg_count,
+                (unsigned)ls->fn[i].var_count,
+                (unsigned)ls->fn[i].stack_size,
+                ls->fn[i].lli ? "native" : "bytecode-image",
+                (unsigned long)(ls->fn[i].lli ? ls->fn[i].lli_len : ls->fn[i].bc_len));
+    }
+    fprintf(fo,
+"     mbcc.tier0  : MochiLLI opcodes (mb-lli.h) -- MBCC_OP_* below\n"
+"     mbcc.abi    : MBCC1 / MBABI1\n"
+"   }\n"
+"*===--------------------------------------------------------------------===*/\n"
+"\n");
+    fputs("#include <stdint.h>\n"
+"#include <stddef.h>\n"
+"\n"
+"/* ---- MLIR-ish type records (C99, no external headers) ---- */\n"
+"#define MBCC_ABI \"MBCC1\"\n"
+"#define MBCC_MAX_LOCALS 64\n"
+"#define MBCC_MAX_STACK  256\n"
+"\n"
+"typedef struct mbcc_val { uint64_t u; int64_t tag; } mbcc_val; /* = MbLliValue */\n"
+"enum {\n"
+"    MBCC_TAG_INT = 0, MBCC_TAG_BOOL = 1, MBCC_TAG_NULL = 2,\n"
+"    MBCC_TAG_UNDEFINED = 3, MBCC_TAG_UNINITIALIZED = 4\n"
+"};\n"
+"\n"
+"typedef struct mbcc_vm {\n"
+"    mbcc_val loc[MBCC_MAX_LOCALS];\n"
+"    int      nloc;\n"
+"    mbcc_val ret;\n"
+"    mbcc_val st[MBCC_MAX_STACK];\n"
+"    int      sp;\n"
+"    int      halted;\n"
+"    int      deopt;\n"
+"    const char *error;\n"
+"} mbcc_vm;\n"
+"\n"
+"/* ---- mbcc_rt: inline MochiLLI op runtime (aligned with mb-lli.c) ---- */\n"
+"static void mbcc_push(mbcc_vm *vm, mbcc_val v)\n"
+"{\n"
+"    if (vm->sp >= MBCC_MAX_STACK) { vm->error = \"stack overflow\"; vm->deopt = 1; return; }\n"
+"    vm->st[vm->sp++] = v;\n"
+"}\n"
+"static mbcc_val mbcc_pop(mbcc_vm *vm)\n"
+"{\n"
+"    mbcc_val z; z.u = 0; z.tag = MBCC_TAG_UNDEFINED;\n"
+"    if (vm->sp <= 0) { vm->error = \"stack underflow\"; vm->deopt = 1; return z; }\n"
+"    return vm->st[--vm->sp];\n"
+"}\n"
+"static mbcc_val mbcc_i32(int32_t v)\n"
+"{\n"
+"    mbcc_val z; z.u = (uint64_t)(uint32_t)v; z.tag = MBCC_TAG_INT; return z;\n"
+"}\n"
+"static mbcc_val mbcc_tagged(int64_t tag, uint64_t u)\n"
+"{\n"
+"    mbcc_val z; z.u = u; z.tag = tag; return z;\n"
+"}\n"
+"static int mbcc_truthy_checked(mbcc_val v, int *truth)\n"
+"{\n"
+"    if (v.tag == MBCC_TAG_INT) { *truth = (int32_t)(uint32_t)v.u != 0; return 1; }\n"
+"    if (v.tag == MBCC_TAG_BOOL) { *truth = (uint32_t)v.u != 0; return 1; }\n"
+"    if (v.tag == MBCC_TAG_NULL || v.tag == MBCC_TAG_UNDEFINED) { *truth = 0; return 1; }\n"
+"    return 0;\n"
+"}\n"
+"static int32_t mbcc_l_i32(mbcc_val v) { return (int32_t)(uint32_t)v.u; }\n"
+"\n"
+"/* ---- checked int32 helpers (tag / overflow / -0 / TDZ guards) ---- */\n"
+"static void mbcc_op_checked_nop(mbcc_vm *vm) { (void)vm; }\n"
+"static void mbcc_op_push_i32(mbcc_vm *vm, int32_t v) { mbcc_push(vm, mbcc_i32(v)); }\n"
+"static void mbcc_op_undefined(mbcc_vm *vm) { mbcc_push(vm, mbcc_tagged(MBCC_TAG_UNDEFINED, 0)); }\n"
+"static void mbcc_op_null(mbcc_vm *vm) { mbcc_push(vm, mbcc_tagged(MBCC_TAG_NULL, 0)); }\n"
+"static void mbcc_op_true(mbcc_vm *vm) { mbcc_push(vm, mbcc_tagged(MBCC_TAG_BOOL, 1)); }\n"
+"static void mbcc_op_false(mbcc_vm *vm) { mbcc_push(vm, mbcc_tagged(MBCC_TAG_BOOL, 0)); }\n"
+"static void mbcc_op_drop(mbcc_vm *vm) { (void)mbcc_pop(vm); }\n"
+"static void mbcc_op_dup(mbcc_vm *vm)\n"
+"{\n"
+"    mbcc_val v = mbcc_pop(vm);\n"
+"    mbcc_push(vm, v); mbcc_push(vm, v);\n"
+"}\n"
+"static void mbcc_op_get_loc(mbcc_vm *vm, int idx) { mbcc_push(vm, vm->loc[idx]); }\n"
+"static void mbcc_op_put_loc(mbcc_vm *vm, int idx) { vm->loc[idx] = mbcc_pop(vm); }\n"
+"static void mbcc_op_set_loc(mbcc_vm *vm, int idx) { vm->loc[idx] = vm->st[vm->sp - 1]; }\n"
+"static void mbcc_op_get_arg(mbcc_vm *vm, int idx) { mbcc_push(vm, vm->loc[idx]); }\n"
+"static void mbcc_op_put_arg(mbcc_vm *vm, int idx) { vm->loc[idx] = mbcc_pop(vm); }\n"
+"static void mbcc_op_set_arg(mbcc_vm *vm, int idx) { vm->loc[idx] = vm->st[vm->sp - 1]; }\n"
+"static void mbcc_op_get_loc_check(mbcc_vm *vm, int idx)\n"
+"{\n"
+"    if (vm->loc[idx].tag == MBCC_TAG_UNINITIALIZED) { vm->deopt = 1; return; }\n"
+"    mbcc_push(vm, vm->loc[idx]);\n"
+"}\n"
+"static void mbcc_op_put_loc_check(mbcc_vm *vm, int idx)\n"
+"{\n"
+"    if (vm->loc[idx].tag == MBCC_TAG_UNINITIALIZED) { vm->deopt = 1; return; }\n"
+"    vm->loc[idx] = mbcc_pop(vm);\n"
+"}\n"
+"static void mbcc_op_put_loc_check_init(mbcc_vm *vm, int idx)\n"
+"{\n"
+"    if (vm->loc[idx].tag != MBCC_TAG_UNINITIALIZED) { vm->deopt = 1; return; }\n"
+"    vm->loc[idx] = mbcc_pop(vm);\n"
+"}\n"
+"static void mbcc_op_set_loc_uninit(mbcc_vm *vm, int idx)\n"
+"{\n"
+"    vm->loc[idx].u = 0; vm->loc[idx].tag = MBCC_TAG_UNINITIALIZED;\n"
+"}\n"
+"static void mbcc_op_checked_inc_loc(mbcc_vm *vm, int idx)\n"
+"{\n"
+"    int32_t v;\n"
+"    if (vm->loc[idx].tag != MBCC_TAG_INT) { vm->deopt = 1; return; }\n"
+"    v = mbcc_l_i32(vm->loc[idx]);\n"
+"    if (v == 2147483647) { vm->deopt = 1; return; }\n"
+"    vm->loc[idx] = mbcc_i32(v + 1);\n"
+"}\n"
+"static void mbcc_op_dec_loc(mbcc_vm *vm, int idx)\n"
+"{\n"
+"    int32_t v;\n"
+"    if (vm->loc[idx].tag != MBCC_TAG_INT) { vm->deopt = 1; return; }\n"
+"    v = mbcc_l_i32(vm->loc[idx]);\n"
+"    if (v == (-2147483647 - 1)) { vm->deopt = 1; return; }\n"
+"    vm->loc[idx] = mbcc_i32(v - 1);\n"
+"}\n"
+"static void mbcc_op_add_loc(mbcc_vm *vm, int idx)\n"
+"{\n"
+"    mbcc_val b; int32_t x; int64_t r;\n"
+"    if (vm->sp <= 0) { vm->deopt = 1; return; }\n"
+"    b = vm->st[vm->sp - 1];\n"
+"    if (b.tag != MBCC_TAG_INT || vm->loc[idx].tag != MBCC_TAG_INT) { vm->deopt = 1; return; }\n"
+"    x = mbcc_l_i32(vm->loc[idx]);\n"
+"    r = (int64_t)x + (int64_t)mbcc_l_i32(b);\n"
+"    if (r < (-2147483647 - 1) || r > 2147483647) { vm->deopt = 1; return; }\n"
+"    vm->loc[idx] = mbcc_i32((int32_t)r);\n"
+"    vm->sp--;\n"
+"}\n"
+"static void mbcc_op_post_inc(mbcc_vm *vm)\n"
+"{\n"
+"    mbcc_val v; int32_t x;\n"
+"    if (vm->sp <= 0) { vm->deopt = 1; return; }\n"
+"    v = vm->st[vm->sp - 1];\n"
+"    if (v.tag != MBCC_TAG_INT) { vm->deopt = 1; return; }\n"
+"    x = mbcc_l_i32(v);\n"
+"    if (x == 2147483647) { vm->deopt = 1; return; }\n"
+"    mbcc_push(vm, v); /* old value below */\n"
+"    vm->st[vm->sp - 1] = mbcc_i32(x + 1); /* new value on top */\n"
+"}\n"
+"static void mbcc_op_post_dec(mbcc_vm *vm)\n"
+"{\n"
+"    mbcc_val v; int32_t x;\n"
+"    if (vm->sp <= 0) { vm->deopt = 1; return; }\n"
+"    v = vm->st[vm->sp - 1];\n"
+"    if (v.tag != MBCC_TAG_INT) { vm->deopt = 1; return; }\n"
+"    x = mbcc_l_i32(v);\n"
+"    if (x == (-2147483647 - 1)) { vm->deopt = 1; return; }\n"
+"    mbcc_push(vm, v); /* old value below */\n"
+"    vm->st[vm->sp - 1] = mbcc_i32(x - 1); /* new value on top */\n"
+"}\n"
+"\n"
+"/* guarded binary int ops (a OP b with exact JS int32 fast-path guards) */\n"
+"static int mbcc_bin(mbcc_vm *vm, int32_t *a, int32_t *b)\n"
+"{\n"
+"    mbcc_val vb, va;\n"
+"    if (vm->sp < 2) { vm->deopt = 1; return 0; }\n"
+"    vb = vm->st[vm->sp - 1]; va = vm->st[vm->sp - 2];\n"
+"    if (va.tag != MBCC_TAG_INT || vb.tag != MBCC_TAG_INT) { vm->deopt = 1; return 0; }\n"
+"    *a = mbcc_l_i32(va); *b = mbcc_l_i32(vb);\n"
+"    vm->sp -= 2;\n"
+"    return 1;\n"
+"}\n"
+"static void mbcc_op_checked_add(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b; int64_t r;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    r = (int64_t)a + (int64_t)b;\n"
+"    if (r < (-2147483647 - 1) || r > 2147483647) { vm->deopt = 1; return; }\n"
+"    mbcc_push(vm, mbcc_i32((int32_t)r));\n"
+"}\n"
+"static void mbcc_op_checked_sub(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b; int64_t r;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    r = (int64_t)a - (int64_t)b;\n"
+"    if (r < (-2147483647 - 1) || r > 2147483647) { vm->deopt = 1; return; }\n"
+"    mbcc_push(vm, mbcc_i32((int32_t)r));\n"
+"}\n"
+"static void mbcc_op_checked_mul(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b; int64_t r;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    r = (int64_t)a * (int64_t)b;\n"
+"    if (r < (-2147483647 - 1) || r > 2147483647) { vm->deopt = 1; return; }\n"
+"    if (r == 0 && (a | b) < 0) { vm->deopt = 1; return; } /* -0 */\n"
+"    mbcc_push(vm, mbcc_i32((int32_t)r));\n"
+"}\n"
+"static void mbcc_op_checked_mod(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    if (a < 0 || b <= 0) { vm->deopt = 1; return; }\n"
+"    mbcc_push(vm, mbcc_i32(a % b));\n"
+"}\n"
+"static void mbcc_op_checked_lt(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    mbcc_push(vm, mbcc_tagged(MBCC_TAG_BOOL, a < b ? 1u : 0u));\n"
+"}\n"
+"static void mbcc_op_lte(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    mbcc_push(vm, mbcc_tagged(MBCC_TAG_BOOL, a <= b ? 1u : 0u));\n"
+"}\n"
+"static void mbcc_op_gt(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    mbcc_push(vm, mbcc_tagged(MBCC_TAG_BOOL, a > b ? 1u : 0u));\n"
+"}\n"
+"static void mbcc_op_gte(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    mbcc_push(vm, mbcc_tagged(MBCC_TAG_BOOL, a >= b ? 1u : 0u));\n"
+"}\n"
+"static void mbcc_op_eq(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    mbcc_push(vm, mbcc_tagged(MBCC_TAG_BOOL, a == b ? 1u : 0u));\n"
+"}\n"
+"static void mbcc_op_neq(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    mbcc_push(vm, mbcc_tagged(MBCC_TAG_BOOL, a != b ? 1u : 0u));\n"
+"}\n"
+"static void mbcc_op_strict_eq(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    mbcc_push(vm, mbcc_tagged(MBCC_TAG_BOOL, a == b ? 1u : 0u));\n"
+"}\n"
+"static void mbcc_op_strict_neq(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    mbcc_push(vm, mbcc_tagged(MBCC_TAG_BOOL, a != b ? 1u : 0u));\n"
+"}\n"
+"static void mbcc_op_shl(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    mbcc_push(vm, mbcc_i32((int32_t)((uint32_t)a << (b & 31))));\n"
+"}\n"
+"static void mbcc_op_sar(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    mbcc_push(vm, mbcc_i32(a >> (b & 31)));\n"
+"}\n"
+"static void mbcc_op_shr(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b; uint32_t r;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    r = (uint32_t)a >> (b & 31);\n"
+"    if (r > 2147483647u) { vm->deopt = 1; return; }\n"
+"    mbcc_push(vm, mbcc_i32((int32_t)r));\n"
+"}\n"
+"static void mbcc_op_and(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    mbcc_push(vm, mbcc_i32(a & b));\n"
+"}\n"
+"static void mbcc_op_xor(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    mbcc_push(vm, mbcc_i32(a ^ b));\n"
+"}\n"
+"static void mbcc_op_or(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b;\n"
+"    if (!mbcc_bin(vm, &a, &b)) return;\n"
+"    mbcc_push(vm, mbcc_i32(a | b));\n"
+"}\n"
+"static void mbcc_op_neg(mbcc_vm *vm)\n"
+"{\n"
+"    mbcc_val v; int32_t a;\n"
+"    if (vm->sp <= 0) { vm->deopt = 1; return; }\n"
+"    v = mbcc_pop(vm);\n"
+"    if (v.tag != MBCC_TAG_INT) { vm->deopt = 1; return; }\n"
+"    a = mbcc_l_i32(v);\n"
+"    if (a == 0 || a == (-2147483647 - 1)) { vm->deopt = 1; return; }\n"
+"    mbcc_push(vm, mbcc_i32(-a));\n"
+"}\n"
+"static void mbcc_op_bitnot(mbcc_vm *vm)\n"
+"{\n"
+"    mbcc_val v;\n"
+"    if (vm->sp <= 0) { vm->deopt = 1; return; }\n"
+"    v = mbcc_pop(vm);\n"
+"    if (v.tag != MBCC_TAG_INT) { vm->deopt = 1; return; }\n"
+"    mbcc_push(vm, mbcc_i32(~mbcc_l_i32(v)));\n"
+"}\n"
+"static void mbcc_op_lnot(mbcc_vm *vm)\n"
+"{\n"
+"    mbcc_val v; int truth;\n"
+"    if (vm->sp <= 0) { vm->deopt = 1; return; }\n"
+"    v = mbcc_pop(vm);\n"
+"    if (!mbcc_truthy_checked(v, &truth)) { vm->deopt = 1; return; }\n"
+"    mbcc_push(vm, mbcc_tagged(MBCC_TAG_BOOL, truth ? 0u : 1u));\n"
+"}\n"
+"static int mbcc_cond_pop(mbcc_vm *vm, int *truth)\n"
+"{\n"
+"    mbcc_val v;\n"
+"    if (vm->sp <= 0) { vm->deopt = 1; return 0; }\n"
+"    v = mbcc_pop(vm);\n"
+"    if (!mbcc_truthy_checked(v, truth)) { vm->deopt = 1; return 0; }\n"
+"    return 1;\n"
+"}\n"
+"static int mbcc_op_checked_if_false(mbcc_vm *vm) /* taken when falsy */\n"
+"{\n"
+"    int truth = 0;\n"
+"    if (!mbcc_cond_pop(vm, &truth)) return 0;\n"
+"    return !truth;\n"
+"}\n"
+"static int mbcc_op_if_true(mbcc_vm *vm)\n"
+"{\n"
+"    int truth = 0;\n"
+"    if (!mbcc_cond_pop(vm, &truth)) return 0;\n"
+"    return truth;\n"
+"}\n"
+"static void mbcc_op_checked_return(mbcc_vm *vm)\n"
+"{\n"
+"    mbcc_val v;\n"
+"    if (vm->sp <= 0) { vm->deopt = 1; return; }\n"
+"    v = mbcc_pop(vm);\n"
+"    if (!(v.tag == MBCC_TAG_INT || v.tag == MBCC_TAG_BOOL ||\n"
+"          v.tag == MBCC_TAG_NULL || v.tag == MBCC_TAG_UNDEFINED)) {\n"
+"        vm->deopt = 1; return;\n"
+"    }\n"
+"    vm->ret = v;\n"
+"    vm->halted = 1;\n"
+"}\n"
+"\n"
+"/* ---- untyped certified-subset ops (1..16, mb-lli.h) ---- */\n"
+"static int mbcc_untyped_truthy(mbcc_val v)\n"
+"{\n"
+"    if (v.tag == MBCC_TAG_INT) return mbcc_l_i32(v) != 0;\n"
+"    if (v.tag == MBCC_TAG_BOOL) return (int)v.u != 0;\n"
+"    if (v.tag == MBCC_TAG_NULL || v.tag == MBCC_TAG_UNDEFINED) return 0;\n"
+"    return v.u != 0;\n"
+"}\n"
+"static void mbcc_op_inc_loc(mbcc_vm *vm, int idx)\n"
+"{\n"
+"    int32_t v = mbcc_l_i32(vm->loc[idx]);\n"
+"    vm->loc[idx] = mbcc_i32((int32_t)((uint32_t)v + 1u));\n"
+"}\n"
+"static void mbcc_op_add(mbcc_vm *vm)\n"
+"{\n"
+"    mbcc_val b = mbcc_pop(vm), a = mbcc_pop(vm);\n"
+"    mbcc_push(vm, mbcc_i32((int32_t)((uint32_t)a.u + (uint32_t)b.u)));\n"
+"}\n"
+"static void mbcc_op_sub(mbcc_vm *vm)\n"
+"{\n"
+"    mbcc_val b = mbcc_pop(vm), a = mbcc_pop(vm);\n"
+"    mbcc_push(vm, mbcc_i32((int32_t)((uint32_t)a.u - (uint32_t)b.u)));\n"
+"}\n"
+"static void mbcc_op_mul(mbcc_vm *vm)\n"
+"{\n"
+"    mbcc_val b = mbcc_pop(vm), a = mbcc_pop(vm);\n"
+"    mbcc_push(vm, mbcc_i32((int32_t)((uint32_t)a.u * (uint32_t)b.u)));\n"
+"}\n"
+"static void mbcc_op_mod(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b;\n"
+"    b = mbcc_l_i32(mbcc_pop(vm));\n"
+"    a = mbcc_l_i32(mbcc_pop(vm));\n"
+"    if (b == 0) mbcc_push(vm, mbcc_tagged(MBCC_TAG_UNDEFINED, 0));\n"
+"    else mbcc_push(vm, mbcc_i32(a % b));\n"
+"}\n"
+"static void mbcc_op_lt(mbcc_vm *vm)\n"
+"{\n"
+"    int32_t a, b;\n"
+"    b = mbcc_l_i32(mbcc_pop(vm));\n"
+"    a = mbcc_l_i32(mbcc_pop(vm));\n"
+"    mbcc_push(vm, mbcc_tagged(MBCC_TAG_BOOL, a < b ? 1u : 0u));\n"
+"}\n"
+"static void mbcc_op_return(mbcc_vm *vm)\n"
+"{\n"
+"    vm->ret = mbcc_pop(vm);\n"
+"    vm->halted = 1;\n"
+"}\n"
+"static void mbcc_op_nop(mbcc_vm *vm) { (void)vm; }\n"
+"static int mbcc_op_if_false(mbcc_vm *vm)\n"
+"{\n"
+"    mbcc_val v = mbcc_pop(vm);\n"
+"    return !mbcc_untyped_truthy(v);\n"
+"}\n"
+"\n"
+"/* ---- MochiLLI opcode mnemonics (mb-lli.h / MBCC_OP_*) ---- */\n"
+"#define MBCC_OP_checked_nop()        mbcc_op_checked_nop(vm)\n"
+"#define MBCC_OP_push_i32(v)          mbcc_op_push_i32(vm, (v))\n"
+"#define MBCC_OP_undefined()          mbcc_op_undefined(vm)\n"
+"#define MBCC_OP_null()               mbcc_op_null(vm)\n"
+"#define MBCC_OP_true()               mbcc_op_true(vm)\n"
+"#define MBCC_OP_false()              mbcc_op_false(vm)\n"
+"#define MBCC_OP_drop()               mbcc_op_drop(vm)\n"
+"#define MBCC_OP_dup()                mbcc_op_dup(vm)\n"
+"#define MBCC_OP_get_loc(n)           mbcc_op_get_loc(vm, (n))\n"
+"#define MBCC_OP_put_loc(n)           mbcc_op_put_loc(vm, (n))\n"
+"#define MBCC_OP_set_loc(n)           mbcc_op_set_loc(vm, (n))\n"
+"#define MBCC_OP_get_arg(n)           mbcc_op_get_arg(vm, (n))\n"
+"#define MBCC_OP_put_arg(n)           mbcc_op_put_arg(vm, (n))\n"
+"#define MBCC_OP_set_arg(n)           mbcc_op_set_arg(vm, (n))\n"
+"#define MBCC_OP_get_loc_check(n)     mbcc_op_get_loc_check(vm, (n))\n"
+"#define MBCC_OP_put_loc_check(n)     mbcc_op_put_loc_check(vm, (n))\n"
+"#define MBCC_OP_put_loc_check_init(n) mbcc_op_put_loc_check_init(vm, (n))\n"
+"#define MBCC_OP_set_loc_uninit(n)    mbcc_op_set_loc_uninit(vm, (n))\n"
+"#define MBCC_OP_checked_inc_loc(n)   mbcc_op_checked_inc_loc(vm, (n))\n"
+"#define MBCC_OP_dec_loc(n)           mbcc_op_dec_loc(vm, (n))\n"
+"#define MBCC_OP_add_loc(n)           mbcc_op_add_loc(vm, (n))\n"
+"#define MBCC_OP_post_inc()           mbcc_op_post_inc(vm)\n"
+"#define MBCC_OP_post_dec()           mbcc_op_post_dec(vm)\n"
+"#define MBCC_OP_checked_add()        mbcc_op_checked_add(vm)\n"
+"#define MBCC_OP_checked_sub()        mbcc_op_checked_sub(vm)\n"
+"#define MBCC_OP_checked_mul()        mbcc_op_checked_mul(vm)\n"
+"#define MBCC_OP_checked_mod()        mbcc_op_checked_mod(vm)\n"
+"#define MBCC_OP_checked_lt()         mbcc_op_checked_lt(vm)\n"
+"#define MBCC_OP_lte()                mbcc_op_lte(vm)\n"
+"#define MBCC_OP_gt()                 mbcc_op_gt(vm)\n"
+"#define MBCC_OP_gte()                mbcc_op_gte(vm)\n"
+"#define MBCC_OP_eq()                 mbcc_op_eq(vm)\n"
+"#define MBCC_OP_neq()                mbcc_op_neq(vm)\n"
+"#define MBCC_OP_strict_eq()          mbcc_op_strict_eq(vm)\n"
+"#define MBCC_OP_strict_neq()         mbcc_op_strict_neq(vm)\n"
+"#define MBCC_OP_shl()                mbcc_op_shl(vm)\n"
+"#define MBCC_OP_sar()                mbcc_op_sar(vm)\n"
+"#define MBCC_OP_shr()                mbcc_op_shr(vm)\n"
+"#define MBCC_OP_and()                mbcc_op_and(vm)\n"
+"#define MBCC_OP_xor()                mbcc_op_xor(vm)\n"
+"#define MBCC_OP_or()                 mbcc_op_or(vm)\n"
+"#define MBCC_OP_neg()                mbcc_op_neg(vm)\n"
+"#define MBCC_OP_bitnot()             mbcc_op_bitnot(vm)\n"
+"#define MBCC_OP_lnot()               mbcc_op_lnot(vm)\n"
+"#define MBCC_OP_nop()                mbcc_op_nop(vm)\n"
+"#define MBCC_OP_inc_loc(n)           mbcc_op_inc_loc(vm, (n))\n"
+"#define MBCC_OP_add()                mbcc_op_add(vm)\n"
+"#define MBCC_OP_sub()                mbcc_op_sub(vm)\n"
+"#define MBCC_OP_mul()                mbcc_op_mul(vm)\n"
+"#define MBCC_OP_mod()                mbcc_op_mod(vm)\n"
+"#define MBCC_OP_lt()                 mbcc_op_lt(vm)\n"
+"#define MBCC_OP_if_false(L)          do { if (mbcc_op_if_false(vm)) goto L; } while (0)\n"
+"#define MBCC_OP_return()             do { mbcc_op_return(vm); goto L_mbcc_exit; } while (0)\n"
+"#define MBCC_OP_goto(L)              do { goto L; } while (0)\n"
+"#define MBCC_OP_if_true(L)           do { if (mbcc_op_if_true(vm)) goto L; } while (0)\n"
+"#define MBCC_OP_checked_if_false(L)  do { if (mbcc_op_checked_if_false(vm)) goto L; } while (0)\n"
+"#define MBCC_OP_checked_return()     do { mbcc_op_checked_return(vm); goto L_mbcc_exit; } while (0)\n"
+"#define MBCC_OP_GUARD()              do { if (vm->deopt) goto L_mbcc_deopt; } while (0)\n"
+"\n", fo);
+    (void)pure;
+}
+
+/* ---- per-function emission ------------------------------------------- */
+
+static int mbcc_lli_lowerable(const MbccFn *f, unsigned char *is_target)
+{
+    size_t off = 0;
+
+    if (!f->lli || f->lli_len == 0)
+        return 0;
+    memset(is_target, 0, f->lli_len + 1);
+    while (off < f->lli_len) {
+        uint8_t op = f->lli[off];
+        const MbccLliOpInfo *oi;
+        if (op == 0 || op >= MB_LLI_OP_COUNT)
+            return 0;
+        oi = &mbcc_lli_ops[op];
+        if (oi->size == 0 || off + oi->size > f->lli_len)
+            return 0;
+        if (oi->fmt == MBCC_FMT_I32REL && op != MB_LLI_OP_push_i32) {
+            int32_t rel = mbcc_rd_i32(f->lli + off + 1);
+            int64_t target = (int64_t)off + 5 + rel;
+            if (target < 0 || (size_t)target >= f->lli_len)
+                return 0;
+            is_target[target] = 1;
+        }
+        off += oi->size;
+    }
+    return 1;
+}
+
+static void mbcc_emit_native_fn(FILE *fo, const MbccFn *f,
+                                const unsigned char *is_target)
+{
+    size_t off = 0;
+
+    fprintf(fo,
+"\n/*  .func %s  ; args=%u vars=%u stack=%u  [MochiLLI tier 0a -> native C] */\n"
+"static int %s(mbcc_vm *vm)\n"
+"{\n"
+"    goto L_0000;\n",
+            f->name, (unsigned)f->arg_count, (unsigned)f->var_count,
+            (unsigned)f->stack_size, f->name);
+
+    while (off < f->lli_len) {
+        uint8_t op = f->lli[off];
+        const MbccLliOpInfo *oi = &mbcc_lli_ops[op];
+        const char *mn = oi->name;
+
+        if (off == 0 || is_target[off])
+            fprintf(fo, "L_%04lu:\n", (unsigned long)off);
+        fprintf(fo, "    /* %04lu */  ", (unsigned long)off);
+        switch (oi->fmt) {
+        case MBCC_FMT_I32REL:
+            if (op == MB_LLI_OP_push_i32) {
+                fprintf(fo, "MBCC_OP_push_i32(%d);", mbcc_rd_i32(f->lli + off + 1));
+            } else {
+                int32_t rel = mbcc_rd_i32(f->lli + off + 1);
+                size_t target = (size_t)((int64_t)off + 5 + rel);
+                fprintf(fo, "MBCC_OP_%s(L_%04lu);", mn, (unsigned long)target);
+            }
+            break;
+        case MBCC_FMT_U16:
+            fprintf(fo, "MBCC_OP_%s(%u);", mn,
+                    (unsigned)mbcc_rd_u16(f->lli + off + 1));
+            break;
+        case MBCC_FMT_U8:
+            fprintf(fo, "MBCC_OP_%s(%u);", mn, (unsigned)f->lli[off + 1]);
+            break;
+        default:
+            if (op == MB_LLI_OP_checked_return)
+                fprintf(fo, "MBCC_OP_checked_return();");
+            else
+                fprintf(fo, "MBCC_OP_%s();", mn);
+            break;
+        }
+        fprintf(fo, "   /* %s */\n", mn);
+        if (oi->checked && op != MB_LLI_OP_checked_return)
+            fprintf(fo, "    MBCC_OP_GUARD();\n");
+        off += oi->size;
+    }
+    fprintf(fo,
+"L_mbcc_exit:\n"
+"    return 1;\n"
+"L_mbcc_deopt:\n"
+"    return 0;\n"
+"}\n");
+}
+
+static void mbcc_emit_bc_listing(FILE *fo, const MbccFn *f)
+{
+    size_t pc = 0;
+
+    fprintf(fo,
+"\n/*  .func %s  ; args=%u vars=%u stack=%u bc=%lu  [bytecode image only]\n"
+" *  MochiLLI tier 0a cannot lower this body (calls/globals/objects/strings/\n"
+" *  floats/... or bytecode > %d bytes); it stays in mbcc_image for the\n"
+" *  engine's interpreter and JIT tiers. Engine bytecode listing:\n",
+            f->name, (unsigned)f->arg_count, (unsigned)f->var_count,
+            (unsigned)f->stack_size, (unsigned long)f->bc_len, MB_LLI_MAX_BC);
+    while (pc < f->bc_len) {
+        int op = f->bc[pc];
+        const MbccOpInfo *oi;
+        unsigned i;
+        if (op < 0 || op >= MBCC_OP_COUNT)
+            break;
+        oi = &mbcc_ops[op];
+        if (oi->size <= 0 || pc + oi->size > f->bc_len)
+            break;
+        fprintf(fo, " *  %04lu: %-18s", (unsigned long)pc, oi->name);
+        for (i = 1; i < oi->size; i++)
+            fprintf(fo, " %02x", f->bc[pc + i]);
+        fprintf(fo, "\n");
+        pc += oi->size;
+    }
+    fprintf(fo,
+" */\n"
+"static int %s(mbcc_vm *vm)\n"
+"{\n"
+"    (void)vm;\n"
+"    return 0; /* deopt: run this function from mbcc_image */\n"
+"}\n",
+            f->name);
+}
+
+static void mbcc_emit_image(FILE *fo, const uint8_t *img, size_t len)
+{
+    size_t i;
+    int col = 0;
+
+    fprintf(fo,
+"\n/* ---- .rodata: MBC1 bytecode image (AOT payload) ---- */\n"
+"const unsigned char mbcc_image[%lu] = {\n", (unsigned long)(len ? len : 1));
+    if (len == 0)
+        fprintf(fo, "    0x00 /* empty */\n");
+    for (i = 0; i < len; i++) {
+        if (i != 0)
+            fprintf(fo, ", ");
+        if (col == 0)
+            fprintf(fo, "\n    ");
+        fprintf(fo, "0x%02x", img[i]);
+        if (++col == 12)
+            col = 0;
+    }
+    if (len != 0)
+        fprintf(fo, "\n");
+    fprintf(fo,
+"};\n"
+"const unsigned long mbcc_image_len = %lu;\n"
+"#define MBCC_IMAGE_LEN %luul\n",
+            (unsigned long)len, (unsigned long)len);
+}
+
+static void mbcc_emit_descriptor(FILE *fo, const char *cname,
+                                 const MbccList *ls, int lowered)
+{
+    int i;
+
+    fprintf(fo,
+"\n/* ---- mbcc_module descriptor (MBABI1-style AOT payload record) ---- */\n"
+"typedef struct mbcc_entry {\n"
+"    const char *name;      /* .mbcc function symbol */\n"
+"    int         kind;      /* 1 = native MochiLLI lowering, 0 = image only */\n"
+"    int         arg_count;\n"
+"    int         var_count;\n"
+"    int         stack_size;\n"
+"    unsigned int bc_len;\n"
+"    int (*fn)(mbcc_vm *vm);\n"
+"} mbcc_entry;\n"
+"\n"
+"const mbcc_entry mbcc_entries[%d] = {\n", ls->count ? ls->count : 1);
+    if (ls->count == 0)
+        fprintf(fo, "    { 0, 0, 0, 0, 0, 0, 0 }\n");
+    for (i = 0; i < ls->count; i++) {
+        const MbccFn *f = &ls->fn[i];
+        int native = (f->lli && f->lli_len > 0 && f->lli_len < MB_LLI_MAX_BC) ? 1 : 0;
+        fprintf(fo,
+"    { \"%s\", %d, %d, %d, %d, %lu, %s }%s\n",
+                f->name, native, (int)f->arg_count, (int)f->var_count,
+                (int)f->stack_size, (unsigned long)f->bc_len, f->name,
+                i + 1 < ls->count ? "," : "");
+    }
+    fprintf(fo,
+"};\n"
+"const char *const mbcc_module_name = \"%s\";\n"
+"const char *const mbcc_abi = MBCC_ABI;\n"
+"const int mbcc_func_count = %d;\n"
+"const int mbcc_lowered_count = %d;\n"
+"const unsigned long mbcc_entry_count = %lu;\n",
+            cname, ls->count, lowered,
+            (unsigned long)(ls->count ? ls->count : 1));
+}
+
+static void mbcc_emit_main(FILE *fo, const char *cname)
+{
+    fputs("\n/* ---- optional entry point ----\n"
+" *   -DMBCC_MAIN -DMBCC_ENGINE : engine AOT binary (needs mbjs-libc.h +\n"
+" *                               libmochiberry at link time)\n"
+" *   -DMBCC_MAIN               : standalone MochiLLI runner, calls a\n"
+" *                               lowered function natively (no engine) */\n"
+"#ifdef MBCC_MAIN\n"
+"#include <string.h>\n"
+"#ifdef MBCC_ENGINE\n"
+"#include \"mbjs-libc.h\"\n"
+"int main(int argc, char **argv)\n"
+"{\n"
+"    MBJSRuntime *rt = MBJS_NewRuntime();\n"
+"    MBJSContext *ctx;\n"
+"    int r;\n"
+"    if (!rt)\n"
+"        return 1;\n"
+"    mbjs_std_init_handlers(rt);\n"
+"    ctx = MBJS_NewContext(rt);\n"
+"    if (!ctx) {\n"
+"        MBJS_FreeRuntime(rt);\n"
+"        return 1;\n"
+"    }\n"
+"    mbjs_std_add_helpers(ctx, argc, argv);\n"
+"    mbjs_std_eval_binary(ctx, mbcc_image, mbcc_image_len, 0);\n"
+"    r = mbjs_std_loop(ctx);\n"
+"    if (r)\n"
+"        mbjs_std_dump_error(ctx);\n"
+"    mbjs_std_free_handlers(rt);\n"
+"    MBJS_FreeContext(ctx);\n"
+"    MBJS_FreeRuntime(rt);\n"
+"    return r ? 1 : 0;\n"
+"}\n"
+"#else /* standalone MochiLLI runner */\n"
+"#include <stdio.h>\n"
+"#include <stdlib.h>\n"
+"int main(int argc, char **argv)\n"
+"{\n"
+"    mbcc_vm vm;\n"
+"    const mbcc_entry *e;\n"
+"    int idx, i;\n"
+"    memset(&vm, 0, sizeof(vm));\n"
+"    if (argc < 2) {\n"
+"        printf(\"mbcc @%s : %d function(s), %d lowered to native C\\n\",\n"
+"               mbcc_module_name, (int)mbcc_func_count, (int)mbcc_lowered_count);\n"
+"        for (i = 0; i < (int)mbcc_entry_count; i++)\n"
+"            printf(\"  [%d] %-12s %s args=%d vars=%d bc=%u\\n\", i,\n"
+"                   mbcc_entries[i].name,\n"
+"                   mbcc_entries[i].kind ? \"native-mlli\" : \"image-only \",\n"
+"                   mbcc_entries[i].arg_count, mbcc_entries[i].var_count,\n"
+"                   mbcc_entries[i].bc_len);\n"
+"        printf(\"usage: %s <func-index> [int args...]\\n\", argv[0]);\n"
+"        return 2;\n"
+"    }\n"
+"    idx = atoi(argv[1]);\n"
+"    if (idx < 0 || idx >= (int)mbcc_entry_count) {\n"
+"        fprintf(stderr, \"mbcc: function index %d out of range\\n\", idx);\n"
+"        return 2;\n"
+"    }\n"
+"    e = &mbcc_entries[idx];\n"
+"    if (!e->fn || !e->kind) {\n"
+"        fprintf(stderr, \"mbcc: %s has no native MochiLLI lowering (image-only)\\n\",\n"
+"                e->name);\n"
+"        return 1;\n"
+"    }\n"
+"    vm.nloc = e->arg_count + e->var_count;\n"
+"    if (vm.nloc > MBCC_MAX_LOCALS) {\n"
+"        fprintf(stderr, \"mbcc: too many locals\\n\");\n"
+"        return 1;\n"
+"    }\n"
+"    for (i = 0; i < MBCC_MAX_LOCALS; i++) {\n"
+"        vm.loc[i].u = 0;\n"
+"        vm.loc[i].tag = MBCC_TAG_UNDEFINED;\n"
+"    }\n"
+"    for (i = 0; i < e->arg_count && 2 + i < argc; i++)\n"
+"        vm.loc[i] = mbcc_i32((int32_t)strtol(argv[2 + i], NULL, 0));\n"
+"    if (!e->fn(&vm) || vm.deopt) {\n"
+"        fprintf(stderr, \"mbcc: %s deoptimized (%s)\\n\", e->name,\n"
+"                vm.error ? vm.error : \"slow path needed\");\n"
+"        return 1;\n"
+"    }\n"
+"    if (vm.ret.tag == MBCC_TAG_INT)\n"
+"        printf(\"%d\\n\", mbcc_l_i32(vm.ret));\n"
+"    else if (vm.ret.tag == MBCC_TAG_BOOL)\n"
+"        printf(\"%s\\n\", vm.ret.u ? \"true\" : \"false\");\n"
+"    else if (vm.ret.tag == MBCC_TAG_NULL)\n"
+"        printf(\"null\\n\");\n"
+"    else\n"
+"        printf(\"undefined\\n\");\n"
+"    return 0;\n"
+"}\n"
+"#endif /* MBCC_ENGINE */\n"
+"#endif /* MBCC_MAIN */\n"
+"/*===------------------------------ end of .mbcc -------------------------===*/\n", fo);
+    (void)cname;
+}
+
+int mbcc_emit_function(MBJSContext *ctx, FILE *fo, MBJSValue obj,
+                       const char *filename, const char *cname)
+{
+    MbccList ls;
+    uint8_t *img = NULL;
+    size_t img_len = 0;
+    unsigned char *targets = NULL;
+    int i, lowered = 0;
+    const char *mod = cname && *cname ? cname : "module";
+
+    memset(&ls, 0, sizeof(ls));
+    mbcc_walk(ctx, obj, &ls, 0);
+
+    img = MBJS_WriteObject(ctx, &img_len, obj, MBJS_WRITE_OBJ_BYTECODE);
+    if (!img) {
+        mbjs_std_dump_error(ctx);
+        free(ls.fn);
+        return -1;
+    }
+    targets = (unsigned char *)malloc((size_t)MB_LLI_MAX_BC + 2);
+    if (!targets) {
+        mbjs_free(ctx, img);
+        free(ls.fn);
+        return -1;
+    }
+    for (i = 0; i < ls.count; i++) {
+        if (ls.fn[i].lli && ls.fn[i].lli_len < MB_LLI_MAX_BC &&
+            mbcc_lli_lowerable(&ls.fn[i], targets))
+            lowered++;
+    }
+
+    mbcc_emit_preamble(fo, filename ? filename : "<script>", mod, &ls,
+                       img_len, lowered, lowered == ls.count);
+    for (i = 0; i < ls.count; i++) {
+        if (ls.fn[i].lli && ls.fn[i].lli_len < MB_LLI_MAX_BC &&
+            mbcc_lli_lowerable(&ls.fn[i], targets))
+            mbcc_emit_native_fn(fo, &ls.fn[i], targets);
+        else
+            mbcc_emit_bc_listing(fo, &ls.fn[i]);
+    }
+    mbcc_emit_image(fo, img, img_len);
+    mbcc_emit_descriptor(fo, mod, &ls, lowered);
+    mbcc_emit_main(fo, mod);
+
+    for (i = 0; i < ls.count; i++)
+        free(ls.fn[i].lli);
+    free(ls.fn);
+    free(targets);
+    mbjs_free(ctx, img);
+    return 0;
+}

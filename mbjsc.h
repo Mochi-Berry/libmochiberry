@@ -50,6 +50,7 @@ typedef enum {
     OUTPUT_C_MAIN,
     OUTPUT_RAW,
     OUTPUT_JIT,
+    OUTPUT_MBCC, /* .mbcc: MochiBerry Compiled Code (compilable C99 listing) */
 } OutputTypeEnum;
 
 /* Code-generation backend. `-o` (the ordinary form) selects the built-in
@@ -115,6 +116,10 @@ void output_object_code(MBJSContext *ctx, FILE *fo, MBJSValue obj,
 /* ---- pseudo-C backend (mbjsc-pseudo.c) -------------------------------- */
 void pseudo_emit_function(MBJSContext *ctx, FILE *fo, MBJSValue fn,
                            const char *filename, const char *cname);
+
+/* ---- .mbcc backend (mbcc.c) ------------------------------------------ */
+int mbcc_emit_function(MBJSContext *ctx, FILE *fo, MBJSValue fn,
+                       const char *filename, const char *cname);
 
 /* ---- module loader (mbjsc-module.c) ---------------------------------- */
 void find_unique_cname(char *cname, size_t cname_size);

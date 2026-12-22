@@ -102,6 +102,73 @@ The AOT binary embeds the app's bytecode and the engine, so it is a real
 standalone executable — the same JS runs identically in the interpreter
 and in the compiled binary (`make bench` proves the results agree).
 
+## MochiVM — `mbvm`, the `.mbc` bytecode runner
+
+`mbvm` runs **only** `.mbc` bytecode images (`mbjsc -b -o app.mbc app.js`);
+other inputs are rejected with a hint. `make mbvm` builds it.
+
+```sh
+mbjsc -b -o app.mbc app.js
+mbvm app.mbc                     # bytecode image (interpreter + tier 0)
+mbvm --jit app.mbc               # JIT tier: TurboJet whole-program + MochiLLI
+mbvm --aot app.mbc               # AOT image: runtime JIT tiers off
+mbvm --isolated a.mbc b.mbc      # own runtime/arena/context per module
+mbvm --no-isolated a.mbc b.mbc   # shared runtime/context + host modules
+```
+
+- `--jit` forces the whole-program TurboJet hook on (`MBJS_TURBO_WHOLE=1`);
+  `--aot` runs the precompiled image with `MBJS_TURBO_WHOLE=0` so only the
+  interpreter and MochiLLI tier 0 run. `--aot` and `--jit` are mutually
+  exclusive.
+- `--isolated` gives every `.mbc` its own arena, runtime and context and does
+  not install the host module loader; `--no-isolated` (default) shares one
+  runtime/context across all inputs, so globals set by `a.mbc` are visible to
+  `b.mbc`, and host modules are loadable.
+- `--mochilli[=full|off|auto]` / `--no-mochilli`, `--mem-limit N`, `--stack N`,
+  `--superset NAME` and `--no-await` work as before; the arena is still audited
+  for leaked handles at exit.
+
+## `.mbcc` — MochiBerry Compiled Code
+
+`mbjsc --mbcc -o app.mbcc app.js` emits the assembled form of the program
+**before** any binary is produced: a C99 translation unit styled as a mixed
+assembly listing (MLIR-like module/type records, C--/LLVM basic blocks) that
+is ready to be compiled by `gcc`, `clang`, `mcc` or `mochicc`.
+
+```sh
+mbjsc --mbcc -o app.mbcc app.js
+
+# object or standalone MochiLLI-native runner (no engine needed)
+gcc -x c -c app.mbcc -o app.o
+gcc -x c -DMBCC_MAIN -O2 app.mbcc -o app && ./app 1 1000000
+
+# engine AOT binary (bytecode image + libmochiberry)
+gcc -x c -DMBCC_MAIN -DMBCC_ENGINE -I. app.mbcc <engine sources> -lm -o app-aot
+```
+
+What a `.mbcc` carries:
+
+- **MLIR-ish header**: `mbcc.module @name { mbcc.func ... mbcc.tier0 ... }`
+  (ABI `MBCC1` / `MBABI1`, image size, per-function args/vars/stack).
+- **Per-function assembly**: every function that **MochiLLI** (`mb-lli.h`)
+  can lower is emitted as native C code using the MochiLLI opcode mnemonics
+  (`MBCC_OP_checked_add()`, `MBCC_OP_get_loc_check(2)`, `MBCC_OP_goto(L_0023)`)
+  with basic-block labels and a `MBCC_OP_GUARD()` deopt edge; the guard/overflow/
+  `-0`/TDZ semantics mirror `mb-lli.c`. Functions outside the subset get a
+  bytecode listing in comments plus an image-only stub.
+- **Embedded MBC1 image** (`mbcc_image[]`): the AOT bytecode payload the engine
+  executes; `mbcc_entries[]` records each function (name, native or image-only,
+  args, vars, bytecode length).
+- **Optional entry point**: `-DMBCC_MAIN -DMBCC_ENGINE` builds the engine AOT
+  binary via `mbjs_std_eval_binary`; `-DMBCC_MAIN` alone builds the standalone
+  runner that calls a lowered function natively (`./app <func-index> [int args...]`),
+  which is how the compiled MochiLLI functions are verified against the
+  interpreter (e.g. `acc(1000000) = 256782`).
+
+Tests: `sh tests/test_mbcc_mbvm.sh` covers emission, the gcc/clang/mcc/mochicc
+compile matrix, mbvm `.mbc`-only input, JIT/AOT parity, MochiLLI mode parity and
+isolated vs non-isolated runs.
+
 ## JIT — native speed when you want it
 
 `mbjs-jit` adds a **pluggable JIT tier** on top of the interpreter without

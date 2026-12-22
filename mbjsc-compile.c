@@ -239,7 +239,12 @@ void compile_file(MBJSContext *ctx, FILE *fo,
     }
 
     mbjs_free(ctx, buf);
-    if (output_type == OUTPUT_C && backend == BACKEND_PSEUDO_C) {
+    if (output_type == OUTPUT_MBCC) {
+        /* .mbcc: MochiBerry Compiled Code - compilable C99 assembly/IR
+         * listing + native MochiLLI lowering + embedded MBC1 image. */
+        if (mbcc_emit_function(ctx, fo, obj, filename, c_name) != 0)
+            exit(1);
+    } else if (output_type == OUTPUT_C && backend == BACKEND_PSEUDO_C) {
         pseudo_emit_function(ctx, fo, obj, filename, c_name);
     } else {
         output_object_code(ctx, fo, obj, c_name, false);

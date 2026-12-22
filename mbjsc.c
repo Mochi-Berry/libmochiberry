@@ -91,6 +91,9 @@ void help(void)
            "\n"
            "options are:\n"
            "-b          output raw bytecode instead of C code\n"
+           "--mbcc      output .mbcc (MochiBerry Compiled Code): compilable\n"
+           "            C99 assembly/IR listing aligned with MochiLLI\n"
+           "            (gcc/clang/mcc/mochicc) + embedded MBC1 image\n"
            "-e          output main() and bytecode in a C file\n"
            "-j          output a JIT launcher C file (JIT-compiles at startup)\n"
            "-o output   set the output filename (built-in pseudo-C backend)\n"
@@ -248,6 +251,10 @@ int main(int argc, char **argv)
             }
             if (opt == 'j') {
                 output_type = OUTPUT_JIT;
+                continue;
+            }
+            if (!strcmp(longopt, "mbcc")) {
+                output_type = OUTPUT_MBCC;
                 continue;
             }
             if (opt == 'o') {
@@ -441,8 +448,12 @@ int main(int argc, char **argv)
                 "info is emitted); use -O9 for debuggable output\n",
                 opt_level);
 
-    if (!out_filename)
-        out_filename = (backend == BACKEND_LLVM) ? "out.o" : "out.c";
+    if (!out_filename) {
+        if (output_type == OUTPUT_MBCC)
+            out_filename = "out.mbcc";
+        else
+            out_filename = (backend == BACKEND_LLVM) ? "out.o" : "out.c";
+    }
     llvm_out_path = out_filename;
 
     mbjs__pstrcpy(cfilename, sizeof(cfilename), out_filename);
@@ -469,7 +480,7 @@ int main(int argc, char **argv)
     /* loader for ES6 modules */
     MBJS_SetModuleLoaderFunc(rt, NULL, jsc_module_loader, NULL);
 
-    if (output_type != OUTPUT_RAW && fo) {
+    if (output_type != OUTPUT_RAW && output_type != OUTPUT_MBCC && fo) {
         fprintf(fo, "/* File generated automatically by the MochiBerry compiler. */\n");
         if (superset && *superset && strcmp(superset, MBJS_SUPERSET_DEFAULT))
             fprintf(fo, "/* superset: %s */\n", superset);
@@ -489,6 +500,11 @@ int main(int argc, char **argv)
         fprintf(fo, "#include <inttypes.h>\n"
                 "\n"
                 );
+    }
+
+    if (output_type == OUTPUT_MBCC && argc - optind > 1) {
+        fprintf(stderr, "mbjsc: --mbcc takes a single input file\n");
+        exit(1);
     }
 
     for(i = optind; i < argc; i++) {

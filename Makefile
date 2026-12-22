@@ -197,7 +197,7 @@ endif
 # out left namelist_add / get_c_name / jsc_module_loader / compile_file
 # undefined at link time.
 MBJSC_SRC = mbjsc.c mbjsc-module.c mbjsc-namelist.c mbjsc-compile.c \
-            mbjsc-emit.c mbjsc-pseudo.c
+            mbjsc-emit.c mbjsc-pseudo.c mbcc.c
 
 mbjsc_src_check:
 	@if [ -n "$(MBJS_ENGINE_MISSING)" ]; then \
@@ -229,6 +229,12 @@ mbjs: mbjsc_src_check $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) mbjsc.ico mbjsc.rc
 	  echo "  (no windres: mbjs.exe built without the embedded icon)"; \
 	  $(CC) $(CFLAGS) $(MOCHINODE_DEFS) -o mbjs.exe $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) $(MBJS_EXPORT_LDFLAGS) -lm $(MOCHINODE_LIBS); \
 	fi
+
+# MochiVM ('mbvm'): the .mbc bytecode runner. Reads .mbc images only; the
+# engine sources plus mbvm.c (arena runtime, JIT/AOT modes, isolated or
+# shared runtime).
+mbvm: mbjsc_src_check mbvm.c $(MBJS_ENGINE_SRC)
+	$(CC) $(CFLAGS) $(MOCHINODE_DEFS) -o mbvm.exe mbvm.c $(MBJS_ENGINE_SRC) -lm $(MOCHINODE_LIBS)
 
 # MochiLLI: the low-level interpreter (Tier 0). It is an internal part of the
 # engine, not a plugin - see mb-lli.h. This target builds and runs its

@@ -435,6 +435,7 @@ add_executable(mbjsc
     mbjsc-compile.c
     mbjsc-emit.c
     mbjsc-pseudo.c
+    mbcc.c
 )
 add_mbjs_libc_if_needed(mbjsc)
 add_static_if_needed(mbjsc)
