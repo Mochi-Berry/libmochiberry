@@ -109,6 +109,7 @@ codegen: $(MBJSC) $(MBJS)
 	$(MBJSC) -C -ss -o builtin-array-fromasync.h builtin-array-fromasync.js
 	$(MBJSC) -C -ss -o builtin-iterator-zip.h builtin-iterator-zip.js
 	$(MBJSC) -C -ss -o builtin-iterator-zip-keyed.h builtin-iterator-zip-keyed.js
+	$(MBJSC) -C -ss -o builtin-async-iterator.h builtin-async-iterator.js
 
 debug:
 	BUILD_TYPE=Debug $(MAKE)

@@ -78,22 +78,26 @@
     return got.length === 0 && nexts === 0 ? true : { got: got, nexts: nexts };
   });
 
-  test("E6", "AsyncIterator.prototype.map (ES2027)", function () {
-    if (typeof AsyncIterator === "undefined")
-      return { skip: "AsyncIterator not implemented (known gap)" };
-    return typeof AsyncIterator.prototype.map === "function" ? true :
-      { skip: "AsyncIterator.prototype.map missing" };
+  test("E6", "AsyncIterator.prototype helpers (ES2027)", function () {
+    if (typeof AsyncIterator !== "function")
+      return { missing: "AsyncIterator global" };
+    var want = ["map", "filter", "take", "drop", "flatMap", "reduce",
+                "toArray", "forEach", "some", "every", "find"];
+    var missing = want.filter(function (m) {
+      return typeof AsyncIterator.prototype[m] !== "function";
+    });
+    return missing.length === 0 ? true : { missing: missing };
   });
 
-  test("E7", "AsyncGenerator helper methods (ES2027)", function () {
-    if (typeof AsyncIterator === "undefined")
-      return { skip: "AsyncIterator not implemented (known gap)" };
+  test("E7", "AsyncGenerator inherits async helpers (ES2027)", function () {
+    if (typeof AsyncIterator !== "function")
+      return { missing: "AsyncIterator global" };
     async function* gen() { yield 1; }
     var it = gen();
     var ok = typeof it.map === "function" &&
              typeof it.take === "function" &&
              typeof it.toArray === "function";
-    return ok ? true : { skip: "async generator helpers missing" };
+    return ok ? true : { missing: "async generator helpers" };
   });
 
   test("E9", "Iterator.zip with unequal lengths", function () {

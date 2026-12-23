@@ -1491,6 +1491,8 @@ static void mbjs_iterator_concat_finalizer(MBJSRuntime *rt, MBJSValueConst val);
 static void mbjs_iterator_concat_mark(MBJSRuntime *rt, MBJSValueConst val,
                                     MBJS_MarkFunc *mark_func);
 static void mbjs_iterator_helper_finalizer(MBJSRuntime *rt, MBJSValueConst val);
+static MBJSValue mbjs_bytecode_eval(MBJSContext *ctx, const uint8_t *bytecode,
+                                size_t len, int argc, MBJSValue *argv);
 static void mbjs_iterator_helper_mark(MBJSRuntime *rt, MBJSValueConst val,
                                     MBJS_MarkFunc *mark_func);
 static void mbjs_iterator_wrap_finalizer(MBJSRuntime *rt, MBJSValueConst val);
@@ -61178,6 +61180,8 @@ static MBJSValue mbjs_async_from_sync_iterator_close_func_create(MBJSContext *ct
                                1, 0, 3, func_data);
 }
 
+#include "builtin-async-iterator.h"
+
 /* AsyncIteratorPrototype */
 
 static const MBJSCFunctionListEntry mbjs_async_iterator_proto_funcs[] = {
@@ -61494,6 +61498,30 @@ int MBJS_AddIntrinsicPromise(MBJSContext *ctx)
                                   mbjs_disposable_stack_constructor, 0,
                                   ctx->class_proto[MBJS_CLASS_ASYNC_DISPOSABLE_STACK],
                                   MBJS_CLASS_ASYNC_DISPOSABLE_STACK);
+
+    /* ES2027 AsyncIterator global + async iterator helpers */
+    {
+        MBJSValue argv[8], result;
+        argv[0] = mbjs_dup(ctx->async_iterator_proto);
+        argv[1] = mbjs_dup(ctx->promise_ctor);
+        argv[2] = MBJS_GetPropertyStr(ctx, ctx->global_obj, "TypeError");
+        argv[3] = MBJS_GetPropertyStr(ctx, ctx->global_obj, "Object");
+        argv[4] = mbjs_dup(ctx->global_obj);
+        argv[5] = MBJS_AtomToValue(ctx, MBJS_ATOM_Symbol_asyncIterator);
+        argv[6] = MBJS_AtomToValue(ctx, MBJS_ATOM_Symbol_iterator);
+        argv[7] = MBJS_AtomToValue(ctx, MBJS_ATOM_Symbol_toStringTag);
+        result = mbjs_bytecode_eval(ctx, mbjsc_builtin_async_iterator,
+                                    sizeof(mbjsc_builtin_async_iterator),
+                                    countof(argv), argv);
+        if (MBJS_IsException(result)) {
+            MBJSValue exc = MBJS_GetException(ctx);
+            if (getenv("MBJS_PATCH_TRACE"))
+                fprintf(stderr, "[mbjs] async iterator helpers failed to install\n");
+            MBJS_FreeValue(ctx, exc);
+        } else {
+            MBJS_FreeValue(ctx, result);
+        }
+    }
     return 0;
 }
 
