@@ -1588,6 +1588,7 @@ static void *mbjs_array_buffer_realloc(MBJSRuntime *rt, void *opaque, void *ptr,
                                      size_t size);
 static MBJSArrayBuffer *mbjs_get_array_buffer(MBJSContext *ctx, MBJSValueConst obj);
 static bool array_buffer_is_resizable(const MBJSArrayBuffer *abuf);
+static void mbjs_array_buffer_update_typed_arrays(MBJSArrayBuffer *abuf);
 static MBJSValue mbjs_typed_array_constructor(MBJSContext *ctx,
                                           MBJSValueConst this_val,
                                           int argc, MBJSValueConst *argv,
@@ -63492,8 +63493,15 @@ static MBJSValue mbjs_clone_value(MBJSContext *ctx, MBJSValueConst val,
     uint32_t i, len;
     MBJSPropertyEnum *tab;
 
-    if (!MBJS_IsObject(val) || MBJS_IsFunction(ctx, val))
+    if (!MBJS_IsObject(val)) {
+        if (MBJS_IsSymbol(val))
+            return MBJS_ThrowDOMException(ctx, "DataCloneError",
+                                          "Symbol could not be cloned.");
         return mbjs_dup(val);
+    }
+    if (MBJS_IsFunction(ctx, val))
+        return MBJS_ThrowDOMException(ctx, "DataCloneError",
+                                      "Function could not be cloned.");
 
     p = MBJS_VALUE_GET_OBJ(val);
     class_id = p->class_id;
@@ -63527,14 +63535,20 @@ static MBJSValue mbjs_clone_value(MBJSContext *ctx, MBJSValueConst val,
         }
         for (i = 0; i < len; i++) {
             v = MBJS_GetPropertyUint32(ctx, val, i);
-            if (MBJS_IsException(v))
+            if (MBJS_IsException(v)) {
+                MBJS_FreeValue(ctx, obj);
                 return MBJS_EXCEPTION;
+            }
             ret = mbjs_clone_value(ctx, v, seen);
             MBJS_FreeValue(ctx, v);
-            if (MBJS_IsException(ret))
+            if (MBJS_IsException(ret)) {
+                MBJS_FreeValue(ctx, obj);
                 return MBJS_EXCEPTION;
-            if (MBJS_SetPropertyUint32(ctx, obj, i, ret) < 0)
+            }
+            if (MBJS_SetPropertyUint32(ctx, obj, i, ret) < 0) {
+                MBJS_FreeValue(ctx, obj);
                 return MBJS_EXCEPTION;
+            }
         }
         return obj;
     }
@@ -63605,13 +63619,16 @@ static MBJSValue mbjs_clone_value(MBJSContext *ctx, MBJSValueConst val,
                 MBJSMapRecord *nrec;
 
                 ck = mbjs_clone_value(ctx, rec->key, seen);
-                if (MBJS_IsException(ck))
+                if (MBJS_IsException(ck)) {
+                    MBJS_FreeValue(ctx, obj);
                     return MBJS_EXCEPTION;
+                }
                 cv = MBJS_UNDEFINED;
                 if (!is_set) {
                     cv = mbjs_clone_value(ctx, rec->value, seen);
                     if (MBJS_IsException(cv)) {
                         MBJS_FreeValue(ctx, ck);
+                        MBJS_FreeValue(ctx, obj);
                         return MBJS_EXCEPTION;
                     }
                 }
@@ -63619,6 +63636,7 @@ static MBJSValue mbjs_clone_value(MBJSContext *ctx, MBJSValueConst val,
                 if (!nrec) {
                     MBJS_FreeValue(ctx, ck);
                     MBJS_FreeValue(ctx, cv);
+                    MBJS_FreeValue(ctx, obj);
                     return MBJS_EXCEPTION;
                 }
                 nrec->value = cv;
@@ -63631,7 +63649,8 @@ static MBJSValue mbjs_clone_value(MBJSContext *ctx, MBJSValueConst val,
             MBJSArrayBuffer *abuf = p->u.array_buffer;
 
             if (abuf->detached)
-                return MBJS_ThrowTypeError(ctx, "cannot clone a detached ArrayBuffer");
+                return MBJS_ThrowDOMException(ctx, "DataCloneError",
+                                              "ArrayBuffer is detached.");
             obj = MBJS_NewArrayBufferCopy(ctx, abuf->data, abuf->byte_length);
             if (MBJS_IsException(obj))
                 return obj;
@@ -63640,15 +63659,43 @@ static MBJSValue mbjs_clone_value(MBJSContext *ctx, MBJSValueConst val,
     default:
         if (class_id >= MBJS_CLASS_UINT8C_ARRAY &&
             class_id <= MBJS_CLASS_FLOAT64_ARRAY) {
-            MBJSValue ctor;
+            MBJSValue ctor, buf, args[3], off_v, len_v;
 
+            /* Clone the underlying buffer first so views over a transferred
+               ArrayBuffer share the new buffer instead of touching the
+               detached source. */
+            buf = MBJS_GetPropertyStr(ctx, val, "buffer");
+            if (MBJS_IsException(buf))
+                return buf;
+            args[0] = mbjs_clone_value(ctx, buf, seen);
+            MBJS_FreeValue(ctx, buf);
+            if (MBJS_IsException(args[0]))
+                return MBJS_EXCEPTION;
+            off_v = MBJS_GetPropertyStr(ctx, val, "byteOffset");
+            len_v = MBJS_GetPropertyStr(ctx, val, "length");
             ctor = MBJS_GetPropertyStr(ctx, val, "constructor");
-            if (MBJS_IsException(ctor))
-                return ctor;
-            obj = MBJS_CallConstructor(ctx, ctor, 1, &val);
+            if (MBJS_IsException(off_v) || MBJS_IsException(len_v) ||
+                MBJS_IsException(ctor)) {
+                MBJS_FreeValue(ctx, args[0]);
+                MBJS_FreeValue(ctx, off_v);
+                MBJS_FreeValue(ctx, len_v);
+                MBJS_FreeValue(ctx, ctor);
+                return MBJS_EXCEPTION;
+            }
+            args[1] = off_v;
+            args[2] = len_v;
+            obj = MBJS_CallConstructor(ctx, ctor, 3, args);
+            MBJS_FreeValue(ctx, args[0]);
+            MBJS_FreeValue(ctx, off_v);
+            MBJS_FreeValue(ctx, len_v);
             MBJS_FreeValue(ctx, ctor);
             if (MBJS_IsException(obj))
                 return obj;
+            if (clone_seen_set(ctx, seen, val, obj)) {
+                MBJS_FreeValue(ctx, obj);
+                return MBJS_EXCEPTION;
+            }
+            return obj;
         } else if (class_id == MBJS_CLASS_DATAVIEW) {
             MBJSValue ctor, args[3], buf;
 
@@ -63677,6 +63724,11 @@ static MBJSValue mbjs_clone_value(MBJSContext *ctx, MBJSValueConst val,
             MBJS_FreeValue(ctx, ctor);
             if (MBJS_IsException(obj))
                 return obj;
+            if (clone_seen_set(ctx, seen, val, obj)) {
+                MBJS_FreeValue(ctx, obj);
+                return MBJS_EXCEPTION;
+            }
+            return obj;
         } else {
             /* plain object: own enumerable string keys */
             obj = MBJS_NewObject(ctx);
@@ -63706,6 +63758,7 @@ static MBJSValue mbjs_clone_value(MBJSContext *ctx, MBJSValueConst val,
             return obj;
         fail_tab:
             MBJS_FreePropertyEnum(ctx, tab, len);
+            MBJS_FreeValue(ctx, obj);
             return MBJS_EXCEPTION;
         }
     }
@@ -63717,10 +63770,47 @@ static MBJSValue mbjs_clone_value(MBJSContext *ctx, MBJSValueConst val,
     return obj;
 }
 
+/* Copy an ArrayBuffer for the transfer list; the source is detached only
+   after serialization completes so views over it can still read their
+   original byteOffset/length while being cloned. */
+static MBJSValue mbjs_clone_copy_ab_for_transfer(MBJSContext *ctx, MBJSValueConst val)
+{
+    MBJSArrayBuffer *abuf = MBJS_GetOpaque(val, MBJS_CLASS_ARRAY_BUFFER);
+    MBJSValue ret;
+    MBJSArrayBuffer *dst;
+    uint64_t len, max_len, *pmax_len;
+
+    if (!abuf || abuf->shared || abuf->immutable)
+        return MBJS_ThrowDOMException(ctx, "DataCloneError",
+                                      "Found invalid value in transferList.");
+    if (abuf->detached)
+        return MBJS_ThrowDOMException(ctx, "DataCloneError",
+                                      "Cannot transfer a detached ArrayBuffer.");
+    len = abuf->byte_length;
+    pmax_len = NULL;
+    if (array_buffer_is_resizable(abuf)) {
+        max_len = abuf->max_byte_length;
+        pmax_len = &max_len;
+    }
+    ret = mbjs_array_buffer_constructor3(ctx, MBJS_UNDEFINED, len, pmax_len,
+                                         MBJS_CLASS_ARRAY_BUFFER, NULL,
+                                         mbjs_array_buffer_realloc, NULL,
+                                         /*alloc_flag*/ true);
+    if (MBJS_IsException(ret))
+        return ret;
+    dst = MBJS_GetOpaque(ret, MBJS_CLASS_ARRAY_BUFFER);
+    if (len > 0 && dst && dst->data && abuf->data)
+        memcpy(dst->data, abuf->data, len);
+    return ret;
+}
+
 static MBJSValue mbjs_structured_clone(MBJSContext *ctx, MBJSValueConst this_val,
                                        int argc, MBJSValueConst *argv)
 {
-    MBJSValue seen, ret, ctor;
+    MBJSValue seen, ret, ctor, transfer, iter, next, item, prev, transfer_arr;
+    int done, ret_rc;
+    uint32_t tlen, ti;
+    bool has_transfer;
 
     if (argc < 1)
         return MBJS_ThrowTypeError(ctx, "structuredClone requires an argument");
@@ -63731,7 +63821,133 @@ static MBJSValue mbjs_structured_clone(MBJSContext *ctx, MBJSValueConst this_val
     MBJS_FreeValue(ctx, ctor);
     if (MBJS_IsException(seen))
         return seen;
+
+    /* Optional options object: { transfer: [ArrayBuffer, ...] } */
+    transfer_arr = MBJS_UNDEFINED;
+    has_transfer = false;
+    transfer = MBJS_UNDEFINED;
+    if (argc >= 2 && MBJS_IsObject(argv[1]) && !MBJS_IsNull(argv[1])) {
+        transfer = MBJS_GetPropertyStr(ctx, argv[1], "transfer");
+        if (MBJS_IsException(transfer)) {
+            MBJS_FreeValue(ctx, seen);
+            return MBJS_EXCEPTION;
+        }
+    }
+    if (!MBJS_IsUndefined(transfer) && !MBJS_IsNull(transfer)) {
+        if (!MBJS_IsObject(transfer)) {
+            MBJS_FreeValue(ctx, transfer);
+            MBJS_FreeValue(ctx, seen);
+            return MBJS_ThrowTypeError(ctx, "transfer option must be iterable");
+        }
+        iter = MBJS_GetIterator(ctx, transfer, /*is_async*/ false);
+        MBJS_FreeValue(ctx, transfer);
+        if (MBJS_IsException(iter)) {
+            MBJS_FreeValue(ctx, seen);
+            return MBJS_EXCEPTION;
+        }
+        next = MBJS_GetProperty(ctx, iter, MBJS_ATOM_next);
+        if (MBJS_IsException(next)) {
+            MBJS_FreeValue(ctx, iter);
+            MBJS_FreeValue(ctx, seen);
+            return MBJS_EXCEPTION;
+        }
+        transfer_arr = MBJS_NewArray(ctx);
+        if (MBJS_IsException(transfer_arr)) {
+            MBJS_FreeValue(ctx, next);
+            MBJS_FreeValue(ctx, iter);
+            MBJS_FreeValue(ctx, seen);
+            return MBJS_EXCEPTION;
+        }
+        ti = 0;
+        for (;;) {
+            done = 0;
+            item = MBJS_IteratorNext(ctx, iter, next, 0, NULL, &done);
+            if (MBJS_IsException(item)) {
+                MBJS_FreeValue(ctx, transfer_arr);
+                MBJS_FreeValue(ctx, next);
+                MBJS_FreeValue(ctx, iter);
+                MBJS_FreeValue(ctx, seen);
+                return MBJS_EXCEPTION;
+            }
+            if (done)
+                break;
+            if (!MBJS_IsObject(item) ||
+                !MBJS_GetOpaque(item, MBJS_CLASS_ARRAY_BUFFER)) {
+                MBJS_ThrowDOMException(ctx, "DataCloneError",
+                                       "Found invalid value in transferList.");
+                MBJS_IteratorClose(ctx, iter, true);
+                MBJS_FreeValue(ctx, item);
+                MBJS_FreeValue(ctx, transfer_arr);
+                MBJS_FreeValue(ctx, next);
+                MBJS_FreeValue(ctx, iter);
+                MBJS_FreeValue(ctx, seen);
+                return MBJS_EXCEPTION;
+            }
+            prev = clone_seen_get(ctx, seen, item);
+            if (!MBJS_IsUndefined(prev)) {
+                MBJS_FreeValue(ctx, prev);
+                MBJS_ThrowDOMException(ctx, "DataCloneError",
+                                       "Transfer list contains duplicate ArrayBuffer");
+                MBJS_IteratorClose(ctx, iter, true);
+                MBJS_FreeValue(ctx, item);
+                MBJS_FreeValue(ctx, transfer_arr);
+                MBJS_FreeValue(ctx, next);
+                MBJS_FreeValue(ctx, iter);
+                MBJS_FreeValue(ctx, seen);
+                return MBJS_EXCEPTION;
+            }
+            ret = mbjs_clone_copy_ab_for_transfer(ctx, item);
+            if (MBJS_IsException(ret)) {
+                MBJS_IteratorClose(ctx, iter, true);
+                MBJS_FreeValue(ctx, item);
+                MBJS_FreeValue(ctx, transfer_arr);
+                MBJS_FreeValue(ctx, next);
+                MBJS_FreeValue(ctx, iter);
+                MBJS_FreeValue(ctx, seen);
+                return MBJS_EXCEPTION;
+            }
+            ret_rc = clone_seen_set(ctx, seen, item, ret);
+            if (ret_rc == 0)
+                ret_rc = MBJS_SetPropertyUint32(ctx, transfer_arr, ti, mbjs_dup(item)) < 0;
+            MBJS_FreeValue(ctx, ret);
+            MBJS_FreeValue(ctx, item);
+            if (ret_rc) {
+                MBJS_IteratorClose(ctx, iter, true);
+                MBJS_FreeValue(ctx, transfer_arr);
+                MBJS_FreeValue(ctx, next);
+                MBJS_FreeValue(ctx, iter);
+                MBJS_FreeValue(ctx, seen);
+                return MBJS_EXCEPTION;
+            }
+            ti++;
+        }
+        MBJS_FreeValue(ctx, next);
+        MBJS_FreeValue(ctx, iter);
+        has_transfer = true;
+    }
+
     ret = mbjs_clone_value(ctx, argv[0], seen);
+
+    /* Detach all transfer-list sources after serialization (always, even if
+       serialization threw) so views/typed arrays in the result never alias
+       the old backing store. */
+    if (has_transfer) {
+        MBJSValue len_val = MBJS_GetPropertyStr(ctx, transfer_arr, "length");
+        if (!MBJS_IsException(len_val)) {
+            int64_t n = 0;
+            if (!MBJS_ToInt64(ctx, &n, len_val)) {
+                for (ti = 0; ti < (uint32_t)n; ti++) {
+                    MBJSValue src = MBJS_GetPropertyUint32(ctx, transfer_arr, ti);
+                    if (!MBJS_IsException(src)) {
+                        MBJS_DetachArrayBuffer(ctx, src);
+                        MBJS_FreeValue(ctx, src);
+                    }
+                }
+            }
+        }
+        MBJS_FreeValue(ctx, len_val);
+        MBJS_FreeValue(ctx, transfer_arr);
+    }
     MBJS_FreeValue(ctx, seen);
     return ret;
 }
