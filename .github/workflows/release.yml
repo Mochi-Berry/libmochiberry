@@ -264,3 +264,54 @@ jobs:
           files: release-assets/*
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
+
+  publish-npm:
+    name: Publish to npm
+    needs:
+      - build-linux
+      - build-windows
+    runs-on: ubuntu-latest
+    env:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - name: Check NPM_TOKEN
+        id: npm_check
+        run: |
+          if [ -z "$NPM_TOKEN" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "NPM_TOKEN is not set; skipping npm publish."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.npm_check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        if: steps.npm_check.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Sync version from tag and publish to npm
+        if: steps.npm_check.outputs.enabled == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          node -e "
+            const fs = require('fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            pkg.version = process.argv[1];
+            delete pkg.private;
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+          " "$TAG_VERSION"
+          NPM_TAG="latest"
+          case "$TAG_VERSION" in
+            *alpha*) NPM_TAG="alpha" ;;
+            *beta*)  NPM_TAG="beta" ;;
+            *rc*)    NPM_TAG="rc" ;;
+          esac
+          npm publish --access public --tag "$NPM_TAG"
