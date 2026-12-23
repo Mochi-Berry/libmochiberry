@@ -175,7 +175,12 @@ MOCHINODE_CANDIDATES = $(MOCHINODE_DIR)/mochinode/mochinode_dynalib.c \
                        $(MOCHINODE_DIR)/libdynalib/mochi_ffi.c \
                        $(MOCHINODE_DIR)/libdynalib/mochi_loader.c
 MOCHINODE_SRC = $(foreach f,$(MOCHINODE_CANDIDATES),$(if $(wildcard $(f)),$(f)))
-ifeq ($(wildcard $(MOCHINODE_DIR)/mochinode/mochinode_fused.h),)
+# The fused mochinode bridges are Windows-only (winsock2/Schannel/WinHTTP);
+# fusing them on POSIX breaks the build, so only enable them on Windows.
+ifneq ($(OS),Windows_NT)
+MOCHINODE_DEFS =
+MOCHINODE_LIBS =
+else ifeq ($(wildcard $(MOCHINODE_DIR)/mochinode/mochinode_fused.h),)
 MOCHINODE_DEFS =
 MOCHINODE_LIBS =
 else
