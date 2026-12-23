@@ -415,7 +415,7 @@ if tests.allowed()
     # Test262 runner
     run262_exe = executable(
       'run-test262',
-      'run-test262.c',
+      'tests/run-test262.c',
 
       c_args: mbjs_c_args,
       dependencies: [mbjs_dep, mbjs_libc_dep]
@@ -516,7 +516,7 @@ if tests.allowed()
     'api',
     executable(
       'api-test',
-      'api-test.c',
+      'tests/api-test.c',
 
       c_args: mbjs_c_args,
       dependencies: mbjs_dep,
@@ -529,7 +529,7 @@ if tests.allowed()
     'lre',
     executable(
       'lre-test',
-      'lre-test.c',
+      'tests/lre-test.c',
       'libregexp.c',
       'libunicode.c',
 
