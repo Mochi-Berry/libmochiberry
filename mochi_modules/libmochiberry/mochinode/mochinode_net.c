@@ -14,8 +14,21 @@
  */
 #include "mbjs_runtime.h"
 
+#if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+/* POSIX sockets (Linux, Linux ARM, macOS/Apple): same API surface,
+ * SOCKET is just an fd. */
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+typedef int SOCKET;
+#define INVALID_SOCKET (-1)
+#define SOCKET_ERROR (-1)
+#define closesocket close
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,11 +58,16 @@ static double fd_to_js(SOCKET s)
 static int wsa_init(void)
 {
     static int ready = 0;
+#if defined(_WIN32)
     WSADATA wsa;
     if (ready)
         return 0;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
         return -1;
+#else
+    if (ready)
+        return 0;
+#endif
     ready = 1;
     return 0;
 }
