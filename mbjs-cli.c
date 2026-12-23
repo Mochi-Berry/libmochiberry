@@ -31,6 +31,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <time.h>
+#if !defined(_WIN32) && !defined(EMSCRIPTEN) && !defined(__wasi__)
+#include <sys/resource.h>
+#endif
 
 #include "cutils.h"
 #include "mbjs.h"
@@ -822,8 +825,40 @@ start:
     MBJS_SetCanBlock(rt, true);
     if (memory_limit >= 0)
         MBJS_SetMemoryLimit(rt, (size_t)memory_limit);
-    if (stack_size >= 0)
+    if (stack_size >= 0) {
+#if !defined(_WIN32) && !defined(EMSCRIPTEN) && !defined(__wasi__)
+        /* The 128 MB default matches the Windows PE stack reserve, but a
+           POSIX main thread typically has an 8 MB RLIMIT_STACK. Telling
+           the engine it may use more stack than the OS gave us turns
+           deep recursion into a segfault instead of a RangeError, so
+           cap the engine limit at the real rlimit minus a margin for
+           C frames below the JS entry point. */
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_STACK, &rl) == 0 &&
+                rl.rlim_cur != RLIM_INFINITY) {
+            /* First try to actually get the stack we ask the engine
+               for: raise the soft limit toward the hard limit, the
+               POSIX equivalent of the Windows PE stack reserve. The
+               main-thread stack grows on fault up to RLIMIT_STACK. */
+            rlim_t want = (rlim_t)stack_size + 1024 * 1024;
+            if (rl.rlim_cur < want) {
+                struct rlimit nrl = rl;
+                nrl.rlim_cur = want;
+                if (rl.rlim_max != RLIM_INFINITY &&
+                        nrl.rlim_cur > rl.rlim_max)
+                    nrl.rlim_cur = rl.rlim_max;
+                if (setrlimit(RLIMIT_STACK, &nrl) == 0)
+                    rl = nrl;
+            }
+            int64_t cap = (int64_t)rl.rlim_cur - 1024 * 1024;
+            if (cap < 1024 * 1024)
+                cap = 1024 * 1024;
+            if (stack_size > cap)
+                stack_size = cap;
+        }
+#endif
         MBJS_SetMaxStackSize(rt, (size_t)stack_size);
+    }
     if (dump_flags != 0)
         MBJS_SetDumpFlags(rt, dump_flags);
     mbjs_std_set_worker_new_context_func(MBJS_NewCustomContext);
