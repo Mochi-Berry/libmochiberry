@@ -37,7 +37,6 @@ mochi.txt
 t262_*.json
 *.log
 beasm/beasm
-.github/workflows/
 # Scratch one-off helpers & generated preludes (regenerable)
 scripts/_*.py
 test262_prelude.js

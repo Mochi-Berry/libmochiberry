@@ -1,4 +1,13 @@
-# ⚡️ MBJS (libmochiberry) — a mighty, embeddable JavaScript engine
+<h1 align="center">MBJS (libmochiberry)</h1>
+
+<p align="center">
+  a mighty, embeddable JavaScript engine
+</p>
+
+<p align="center">
+  <a href="https://Mochi-Berry.github.io/libmochiberry/">Docs</a> ·
+  <a href="https://github.com/Mochi-Berry/libmochiberry/releases">Releases</a>
+</p>
 
 MBJS is a small, fast and embeddable JavaScript engine aiming for the latest
 [ECMAScript] specification. This repository, **libmochiberry** (package
@@ -15,24 +24,25 @@ quickjs    →  mbjs             (files, docs, module specifiers)
 ```
 
 # Mochi Berry
+
 ![Mochi Bewwy](archanaberry/mochiberry.png)
 
 ## What this repo gives you
 
-| Piece | Where | What it is |
-| ----- | ----- | ---------- |
-| The engine | `mbjs.c`, `mbjs.h` | ECMAScript VM, compiler, std/os/bjson modules (`mbjs-libc.c`) |
-| CLI + compiler | `mbjs`, `mbjsc` | interpreter/REPL and bytecode compiler |
-| **Purity gate** | `scripts/purify.sh` | audits the tree for legacy QuickJS tokens; currently **100.00% pure** |
-| **Memory foundation** | `mbjs-mem.h/c` | non-GC arena allocator + ownership-marked handles (borrowed/taken), leak audit, **bare-metal region mode** |
-| **JIT foundation** | `mbjs-jit.h/c` | pluggable just-in-time tier: runtime C compilation (`cc` backend) + hot-function tracker; degrades to interpreter on bare metal |
-| **Standalone builder** | `scripts/build-native.sh` | package a JS app into one self-contained executable (embedded bytecode + runtime JIT), static or shared |
-| **Cross-compile matrix** | `scripts/cross-build.sh` | `libmochiberry.{a,o,so,dll}` for arm32, arm64, riscv32, riscv64, x86_32, x86_64, MinGW |
-| **Berry OS port** | `platform/berry/` | embed adapter with hard memory budgets for ESP32-class devices |
-| **Bare-metal / custom OS port** | `platform/baremetal/` | boot the engine inside one RAM region, no malloc, no OS (`make baremetal-check` proves zero libc refs) |
-| **OTA packaging** | `ota/`, `scripts/make-ota.sh` | versioned bundles: engine `.so` + app bytecode + patches + manifest |
-| **ES2025/2026 + V8 patches** | `patchess/patch_*.js` | pure-JS feature patches applied at boot, no engine recompile |
-| **Shared library** | `scripts/build-libmochiberry.sh` | builds `dist/libmochiberry.{so,a,o,pc}` + a minimal C host |
+| Piece                           | Where                            | What it is                                                                                                                      |
+| ------------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| The engine                      | `mbjs.c`, `mbjs.h`               | ECMAScript VM, compiler, std/os/bjson modules (`mbjs-libc.c`)                                                                   |
+| CLI + compiler                  | `mbjs`, `mbjsc`                  | interpreter/REPL and bytecode compiler                                                                                          |
+| **Purity gate**                 | `scripts/purify.sh`              | audits the tree for legacy QuickJS tokens; currently **100.00% pure**                                                           |
+| **Memory foundation**           | `mbjs-mem.h/c`                   | non-GC arena allocator + ownership-marked handles (borrowed/taken), leak audit, **bare-metal region mode**                      |
+| **JIT foundation**              | `mbjs-jit.h/c`                   | pluggable just-in-time tier: runtime C compilation (`cc` backend) + hot-function tracker; degrades to interpreter on bare metal |
+| **Standalone builder**          | `scripts/build-native.sh`        | package a JS app into one self-contained executable (embedded bytecode + runtime JIT), static or shared                         |
+| **Cross-compile matrix**        | `scripts/cross-build.sh`         | `libmochiberry.{a,o,so,dll}` for arm32, arm64, riscv32, riscv64, x86_32, x86_64, MinGW                                          |
+| **Berry OS port**               | `platform/berry/`                | embed adapter with hard memory budgets for ESP32-class devices                                                                  |
+| **Bare-metal / custom OS port** | `platform/baremetal/`            | boot the engine inside one RAM region, no malloc, no OS (`make baremetal-check` proves zero libc refs)                          |
+| **OTA packaging**               | `ota/`, `scripts/make-ota.sh`    | versioned bundles: engine `.so` + app bytecode + patches + manifest                                                             |
+| **ES2025/2026 + V8 patches**    | `patchess/patch_*.js`            | pure-JS feature patches applied at boot, no engine recompile                                                                    |
+| **Shared library**              | `scripts/build-libmochiberry.sh` | builds `dist/libmochiberry.{so,a,o,pc}` + a minimal C host                                                                      |
 
 ## Package identity (reverse domain)
 
@@ -158,6 +168,7 @@ mbvm -v app.mbc                  # verbose: mode/runtime on stderr
   mbvm --emit-mbcc app.mbcc --engine --run app.mbc  # build + run; 2nd run: cache hit
   mbvm --emit-mbcc - app.mbc > app.mbcc        # listing on stdout
   ```
+
   `-v/--verbose` prints the selected mode/runtime and compiler commands;
   `--version` prints the runner version.
 
@@ -292,17 +303,17 @@ anything missing. The ISA facts behind each target (registers, modes,
 calling conventions) are researched and documented in
 `docs/ARCHITECTURES.md`:
 
-| arch | triplet | artifact |
-| ---- | ------- | -------- |
-| x86_16 (16-bit DOS/bare-metal) | `x86_16` — `ia16-elf-gcc`, else `cc -m16` | `.a` `.o` + flat `.bin` |
-| x86_32 i386 | `i386-linux-gnu` (`-m32 -march=i386`) | `.a` `.o` `.so` |
-| x86_32 i686 | `i686-linux-gnu` | `.a` `.o` `.so` |
-| x86_64 / amd64 | host (`dist/native`) | `.a` `.o` `.so` |
-| arm32 | `arm-linux-gnueabihf` | `.a` `.o` `.so` |
-| arm64 | `aarch64-linux-gnu` | `.a` `.o` `.so` |
-| riscv32 (bare-metal) | `riscv32-unknown-elf` | `.a` `.o` |
-| riscv64 | `riscv64-linux-gnu` | `.a` `.o` `.so` |
-| win64 (bonus) | `x86_64-w64-mingw32` | `.dll` `.dll.a` `.a` `.o` |
+| arch                           | triplet                                   | artifact                  |
+| ------------------------------ | ----------------------------------------- | ------------------------- |
+| x86_16 (16-bit DOS/bare-metal) | `x86_16` — `ia16-elf-gcc`, else `cc -m16` | `.a` `.o` + flat `.bin`   |
+| x86_32 i386                    | `i386-linux-gnu` (`-m32 -march=i386`)     | `.a` `.o` `.so`           |
+| x86_32 i686                    | `i686-linux-gnu`                          | `.a` `.o` `.so`           |
+| x86_64 / amd64                 | host (`dist/native`)                      | `.a` `.o` `.so`           |
+| arm32                          | `arm-linux-gnueabihf`                     | `.a` `.o` `.so`           |
+| arm64                          | `aarch64-linux-gnu`                       | `.a` `.o` `.so`           |
+| riscv32 (bare-metal)           | `riscv32-unknown-elf`                     | `.a` `.o`                 |
+| riscv64                        | `riscv64-linux-gnu`                       | `.a` `.o` `.so`           |
+| win64 (bonus)                  | `x86_64-w64-mingw32`                      | `.dll` `.dll.a` `.a` `.o` |
 
 x86_16 specifics: a real 16-bit toolchain (`ia16-elf-gcc`) produces genuine
 8086/286 segmented code; otherwise the host compiler's `-m16` mode is used
@@ -401,7 +412,7 @@ rebrand.
   for `MBJS_NewRuntime2()`, so the whole runtime can run on the arena with a
   hard byte limit.
 - **Bare-metal region mode ("kosongan").** `mbjs_mem_arena_init_region(a,
-  region, size)` seeds the arena with a caller-owned fixed memory region —
+region, size)` seeds the arena with a caller-owned fixed memory region —
   no malloc, no free, no libc. Compile with `-DMBJS_MEM_NO_LIBC` and the
   object file contains **zero** libc references (verified by
   `make baremetal-check`).
@@ -555,15 +566,15 @@ edition. ES2026 (ES17) ships **seven** new proposals, all of which MBJS
 implements — natively in this 2026 fork, or as self-skipping pure-JS
 patches on older builds:
 
-| proposal | spec | MBJS |
-| -------- | ---- | ---- |
-| `Math.sumPrecise` | ES2026 | native |
-| `Uint8Array` base64/hex (`toBase64`/`toHex`/`fromBase64`/`fromHex`, `setFrom*`) | ES2026 | native |
-| `Error.isError` | ES2026 | native |
-| `Iterator.concat` | ES2026 | native |
-| `Map.getOrInsert` / `Map.getOrInsertComputed` (Upsert) | ES2026 | native |
-| `Array.fromAsync` | ES2026 | native |
-| `JSON.parse` source-access (`JSON.rawJSON` etc.) | ES2026 | patched |
+| proposal                                                                        | spec   | MBJS    |
+| ------------------------------------------------------------------------------- | ------ | ------- |
+| `Math.sumPrecise`                                                               | ES2026 | native  |
+| `Uint8Array` base64/hex (`toBase64`/`toHex`/`fromBase64`/`fromHex`, `setFrom*`) | ES2026 | native  |
+| `Error.isError`                                                                 | ES2026 | native  |
+| `Iterator.concat`                                                               | ES2026 | native  |
+| `Map.getOrInsert` / `Map.getOrInsertComputed` (Upsert)                          | ES2026 | native  |
+| `Array.fromAsync`                                                               | ES2026 | native  |
+| `JSON.parse` source-access (`JSON.rawJSON` etc.)                                | ES2026 | patched |
 
 Not in ES2026: `Temporal`, `using`, `Iterator.zip`, `Atomics.pause` and the
 other ES2027 features landed for the ES2027 edition. TC39 Stage 1-3 runtime
@@ -577,7 +588,7 @@ syntax is native in the engine.
 `test262.js` (also reachable through `tests/test262.js`) is a self-checking
 ECMAScript 1..2027+ sweep covering every edition and the Stage 1-3 proposals:
 
-```sh
+````sh
 build/mbjs -m test262.js     # 240 assertions
 ``` `String.dedent` (Stage 3) and an `Intl` shim are also patched in
 for completeness. `make patchtest` runs the full ES2026 conformance suite
@@ -589,15 +600,17 @@ for completeness. `make patchtest` runs the full ES2026 conformance suite
 self-skipping: features the engine already has natively are reported as
 `native` and left untouched. Current report:
 
-```
+````
+
 $ build/mbjs -m patchess/patch_loader.js
-  native   Promise.try, RegExp.escape, Set.prototype.*, Math.f16round
-  native   Error.isError, Array.fromAsync, Iterator helpers, ...
-  patched  JSON.parse source-access, String.dedent
-  patched  structuredClone, TextEncoder, TextDecoder
-  patched  timers (setTimeout/setInterval via mbjs:os)
-  patched  URL, URLSearchParams, crypto.getRandomValues, fetch (stub)
-```
+native Promise.try, RegExp.escape, Set.prototype.\*, Math.f16round
+native Error.isError, Array.fromAsync, Iterator helpers, ...
+patched JSON.parse source-access, String.dedent
+patched structuredClone, TextEncoder, TextDecoder
+patched timers (setTimeout/setInterval via mbjs:os)
+patched URL, URLSearchParams, crypto.getRandomValues, fetch (stub)
+
+````
 
 `patch_v8compat.js` closes the V8/Node *runtime* gap (V8 syntax is standard
 ECMA-262, which the engine implements): `structuredClone`, UTF-8
@@ -624,7 +637,7 @@ asserts its result and the process exits non-zero on any failure.
 sh scripts/build-libmochiberry.sh      # dist/libmochiberry.{so,a,o,pc} + host
 dist/embed_libmochiberry examples/app_mochiberry.js
 dist/embed_libmochiberry dist/ota/0.1.0/app.mbc   # bytecode (OTA) path
-```
+````
 
 The "simple machine" host links `libmochiberry.so`, boots the engine on the
 arena with a 64 MiB budget and a 32 MiB JS heap limit, runs the app, drains
@@ -649,4 +662,5 @@ Gordon, Ben Noordhuis, Saúl Ibarra Corretgé and the QuickJS community.
 [ECMAScript]: https://tc39.es/ecma262/
 
 # Mochi Berry Chan (Mascot Chan)
+
 ![mochi chan](archanaberry/mochichan.png)

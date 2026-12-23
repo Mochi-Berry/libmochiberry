@@ -11,14 +11,14 @@ const config = {
   favicon: 'img/favicon.ico',
 
   // Set the production url of your site here
-  url: 'https://gryzzlaycutzy121.github.io',
+  url: 'https://Mochi-Berry.github.io',
   // Set the /<baseUrl>/ pathname under which your site is served
   // For GitHub pages deployment, it is often '/<projectName>/'
   baseUrl: '/libmochiberry/',
 
   // GitHub pages deployment config.
   // If you aren't using GitHub pages, you don't need these.
-  organizationName: 'gryzzlaycutzy121', // Usually your GitHub org/user name.
+  organizationName: 'Mochi-Berry', // Usually your GitHub org/user name.
   projectName: 'libmochiberry', // Usually your repo name.
 
   onBrokenLinks: 'throw',
@@ -42,7 +42,7 @@ const config = {
           sidebarPath: './sidebars.js',
           // Please change this to your repo.
           // Remove this to remove the "edit this page" links.
-          editUrl: 'https://github.com/gryzzlaycutzy121/libmochiberry/tree/master/docs/',
+          editUrl: 'https://github.com/Mochi-Berry/libmochiberry/tree/main/docs/',
         },
         blog: false,
         theme: {
@@ -67,7 +67,7 @@ const config = {
             label: 'Documentation',
           },
           {
-            href: 'https://github.com/gryzzlaycutzy121/libmochiberry',
+            href: 'https://github.com/Mochi-Berry/libmochiberry',
             label: 'GitHub',
             position: 'right',
           },
@@ -86,7 +86,7 @@ const config = {
             items: [
               {
                 label: 'GitHub Discussions',
-                href: 'https://github.com/gryzzlaycutzy121/libmochiberry/discussions',
+                href: 'https://github.com/Mochi-Berry/libmochiberry/discussions',
               },
               {
                 label: 'Matrix',
@@ -99,7 +99,7 @@ const config = {
             items: [
               {
                 label: 'GitHub',
-                href: 'https://github.com/gryzzlaycutzy121/libmochiberry',
+                href: 'https://github.com/Mochi-Berry/libmochiberry',
               },
             ],
           },
