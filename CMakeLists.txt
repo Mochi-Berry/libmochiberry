@@ -315,7 +315,10 @@ endif()
 # dynalib loader + mochinode_net + mochinode_sqlite are compiled straight into
 # mbjs and registered from MBJS_NewCustomContext like mbjs:std. Only when the
 # fused source layer is present; otherwise the engine builds exactly as before.
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/libmochiberry/mochinode/mochinode_fused.h")
+# The fused bridges are Windows-only for now (mochinode_net.c includes
+# <winsock2.h> unconditionally), so on other platforms they are skipped and
+# the engine builds without them instead of failing to compile.
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/libmochiberry/mochinode/mochinode_fused.h")
     list(APPEND mbjs_sources
         mochi_modules/libmochiberry/mochinode/mochinode_dynalib.c
         mochi_modules/libmochiberry/mochinode/mochinode_net.c
@@ -342,6 +345,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/libmochiberry/mochinode/moc
     endif()
     message(STATUS "mochiberry: fusing libmochiberry bridges into the engine "
                    "(dynalib + mochiaddon + net + sqlite)")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/libmochiberry/mochinode/mochinode_fused.h")
+    message(STATUS "mochiberry: skipping fused libmochiberry bridges on "
+                   "non-Windows platforms (mochinode_net needs Winsock2); "
+                   "the engine builds without them")
 endif()
 list(APPEND mbjs_defines _GNU_SOURCE)
 if(WIN32)
