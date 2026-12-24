@@ -1,0 +1,10 @@
+make ctest
+make cxxtest
+
+STAGED_JS="$(git diff --cached --name-only --diff-filter=ACM -- '*.js' '*.mjs')"
+if [ -n "$STAGED_JS" ]; then
+  # shellcheck disable=SC2086
+  sh scripts/syntax-check.sh $STAGED_JS
+else
+  sh scripts/syntax-check.sh
+fi

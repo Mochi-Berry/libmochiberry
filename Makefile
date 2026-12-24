@@ -117,8 +117,8 @@ stats: $(MBJS)
 
 jscheck: CFLAGS=-I. -D_GNU_SOURCE -DMBJS_CHECK_JSVALUE -Wall -Werror -fsyntax-only -c -o /dev/null
 jscheck:
-	$(CC) $(CFLAGS) api-test.c
-	$(CC) $(CFLAGS) ctest.c
+	$(CC) $(CFLAGS) tests/api-test.c
+	$(CC) $(CFLAGS) tests/ctest.c
 	$(CC) $(CFLAGS) fuzz.c
 	$(CC) $(CFLAGS) gen/function_source.c
 	$(CC) $(CFLAGS) gen/hello.c
@@ -130,7 +130,7 @@ jscheck:
 	$(CC) $(CFLAGS) mbjs-cli.c
 	$(CC) $(CFLAGS) mbjsc.c
 	$(CC) $(CFLAGS) mbjs-libc.c
-	$(CC) $(CFLAGS) run-test262.c
+	$(CC) $(CFLAGS) tests/run-test262.c
 
 # The bytecode compiler (mbjsc), with the C99 mascot embedded as its
 # Windows icon.  The icon is a Windows-only concern, so when windres is not on
@@ -251,20 +251,20 @@ mbcc-engine-test:
 # -O2 explicitly: this Makefile leaves CFLAGS empty by default, and an
 # unoptimised build runs the dispatch benchmark ~5x slower - the number would
 # be measuring the absence of -O2, not the interpreter.
-lli: mb-lli.c mb-lli-cp.c mb-lli-test.c mb-lli.h
-	$(CC) -std=gnu11 -O2 -Wall -Wextra $(CFLAGS) -o $(BUILD_DIR)/lli_test \
-	      mb-lli-test.c mb-lli.c mb-lli-cp.c -lm
+lli: mb-lli.c mb-lli-cp.c tests/mb-lli-test.c mb-lli.h
+	$(CC) -I. -std=gnu11 -O2 -Wall -Wextra $(CFLAGS) -o $(BUILD_DIR)/lli_test \
+	      tests/mb-lli-test.c mb-lli.c mb-lli-cp.c -lm
 	./$(BUILD_DIR)/lli_test
 
 # effectively .PHONY because it doesn't generate output
-ctest: CFLAGS=-std=c11 -fsyntax-only -Wall -Wextra -Werror -pedantic
-ctest: ctest.c mbjs.h
+ctest: CFLAGS=-I. -std=c11 -fsyntax-only -Wall -Wextra -Werror -pedantic
+ctest: tests/ctest.c mbjs.h
 	$(CC) $(CFLAGS) -DMBJS_NAN_BOXING=0 $<
 	$(CC) $(CFLAGS) -DMBJS_NAN_BOXING=1 $<
 
 # effectively .PHONY because it doesn't generate output
-cxxtest: CXXFLAGS=-std=c++11 -fsyntax-only -Wall -Wextra -Werror -pedantic
-cxxtest: cxxtest.cc mbjs.h
+cxxtest: CXXFLAGS=-I. -std=c++11 -fsyntax-only -Wall -Wextra -Werror -pedantic
+cxxtest: tests/cxxtest.cc mbjs.h
 	$(CXX) $(CXXFLAGS) -DMBJS_NAN_BOXING=0 $<
 	$(CXX) $(CXXFLAGS) -DMBJS_NAN_BOXING=1 $<
 

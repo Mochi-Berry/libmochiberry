@@ -530,9 +530,10 @@ endif()
 
 if(NOT EMSCRIPTEN)
     add_executable(run-test262
-        run-test262.c
+        tests/run-test262.c
     )
     add_mbjs_libc_if_needed(run-test262)
+    target_include_directories(run-test262 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(run-test262 PRIVATE ${mbjs_defines})
     target_link_libraries(run-test262 PRIVATE mbjs)
 endif()
@@ -541,17 +542,19 @@ endif()
 #
 
 add_executable(api-test
-    api-test.c
+    tests/api-test.c
 )
 add_mbjs_libc_if_needed(api-test)
+target_include_directories(api-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(api-test PRIVATE ${mbjs_defines})
 target_link_libraries(api-test PRIVATE mbjs)
 
 add_executable(lre-test
-    lre-test.c
+    tests/lre-test.c
     libregexp.c
     libunicode.c
 )
+target_include_directories(lre-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(lre-test PRIVATE ${mbjs_defines})
 
 # Non-GC memory management foundation tests
