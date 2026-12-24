@@ -55,6 +55,22 @@ with the reverse-domain package name:
 
 Requires a C toolchain and CMake. No third-party dependencies, no env vars.
 
+One sibling checkout is needed: `mbjs-turboj.c` is a shim that includes the
+TurboJet source from
+[Mochi-Berry/mochijitty](https://github.com/Mochi-Berry/mochijitty), so clone
+it next to this repo before building:
+
+```sh
+git clone https://github.com/Mochi-Berry/libmochiberry.git
+git clone https://github.com/Mochi-Berry/mochijitty.git   # sibling of libmochiberry
+cd libmochiberry
+make
+```
+
+On non-Windows platforms the fused mochinode bridges (dynalib + net +
+sqlite) are skipped automatically, since `mochinode_net.c` needs Winsock2;
+the engine itself builds and runs without them.
+
 ```sh
 make           # builds build/mbjs, build/mbjsc, test tools
 make memtest   # memory-management tests (arena + ownership handles)
