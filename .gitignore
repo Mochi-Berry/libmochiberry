@@ -37,7 +37,6 @@ mochi.txt
 t262_*.json
 *.log
 beasm/beasm
-.github/workflows/
 # Node dependencies (keep tracked libmochiberry source layer)
 node_modules/*
 !node_modules/libmochiberry/

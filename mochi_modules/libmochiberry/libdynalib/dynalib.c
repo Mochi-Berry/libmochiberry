@@ -20,6 +20,7 @@
 #  include <windows.h>
 #else
 #  include <dlfcn.h>
+#  include <unistd.h>
 #  if defined(__linux__) || defined(__ANDROID__)
 #    include <link.h>
 #  endif
