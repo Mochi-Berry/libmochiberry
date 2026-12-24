@@ -1696,6 +1696,13 @@ int mb_lli_cp_compile(const uint8_t *code, void **out_fn, void **out_buf,
     return 0;
 }
 
+int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
+                          void **out_buf, size_t *out_size)
+{
+    (void)code; (void)len; (void)out_fn; (void)out_buf; (void)out_size;
+    return 0; /* no native tier on this arch: caller keeps tier 0a */
+}
+
 void mb_lli_cp_free(void *buf, size_t size)
 {
     (void)buf; (void)size;

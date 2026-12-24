@@ -14,24 +14,20 @@
  */
 #include "mbjs_runtime.h"
 
-#ifdef _WIN32
-#  include <winsock2.h>
-#  include <ws2tcpip.h>
-   typedef SOCKET mochi_sock_t;
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #else
-#  include <sys/types.h>
-#  include <sys/socket.h>
-#  include <netinet/in.h>
-#  include <arpa/inet.h>
-#  include <unistd.h>
-   typedef int mochi_sock_t;
-#  ifndef INVALID_SOCKET
-#    define INVALID_SOCKET (-1)
-#  endif
-#  ifndef SOCKET_ERROR
-#    define SOCKET_ERROR (-1)
-#  endif
-#  define closesocket(s) close(s)
+/* POSIX sockets (Linux, Linux ARM, macOS/Apple): same API surface,
+ * SOCKET is just an fd. */
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+typedef int SOCKET;
+#define INVALID_SOCKET (-1)
+#define SOCKET_ERROR (-1)
+#define closesocket close
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,33 +39,36 @@ static MBJSRuntime rt;
 /* helpers                                                             */
 /* ------------------------------------------------------------------ */
 
-static int get_fd(MBJSValueConst v, mochi_sock_t *out)
+static int get_fd(MBJSValueConst v, SOCKET *out)
 {
     double d = 0;
     if (!rt.ready)
         return -1;
     if (rt.ToFloat64(NULL, &d, v) < 0)
         return -1;
-    *out = (mochi_sock_t)(intptr_t)d;
+    *out = (SOCKET)(intptr_t)d;
     return 0;
 }
 
-static double fd_to_js(mochi_sock_t s)
+static double fd_to_js(SOCKET s)
 {
     return (double)(intptr_t)s;
 }
 
 static int wsa_init(void)
 {
-#ifdef _WIN32
     static int ready = 0;
+#if defined(_WIN32)
     WSADATA wsa;
     if (ready)
         return 0;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
         return -1;
-    ready = 1;
+#else
+    if (ready)
+        return 0;
 #endif
+    ready = 1;
     return 0;
 }
 
@@ -81,7 +80,7 @@ static int wsa_init(void)
 static MBJSValue net_httpServer(MBJSContext *ctx, MBJSValueConst this_val,
                                 int argc, MBJSValueConst *argv)
 {
-    mochi_sock_t s;
+    SOCKET s;
     int port;
     double d = 0;
     struct sockaddr_in addr;
@@ -102,7 +101,7 @@ static MBJSValue net_httpServer(MBJSContext *ctx, MBJSValueConst this_val,
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons((uint16_t)port);
+    addr.sin_port = htons((u_short)port);
 
     if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR ||
         listen(s, 64) == SOCKET_ERROR) {
@@ -116,7 +115,7 @@ static MBJSValue net_httpServer(MBJSContext *ctx, MBJSValueConst this_val,
 static MBJSValue net_httpAccept(MBJSContext *ctx, MBJSValueConst this_val,
                                 int argc, MBJSValueConst *argv)
 {
-    mochi_sock_t srv, conn;
+    SOCKET srv, conn;
     (void)this_val;
     if (argc < 1 || get_fd(argv[0], &srv) < 0)
         return MBJS_NewInt32(ctx, -1);
@@ -130,7 +129,7 @@ static MBJSValue net_httpAccept(MBJSContext *ctx, MBJSValueConst this_val,
 static MBJSValue net_httpRead(MBJSContext *ctx, MBJSValueConst this_val,
                               int argc, MBJSValueConst *argv)
 {
-    mochi_sock_t s;
+    SOCKET s;
     int cap = 4096;
     char *buf;
     int n;
@@ -163,7 +162,7 @@ static MBJSValue net_httpRead(MBJSContext *ctx, MBJSValueConst this_val,
 static MBJSValue net_httpWrite(MBJSContext *ctx, MBJSValueConst this_val,
                                int argc, MBJSValueConst *argv)
 {
-    mochi_sock_t s;
+    SOCKET s;
     const char *data;
     size_t len, sent = 0;
     int rc;
@@ -192,7 +191,7 @@ static MBJSValue net_httpWrite(MBJSContext *ctx, MBJSValueConst this_val,
 static MBJSValue net_httpClose(MBJSContext *ctx, MBJSValueConst this_val,
                                int argc, MBJSValueConst *argv)
 {
-    mochi_sock_t s;
+    SOCKET s;
     (void)ctx;
     (void)this_val;
     if (argc >= 1 && get_fd(argv[0], &s) == 0)

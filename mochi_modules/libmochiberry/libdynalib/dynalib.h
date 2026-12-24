@@ -29,7 +29,12 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
-#include <sys/types.h>
+#if defined(_WIN32)
+#include <BaseTsd.h>
+typedef SSIZE_T ssize_t;
+#else
+#include <sys/types.h> /* ssize_t on Linux/macOS */
+#endif
 
 #ifdef __cplusplus
 extern "C" {
