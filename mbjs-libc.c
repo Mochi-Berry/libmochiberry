@@ -6176,10 +6176,15 @@ MBJSValue mbjs_std_await(MBJSContext *ctx, MBJSValue obj)
             if (err < 0) {
                 mbjs_std_dump_error(ctx1);
             }
-            if (err == 0)
+            if (err == 0) {
                 mbjs_std_promise_rejection_check(ctx);
-            if (ts->can_js_os_poll)
-                mbjs_os_poll(ctx);
+                /* Only wait for OS events when no job ran; polling after
+                   every job sleeps until the next timer (up to the
+                   longest registered interval) and starves microtasks
+                   scheduled by async code. */
+                if (ts->can_js_os_poll)
+                    mbjs_os_poll(ctx);
+            }
         } else {
             /* not a promise */
             ret = obj;
