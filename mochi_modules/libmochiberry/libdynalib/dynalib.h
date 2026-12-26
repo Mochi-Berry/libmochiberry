@@ -30,7 +30,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #if defined(_WIN32)
-#include <BaseTsd.h>
+#include <basetsd.h>
 typedef SSIZE_T ssize_t;
 #else
 #include <sys/types.h> /* ssize_t on Linux/macOS */
