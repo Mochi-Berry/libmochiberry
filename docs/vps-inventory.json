@@ -1,0 +1,1631 @@
+[
+ {
+  "name": "MochiLara2",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 150,
+  "bytes_excl": 10163081,
+  "dup1": 0,
+  "native": {
+   ".exe": 1,
+   ".dll": 1
+  },
+  "top_ext": [
+   [
+    ".js",
+    81
+   ],
+   [
+    ".md",
+    8
+   ],
+   [
+    ".json",
+    8
+   ],
+   [
+    ".cmake",
+    8
+   ],
+   [
+    ".gz",
+    6
+   ]
+  ]
+ },
+ {
+  "name": "berry-upload-test-20261226.txt",
+  "type": "file",
+  "bytes": 156
+ },
+ {
+  "name": "berry-upload-test-30mb.bin",
+  "type": "file",
+  "bytes": 31457280
+ },
+ {
+  "name": "cmochicode",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 771,
+  "bytes_excl": 5635259,
+  "dup1": 0,
+  "native": {
+   ".exe": 87,
+   ".dll": 2
+  },
+  "top_ext": [
+   [
+    ".log",
+    129
+   ],
+   [
+    ".raw",
+    129
+   ],
+   [
+    ".err",
+    129
+   ],
+   [
+    ".out",
+    129
+   ],
+   [
+    ".exe",
+    87
+   ]
+  ]
+ },
+ {
+  "name": "cmochicode-aot",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 396,
+  "bytes_excl": 3611449,
+  "dup1": 0,
+  "native": {
+   ".exe": 79,
+   ".dll": 1
+  },
+  "top_ext": [
+   [
+    ".c",
+    126
+   ],
+   [
+    ".js",
+    100
+   ],
+   [
+    ".exe",
+    79
+   ],
+   [
+    ".err",
+    37
+   ],
+   [
+    ".h",
+    17
+   ]
+  ]
+ },
+ {
+  "name": "docs",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 7,
+  "bytes_excl": 136287,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".md",
+    7
+   ]
+  ]
+ },
+ {
+  "name": "dynalib",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 11,
+  "bytes_excl": 7857,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".md",
+    5
+   ],
+   [
+    ".json",
+    3
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "events",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 11,
+  "bytes_excl": 7719,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".md",
+    5
+   ],
+   [
+    ".json",
+    3
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "express",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 11,
+  "bytes_excl": 7821,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".md",
+    5
+   ],
+   [
+    ".json",
+    3
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "fs",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 11,
+  "bytes_excl": 7671,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".md",
+    5
+   ],
+   [
+    ".json",
+    3
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "include",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 2,
+  "bytes_excl": 8814,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".h",
+    2
+   ]
+  ]
+ },
+ {
+  "name": "kori",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 63,
+  "bytes_excl": 186484,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".mjs",
+    27
+   ],
+   [
+    ".js",
+    18
+   ],
+   [
+    ".ts",
+    10
+   ],
+   [
+    ".json",
+    4
+   ],
+   [
+    "",
+    2
+   ]
+  ]
+ },
+ {
+  "name": "libwasmyberry",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 62,
+  "bytes_excl": 19660686,
+  "dup1": 1,
+  "native": {
+   ".exe": 1,
+   ".dll": 1
+  },
+  "top_ext": [
+   [
+    ".zig",
+    18
+   ],
+   [
+    "",
+    11
+   ],
+   [
+    ".json",
+    8
+   ],
+   [
+    ".md",
+    7
+   ],
+   [
+    ".txt",
+    4
+   ]
+  ]
+ },
+ {
+  "name": "mochiasync_hooks",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 11,
+  "bytes_excl": 7879,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".md",
+    5
+   ],
+   [
+    ".json",
+    3
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochiberry.zip",
+  "type": "file",
+  "bytes": 107242736
+ },
+ {
+  "name": "mochiberry_atomics",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 353,
+  "bytes_excl": 44808359,
+  "dup1": 0,
+  "native": {
+   ".exe": 3
+  },
+  "top_ext": [
+   [
+    ".js",
+    147
+   ],
+   [
+    ".c",
+    43
+   ],
+   [
+    ".h",
+    24
+   ],
+   [
+    ".md",
+    20
+   ],
+   [
+    ".inc",
+    19
+   ]
+  ]
+ },
+ {
+  "name": "mochiberry_tostring",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 683,
+  "bytes_excl": 91219730,
+  "dup1": 0,
+  "native": {
+   ".exe": 7
+  },
+  "top_ext": [
+   [
+    ".js",
+    255
+   ],
+   [
+    ".make",
+    55
+   ],
+   [
+    ".c",
+    48
+   ],
+   [
+    ".cmake",
+    30
+   ],
+   [
+    ".rsp",
+    27
+   ]
+  ]
+ },
+ {
+  "name": "mochibuffer",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 16,
+  "bytes_excl": 15962,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".json",
+    7
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ],
+   [
+    ".yml",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochicrypto",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 30,
+  "bytes_excl": 166195,
+  "dup1": 0,
+  "native": {
+   ".so": 1,
+   ".dll": 1
+  },
+  "top_ext": [
+   [
+    ".json",
+    8
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    4
+   ],
+   [
+    ".js",
+    3
+   ],
+   [
+    ".h",
+    3
+   ]
+  ]
+ },
+ {
+  "name": "mochidiagnostics_channel",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 11,
+  "bytes_excl": 8027,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".md",
+    5
+   ],
+   [
+    ".json",
+    3
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochievents",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 16,
+  "bytes_excl": 15962,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".json",
+    7
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ],
+   [
+    ".yml",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochifetch",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 11,
+  "bytes_excl": 7747,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".md",
+    5
+   ],
+   [
+    ".json",
+    3
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochifs",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 27,
+  "bytes_excl": 107712,
+  "dup1": 0,
+  "native": {
+   ".dll": 1
+  },
+  "top_ext": [
+   [
+    ".json",
+    8
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    4
+   ],
+   [
+    ".h",
+    3
+   ],
+   [
+    ".txt",
+    2
+   ]
+  ]
+ },
+ {
+  "name": "mochiglobals",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 11,
+  "bytes_excl": 7791,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".md",
+    5
+   ],
+   [
+    ".json",
+    3
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochihttp",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 16,
+  "bytes_excl": 15900,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".json",
+    7
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ],
+   [
+    ".yml",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochihttps",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 16,
+  "bytes_excl": 15931,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".json",
+    7
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ],
+   [
+    ".yml",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochiide2",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 1314,
+  "bytes_excl": 88182785,
+  "dup1": 0,
+  "native": {
+   ".so": 1
+  },
+  "top_ext": [
+   [
+    ".svg",
+    854
+   ],
+   [
+    ".png",
+    73
+   ],
+   [
+    ".md",
+    67
+   ],
+   [
+    ".json",
+    58
+   ],
+   [
+    ".js",
+    46
+   ]
+  ]
+ },
+ {
+  "name": "mochijsnative2",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 31,
+  "bytes_excl": 342259,
+  "dup1": 0,
+  "native": {
+   ".dll": 1
+  },
+  "top_ext": [
+   [
+    ".json",
+    8
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    5
+   ],
+   [
+    ".js",
+    5
+   ],
+   [
+    ".txt",
+    2
+   ]
+  ]
+ },
+ {
+  "name": "mochijsnative_stub",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 11,
+  "bytes_excl": 7935,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".md",
+    5
+   ],
+   [
+    ".json",
+    3
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochimetal2",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 17,
+  "bytes_excl": 52101,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".mjs",
+    10
+   ],
+   [
+    ".json",
+    3
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".md",
+    1
+   ],
+   [
+    ".js",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochimodule",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 11,
+  "bytes_excl": 7741,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".md",
+    5
+   ],
+   [
+    ".json",
+    3
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochineon-arm",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 5,
+  "bytes_excl": 17839,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".js",
+    3
+   ],
+   [
+    ".md",
+    1
+   ],
+   [
+    ".json",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochinet",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 16,
+  "bytes_excl": 15912,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".json",
+    7
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ],
+   [
+    ".yml",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochinode",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 26,
+  "bytes_excl": 96626,
+  "dup1": 0,
+  "native": {
+   ".dll": 1
+  },
+  "top_ext": [
+   [
+    ".json",
+    8
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    4
+   ],
+   [
+    ".h",
+    3
+   ],
+   [
+    ".txt",
+    2
+   ]
+  ]
+ },
+ {
+  "name": "mochinode_dynalib",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 27,
+  "bytes_excl": 136821,
+  "dup1": 0,
+  "native": {
+   ".dll": 1
+  },
+  "top_ext": [
+   [
+    ".json",
+    8
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    4
+   ],
+   [
+    ".h",
+    3
+   ],
+   [
+    ".txt",
+    2
+   ]
+  ]
+ },
+ {
+  "name": "mochinode_net",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 29,
+  "bytes_excl": 133179,
+  "dup1": 0,
+  "native": {
+   ".so": 1,
+   ".dll": 1
+  },
+  "top_ext": [
+   [
+    ".json",
+    8
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    4
+   ],
+   [
+    ".h",
+    3
+   ],
+   [
+    ".txt",
+    2
+   ]
+  ]
+ },
+ {
+  "name": "mochinode_sqlite",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 27,
+  "bytes_excl": 107875,
+  "dup1": 0,
+  "native": {
+   ".dll": 1
+  },
+  "top_ext": [
+   [
+    ".json",
+    8
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    4
+   ],
+   [
+    ".h",
+    3
+   ],
+   [
+    ".txt",
+    2
+   ]
+  ]
+ },
+ {
+  "name": "mochios",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 16,
+  "bytes_excl": 15838,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".json",
+    7
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ],
+   [
+    ".yml",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochiossil",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 29,
+  "bytes_excl": 6335246,
+  "dup1": 0,
+  "native": {
+   ".dll": 1,
+   ".so": 1
+  },
+  "top_ext": [
+   [
+    ".json",
+    8
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    4
+   ],
+   [
+    ".h",
+    3
+   ],
+   [
+    ".txt",
+    2
+   ]
+  ]
+ },
+ {
+  "name": "mochipath",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 16,
+  "bytes_excl": 15900,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".json",
+    7
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ],
+   [
+    ".yml",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochiperf_hooks",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 11,
+  "bytes_excl": 7973,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".md",
+    5
+   ],
+   [
+    ".json",
+    3
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochiprocess",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 11,
+  "bytes_excl": 7895,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".md",
+    5
+   ],
+   [
+    ".json",
+    3
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochisand_shell",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 15,
+  "bytes_excl": 370108,
+  "dup1": 0,
+  "native": {
+   ".exe": 1
+  },
+  "top_ext": [
+   [
+    ".js",
+    4
+   ],
+   [
+    ".md",
+    3
+   ],
+   [
+    ".json",
+    2
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".mjs",
+    2
+   ]
+  ]
+ },
+ {
+  "name": "mochisandbox",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 29,
+  "bytes_excl": 140231,
+  "dup1": 0,
+  "native": {
+   ".dll": 1
+  },
+  "top_ext": [
+   [
+    ".json",
+    8
+   ],
+   [
+    ".md",
+    6
+   ],
+   [
+    "",
+    4
+   ],
+   [
+    ".h",
+    3
+   ],
+   [
+    ".txt",
+    2
+   ]
+  ]
+ },
+ {
+  "name": "mochistream",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 16,
+  "bytes_excl": 15962,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".json",
+    7
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ],
+   [
+    ".yml",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochitimers",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 11,
+  "bytes_excl": 7769,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".md",
+    5
+   ],
+   [
+    ".json",
+    3
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochitls",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 28,
+  "bytes_excl": 174074,
+  "dup1": 0,
+  "native": {
+   ".so": 1,
+   ".dll": 1
+  },
+  "top_ext": [
+   [
+    ".json",
+    7
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    4
+   ],
+   [
+    ".h",
+    3
+   ],
+   [
+    ".txt",
+    2
+   ]
+  ]
+ },
+ {
+  "name": "mochiurl",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 16,
+  "bytes_excl": 15869,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".json",
+    7
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ],
+   [
+    ".yml",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochiutil",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 16,
+  "bytes_excl": 15900,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".json",
+    7
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ],
+   [
+    ".yml",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochiwasmy",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 27,
+  "bytes_excl": 114684,
+  "dup1": 0,
+  "native": {
+   ".dll": 1
+  },
+  "top_ext": [
+   [
+    ".json",
+    8
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    4
+   ],
+   [
+    ".h",
+    3
+   ],
+   [
+    ".txt",
+    2
+   ]
+  ]
+ },
+ {
+  "name": "mochiworker_threads",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 11,
+  "bytes_excl": 8033,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".md",
+    5
+   ],
+   [
+    ".json",
+    3
+   ],
+   [
+    "",
+    2
+   ],
+   [
+    ".svg",
+    1
+   ]
+  ]
+ },
+ {
+  "name": "mochiws",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 29,
+  "bytes_excl": 179758,
+  "dup1": 0,
+  "native": {
+   ".so": 1,
+   ".dll": 1
+  },
+  "top_ext": [
+   [
+    ".json",
+    8
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    4
+   ],
+   [
+    ".h",
+    3
+   ],
+   [
+    ".txt",
+    2
+   ]
+  ]
+ },
+ {
+  "name": "mochiyuva",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 34,
+  "bytes_excl": 191037,
+  "dup1": 0,
+  "native": {
+   ".dll": 1
+  },
+  "top_ext": [
+   [
+    ".json",
+    9
+   ],
+   [
+    "",
+    8
+   ],
+   [
+    ".md",
+    6
+   ],
+   [
+    ".h",
+    4
+   ],
+   [
+    ".txt",
+    2
+   ]
+  ]
+ },
+ {
+  "name": "mochizlib",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 27,
+  "bytes_excl": 110335,
+  "dup1": 0,
+  "native": {
+   ".dll": 1
+  },
+  "top_ext": [
+   [
+    ".json",
+    8
+   ],
+   [
+    ".md",
+    5
+   ],
+   [
+    "",
+    4
+   ],
+   [
+    ".h",
+    3
+   ],
+   [
+    ".txt",
+    2
+   ]
+  ]
+ },
+ {
+  "name": "mymses.txt",
+  "type": "file",
+  "bytes": 1464904
+ },
+ {
+  "name": "sevm",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 264,
+  "bytes_excl": 9850132,
+  "dup1": 0,
+  "native": {
+   ".dll": 17
+  },
+  "top_ext": [
+   [
+    ".js",
+    82
+   ],
+   [
+    ".c",
+    40
+   ],
+   [
+    ".md",
+    26
+   ],
+   [
+    ".h",
+    24
+   ],
+   [
+    ".json",
+    20
+   ]
+  ]
+ },
+ {
+  "name": "shm",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 207,
+  "bytes_excl": 8347074,
+  "dup1": 0,
+  "native": {
+   ".dll": 14
+  },
+  "top_ext": [
+   [
+    ".js",
+    48
+   ],
+   [
+    ".c",
+    36
+   ],
+   [
+    ".h",
+    24
+   ],
+   [
+    ".md",
+    21
+   ],
+   [
+    ".json",
+    16
+   ]
+  ]
+ },
+ {
+  "name": "takegawa",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 97,
+  "bytes_excl": 464280,
+  "dup1": 0,
+  "native": {
+   ".dll": 2
+  },
+  "top_ext": [
+   [
+    ".js",
+    48
+   ],
+   [
+    ".md",
+    12
+   ],
+   [
+    ".json",
+    12
+   ],
+   [
+    "",
+    5
+   ],
+   [
+    ".h",
+    4
+   ]
+  ]
+ },
+ {
+  "name": "wasmyberry",
+  "type": "dir",
+  "files_excl_git_toolchain_node_modules": 4,
+  "bytes_excl": 109502,
+  "dup1": 0,
+  "native": {},
+  "top_ext": [
+   [
+    ".zig",
+    1
+   ],
+   [
+    ".wasm",
+    1
+   ],
+   [
+    ".md",
+    1
+   ],
+   [
+    ".py",
+    1
+   ]
+  ]
+ }
+]
