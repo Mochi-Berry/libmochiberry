@@ -1,0 +1,1 @@
+{"main":"index.js","mochi":{"abi":1,"builtin":"@mochi:net","platforms":["linux","win32","darwin","ios"]},"name":"@mochi/net","version":"0.1.0"}
