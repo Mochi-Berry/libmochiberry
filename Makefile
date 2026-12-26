@@ -43,7 +43,8 @@ endif
 # directory": mbjs-turboj.c here is a one-line shim that #includes
 # ../../mochijitty/src/mbjs-turboj.c, and that file #includes "mbjs-turboj.h"
 # which only exists in THIS directory. -I. is what makes the shim resolve.
-CFLAGS ?= -std=c11 -O2 -Wall -D_GNU_SOURCE -I.
+MOCHIJITTY_DIR ?= ../../mochijitty
+CFLAGS ?= -std=c11 -O2 -Wall -D_GNU_SOURCE -I. -I$(MOCHIJITTY_DIR)/include
 
 BUILD_DIR=build
 BUILD_TYPE?=Release
@@ -160,7 +161,15 @@ jscheck:
 MBJS_ENGINE_CANDIDATES = dtoa.c libregexp.c libunicode.c mbjs.c \
                          mbjs-mem.c mbjs-jit.c mbjs-turboj.c mbjs-llvm.c \
                          mbjs-mulch.c mbjs-superset.c mbts.c mbjs-opt.c \
-                         mbjs-libc.c mb-lli.c mb-lli-cp.c mb-lli-mbjs.c
+                         mbjs-libc.c mb-lli.c mb-lli-cp.c mb-lli-mbjs.c \
+                         mbjs-mochijitty.c \
+                         $(MOCHIJITTY_DIR)/src/mbcd.c \
+                         $(MOCHIJITTY_DIR)/src/mj_slice.c \
+                         $(MOCHIJITTY_DIR)/src/mj_emit_c99.c \
+                         $(MOCHIJITTY_DIR)/src/mj_load.c \
+                         $(MOCHIJITTY_DIR)/src/mj_cache.c \
+                         $(MOCHIJITTY_DIR)/src/mj_engine.c \
+                         $(MOCHIJITTY_DIR)/src/mj_llvm.c
 
 MBJS_ENGINE_SRC = $(foreach f,$(MBJS_ENGINE_CANDIDATES),$(if $(wildcard $(f)),$(f)))
 MBJS_ENGINE_MISSING = $(filter-out $(MBJS_ENGINE_SRC),$(MBJS_ENGINE_CANDIDATES))
@@ -193,7 +202,7 @@ endif
 # symbols from the host image; PE needs -Wl,--export-all-symbols to mirror
 # CMake's WINDOWS_EXPORT_ALL_SYMBOLS on mbjs_exe.
 ifeq ($(OS),Windows_NT)
-MBJS_EXPORT_LDFLAGS = -Wl,--export-all-symbols
+MBJS_EXPORT_LDFLAGS = -Wl,--export-all-symbols -Wl,--stack,33554432
 else
 MBJS_EXPORT_LDFLAGS =
 endif
@@ -212,24 +221,25 @@ mbjsc_src_check:
 mbjsc: mbjsc_src_check $(MBJSC_SRC) $(MBJS_ENGINE_SRC) mbjsc.ico mbjsc.rc
 	@if command -v windres >/dev/null 2>&1; then \
 	  mkdir -p $(BUILD_DIR) && \
-	  echo "  windres mbjsc.rc -> $(BUILD_DIR)/icon.o"; \
-	  windres -i mbjsc.rc -o $(BUILD_DIR)/icon.o && \
-	  $(CC) $(CFLAGS) $(MOCHINODE_DEFS) -o mbjsc.exe $(MBJSC_SRC) $(MBJS_ENGINE_SRC) $(BUILD_DIR)/icon.o -lm $(MOCHINODE_LIBS); \
+	  echo "  windres mbjsc.rc -> $(BUILD_DIR)/mbjsc-icon.o"; \
+	  windres -i mbjsc.rc -o $(BUILD_DIR)/mbjsc-icon.o && \
+	  $(CC) $(CFLAGS) $(MOCHINODE_DEFS) -o mbjsc.exe $(MBJSC_SRC) $(MBJS_ENGINE_SRC) $(BUILD_DIR)/mbjsc-icon.o -lm $(MOCHINODE_LIBS); \
 	else \
 	  echo "  (no windres: mbjsc.exe built without the embedded icon)"; \
 	  $(CC) $(CFLAGS) $(MOCHINODE_DEFS) -o mbjsc.exe $(MBJSC_SRC) $(MBJS_ENGINE_SRC) -lm $(MOCHINODE_LIBS); \
 	fi
 
-# The engine CLI ('mbjs' executable, i.e. mbjs.exe) gets the same icon.
+# The engine CLI ('mbjs' executable, i.e. mbjs.exe) gets its own MochiBerry
+# logo (mbjs.ico) and version info (mbjs.rc); mbjsc uses the C99 mascot.
 # Sources are CMake's mbjs_exe target (OUTPUT_NAME "mbjs").
 MBJS_CLI_SRC = mbjs-repl.c gen/standalone.c mbjs-cli.c
 
-mbjs: mbjsc_src_check $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) mbjsc.ico mbjsc.rc
+mbjs: mbjsc_src_check $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) mbjs.ico mbjs.rc
 	@if command -v windres >/dev/null 2>&1; then \
 	  mkdir -p $(BUILD_DIR) && \
-	  echo "  windres mbjsc.rc -> $(BUILD_DIR)/icon.o"; \
-	  windres -i mbjsc.rc -o $(BUILD_DIR)/icon.o && \
-	  $(CC) $(CFLAGS) $(MOCHINODE_DEFS) -o mbjs.exe $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) $(BUILD_DIR)/icon.o $(MBJS_EXPORT_LDFLAGS) -lm $(MOCHINODE_LIBS); \
+	  echo "  windres mbjs.rc -> $(BUILD_DIR)/mbjs-icon.o"; \
+	  windres -i mbjs.rc -o $(BUILD_DIR)/mbjs-icon.o && \
+	  $(CC) $(CFLAGS) $(MOCHINODE_DEFS) -o mbjs.exe $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) $(BUILD_DIR)/mbjs-icon.o $(MBJS_EXPORT_LDFLAGS) -lm $(MOCHINODE_LIBS); \
 	else \
 	  echo "  (no windres: mbjs.exe built without the embedded icon)"; \
 	  $(CC) $(CFLAGS) $(MOCHINODE_DEFS) -o mbjs.exe $(MBJS_CLI_SRC) $(MBJS_ENGINE_SRC) $(MBJS_EXPORT_LDFLAGS) -lm $(MOCHINODE_LIBS); \

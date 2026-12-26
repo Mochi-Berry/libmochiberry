@@ -35,11 +35,21 @@
 
 #include "cutils.h"
 #include "mbjs-libc.h"
+#include "mbjs-mochijitty.h"
 #include "mbjs-llvm.h"
 #include "mbjs-opt.h"
 #include "mbjs-superset.h"
 
 #include "mbjsc.h"
+
+static void mbjsc_leak_handler(MBJSRuntime *rt, size_t bytes, size_t blocks,
+                                void *opaque)
+{
+    (void)rt;
+    (void)opaque;
+    fprintf(stderr, "mbjsc: memory leak detected: %zu bytes in %zu block%s\n",
+            bytes, blocks, blocks == 1 ? "" : "s");
+}
 
 namelist_t cname_list;
 namelist_t cmodule_list;
@@ -162,6 +172,7 @@ static void check_hasarg(int optind, int argc, int opt)
 
 int main(int argc, char **argv)
 {
+    (void)mbjs_mochijitty_init();
     int optind = 1;
     int i;
     const char *out_filename, *cname, *script_name;
@@ -473,12 +484,14 @@ int main(int argc, char **argv)
     outfile = fo;
 
     rt = MBJS_NewRuntime();
+    MBJS_SetLeakHandler(rt, mbjsc_leak_handler, NULL);
     if (superset)
         MBJS_SetSuperset(rt, superset);
     ctx = MBJS_NewContext(rt);
 
-    /* loader for ES6 modules */
-    MBJS_SetModuleLoaderFunc(rt, NULL, jsc_module_loader, NULL);
+    /* loader for ES6 modules (attributes-aware: text/bytes/json) */
+    MBJS_SetModuleLoaderFunc2(rt, NULL, jsc_module_loader2,
+                                mbjs_module_check_attributes, NULL);
 
     if (output_type != OUTPUT_RAW && output_type != OUTPUT_MBCC && fo) {
         fprintf(fo, "/* File generated automatically by the MochiBerry compiler. */\n");

@@ -5,7 +5,7 @@
 const fs = await import('fs');
 const _f = (String(import.meta.url || '').split(String.fromCharCode(92)).join('/')).replace(/^file:\/\//, '').replace(/^\//, '');
 const ROOT = _f.replace(/\/[^/]*$/, '').replace(/\/[^/]*$/, '') + '/';
-const PATCHES = ['patch_ecma2026.js', 'patch_ecma2027.js'];
+const PATCHES = ['patch_ecma2026.js', 'patch_ecma2027.js', 'patch_awaitdict.js', 'patch_ecma_stage.js'];
 const OUT = ROOT + 'builtin-bootprelude.h';
 
 const parts = [

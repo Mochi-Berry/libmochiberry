@@ -134,6 +134,10 @@ typedef struct MbccFn {
     size_t pool_count;
     uint8_t *lli;         /* translated MochiLLI IR, NULL when not lowerable */
     size_t lli_len;
+    size_t lli_raw_len;   /* lli_len before the peephole optimizer */
+    int opt_folded;       /* constant-op pairs folded */
+    int opt_removed;      /* instructions removed */
+    int opt_threaded;     /* goto chains retargeted */
     char jsname[48];      /* sanitized JS name ("acc", "fib"), or "" */
     char name[80];        /* C symbol: mbcc_fn_<jsname|n> */
 } MbccFn;
@@ -163,6 +167,244 @@ static void mbcc_sanitize_name(char *dst, size_t cap, const char *src)
             dst[o++] = (char)c;
     }
     dst[o] = 0;
+}
+
+static void mbcc_wr_i32(uint8_t *p, int32_t v)
+{
+    uint32_t u = (uint32_t)v;
+    p[0] = (uint8_t)u;
+    p[1] = (uint8_t)(u >> 8);
+    p[2] = (uint8_t)(u >> 16);
+    p[3] = (uint8_t)(u >> 24);
+}
+
+/* MochiLLI peephole optimizer:
+ *   - drops checked_nop and goto-to-next;
+ *   - folds two adjacent push_i32 constants followed by a pure checked
+ *     arithmetic/bitwise op into one push_i32;
+ *   - remaps every branch displacement when instructions disappear.
+ * Any unknown shape or unsafe constant (overflow, -0, division by zero) is
+ * left untouched so the checked deopt path still owns it. */
+static uint8_t *mbcc_opt_lli(const uint8_t *in, size_t in_len,
+                              size_t *out_len, int *folded_out,
+                              int *removed_out, int *threaded_out)
+{
+    size_t offs[MB_LLI_MAX_BC + 1];
+    uint8_t ops[MB_LLI_MAX_BC + 1];
+    uint8_t szs[MB_LLI_MAX_BC + 1];
+    uint8_t keep[MB_LLI_MAX_BC + 1];
+    int target[MB_LLI_MAX_BC + 1];
+    int idx_at[MB_LLI_MAX_BC + 1];
+    size_t map[MB_LLI_MAX_BC + 1];
+    uint8_t *work = NULL, *out = NULL;
+    int n = 0, removed = 0, folded = 0, threaded = 0;
+    size_t off = 0, cursor = 0;
+    int i;
+
+    if (!in || in_len == 0 || in_len >= MB_LLI_MAX_BC)
+        return NULL;
+    memset(target, 0, sizeof target);
+    memset(map, 0, sizeof map);
+    for (i = 0; i <= (int)in_len; i++)
+        idx_at[i] = -1;
+    while (off < in_len) {
+        uint8_t op = in[off];
+        const MbccLliOpInfo *oi;
+        if (op == 0 || op >= MB_LLI_OP_COUNT)
+            return NULL;
+        oi = &mbcc_lli_ops[op];
+        if (oi->size == 0 || off + oi->size > in_len)
+            return NULL;
+        offs[n] = off;
+        ops[n] = op;
+        szs[n] = (uint8_t)oi->size;
+        keep[n] = 1;
+        idx_at[off] = n;
+        n++;
+        off += oi->size;
+    }
+    for (i = 0; i < n; i++) {
+        const MbccLliOpInfo *oi = &mbcc_lli_ops[ops[i]];
+        if (oi->fmt == MBCC_FMT_I32REL && ops[i] != MB_LLI_OP_push_i32) {
+            int32_t rel = mbcc_rd_i32(in + offs[i] + 1);
+            int64_t t = (int64_t)offs[i] + 5 + rel;
+            if (t < 0 || (size_t)t >= in_len)
+                return NULL;
+            target[t] = 1;
+        }
+    }
+
+    work = (uint8_t *)malloc(in_len);
+    if (!work)
+        return NULL;
+    memcpy(work, in, in_len);
+
+    /* Jump threading: a goto whose target is another goto is retargeted to
+     * the final destination. A goto to the following instruction is dropped
+     * later through keep[]. */
+    for (i = 0; i < n; i++) {
+        int32_t rel;
+        int64_t t;
+        int hops = 0;
+        if (ops[i] != MB_LLI_OP_goto)
+            continue;
+        rel = mbcc_rd_i32(in + offs[i] + 1);
+        t = (int64_t)offs[i] + 5 + rel;
+        while (t >= 0 && (size_t)t < in_len && idx_at[t] >= 0 &&
+               ops[idx_at[t]] == MB_LLI_OP_goto && hops < 32) {
+            int32_t rel2 = mbcc_rd_i32(in + offs[idx_at[t]] + 1);
+            int64_t t2 = (int64_t)offs[idx_at[t]] + 5 + rel2;
+            if (t2 == t)
+                break;
+            t = t2;
+            hops++;
+        }
+        if (hops > 0) {
+            int32_t nrel = (int32_t)(t - ((int64_t)offs[i] + 5));
+            mbcc_wr_i32(work + offs[i] + 1, nrel);
+            threaded++;
+        }
+    }
+
+    for (i = 0; i + 2 < n; ) {
+        uint8_t bop = ops[i + 2];
+        int ok = 0;
+        int32_t a, b, r = 0;
+        if (ops[i] == MB_LLI_OP_push_i32 &&
+            ops[i + 1] == MB_LLI_OP_push_i32 &&
+            !target[offs[i + 1]] && !target[offs[i + 2]]) {
+            a = mbcc_rd_i32(in + offs[i] + 1);
+            b = mbcc_rd_i32(in + offs[i + 1] + 1);
+            switch (bop) {
+            case MB_LLI_OP_checked_add:
+                r = (int32_t)((int64_t)a + (int64_t)b);
+                ok = ((int64_t)a + (int64_t)b) >= INT32_MIN &&
+                     ((int64_t)a + (int64_t)b) <= INT32_MAX;
+                break;
+            case MB_LLI_OP_checked_sub:
+                r = (int32_t)((int64_t)a - (int64_t)b);
+                ok = ((int64_t)a - (int64_t)b) >= INT32_MIN &&
+                     ((int64_t)a - (int64_t)b) <= INT32_MAX;
+                break;
+            case MB_LLI_OP_checked_mul:
+                {
+                    int64_t p = (int64_t)a * (int64_t)b;
+                    ok = p >= INT32_MIN && p <= INT32_MAX &&
+                         !(p == 0 && (a | b) < 0);
+                    r = (int32_t)p;
+                }
+                break;
+            case MB_LLI_OP_checked_mod:
+                ok = a >= 0 && b > 0;
+                if (ok) r = a % b;
+                break;
+            case MB_LLI_OP_shl:
+                r = (int32_t)((uint32_t)a << (b & 31));
+                ok = 1;
+                break;
+            case MB_LLI_OP_sar:
+                r = a >> (b & 31);
+                ok = 1;
+                break;
+            case MB_LLI_OP_shr:
+                {
+                    uint32_t ur = (uint32_t)a >> (b & 31);
+                    ok = ur <= (uint32_t)INT32_MAX;
+                    r = (int32_t)ur;
+                }
+                break;
+            case MB_LLI_OP_and: r = a & b; ok = 1; break;
+            case MB_LLI_OP_xor: r = a ^ b; ok = 1; break;
+            case MB_LLI_OP_or:  r = a | b; ok = 1; break;
+            default: break;
+            }
+            if (ok) {
+                mbcc_wr_i32(work + offs[i] + 1, r);
+                keep[i + 1] = 0;
+                keep[i + 2] = 0;
+                folded++;
+                i += 3;
+                continue;
+            }
+        }
+        i++;
+    }
+
+    for (i = 0; i < n; i++) {
+        if (ops[i] == MB_LLI_OP_checked_nop)
+            keep[i] = 0;
+        else if (ops[i] == MB_LLI_OP_goto &&
+                 mbcc_rd_i32(work + offs[i] + 1) == 0)
+            keep[i] = 0;
+    }
+
+    /* dup; put_loc* X; drop  ==  put_loc* X (same stack and local effect). */
+    for (i = 0; i + 2 < n; i++) {
+        if (!keep[i] || !keep[i + 1] || !keep[i + 2])
+            continue;
+        if (ops[i] == MB_LLI_OP_dup &&
+            (ops[i + 1] == MB_LLI_OP_put_loc ||
+             ops[i + 1] == MB_LLI_OP_put_loc_check ||
+             ops[i + 1] == MB_LLI_OP_put_arg) &&
+            ops[i + 2] == MB_LLI_OP_drop &&
+            !target[offs[i + 1]] && !target[offs[i + 2]]) {
+            keep[i] = 0;
+            keep[i + 2] = 0;
+            i += 2;
+        }
+    }
+
+    /* get_loc X; put_loc X is a no-op. */
+    for (i = 0; i + 1 < n; i++) {
+        if (!keep[i] || !keep[i + 1])
+            continue;
+        if (ops[i] == MB_LLI_OP_get_loc &&
+            ops[i + 1] == MB_LLI_OP_put_loc &&
+            mbcc_rd_u16(in + offs[i] + 1) ==
+                mbcc_rd_u16(in + offs[i + 1] + 1) &&
+            !target[offs[i + 1]]) {
+            keep[i] = 0;
+            keep[i + 1] = 0;
+            i++;
+        }
+    }
+
+    for (i = 0; i < n; i++) {
+        map[offs[i]] = cursor;
+        if (!keep[i]) {
+            removed++;
+            continue;
+        }
+        cursor += szs[i];
+    }
+    map[in_len] = cursor;
+    out = (uint8_t *)malloc(cursor ? cursor : 1);
+    if (!out) {
+        free(work);
+        return NULL;
+    }
+    cursor = 0;
+    for (i = 0; i < n; i++) {
+        if (!keep[i])
+            continue;
+        memcpy(out + cursor, work + offs[i], szs[i]);
+        if (mbcc_lli_ops[ops[i]].fmt == MBCC_FMT_I32REL &&
+            ops[i] != MB_LLI_OP_push_i32) {
+            int32_t rel = mbcc_rd_i32(in + offs[i] + 1);
+            size_t tgt = (size_t)((int64_t)offs[i] + 5 + rel);
+            int32_t nrel = (int32_t)((int64_t)map[tgt] -
+                                      (int64_t)(cursor + 5));
+            mbcc_wr_i32(out + cursor + 1, nrel);
+        }
+        cursor += szs[i];
+    }
+    free(work);
+    *out_len = cursor;
+    *folded_out = folded;
+    *removed_out = removed;
+    if (threaded_out)
+        *threaded_out = threaded;
+    return out;
 }
 
 static int mbcc_list_add(MBJSContext *ctx, MbccList *ls, MBJSValue v)
@@ -223,8 +465,23 @@ static int mbcc_list_add(MBJSContext *ctx, MbccList *ls, MBJSValue v)
         if (code) {
             size_t n = mb_lli_compile_mbjs(bc, len, f->arg_count, code, cap);
             if (n > 0) {
-                f->lli = code;
-                f->lli_len = n;
+                size_t olen = 0;
+                int folded = 0, removed = 0, threaded = 0;
+                uint8_t *opt = mbcc_opt_lli(code, n, &olen, &folded, &removed,
+                                            &threaded);
+                if (opt) {
+                    free(code);
+                    f->lli = opt;
+                    f->lli_len = olen;
+                    f->lli_raw_len = n;
+                    f->opt_folded = folded;
+                    f->opt_removed = removed;
+                    f->opt_threaded = threaded;
+                } else {
+                    f->lli = code;
+                    f->lli_len = n;
+                    f->lli_raw_len = n;
+                }
             } else {
                 free(code);
             }
@@ -330,6 +587,8 @@ static void mbcc_emit_preamble(FILE *fo, const char *filename,
 {
     int i;
     unsigned native_total = 0;
+    unsigned raw_total = 0;
+    int folded_total = 0, removed_total = 0, threaded_total = 0;
 
     fprintf(fo,
 "/*===--------------------------------------------------------------------===*/\n"
@@ -338,7 +597,8 @@ static void mbcc_emit_preamble(FILE *fo, const char *filename,
     fprintf(fo,
 "    source : %s\n"
 "    layout : mbcc.image -> MBC1 bytecode + per-function MochiLLI lowering\n"
-"    style  : MLIR-ish module/type records + C--/LLVM basic blocks          */\n"
+"    style  : MLIR-ish module/type records + C--/LLVM basic blocks +\n"
+"             .S-like assembly listing (gcc/clang -S ready)               */\n"
 "/*-------------------------------------------------------------------------*/\n"
 "/*   mbcc.module @%s {\n", filename ? filename : "<script>", cname);
     fprintf(fo,
@@ -361,12 +621,23 @@ static void mbcc_emit_preamble(FILE *fo, const char *filename,
                 (unsigned)f->closure_vars,
                 f->lli ? "native" : "bytecode-image",
                 (unsigned long)(f->lli ? f->lli_len : f->bc_len));
-        if (f->lli)
+        if (f->lli) {
             native_total += (unsigned)f->lli_len;
+            raw_total += (unsigned)f->lli_raw_len;
+            folded_total += f->opt_folded;
+            removed_total += f->opt_removed;
+            threaded_total += f->opt_threaded;
+        }
     }
     fprintf(fo,
-"     mbcc.stats  : %d lowerable, %d image-only, %lu bytes of MochiLLI IR\n",
-            lowered, ls->count - lowered, (unsigned long)native_total);
+"     mbcc.stats  : %d lowerable, %d image-only, %lu bytes of MochiLLI IR\n"
+"     mbcc.opt    : peephole folded %d op pair(s), removed %d insn(s), "
+"threaded %d goto(s), %u -> %u LLI bytes\n"
+"     mbcc.tiers  : T2 VectorJet(2), T3 VectorJet(3), T4 MochiTurboJ(4), "
+"T5 TurboJet(5) -> mochijitty-<arch>.mbcd\n",
+            lowered, ls->count - lowered, (unsigned long)native_total,
+            folded_total, removed_total, threaded_total, raw_total,
+            native_total);
     mbcc_emit_op_hist(fo, ls);
     fprintf(fo,
 "     mbcc.tier0  : MochiLLI opcodes (mb-lli.h) -- MBCC_OP_* below\n"
@@ -400,9 +671,16 @@ static void mbcc_emit_preamble(FILE *fo, const char *filename,
 "} mbcc_vm;\n"
 "\n"
 "/* ---- mbcc_rt: inline MochiLLI op runtime (aligned with mb-lli.c) ---- */\n"
+"#if defined(__GNUC__) || defined(__clang__)\n"
+"#define MBCC_HOT      __attribute__((hot))\n"
+"#define MBCC_UNLIKELY(x) __builtin_expect(!!(x), 0)\n"
+"#else\n"
+"#define MBCC_HOT\n"
+"#define MBCC_UNLIKELY(x) (x)\n"
+"#endif\n"
 "static void mbcc_push(mbcc_vm *vm, mbcc_val v)\n"
 "{\n"
-"    if (vm->sp >= MBCC_MAX_STACK) { vm->error = \"stack overflow\"; vm->deopt = 1; return; }\n"
+"    if (MBCC_UNLIKELY(vm->sp >= MBCC_MAX_STACK)) { vm->error = \"stack overflow\"; vm->deopt = 1; return; }\n"
 "    vm->st[vm->sp++] = v;\n"
 "}\n"
 "static mbcc_val mbcc_pop(mbcc_vm *vm)\n"
@@ -818,7 +1096,7 @@ static void mbcc_emit_preamble(FILE *fo, const char *filename,
 "#define MBCC_OP_if_true(L)           do { if (mbcc_op_if_true(vm)) goto L; } while (0)\n"
 "#define MBCC_OP_checked_if_false(L)  do { if (mbcc_op_checked_if_false(vm)) goto L; } while (0)\n"
 "#define MBCC_OP_checked_return()     do { mbcc_op_checked_return(vm); goto L_mbcc_exit; } while (0)\n"
-"#define MBCC_OP_GUARD()              do { if (vm->deopt) goto L_mbcc_deopt; } while (0)\n"
+"#define MBCC_OP_GUARD()              do { if (MBCC_UNLIKELY(vm->deopt)) goto L_mbcc_deopt; } while (0)\n"
 "\n", fo);
     (void)pure;
 }
@@ -858,12 +1136,16 @@ static void mbcc_emit_native_fn(FILE *fo, const MbccFn *f,
     size_t off = 0;
 
     fprintf(fo,
-"\n/*  .func %s  ; args=%u vars=%u stack=%u  [MochiLLI tier 0a -> native C] */\n"
-"static int %s(mbcc_vm *vm)\n"
+"\n/*  .func %s  ; args=%u vars=%u stack=%u  [MochiLLI tier 0a -> native C]\n"
+" *  opt: folded=%d removed=%d threaded=%d  %lu -> %lu LLI bytes\n"
+" */\n"
+"static MBCC_HOT int %s(mbcc_vm *vm)\n"
 "{\n"
 "    goto L_0000;\n",
             f->name, (unsigned)f->arg_count, (unsigned)f->var_count,
-            (unsigned)f->stack_size, f->name);
+            (unsigned)f->stack_size, f->opt_folded, f->opt_removed,
+            f->opt_threaded, (unsigned long)f->lli_raw_len,
+            (unsigned long)f->lli_len, f->name);
 
     while (off < f->lli_len) {
         uint8_t op = f->lli[off];
@@ -1153,7 +1435,13 @@ static void mbcc_emit_main(FILE *fo, const char *cname)
 "        MBJS_FreeRuntime(rt);\n"
 "        return 1;\n"
 "    }\n"
+"    MBJS_SetModuleLoaderFunc2(rt, NULL, mbjs_module_loader,\n"
+"                              mbjs_module_check_attributes, NULL);\n"
 "    mbjs_std_add_helpers(ctx, argc, argv);\n"
+"    mbjs_init_module_std(ctx, \"mbjs:std\");\n"
+"    mbjs_init_module_os(ctx, \"mbjs:os\");\n"
+"    mbjs_init_module_bjson(ctx, \"mbjs:bjson\");\n"
+"    mbjs_load_patches(ctx, NULL);\n"
 "    mbjs_std_eval_binary(ctx, mbcc_image, mbcc_image_len, 0);\n"
 "    r = mbjs_std_loop(ctx);\n"
 "    if (r)\n"
@@ -1335,5 +1623,79 @@ int mbcc_info_function(FILE *fo, MBJSContext *ctx, MBJSValue obj,
     free(ls.fn);
     free(targets);
     mbjs_free(ctx, img);
+    return 0;
+}
+
+/* Extract the bytes of `const unsigned char mbcc_image[N] = { ... };` from a
+ * .mbcc text. This is the inverse of mbcc_emit_image(): the embedded image is
+ * the exact .mbc payload, so a .mbcc can be turned back into a runnable .mbc. */
+int mbcc_extract_image(const char *text, size_t len, uint8_t **out,
+                        size_t *out_len)
+{
+    const char *p, *end;
+    uint8_t *buf = NULL;
+    size_t cap = 0, n = 0;
+
+    if (out) *out = NULL;
+    if (out_len) *out_len = 0;
+    if (!text || len == 0 || !out || !out_len)
+        return -1;
+    end = text + len;
+    p = strstr(text, "mbcc_image[");
+    if (!p)
+        return -1;
+    p = strchr(p, '=');
+    if (!p)
+        return -1;
+    p = strchr(p, '{');
+    if (!p)
+        return -1;
+    p++;
+    while (p < end) {
+        const char *q;
+        unsigned long v;
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' ||
+                            *p == '\n' || *p == ','))
+            p++;
+        if (p >= end)
+            break;
+        if (*p == '}')
+            break;
+        if (p + 1 < end && p[0] == '/' && p[1] == '*') {
+            q = strstr(p + 2, "*/");
+            if (!q)
+                break;
+            p = q + 2;
+            continue;
+        }
+        if (p + 1 < end && p[0] == '/' && p[1] == '/') {
+            while (p < end && *p != '\n')
+                p++;
+            continue;
+        }
+        v = strtoul(p, (char **)&q, 0);
+        if (q == p || v > 255) {
+            free(buf);
+            return -1;
+        }
+        if (n == cap) {
+            size_t ncap = cap ? cap * 2 : 256;
+            uint8_t *nb = (uint8_t *)realloc(buf, ncap);
+            if (!nb) {
+                free(buf);
+                return -1;
+            }
+            buf = nb;
+            cap = ncap;
+        }
+        buf[n++] = (uint8_t)v;
+        p = q;
+    }
+    if (n == 0) {
+        free(buf);
+        return -1;
+    }
+    *out = buf;
+    *out_len = n;
     return 0;
 }

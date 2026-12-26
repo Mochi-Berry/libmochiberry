@@ -767,7 +767,10 @@ int MBJS_WriteModule(BCWriterState *s, MBJSValueConst obj)
     bc_put_leb128(s, m->import_entries_count);
     for(i = 0; i < m->import_entries_count; i++) {
         MBJSImportEntry *mi = &m->import_entries[i];
-        bc_put_leb128(s, mi->var_idx);
+        /* phase lives in the high bits of var_idx (0 for normal imports, so
+         * pre-phase bytecode stays byte-identical and readable). */
+        bc_put_leb128(s, (uint32_t)mi->var_idx |
+                       ((uint32_t)mi->phase << 30));
         bc_put_atom(s, mi->import_name);
         bc_put_leb128(s, mi->req_module_idx);
     }
@@ -1877,8 +1880,13 @@ MBJSValue MBJS_ReadModule(BCReaderState *s)
             goto fail;
         for(i = 0; i < m->import_entries_count; i++) {
             MBJSImportEntry *mi = &m->import_entries[i];
-            if (bc_get_leb128_int(s, &mi->var_idx))
-                goto fail;
+            {
+                int var_phase;
+                if (bc_get_leb128_int(s, &var_phase))
+                    goto fail;
+                mi->var_idx = var_phase & 0x3FFFFFFF;
+                mi->phase = (uint8_t)((uint32_t)var_phase >> 30);
+            }
             if (bc_get_atom(s, &mi->import_name))
                 goto fail;
             if (bc_get_leb128_int(s, &mi->req_module_idx))

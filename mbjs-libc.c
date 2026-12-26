@@ -1063,11 +1063,17 @@ MBJSModuleDef *mbjs_module_load(MBJSContext *ctx, const char *module_name,
     type = mbjs_module_import_type(ctx, attributes);
     if (type < 0)
         return NULL;
-    /* the .json suffix only selects the JSON type when no type attribute
-       was given, so that e.g. 'with { type: "text" }' is honored */
-    if (type == MBJS_IMPORT_TYPE_JS)
+    /* the file suffix only selects a type when no type attribute was given,
+       so that e.g. 'with { type: "text" }' is honored. .txt/.bin also cover
+       bytecode images: the serialized module form does not carry attributes. */
+    if (type == MBJS_IMPORT_TYPE_JS) {
         if (mbjs__has_suffix(module_name, ".json"))
             type = MBJS_IMPORT_TYPE_JSON;
+        else if (mbjs__has_suffix(module_name, ".txt"))
+            type = MBJS_IMPORT_TYPE_TEXT;
+        else if (mbjs__has_suffix(module_name, ".bin"))
+            type = MBJS_IMPORT_TYPE_BYTES;
+    }
     buf = (char *)load_file(ctx, &buf_len, module_name);
     if (!buf) {
         /* Extensionless relative/absolute imports: resolve like Bun/Deno by
@@ -4751,6 +4757,168 @@ static MBJSValue mbjs_os_dup2(MBJSContext *ctx, MBJSValueConst this_val,
 
 #endif /* !_WIN32 */
 
+#if defined(_WIN32)
+static void win_append_quoted_arg(DynBuf *db, const char *arg)
+{
+    size_t len = strlen(arg), i, backslashes = 0;
+    bool need_quote = (len == 0);
+
+    for (i = 0; i < len; i++) {
+        if (arg[i] == ' ' || arg[i] == '\t' || arg[i] == '"') {
+            need_quote = true;
+            break;
+        }
+    }
+    if (!need_quote) {
+        dbuf_put(db, arg, len);
+        return;
+    }
+    dbuf_putc(db, '"');
+    for (i = 0; i <= len; i++) {
+        char c = (i < len) ? arg[i] : '\0';
+        if (c == '\\') {
+            backslashes++;
+        } else if (c == '"') {
+            size_t j;
+            for (j = 0; j < backslashes * 2 + 1; j++)
+                dbuf_putc(db, '\\');
+            dbuf_putc(db, '"');
+            backslashes = 0;
+        } else if (c == '\0') {
+            size_t j;
+            for (j = 0; j < backslashes * 2; j++)
+                dbuf_putc(db, '\\');
+            dbuf_putc(db, '"');
+            break;
+        } else {
+            size_t j;
+            for (j = 0; j < backslashes; j++)
+                dbuf_putc(db, '\\');
+            backslashes = 0;
+            dbuf_putc(db, (uint8_t)c);
+        }
+    }
+}
+
+/* exec(args[, options]) -> exitcode.
+   Windows implementation: argv is passed directly to the child (no shell),
+   standard handles are inherited so interactive ssh/scp prompts still work. */
+static MBJSValue mbjs_os_exec(MBJSContext *ctx, MBJSValueConst this_val,
+                               int argc, MBJSValueConst *argv)
+{
+    MBJSValueConst options, args = argv[0];
+    MBJSValue val, ret_val;
+    const char **exec_argv, *file = NULL, *str;
+    char *cwd = NULL;
+    bool block_flag = true, use_path = true;
+    uint32_t exec_argc, i;
+    int ret = 0;
+    DynBuf cmdline;
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    BOOL ok;
+
+    val = MBJS_GetPropertyStr(ctx, args, "length");
+    if (MBJS_IsException(val))
+        return MBJS_EXCEPTION;
+    ret = MBJS_ToUint32(ctx, &exec_argc, val);
+    MBJS_FreeValue(ctx, val);
+    if (ret)
+        return MBJS_EXCEPTION;
+    if (exec_argc < 1 || exec_argc > 65535)
+        return MBJS_ThrowTypeError(ctx, "invalid number of arguments");
+    exec_argv = mbjs_mallocz(ctx, sizeof(exec_argv[0]) * (exec_argc + 1));
+    if (!exec_argv)
+        return MBJS_EXCEPTION;
+    for(i = 0; i < exec_argc; i++) {
+        val = MBJS_GetPropertyUint32(ctx, args, i);
+        if (MBJS_IsException(val))
+            goto exception;
+        str = MBJS_ToCString(ctx, val);
+        MBJS_FreeValue(ctx, val);
+        if (!str)
+            goto exception;
+        exec_argv[i] = str;
+    }
+    exec_argv[exec_argc] = NULL;
+
+    if (argc >= 2) {
+        options = argv[1];
+        if (get_bool_option(ctx, &block_flag, options, "block"))
+            goto exception;
+        if (get_bool_option(ctx, &use_path, options, "usePath"))
+            goto exception;
+        val = MBJS_GetPropertyStr(ctx, options, "file");
+        if (MBJS_IsException(val))
+            goto exception;
+        if (!MBJS_IsUndefined(val)) {
+            file = MBJS_ToCString(ctx, val);
+            MBJS_FreeValue(ctx, val);
+            if (!file)
+                goto exception;
+        }
+        val = MBJS_GetPropertyStr(ctx, options, "cwd");
+        if (MBJS_IsException(val))
+            goto exception;
+        if (!MBJS_IsUndefined(val)) {
+            cwd = (char *)MBJS_ToCString(ctx, val);
+            MBJS_FreeValue(ctx, val);
+            if (!cwd)
+                goto exception;
+        }
+    }
+    dbuf_init(&cmdline);
+    for (i = 0; i < exec_argc; i++) {
+        if (i > 0)
+            dbuf_putc(&cmdline, ' ');
+        win_append_quoted_arg(&cmdline, exec_argv[i]);
+    }
+    if (dbuf_putc(&cmdline, 0) || dbuf_error(&cmdline)) {
+        dbuf_free(&cmdline);
+        MBJS_ThrowOutOfMemory(ctx);
+        goto exception;
+    }
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    {
+        const char *app = NULL;
+        if (!use_path)
+            app = file ? file : exec_argv[0];
+        else if (file)
+            app = file;
+        ok = CreateProcessA(app, (char *)cmdline.buf, NULL, NULL, TRUE, 0,
+                             NULL, cwd, &si, &pi);
+    }
+    dbuf_free(&cmdline);
+    if (!ok) {
+        ret = -1;
+    } else if (block_flag) {
+        DWORD exit_code = 0;
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+        ret = (int)exit_code;
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        ret = (int)pi.dwProcessId;
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    ret_val = MBJS_NewInt32(ctx, ret);
+ done:
+    MBJS_FreeCString(ctx, file);
+    MBJS_FreeCString(ctx, cwd);
+    for(i = 0; i < exec_argc; i++)
+        MBJS_FreeCString(ctx, exec_argv[i]);
+    mbjs_free(ctx, exec_argv);
+    return ret_val;
+ exception:
+    ret_val = MBJS_EXCEPTION;
+    goto done;
+}
+#endif
+
 #ifdef USE_WORKER
 
 /* Worker */
@@ -5328,6 +5496,9 @@ static const MBJSCFunctionListEntry mbjs_os_funcs[] = {
     MBJS_CFUNC_DEF("kill", 2, mbjs_os_kill ),
     MBJS_CFUNC_DEF("dup", 1, mbjs_os_dup ),
     MBJS_CFUNC_DEF("dup2", 2, mbjs_os_dup2 ),
+#endif
+#if defined(_WIN32)
+    MBJS_CFUNC_DEF("exec", 1, mbjs_os_exec ),
 #endif
 };
 

@@ -402,6 +402,45 @@ size_t mb_lli_compile_mbjs(const uint8_t *bc, size_t bc_len, int arg_count,
             break;
         }
 
+        /* ---- MochiBerry superinstructions ---- */
+        case MBOP_add_loc_loc: {
+            int dst = bc[off + 1];
+            int src = bc[off + 2];
+            if (!LOC_VAR(dst) || !LOC_VAR(src)) return 0;
+            if (!put_u8(out, out_cap, &p, MB_LLI_OP_get_loc)) return 0;
+            if (!put_u8(out, out_cap, &p, (uint8_t)(src + arg_count))) return 0;
+            if (!put_u8(out, out_cap, &p, (uint8_t)((src + arg_count) >> 8))) return 0;
+            if (!put_u8(out, out_cap, &p, MB_LLI_OP_add_loc)) return 0;
+            if (!put_u8(out, out_cap, &p, (uint8_t)(dst + arg_count))) return 0;
+            break;
+        }
+
+        case MBOP_cmp_if_false: {
+            int32_t rel = rd_i32(bc + off + 1);
+            int32_t target = (int32_t)off + 1 + rel;
+            unsigned kind = rd_u16(bc + off + 5);
+            uint8_t cmp_op;
+            switch (kind & 0xff) {
+            case 0: cmp_op = MB_LLI_OP_checked_lt; break;
+            case 1: cmp_op = MB_LLI_OP_lte; break;
+            case 2: cmp_op = MB_LLI_OP_gt; break;
+            case 3: cmp_op = MB_LLI_OP_gte; break;
+            case 4: cmp_op = MB_LLI_OP_eq; break;
+            case 5: cmp_op = MB_LLI_OP_neq; break;
+            case 6: cmp_op = MB_LLI_OP_strict_eq; break;
+            default: cmp_op = MB_LLI_OP_strict_neq; break;
+            }
+            if (!put_u8(out, out_cap, &p, cmp_op)) return 0;
+            if (!put_u8(out, out_cap, &p, MB_LLI_OP_checked_if_false)) return 0;
+            operand_pos = p;
+            if (!put_i32(out, out_cap, &p, 0)) return 0;
+            if (nfix >= MB_LLI_MAX_FIXUPS) return 0;
+            fixups[nfix].operand_pos = (uint32_t)operand_pos;
+            fixups[nfix].target_bc = target;
+            nfix++;
+            break;
+        }
+
         /* ---- branches ---- */
         case MBOP_if_false:
         case MBOP_if_true:

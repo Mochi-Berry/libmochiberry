@@ -90,7 +90,8 @@ typedef enum MBJSJitTier {
     MBJS_JIT_TIER_NONE = 0,   /* interpreter only                          */
     MBJS_JIT_TIER_MOCHI = 1,  /* Tier 0: direct template emission          */
     MBJS_JIT_TIER_TURBO = 2,  /* Tier 1: guarded int fast path + deopt     */
-    MBJS_JIT_TIER_CC = 3      /* runtime C compilation + dlopen fallback   */
+    MBJS_JIT_TIER_CC = 3,     /* runtime C compilation + dlopen fallback   */
+    MBJS_JIT_TIER_MOCHIJITTY = 4 /* Tier 2-5: mochijitty .mbcd dictionary  */
 } MBJSJitTier;
 
 typedef struct MBJSJitOptions {
@@ -125,7 +126,7 @@ MBJS_EXTERN void mbjs_jit_free(MBJSJit *jit);
 MBJS_EXTERN const char *mbjs_jit_backend_name(const MBJSJit *jit);
 
 /* Highest tier this JIT instance has actually used:
- * "none" (nothing compiled yet), "mochijit" (Tier 0 direct machine code),
+ * "none" (nothing compiled yet), "mochijitty" (Tier 0/2-5 mochijitty path),
  * "turbojet" (Tier 1 guarded fast path) or "cc" (runtime C compilation
  * fallback). */
 MBJS_EXTERN const char *mbjs_jit_tier_name(const MBJSJit *jit);

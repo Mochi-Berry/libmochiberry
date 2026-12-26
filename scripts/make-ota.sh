@@ -43,7 +43,7 @@ cp "$APP_SRC" "$OUT/app.js"
 
 echo "staging engine + patches..."
 cp dist/libmochiberry.so "$OUT/libmochiberry.so"
-for p in patches/patch_*.js; do
+for p in patchess/patch_*.js; do
     [ -f "$p" ] && cp "$p" "$OUT/patches/"
 done
 

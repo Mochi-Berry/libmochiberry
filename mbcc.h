@@ -39,6 +39,12 @@ int mbcc_emit_function(MBJSContext *ctx, FILE *fo, MBJSValue obj,
 int mbcc_info_function(FILE *fo, MBJSContext *ctx, MBJSValue obj,
                        const char *label);
 
+/* Extract the embedded `mbcc_image[]` bytes from a .mbcc source text. The
+ * caller owns *out (free() it). Returns 0 on success, -1 when no valid image
+ * is present. */
+int mbcc_extract_image(const char *text, size_t len, uint8_t **out,
+                        size_t *out_len);
+
 #ifdef __cplusplus
 }
 #endif

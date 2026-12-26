@@ -880,10 +880,37 @@ static int mbtsc_paren_is_params(const char *src, size_t len, size_t open,
                                  int *def_out)
 {
     int ok = 0;
-    size_t close = mbtsc_match_paren(src, len, open, &ok);
-    size_t j;
+    size_t close, j;
     char n;
     int def = 0;
+    {
+        /* control-flow keywords take a parenthesized head, not parameters:
+           `for (const x of xs) {}` must not treat `const` as a TS modifier */
+        size_t q = open, e;
+        while (q > 0 && mbtsc_is_ws((unsigned char)src[q - 1])) q--;
+        e = q;
+        while (q > 0 && mbtsc_is_ident_char((unsigned char)src[q - 1])) q--;
+        {
+            size_t wl = e - q;
+            if ((wl == 3 && !memcmp(src + q, "for", 3)) ||
+                (wl == 2 && !memcmp(src + q, "if", 2)) ||
+                (wl == 5 && !memcmp(src + q, "while", 5)) ||
+                (wl == 6 && !memcmp(src + q, "switch", 6)) ||
+                (wl == 5 && !memcmp(src + q, "catch", 5)) ||
+                (wl == 4 && !memcmp(src + q, "with", 4)))
+                return 0;
+            /* `for await (const x of xs) {}` */
+            if (wl == 5 && !memcmp(src + q, "await", 5)) {
+                size_t q2 = q, e2;
+                while (q2 > 0 && mbtsc_is_ws((unsigned char)src[q2 - 1])) q2--;
+                e2 = q2;
+                while (q2 > 0 && mbtsc_is_ident_char((unsigned char)src[q2 - 1])) q2--;
+                if (e2 - q2 == 3 && !memcmp(src + q2, "for", 3))
+                    return 0;
+            }
+        }
+    }
+    close = mbtsc_match_paren(src, len, open, &ok);
     if (!ok)
         return 0;
     j = mbtsc_skip_ws(src, len, close);
@@ -2753,7 +2780,8 @@ static int mbtsc_scan(mbtsc_Ctx *c)
                        (`m ? f() : y`): there the ':' is the ternary
                        separator.  A *definite* parameter list (function /
                        arrow / method) is a real return type either way. */
-                    if (!(popped->ternary && !popped->is_params_def))
+                    if (!((popped->ternary || mbtsc_top(c)->ternary) &&
+                          !popped->is_params_def))
                         c->rettype = 1;
                 }
 #ifdef MBTS_TRACE
@@ -3088,7 +3116,7 @@ static int mbtsc_scan(mbtsc_Ctx *c)
                      nc == '}' || nc == ':' || nc == '[' || nc == '=' ||
                      nc == '+' || nc == '-' || nc == '*' || nc == '/' ||
                      nc == '%' || nc == '&' || nc == '|' || nc == '^' ||
-                     nc == '?' || nc == '<' || nc == '>' || nc == '!' ||
+                     nc == '?' || nc == '<' || nc == '>' ||
                      nc == '~');
                 if ((c->prev_expr && is_postfix) ||
                     (i + 1 < len && (s[i + 1] == '.' || s[i + 1] == ';' ||

@@ -11,7 +11,7 @@
  *
  * Run:
  *   build/mbjs tests/test_comprehensive.js
- *   build/mbjs -m patches/patch_loader.js tests/test_comprehensive.js  (for ES2026/2027)
+ *   build/mbjs -m patchess/patch_loader.js tests/test_comprehensive.js  (for ES2026/2027)
  * ═══════════════════════════════════════════════════════════════════════════ */
 
 var pass = 0, fail = 0, total = 0;
@@ -453,7 +453,7 @@ if (typeof structuredClone === "function") {
     clone.b.push(4);
     assertEq(original.b.length, 2, "structuredClone deep copy");
 } else {
-    assert(true, "structuredClone skipped (load patches/patch_loader.js)");
+    assert(true, "structuredClone skipped (load patchess/patch_loader.js)");
 }
 
 // 4.21 JSON.rawJSON (ES2025 - may need patches)

@@ -135,14 +135,37 @@ static void arena_free_handles(MBJSMemArena *a)
     a->handles = NULL;
 }
 
+static void arena_report_leaks(MBJSMemArena *a)
+{
+    MBJSMemAudit audit;
+    if (a == NULL) return;
+    audit = mbjs_mem_arena_audit(a);
+    if (audit.handles_total == 0) return;
+    a->leak_events++;
+    a->leaked_handles += audit.handles_total;
+    a->leaked_bytes += audit.bytes;
+    if (a->leak_handler)
+        a->leak_handler(a, audit, a->leak_opaque);
+}
+
+void mbjs_mem_arena_set_leak_handler(MBJSMemArena *a, MBJSMemLeakHandler cb,
+                                      void *opaque)
+{
+    if (a == NULL) return;
+    a->leak_handler = cb;
+    a->leak_opaque = opaque;
+}
+
 void mbjs_mem_arena_reset(MBJSMemArena *a)
 {
+    arena_report_leaks(a);
     arena_free_blocks(a);
     arena_free_handles(a);
 }
 
 void mbjs_mem_arena_destroy(MBJSMemArena *a)
 {
+    arena_report_leaks(a);
     arena_free_blocks(a);
     arena_free_handles(a);
     mbjs_mem_set(a, 0, sizeof(*a));
@@ -157,23 +180,34 @@ void *mbjs_mem_arena_alloc(MBJSMemArena *a, size_t size)
 
     if (size == 0)
         size = 1;
-    if (a->magic != MBJS_MEM_ARENA_MAGIC ||
-        (a->limit != 0 && a->total > a->limit - size))
-        return NULL;
-
     hdr_size = MBJS_MEM_HDR_SIZE + MBJS_MEM_ROUND_UP(size);
+    if (a == NULL || a->magic != MBJS_MEM_ARENA_MAGIC) {
+        if (a) a->fail_oom++;
+        return NULL;
+    }
+    /* Overflow-safe hard budget: header bytes are part of the budget. */
+    if (a->limit != 0 &&
+        (hdr_size > a->limit || a->total > a->limit - hdr_size)) {
+        a->fail_limit++;
+        return NULL;
+    }
+
     b = a->head;
     if (b == NULL || b->size - b->used < hdr_size) {
-        if (a->region != NULL)
-            return NULL; /* region exhausted: no more memory, period */
+        if (a->region != NULL) {
+            a->fail_oom++; /* region exhausted: no more memory, period */
+            return NULL;
+        }
 #ifndef MBJS_MEM_NO_LIBC
         {
             size_t block_size = a->block_size;
             if (block_size < hdr_size)
                 block_size = hdr_size;
             b = (MBJSMemBlock *)malloc(block_size + MBJS_MEM_BLOCK_HDR_SIZE);
-            if (b == NULL)
+            if (b == NULL) {
+                a->fail_oom++;
                 return NULL;
+            }
             b->next = a->head;
             b->size = block_size;
             b->used = 0;
@@ -182,6 +216,7 @@ void *mbjs_mem_arena_alloc(MBJSMemArena *a, size_t size)
         }
 #else
         /* no-libc builds are region-backed only */
+        a->fail_oom++;
         return NULL;
 #endif
     }
@@ -208,7 +243,7 @@ void *mbjs_mem_arena_realloc(MBJSMemArena *a, void *ptr, size_t size)
 {
     MBJSMemAllocHeader *hdr;
     MBJSMemBlock *b;
-    size_t old_size, new_total, n;
+    size_t old_size;
 
     if (ptr == NULL)
         return mbjs_mem_arena_alloc(a, size);
@@ -225,17 +260,18 @@ void *mbjs_mem_arena_realloc(MBJSMemArena *a, void *ptr, size_t size)
     if (b != NULL) {
         char *end = (char *)block_payload(b) + b->used;
         if ((char *)ptr + old_size == end) {
-            new_total = a->total + (MBJS_MEM_ROUND_UP(size) - MBJS_MEM_ROUND_UP(old_size));
-            if (a->limit == 0 || new_total <= a->limit) {
-                n = MBJS_MEM_HDR_SIZE + MBJS_MEM_ROUND_UP(size);
-                if (b->size - b->used >= n - (MBJS_MEM_HDR_SIZE + MBJS_MEM_ROUND_UP(old_size))) {
-                    b->used += n - (MBJS_MEM_HDR_SIZE + MBJS_MEM_ROUND_UP(old_size));
-                    hdr->size = size;
-                    a->total = new_total;
-                    if (a->total > a->peak)
-                        a->peak = a->total;
-                    return ptr;
-                }
+            size_t delta = MBJS_MEM_ROUND_UP(size) - MBJS_MEM_ROUND_UP(old_size);
+            size_t need = MBJS_MEM_HDR_SIZE + MBJS_MEM_ROUND_UP(size);
+            size_t have = MBJS_MEM_HDR_SIZE + MBJS_MEM_ROUND_UP(old_size);
+            if (!(a->limit != 0 &&
+                  (delta > a->limit || a->total > a->limit - delta)) &&
+                b->size - b->used >= need - have) {
+                b->used += delta;
+                hdr->size = size;
+                a->total += delta;
+                if (a->total > a->peak)
+                    a->peak = a->total;
+                return ptr;
             }
         }
     }

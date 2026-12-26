@@ -1,6 +1,6 @@
 # Pure-JS feature patches (patch_*)
 
-`patches/patch_*.js` are **pure JavaScript** files that bring ECMAScript
+`patchess/patch_*.js` are **pure JavaScript** files that bring ECMAScript
 2025 / 2026 features to any libmochiberry build that lacks them. They are the
 OTA vehicle for language features: because they are plain JS and versioned,
 shipping a new feature is shipping one small text file — no engine recompile,
@@ -27,7 +27,7 @@ no firmware reflash.
 Apply everything and print the report:
 
 ```sh
-build/mbjs -m patches/patch_loader.js
+build/mbjs -m patchess/patch_loader.js
 ```
 
 Regression test:
@@ -43,6 +43,8 @@ build/mbjs -m tests/test_patches.js     # or: make patchtest
 | `patch_ecma2025.js`      | `Promise.try`, `RegExp.escape`, Set methods, `Math.f16round`, `JSON.parse` source-text access |
 | `patch_ecma2026.js`      | `String.dedent`, `Error.isError`, `Intl.DurationFormat` (minimal shim), notes on syntax-only proposals (`import defer`, `import attributes`) |
 | `patch_v8compat.js`      | V8/Node runtime surface: `structuredClone`, `TextEncoder`/`TextDecoder`, timers (`setTimeout`/`setInterval`, backed by `mbjs:os`), `URL`/`URLSearchParams`, `crypto.getRandomValues` (non-secure shim), `fetch` stub |
+| `patch_awaitdict.js`     | `Promise.allKeyed` / `Promise.allSettledKeyed` (Await Dictionary, ES2027) |
+| `patch_ecma_stage.js`    | TC39 Stage 1-3 runtime surface: ShadowRealm, Compartments, Decimal/Decimal128/BigDecimal, Signal.State/Computed, Observable, SharedStructType/SharedArray/Atomics.Mutex/Condition, `Math.popcount32`/`ctz32`, Map/Set coercion options, Symbol.customMatcher/metadata |
 
 Syntax-level proposals cannot be polyfilled in JS; those are delivered by the
 engine itself. The loader's report marks them explicitly so the gap is
@@ -75,7 +77,7 @@ Patches receive the engine's system modules through the loader's patch ABI
 
 ## Adding a patch
 
-1. Name it `patches/patch_<feature>.js` (the loader discovers it automatically).
+1. Name it `patchess/patch_<feature>.js` (the loader discovers it automatically).
 2. Guard with `if (!js_has(<target>, "<name>"))`, install with
    `Object.defineProperty`, and record with `js_record(...)`.
 3. Add a `check(...)` in `tests/test_patches.js` and run
@@ -83,7 +85,7 @@ Patches receive the engine's system modules through the loader's patch ABI
 
 ## OTA
 
-`scripts/make-ota.sh` copies every `patches/patch_*.js` into the OTA bundle
+`scripts/make-ota.sh` copies every `patchess/patch_*.js` into the OTA bundle
 (see `ota/`). A device applies them at boot through the same loader, so an
 OTA can deliver: a new app (bytecode), a new engine (`.so`), and new language
 features (patches) — each independently versioned and checksummed in

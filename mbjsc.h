@@ -125,6 +125,8 @@ int mbcc_emit_function(MBJSContext *ctx, FILE *fo, MBJSValue fn,
 void find_unique_cname(char *cname, size_t cname_size);
 MBJSModuleDef *jsc_module_loader(MBJSContext *ctx, const char *module_name,
                                  void *opaque);
+MBJSModuleDef *jsc_module_loader2(MBJSContext *ctx, const char *module_name,
+                                   void *opaque, MBJSValueConst attributes);
 
 /* ---- per-file compilation (mbjsc-compile.c) -------------------------- */
 void compile_file(MBJSContext *ctx, FILE *fo, const char *filename,

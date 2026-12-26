@@ -1641,6 +1641,9 @@ static bool re_need_check_adv_and_capture_init(bool *pneed_capture_init,
         case REOP_line_start_m:
         case REOP_line_end:
         case REOP_line_end_m:
+        case REOP_buffer_start:
+        case REOP_buffer_end:
+        case REOP_buffer_end_nl:
         case REOP_set_i32:
         case REOP_set_char_pos:
         case REOP_word_boundary:
@@ -2081,6 +2084,18 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
         break;
     case '\\':
         switch(p[1]) {
+        case 'A':
+            re_emit_op(s, REOP_buffer_start);
+            p += 2;
+            break;
+        case 'z':
+            re_emit_op(s, REOP_buffer_end);
+            p += 2;
+            break;
+        case 'Z':
+            re_emit_op(s, REOP_buffer_end_nl);
+            p += 2;
+            break;
         case 'b':
         case 'B':
             if (p[1] != 'b') {
@@ -3062,6 +3077,24 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
             PEEK_CHAR(c, cptr, cbuf_end, cbuf_type);
             if (!is_line_terminator(c))
                 goto no_match;
+            break;
+        case REOP_buffer_start:
+            if (cptr != s->cbuf)
+                goto no_match;
+            break;
+        case REOP_buffer_end:
+            if (cptr != cbuf_end)
+                goto no_match;
+            break;
+        case REOP_buffer_end_nl:
+            if (cptr == cbuf_end)
+                break;
+            {
+                const uint8_t *cptr2 = cptr;
+                GET_CHAR(c, cptr2, cbuf_end, cbuf_type);
+                if (cptr2 != cbuf_end || !is_line_terminator(c))
+                    goto no_match;
+            }
             break;
         case REOP_dot:
             if (cptr == cbuf_end)

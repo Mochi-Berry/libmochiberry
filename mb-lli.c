@@ -3,7 +3,7 @@
  *
  * INTERNAL to the engine core. Not a plugin, not a subprocess. It shares the
  * value layout and stack discipline with the rest of the VM so that a tier-up
- * to native code (mochijit / .mbcd) never marshals anything.
+ * to native code (mochijitty / .mbcd) never marshals anything.
  *
  * Why this exists
  * ---------------
@@ -16,17 +16,19 @@
  *   - each ends with a tail call to the next opcode, so the indirect branch
  *     is per-instruction and the return-stack predictor can follow it
  *     (the same trick as LLInt / threaded-code interpreters);
- *   - the logical top of the operand stack is carried in two scalar
- *     arguments (payload + tag), i.e. in registers, so a binary op never
- *     writes a result back to memory.
+ *   - the logical top of the operand stack is carried in one packed scalar
+ *     argument (payload in the low 32 bits, tag in the high 32 bits), i.e.
+ *     in a register, so a binary op never writes a result back to memory.
  *
- * Why the TOS is passed as two scalars and not as a struct
- * -------------------------------------------------------
+ * Why the TOS is packed into one scalar
+ * --------------------------------------
  * Measured, not assumed: gcc rejects `musttail` when an argument is a struct
  * passed by value ("cannot tail-call: argument must be passed by copying"),
- * while the same call with uint64_t + int64_t scalar arguments compiles and
- * does not grow the stack over 300k dispatches. So the threaded handlers take
- * the top of stack as (tos_u, tos_tag).
+ * while a single uint64_t scalar argument compiles and does not grow the
+ * stack over 300k dispatches. A packed 64-bit TOS also keeps the handler
+ * signature at four arguments, so on Win64 all of them travel in registers
+ * (a fifth integer argument is spilled to and reloaded from the stack on
+ * every dispatch). The operand stack below TOS stores the same packed form.
  *
  * Two opcode families
  * -------------------
@@ -161,7 +163,8 @@ static int32_t lli_i32(const uint8_t *p)
 /* ------------------------------------------------------------------ */
 /*
  * Invariant: the logical operand stack is stack[0..sp) followed by the
- * top-of-stack, which lives in the (tos_u, tos_tag) arguments.
+ * top-of-stack, which lives in the packed `tos` argument (payload low 32
+ * bits, tag high 32 bits); every slot in stack[] uses the same packed form.
  *
  *   push(x): *sp++ = pack(tos); tos = x
  *   pop():   v = tos;           tos = *--sp
@@ -172,23 +175,22 @@ static int32_t lli_i32(const uint8_t *p)
  */
 #define MB_LLI_STACK MB_LLI_MAX_STACK
 
-typedef void (*MbLliOp)(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                        uint64_t tos_u, int64_t tos_tag);
+/* The top of stack is passed as one packed 64-bit value: payload in the low
+ * 32 bits, tag in the high 32 bits. Keeping the handler signature at four
+ * arguments means all of them travel in registers on Win64 (the fifth integer
+ * argument would otherwise be spilled to and reloaded from the stack on every
+ * single dispatch). All LLI values are int32/bool/null/undefined payloads. */
+typedef void (*MbLliOp)(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                        uint64_t tos);
+
+#define LLI_PACK(u, tag) ((uint64_t)(uint32_t)(u) | ((uint64_t)(uint32_t)(tag) << 32))
+#define LLI_PU(t) ((uint64_t)(uint32_t)(t))
+#define LLI_PT(t) ((int64_t)((t) >> 32))
 
 static MbLliOp lli_table[256]; /* any byte value must be a valid index */
 
-static void lli_op_invalid(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                           uint64_t tos_u, int64_t tos_tag);
-
-static int lli_tick(MbLliVM *vm)
-{
-    if (vm->max_steps > 0 && ++vm->steps > vm->max_steps) {
-        vm->error = "instruction budget exceeded";
-        vm->halted = 1;
-        return 0;
-    }
-    return 1;
-}
+static void lli_op_invalid(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                           uint64_t tos);
 
 /* Slow path requested (non-int operand, overflow, TDZ, ...). */
 static void lli_deopt(MbLliVM *vm)
@@ -227,14 +229,15 @@ static int lli_backedge(MbLliVM *vm, const uint8_t *from, const uint8_t *to)
 #define LLI_DISPATCH(next_pc)                                                 \
     do {                                                                      \
         const uint8_t *lli_next_ = (next_pc);                                 \
-        if (!lli_tick(vm)) return;                                            \
         MB_LLI_MUSTTAIL return lli_table[*lli_next_](lli_next_, vm, sp,       \
-                                                     tos_u, tos_tag);          \
+            (uint64_t)(uint32_t)tos_u | ((uint64_t)(uint32_t)tos_tag << 32)); \
     } while (0)
 
-static void lli_op_invalid(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                           uint64_t tos_u, int64_t tos_tag)
+static void lli_op_invalid(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                           uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     (void)pc; (void)sp; (void)tos_u; (void)tos_tag;
     if (!vm->error) vm->error = "invalid opcode";
     vm->halted = 1;
@@ -242,50 +245,54 @@ static void lli_op_invalid(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
 
 /* ---------------- certified untyped subset (1..16) ---------------- */
 
-static void lli_op_nop(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                       uint64_t tos_u, int64_t tos_tag)
+static void lli_op_nop(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                       uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_push_i32(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                            uint64_t tos_u, int64_t tos_tag)
+static void lli_op_push_i32(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                            uint64_t tos)
 {
-    sp->u = tos_u;
-    sp->tag = tos_tag;
-    sp++;
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
+    *sp++ = LLI_PACK(tos_u, tos_tag);
     tos_u = (uint64_t)(uint32_t)lli_i32(pc + 1);
     tos_tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 5);
 }
 
-static void lli_op_get_loc(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                           uint64_t tos_u, int64_t tos_tag)
+static void lli_op_get_loc(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                           uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     uint16_t idx = lli_u16(pc + 1);
-    sp->u = tos_u;
-    sp->tag = tos_tag;
-    sp++;
+    *sp++ = LLI_PACK(tos_u, tos_tag);
     tos_u = vm->locals[idx].u;
     tos_tag = vm->locals[idx].tag;
     LLI_DISPATCH(pc + 3);
 }
 
-static void lli_op_put_loc(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                           uint64_t tos_u, int64_t tos_tag)
+static void lli_op_put_loc(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                           uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     uint16_t idx = lli_u16(pc + 1);
     vm->locals[idx].u = tos_u;
     vm->locals[idx].tag = tos_tag;
-    sp--;
-    tos_u = sp->u;
-    tos_tag = sp->tag;
+    { uint64_t lli_t_ = *--sp; tos_u = (uint64_t)(uint32_t)lli_t_; tos_tag = (int64_t)(lli_t_ >> 32); }
     LLI_DISPATCH(pc + 3);
 }
 
-static void lli_op_inc_loc(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                           uint64_t tos_u, int64_t tos_tag)
+static void lli_op_inc_loc(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                           uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     uint8_t idx = pc[1];
     int32_t v = (int32_t)vm->locals[idx].u;
     vm->locals[idx].u = (uint64_t)(uint32_t)(v + 1);
@@ -293,94 +300,104 @@ static void lli_op_inc_loc(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
     LLI_DISPATCH(pc + 2);
 }
 
-static void lli_op_if_false(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                            uint64_t tos_u, int64_t tos_tag)
+static void lli_op_if_false(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                            uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t off = lli_i32(pc + 1);
     MbLliValue cond;
     const uint8_t *next = pc + 5;
 
     cond.u = tos_u;
     cond.tag = tos_tag;
-    sp--;
-    tos_u = sp->u;
-    tos_tag = sp->tag;
+    { uint64_t lli_t_ = *--sp; tos_u = (uint64_t)(uint32_t)lli_t_; tos_tag = (int64_t)(lli_t_ >> 32); }
     if (!lli_truthy(cond)) next += off;
     if (!lli_backedge(vm, pc, next)) return;
     LLI_DISPATCH(next);
 }
 
-static void lli_op_goto(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                        uint64_t tos_u, int64_t tos_tag)
+static void lli_op_goto(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                        uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t off = lli_i32(pc + 1);
     const uint8_t *next = pc + 5 + off;
     if (!lli_backedge(vm, pc, next)) return;
     LLI_DISPATCH(next);
 }
 
-static void lli_op_drop(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                        uint64_t tos_u, int64_t tos_tag)
+static void lli_op_drop(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                        uint64_t tos)
 {
-    sp--;
-    tos_u = sp->u;
-    tos_tag = sp->tag;
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
+    { uint64_t lli_t_ = *--sp; tos_u = (uint64_t)(uint32_t)lli_t_; tos_tag = (int64_t)(lli_t_ >> 32); }
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_dup(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                       uint64_t tos_u, int64_t tos_tag)
+static void lli_op_dup(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                       uint64_t tos)
 {
-    sp->u = tos_u;
-    sp->tag = tos_tag;
-    sp++;
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
+    *sp++ = LLI_PACK(tos_u, tos_tag);
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_undefined(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                             uint64_t tos_u, int64_t tos_tag)
+static void lli_op_undefined(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                             uint64_t tos)
 {
-    sp->u = tos_u;
-    sp->tag = tos_tag;
-    sp++;
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
+    *sp++ = LLI_PACK(tos_u, tos_tag);
     tos_u = 0;
     tos_tag = MB_LLI_TAG_UNDEFINED;
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_add(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                       uint64_t tos_u, int64_t tos_tag)
+static void lli_op_add(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                       uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     sp--;
-    tos_u = (uint64_t)(uint32_t)((uint32_t)sp->u + (uint32_t)tos_u);
+    tos_u = (uint64_t)(uint32_t)((uint32_t)LLI_PU(*sp) + (uint32_t)tos_u);
     tos_tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_sub(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                       uint64_t tos_u, int64_t tos_tag)
+static void lli_op_sub(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                       uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     sp--;
-    tos_u = (uint64_t)(uint32_t)((uint32_t)sp->u - (uint32_t)tos_u);
+    tos_u = (uint64_t)(uint32_t)((uint32_t)LLI_PU(*sp) - (uint32_t)tos_u);
     tos_tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_mul(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                       uint64_t tos_u, int64_t tos_tag)
+static void lli_op_mul(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                       uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     sp--;
-    tos_u = (uint64_t)(uint32_t)((uint32_t)sp->u * (uint32_t)tos_u);
+    tos_u = (uint64_t)(uint32_t)((uint32_t)LLI_PU(*sp) * (uint32_t)tos_u);
     tos_tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_mod(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                       uint64_t tos_u, int64_t tos_tag)
+static void lli_op_mod(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                       uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t a, b;
     sp--;
-    a = (int32_t)sp->u;
+    a = (int32_t)LLI_PU(*sp);
     b = (int32_t)tos_u;
     if (b == 0) {
         tos_u = 0;
@@ -392,21 +409,25 @@ static void lli_op_mod(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_lt(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                      uint64_t tos_u, int64_t tos_tag)
+static void lli_op_lt(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                      uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t a, b;
     sp--;
-    a = (int32_t)sp->u;
+    a = (int32_t)LLI_PU(*sp);
     b = (int32_t)tos_u;
     tos_u = (uint64_t)(a < b ? 1u : 0u);
     tos_tag = MB_LLI_TAG_BOOL;
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_return(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                          uint64_t tos_u, int64_t tos_tag)
+static void lli_op_return(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                          uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     (void)pc; (void)sp;
     vm->ret.u = tos_u;
     vm->ret.tag = tos_tag;
@@ -415,58 +436,66 @@ static void lli_op_return(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
 
 /* ---------------- checked ops for engine bytecode (17..) ---------------- */
 
-static void lli_op_checked_nop(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                               uint64_t tos_u, int64_t tos_tag)
+static void lli_op_checked_nop(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                               uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     LLI_DISPATCH(pc + 1);
 }
 
 /* get_arg / get_loc_check behave like get_loc after the checks. */
-static void lli_op_get_arg(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                           uint64_t tos_u, int64_t tos_tag)
+static void lli_op_get_arg(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                           uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     uint16_t idx = lli_u16(pc + 1);
-    sp->u = tos_u;
-    sp->tag = tos_tag;
-    sp++;
+    *sp++ = LLI_PACK(tos_u, tos_tag);
     tos_u = vm->locals[idx].u;
     tos_tag = vm->locals[idx].tag;
     LLI_DISPATCH(pc + 3);
 }
 
-static void lli_op_put_arg(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                           uint64_t tos_u, int64_t tos_tag)
+static void lli_op_put_arg(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                           uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     uint16_t idx = lli_u16(pc + 1);
     vm->locals[idx].u = tos_u;
     vm->locals[idx].tag = tos_tag;
-    sp--;
-    tos_u = sp->u;
-    tos_tag = sp->tag;
+    { uint64_t lli_t_ = *--sp; tos_u = (uint64_t)(uint32_t)lli_t_; tos_tag = (int64_t)(lli_t_ >> 32); }
     LLI_DISPATCH(pc + 3);
 }
 
-static void lli_op_set_arg(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                           uint64_t tos_u, int64_t tos_tag)
+static void lli_op_set_arg(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                           uint64_t tos)
 {
-    uint16_t idx = lli_u16(pc + 1);
-    vm->locals[idx].u = tos_u;
-    vm->locals[idx].tag = tos_tag;
-    LLI_DISPATCH(pc + 3);
-}
-
-static void lli_op_set_loc(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                           uint64_t tos_u, int64_t tos_tag)
-{
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     uint16_t idx = lli_u16(pc + 1);
     vm->locals[idx].u = tos_u;
     vm->locals[idx].tag = tos_tag;
     LLI_DISPATCH(pc + 3);
 }
 
-static void lli_op_dec_loc(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                           uint64_t tos_u, int64_t tos_tag)
+static void lli_op_set_loc(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                           uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
+    uint16_t idx = lli_u16(pc + 1);
+    vm->locals[idx].u = tos_u;
+    vm->locals[idx].tag = tos_tag;
+    LLI_DISPATCH(pc + 3);
+}
+
+static void lli_op_dec_loc(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                           uint64_t tos)
+{
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     uint8_t idx = pc[1];
     int32_t v;
     if (vm->locals[idx].tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
@@ -477,9 +506,11 @@ static void lli_op_dec_loc(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
     LLI_DISPATCH(pc + 2);
 }
 
-static void lli_op_add_loc(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                           uint64_t tos_u, int64_t tos_tag)
+static void lli_op_add_loc(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                           uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     uint8_t idx = pc[1];
     int32_t a, b;
     int64_t r;
@@ -491,61 +522,61 @@ static void lli_op_add_loc(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
     if (r < INT32_MIN || r > INT32_MAX) { lli_deopt(vm); return; }
     vm->locals[idx].u = (uint64_t)(uint32_t)(int32_t)r;
     vm->locals[idx].tag = MB_LLI_TAG_INT;
-    sp--;
-    tos_u = sp->u;
-    tos_tag = sp->tag;
+    { uint64_t lli_t_ = *--sp; tos_u = (uint64_t)(uint32_t)lli_t_; tos_tag = (int64_t)(lli_t_ >> 32); }
     LLI_DISPATCH(pc + 2);
 }
 
-static void lli_op_post_inc(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                            uint64_t tos_u, int64_t tos_tag)
+static void lli_op_post_inc(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                            uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t v;
     if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
     v = (int32_t)tos_u;
     if (v == INT32_MAX) { lli_deopt(vm); return; }
-    sp->u = tos_u;
-    sp->tag = tos_tag;
-    sp++;
+    *sp++ = LLI_PACK(tos_u, tos_tag);
     tos_u = (uint64_t)(uint32_t)(v + 1);
     tos_tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_post_dec(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                            uint64_t tos_u, int64_t tos_tag)
+static void lli_op_post_dec(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                            uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t v;
     if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
     v = (int32_t)tos_u;
     if (v == INT32_MIN) { lli_deopt(vm); return; }
-    sp->u = tos_u;
-    sp->tag = tos_tag;
-    sp++;
+    *sp++ = LLI_PACK(tos_u, tos_tag);
     tos_u = (uint64_t)(uint32_t)(v - 1);
     tos_tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_get_loc_check(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                                 uint64_t tos_u, int64_t tos_tag)
+static void lli_op_get_loc_check(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                                 uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     uint16_t idx = lli_u16(pc + 1);
     if (vm->locals[idx].tag == MB_LLI_TAG_UNINITIALIZED) {
         lli_deopt(vm);
         return;
     }
-    sp->u = tos_u;
-    sp->tag = tos_tag;
-    sp++;
+    *sp++ = LLI_PACK(tos_u, tos_tag);
     tos_u = vm->locals[idx].u;
     tos_tag = vm->locals[idx].tag;
     LLI_DISPATCH(pc + 3);
 }
 
-static void lli_op_put_loc_check(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                                 uint64_t tos_u, int64_t tos_tag)
+static void lli_op_put_loc_check(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                                 uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     uint16_t idx = lli_u16(pc + 1);
     if (vm->locals[idx].tag == MB_LLI_TAG_UNINITIALIZED) {
         lli_deopt(vm);
@@ -553,16 +584,15 @@ static void lli_op_put_loc_check(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
     }
     vm->locals[idx].u = tos_u;
     vm->locals[idx].tag = tos_tag;
-    sp--;
-    tos_u = sp->u;
-    tos_tag = sp->tag;
+    { uint64_t lli_t_ = *--sp; tos_u = (uint64_t)(uint32_t)lli_t_; tos_tag = (int64_t)(lli_t_ >> 32); }
     LLI_DISPATCH(pc + 3);
 }
 
 static void lli_op_put_loc_check_init(const uint8_t *pc, MbLliVM *vm,
-                                      MbLliValue *sp, uint64_t tos_u,
-                                      int64_t tos_tag)
+                                      uint64_t *sp, uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     uint16_t idx = lli_u16(pc + 1);
     if (vm->locals[idx].tag != MB_LLI_TAG_UNINITIALIZED) {
         lli_deopt(vm);
@@ -570,15 +600,15 @@ static void lli_op_put_loc_check_init(const uint8_t *pc, MbLliVM *vm,
     }
     vm->locals[idx].u = tos_u;
     vm->locals[idx].tag = tos_tag;
-    sp--;
-    tos_u = sp->u;
-    tos_tag = sp->tag;
+    { uint64_t lli_t_ = *--sp; tos_u = (uint64_t)(uint32_t)lli_t_; tos_tag = (int64_t)(lli_t_ >> 32); }
     LLI_DISPATCH(pc + 3);
 }
 
-static void lli_op_set_loc_uninit(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                                  uint64_t tos_u, int64_t tos_tag)
+static void lli_op_set_loc_uninit(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                                  uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     uint16_t idx = lli_u16(pc + 1);
     vm->locals[idx].u = 0;
     vm->locals[idx].tag = MB_LLI_TAG_UNINITIALIZED;
@@ -587,52 +617,51 @@ static void lli_op_set_loc_uninit(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp
 
 /* Checked int32 binary op: both operands must be INT, else deopt. */
 #define LLI_DEF_INT_BIN(fn, OP)                                               \
-static void fn(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,                \
-               uint64_t tos_u, int64_t tos_tag)                               \
+static void fn(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,                \
+               uint64_t tos)                                                  \
 {                                                                             \
-    int32_t a, b;                                                             \
-    int64_t r;                                                                \
-    if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }                 \
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;                                 \
+    int64_t tos_tag = (int64_t)(tos >> 32);                                  \
+    int32_t a, b, r;                                                           \
     sp--;                                                                     \
-    if (sp->tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }                 \
-    a = (int32_t)sp->u;                                                       \
+    if ((tos_tag | LLI_PT(*sp)) != 0) { lli_deopt(vm); return; }                  \
+    a = (int32_t)LLI_PU(*sp);                                                       \
     b = (int32_t)tos_u;                                                       \
-    r = (int64_t)a OP (int64_t)b;                                             \
-    if (r < INT32_MIN || r > INT32_MAX) { lli_deopt(vm); return; }            \
-    tos_u = (uint64_t)(uint32_t)(int32_t)r;                                   \
+    if (__builtin_ ## OP ## _overflow(a, b, &r)) { lli_deopt(vm); return; }  \
+    tos_u = (uint64_t)(uint32_t)r;                                            \
     tos_tag = MB_LLI_TAG_INT;                                                 \
     LLI_DISPATCH(pc + 1);                                                     \
 }
 
-LLI_DEF_INT_BIN(lli_op_c_add, +)
-LLI_DEF_INT_BIN(lli_op_c_sub, -)
+LLI_DEF_INT_BIN(lli_op_c_add, add)
+LLI_DEF_INT_BIN(lli_op_c_sub, sub)
 
-static void lli_op_c_mul(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                         uint64_t tos_u, int64_t tos_tag)
+static void lli_op_c_mul(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                         uint64_t tos)
 {
-    int32_t a, b;
-    int64_t r;
-    if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
+    int32_t a, b, r;
     sp--;
-    if (sp->tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
-    a = (int32_t)sp->u;
+    if ((tos_tag | LLI_PT(*sp)) != 0) { lli_deopt(vm); return; }
+    a = (int32_t)LLI_PU(*sp);
     b = (int32_t)tos_u;
-    r = (int64_t)a * (int64_t)b;
-    if (r < INT32_MIN || r > INT32_MAX) { lli_deopt(vm); return; }
+    if (__builtin_mul_overflow(a, b, &r)) { lli_deopt(vm); return; }
     if (r == 0 && (a | b) < 0) { lli_deopt(vm); return; } /* -0 */
-    tos_u = (uint64_t)(uint32_t)(int32_t)r;
+    tos_u = (uint64_t)(uint32_t)r;
     tos_tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_c_mod(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                         uint64_t tos_u, int64_t tos_tag)
+static void lli_op_c_mod(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                         uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t a, b;
-    if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
     sp--;
-    if (sp->tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
-    a = (int32_t)sp->u;
+    if ((tos_tag | LLI_PT(*sp)) != 0) { lli_deopt(vm); return; }
+    a = (int32_t)LLI_PU(*sp);
     b = (int32_t)tos_u;
     /* Engine fast path: v1 >= 0 && v2 > 0; everything else is the slow
      * path (negative operands, -0 results, division by zero). */
@@ -643,14 +672,15 @@ static void lli_op_c_mod(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
 }
 
 #define LLI_DEF_INT_CMP(fn, CMP)                                              \
-static void fn(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,                \
-               uint64_t tos_u, int64_t tos_tag)                               \
+static void fn(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,                \
+               uint64_t tos)                                                  \
 {                                                                             \
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;                                 \
+    int64_t tos_tag = (int64_t)(tos >> 32);                                  \
     int32_t a, b;                                                             \
-    if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }                 \
     sp--;                                                                     \
-    if (sp->tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }                 \
-    a = (int32_t)sp->u;                                                       \
+    if ((tos_tag | LLI_PT(*sp)) != 0) { lli_deopt(vm); return; }                  \
+    a = (int32_t)LLI_PU(*sp);                                                       \
     b = (int32_t)tos_u;                                                       \
     tos_u = (a CMP b) ? 1u : 0u;                                              \
     tos_tag = MB_LLI_TAG_BOOL;                                                \
@@ -666,43 +696,46 @@ LLI_DEF_INT_CMP(lli_op_c_neq, !=)
 LLI_DEF_INT_CMP(lli_op_c_strict_eq, ==)
 LLI_DEF_INT_CMP(lli_op_c_strict_neq, !=)
 
-static void lli_op_c_shl(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                         uint64_t tos_u, int64_t tos_tag)
+static void lli_op_c_shl(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                         uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t a, b;
-    if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
     sp--;
-    if (sp->tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
-    a = (int32_t)sp->u;
+    if ((tos_tag | LLI_PT(*sp)) != 0) { lli_deopt(vm); return; }
+    a = (int32_t)LLI_PU(*sp);
     b = (int32_t)tos_u & 0x1f;
     tos_u = (uint64_t)(uint32_t)((uint32_t)a << b);
     tos_tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_c_sar(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                         uint64_t tos_u, int64_t tos_tag)
+static void lli_op_c_sar(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                         uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t a, b;
-    if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
     sp--;
-    if (sp->tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
-    a = (int32_t)sp->u;
+    if ((tos_tag | LLI_PT(*sp)) != 0) { lli_deopt(vm); return; }
+    a = (int32_t)LLI_PU(*sp);
     b = (int32_t)tos_u & 0x1f;
     tos_u = (uint64_t)(uint32_t)(a >> b);
     tos_tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_c_shr(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                         uint64_t tos_u, int64_t tos_tag)
+static void lli_op_c_shr(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                         uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t a, b;
     uint32_t r;
-    if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
     sp--;
-    if (sp->tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
-    a = (int32_t)sp->u;
+    if ((tos_tag | LLI_PT(*sp)) != 0) { lli_deopt(vm); return; }
+    a = (int32_t)LLI_PU(*sp);
     b = (int32_t)tos_u & 0x1f;
     r = (uint32_t)a >> b;
     /* Engine's mbjs_uint32() promotes results > INT32_MAX to float64. */
@@ -713,14 +746,15 @@ static void lli_op_c_shr(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
 }
 
 #define LLI_DEF_INT_LOGIC(fn, OP)                                             \
-static void fn(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,                \
-               uint64_t tos_u, int64_t tos_tag)                               \
+static void fn(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,                \
+               uint64_t tos)                               \
 {                                                                             \
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;                                 \
+    int64_t tos_tag = (int64_t)(tos >> 32);                                  \
     int32_t a, b;                                                             \
-    if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }                 \
     sp--;                                                                     \
-    if (sp->tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }                 \
-    a = (int32_t)sp->u;                                                       \
+    if ((tos_tag | LLI_PT(*sp)) != 0) { lli_deopt(vm); return; }                  \
+    a = (int32_t)LLI_PU(*sp);                                                       \
     b = (int32_t)tos_u;                                                       \
     tos_u = (uint64_t)(uint32_t)(a OP b);                                     \
     tos_tag = MB_LLI_TAG_INT;                                                 \
@@ -731,9 +765,11 @@ LLI_DEF_INT_LOGIC(lli_op_c_and, &)
 LLI_DEF_INT_LOGIC(lli_op_c_xor, ^)
 LLI_DEF_INT_LOGIC(lli_op_c_or, |)
 
-static void lli_op_c_inc_loc(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                             uint64_t tos_u, int64_t tos_tag)
+static void lli_op_c_inc_loc(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                             uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     uint8_t idx = pc[1];
     int32_t v;
     if (vm->locals[idx].tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
@@ -744,9 +780,11 @@ static void lli_op_c_inc_loc(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
     LLI_DISPATCH(pc + 2);
 }
 
-static void lli_op_c_neg(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                         uint64_t tos_u, int64_t tos_tag)
+static void lli_op_c_neg(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                         uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t a;
     if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
     a = (int32_t)tos_u;
@@ -756,17 +794,21 @@ static void lli_op_c_neg(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_c_bitnot(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                            uint64_t tos_u, int64_t tos_tag)
+static void lli_op_c_bitnot(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                            uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
     tos_u = (uint64_t)(uint32_t)(~(int32_t)tos_u);
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_c_lnot(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                          uint64_t tos_u, int64_t tos_tag)
+static void lli_op_c_lnot(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                          uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     int truth;
     if (!lli_cond_checked(tos_u, tos_tag, &truth)) { lli_deopt(vm); return; }
     tos_u = truth ? 0u : 1u;
@@ -774,39 +816,41 @@ static void lli_op_c_lnot(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_c_if_false(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                              uint64_t tos_u, int64_t tos_tag)
+static void lli_op_c_if_false(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                              uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t off = lli_i32(pc + 1);
     int truth;
     const uint8_t *next = pc + 5;
     if (!lli_cond_checked(tos_u, tos_tag, &truth)) { lli_deopt(vm); return; }
-    sp--;
-    tos_u = sp->u;
-    tos_tag = sp->tag;
+    { uint64_t lli_t_ = *--sp; tos_u = (uint64_t)(uint32_t)lli_t_; tos_tag = (int64_t)(lli_t_ >> 32); }
     if (!truth) next += off;
     if (!lli_backedge(vm, pc, next)) return;
     LLI_DISPATCH(next);
 }
 
-static void lli_op_c_if_true(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                             uint64_t tos_u, int64_t tos_tag)
+static void lli_op_c_if_true(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                             uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t off = lli_i32(pc + 1);
     int truth;
     const uint8_t *next = pc + 5;
     if (!lli_cond_checked(tos_u, tos_tag, &truth)) { lli_deopt(vm); return; }
-    sp--;
-    tos_u = sp->u;
-    tos_tag = sp->tag;
+    { uint64_t lli_t_ = *--sp; tos_u = (uint64_t)(uint32_t)lli_t_; tos_tag = (int64_t)(lli_t_ >> 32); }
     if (truth) next += off;
     if (!lli_backedge(vm, pc, next)) return;
     LLI_DISPATCH(next);
 }
 
-static void lli_op_c_return(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                            uint64_t tos_u, int64_t tos_tag)
+static void lli_op_c_return(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                            uint64_t tos)
 {
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
     (void)pc; (void)sp;
     if (!lli_ret_tag_ok(tos_tag)) { lli_deopt(vm); return; }
     vm->ret.u = tos_u;
@@ -814,34 +858,34 @@ static void lli_op_c_return(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
     vm->halted = 1;
 }
 
-static void lli_op_true(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                        uint64_t tos_u, int64_t tos_tag)
+static void lli_op_true(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                        uint64_t tos)
 {
-    sp->u = tos_u;
-    sp->tag = tos_tag;
-    sp++;
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
+    *sp++ = LLI_PACK(tos_u, tos_tag);
     tos_u = 1u;
     tos_tag = MB_LLI_TAG_BOOL;
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_false(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                         uint64_t tos_u, int64_t tos_tag)
+static void lli_op_false(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                         uint64_t tos)
 {
-    sp->u = tos_u;
-    sp->tag = tos_tag;
-    sp++;
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
+    *sp++ = LLI_PACK(tos_u, tos_tag);
     tos_u = 0u;
     tos_tag = MB_LLI_TAG_BOOL;
     LLI_DISPATCH(pc + 1);
 }
 
-static void lli_op_null(const uint8_t *pc, MbLliVM *vm, MbLliValue *sp,
-                        uint64_t tos_u, int64_t tos_tag)
+static void lli_op_null(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
+                        uint64_t tos)
 {
-    sp->u = tos_u;
-    sp->tag = tos_tag;
-    sp++;
+    uint64_t tos_u = (uint64_t)(uint32_t)tos;
+    int64_t tos_tag = (int64_t)(tos >> 32);
+    *sp++ = LLI_PACK(tos_u, tos_tag);
     tos_u = 0u;
     tos_tag = MB_LLI_TAG_NULL;
     LLI_DISPATCH(pc + 1);
@@ -921,10 +965,18 @@ static void lli_init_table(void)
  * because the certified micro-benchmark program uses them directly. */
 void mb_lli_exec_threaded(MbLliVM *vm, const uint8_t *code)
 {
-    MbLliValue stack[MB_LLI_STACK];
+    uint64_t stack[MB_LLI_STACK];
     const uint8_t *pc = code;
 
     if (!vm || !code) return;
+    /* The per-instruction budget guard is only active when the embedder asks
+     * for it; the reference switch interpreter enforces it exactly (same
+     * counter, same error) without putting a load+test on the hot dispatch
+     * path of every single opcode in the threaded interpreter. */
+    if (vm->max_steps > 0) {
+        mb_lli_exec_switch(vm, code);
+        return;
+    }
     lli_init_table();
     vm->halted = 0;
     vm->deopt = 0;
@@ -934,7 +986,8 @@ void mb_lli_exec_threaded(MbLliVM *vm, const uint8_t *code)
         vm->poll_counter = vm->poll_interval > 0 ? vm->poll_interval : 4096;
 
     /* handler receives pc AT its opcode, per the dispatch contract */
-    lli_table[*pc](pc, vm, stack, 0, MB_LLI_TAG_UNDEFINED);
+    lli_table[*pc](pc, vm, stack,
+                    (uint64_t)MB_LLI_TAG_UNDEFINED << 32);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1111,6 +1164,7 @@ void mb_lli_exec_switch(MbLliVM *vm, const uint8_t *code)
             MbLliValue nv;
             nv = lli_undef();
             if (*pc == MB_LLI_OP_true) nv = lli_bool(1);
+            else if (*pc == MB_LLI_OP_false) nv = lli_bool(0);
             else if (*pc == MB_LLI_OP_null) nv.tag = MB_LLI_TAG_NULL;
             *sp++ = tos;
             tos = nv;

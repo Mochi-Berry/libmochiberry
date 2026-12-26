@@ -18,6 +18,11 @@
 #include "mbjs.h"
 
 static int g_failures = 0;
+static int g_leak_cb_calls = 0;
+static size_t g_leak_cb_handles = 0;
+static size_t g_leak_cb_bytes = 0;
+static int g_oom_cb_calls = 0;
+static size_t g_oom_cb_bytes = 0;
 
 #define CHECK(cond, msg)                                                     \
     do {                                                                     \
@@ -28,6 +33,33 @@ static int g_failures = 0;
             g_failures++;                                                    \
         }                                                                    \
     } while (0)
+
+static void test_leak_cb(MBJSMemArena *a, MBJSMemAudit audit, void *opaque)
+{
+    int *calls = (int *)opaque;
+    (void)a;
+    (*calls)++;
+    g_leak_cb_handles = audit.handles_total;
+    g_leak_cb_bytes = audit.bytes;
+}
+
+static void test_oom_cb(MBJSRuntime *rt, size_t requested, void *opaque)
+{
+    int *calls = (int *)opaque;
+    (void)rt;
+    (*calls)++;
+    g_oom_cb_bytes = requested;
+}
+
+static void test_rt_leak_cb(MBJSRuntime *rt, size_t bytes, size_t blocks,
+                             void *opaque)
+{
+    int *calls = (int *)opaque;
+    (void)rt;
+    (void)bytes;
+    (void)blocks;
+    (*calls)++;
+}
 
 /* --- arena basics ---------------------------------------------------------- */
 
@@ -95,6 +127,147 @@ static void test_arena_limit(void)
     CHECK(p != NULL, "removing the limit unblocks allocation");
 
     mbjs_mem_arena_destroy(&a);
+}
+
+static void test_arena_hardening(void)
+{
+    MBJSMemArena a;
+    MBJSMemHandle h;
+    void *p;
+
+    /* A huge request must be refused by the hard budget (overflow-safe). */
+    mbjs_mem_arena_init(&a, 64);
+    mbjs_mem_arena_set_limit(&a, 1000);
+    p = mbjs_mem_arena_alloc(&a, (size_t)-1 - 31);
+    CHECK(p == NULL, "oversized allocation is refused by the limit");
+    CHECK(a.fail_limit >= 1, "limit refusal is counted");
+    mbjs_mem_arena_destroy(&a);
+
+    /* Leak handler fires on reset/destroy with live handles. */
+    mbjs_mem_arena_init(&a, 0);
+    g_leak_cb_calls = 0;
+    g_leak_cb_handles = 0;
+    g_leak_cb_bytes = 0;
+    mbjs_mem_arena_set_leak_handler(&a, test_leak_cb, &g_leak_cb_calls);
+    p = mbjs_mem_arena_alloc(&a, 48);
+    h = mbjs_mem_handle_init(&a, p, 48, "leaked");
+    (void)h;
+    mbjs_mem_arena_reset(&a);
+    CHECK(g_leak_cb_calls == 1, "leak handler runs on reset with live handles");
+    CHECK(g_leak_cb_handles == 1 && g_leak_cb_bytes == 48,
+          "leak handler receives the live handle audit");
+    CHECK(a.leak_events == 1 && a.leaked_handles == 1 && a.leaked_bytes == 48,
+          "arena records leak event counters");
+
+    g_leak_cb_calls = 0;
+    p = mbjs_mem_arena_alloc(&a, 16);
+    (void)mbjs_mem_handle_init(&a, p, 16, "leaked-again");
+    mbjs_mem_arena_destroy(&a);
+    CHECK(g_leak_cb_calls == 1, "leak handler runs on destroy with live handles");
+}
+
+static void test_engine_oom_handler(void)
+{
+    MBJSRuntime *rt;
+    MBJSContext *ctx;
+    MBJSValue fn, r, exc;
+    MBJSMemoryUsage before;
+    const char *str;
+    const char *oom_src =
+        "(function(){ var a = []; for (var i = 0; i < 100000; i++) a.push('x'.repeat(100)); })";
+
+    rt = MBJS_NewRuntime();
+    CHECK(rt != NULL, "runtime for OOM handler test created");
+    if (!rt) return;
+    ctx = MBJS_NewContext(rt);
+    CHECK(ctx != NULL, "context for OOM handler test created");
+    if (!ctx) { MBJS_FreeRuntime(rt); return; }
+
+    fn = MBJS_Eval(ctx, oom_src, strlen(oom_src), "oom.js",
+                    MBJS_EVAL_TYPE_GLOBAL);
+    CHECK(!MBJS_IsException(fn), "OOM test function compiles");
+
+    g_oom_cb_calls = 0;
+    g_oom_cb_bytes = 0;
+    MBJS_SetOOMHandler(rt, test_oom_cb, &g_oom_cb_calls);
+    MBJS_ComputeMemoryUsage(rt, &before);
+    MBJS_SetMemoryLimit(rt, (size_t)before.malloc_size + 32 * 1024);
+    r = MBJS_Call(ctx, fn, MBJS_UNDEFINED, 0, NULL);
+    MBJS_SetMemoryLimit(rt, 0);
+    CHECK(MBJS_IsException(r), "allocation loop hits the memory limit");
+    CHECK(g_oom_cb_calls > 0, "OOM handler is invoked");
+    CHECK(g_oom_cb_bytes > 0, "OOM handler receives the requested size");
+    exc = MBJS_GetException(ctx);
+    str = MBJS_ToCString(ctx, exc);
+    if (!str || strstr(str, "out of memory") == NULL)
+        printf("  OOM exception: %s (tag=%d null=%d undef=%d err=%d)\n",
+               str ? str : "(null)", MBJS_VALUE_GET_TAG(exc),
+               (int)MBJS_IsNull(exc), (int)MBJS_IsUndefined(exc),
+               (int)MBJS_IsError(exc));
+    CHECK(str != NULL && strstr(str, "out of memory") != NULL,
+          "OOM still raises InternalError 'out of memory'");
+    if (str) MBJS_FreeCString(ctx, str);
+    MBJS_FreeValue(ctx, exc);
+    MBJS_FreeValue(ctx, fn);
+
+    MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+    MBJS_FreeValue(ctx, r);
+    MBJS_FreeContext(ctx);
+    {
+        int rt_leaks = 0;
+        MBJS_SetLeakHandler(rt, test_rt_leak_cb, &rt_leaks);
+        MBJS_FreeRuntime(rt);
+        CHECK(rt_leaks == 0, "OOM runtime tears down without leaks");
+    }
+}
+
+static void test_tostring_oom_leak(void)
+{
+    MBJSRuntime *rt = MBJS_NewRuntime();
+    MBJSContext *ctx = rt ? MBJS_NewContext(rt) : NULL;
+    MBJSMemoryUsage st;
+    size_t base, after;
+    int i, clean = 1;
+
+    CHECK(rt != NULL && ctx != NULL, "runtime for ToCString OOM test created");
+    if (!rt || !ctx) { if (rt) MBJS_FreeRuntime(rt); return; }
+
+    MBJS_RunGC(rt);
+    MBJS_ComputeMemoryUsage(rt, &st);
+    base = (size_t)st.malloc_size;
+
+    for (i = 0; i < 4; i++) {
+        const char *src = "'x'.repeat(50000)+'\\xC3\\xA9'";
+        MBJSValue s = MBJS_Eval(ctx, src, strlen(src), "oomstr.js",
+                                 MBJS_EVAL_TYPE_GLOBAL);
+        const char *cs;
+        if (MBJS_IsException(s)) {
+            clean = 0;
+            break;
+        }
+        MBJS_ComputeMemoryUsage(rt, &st);
+        MBJS_SetMemoryLimit(rt, (size_t)st.malloc_size + 256);
+        cs = MBJS_ToCString(ctx, s);
+        if (cs) {
+            MBJS_FreeCString(ctx, cs);
+            clean = 0;
+        }
+        MBJS_SetMemoryLimit(rt, 0);
+        {
+            MBJSValue exc = MBJS_GetException(ctx);
+            MBJS_FreeValue(ctx, exc);
+        }
+        MBJS_FreeValue(ctx, s);
+    }
+
+    MBJS_RunGC(rt);
+    MBJS_ComputeMemoryUsage(rt, &st);
+    after = (size_t)st.malloc_size;
+    CHECK(clean, "ToCString OOM path fails cleanly");
+    CHECK(after < base + 100000,
+          "ToCString OOM path does not leak the converted string");
+    MBJS_FreeContext(ctx);
+    MBJS_FreeRuntime(rt);
 }
 
 /* --- ownership-marked handles ---------------------------------------------- */
@@ -302,9 +475,12 @@ int main(void)
     printf("== mbjs-mem tests ==\n");
     test_arena_basic();
     test_arena_limit();
+    test_arena_hardening();
+    test_tostring_oom_leak();
     test_handles();
     test_audit();
     test_engine_arena();
+    test_engine_oom_handler();
     test_region();
 
     if (g_failures == 0) {

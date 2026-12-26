@@ -12,7 +12,26 @@ temporary files involved.
 | ---- | ---- | -------------- | ----------- |
 | 0 | MochiJIT | `mbjs-turboj.c` template emitter | source → parser → x86-64 → executable memory (microseconds) |
 | 1 | TurboJet | `mbjs_turbo_invoke` guard | int32 argument checks, deoptimization to the interpreter |
+| 2-5 | mochijitty external | `mochijitty` (linked in `mbjs`, `mbjsc`, `mbvm`) | Tier 2 VectorJet(2), 3 VectorJet(3), 4 MochiTurboJ(4), 5 TurboJet(5) — stored in `mochijitty-<arch>.mbcd` |
 | fallback | CC backend | `mbjs-jit.c` | source → C shim → `cc -O2` → `dlopen` (milliseconds, needs a toolchain) |
+
+## mochijitty `.mbcd` dictionary (Tier 2-5)
+
+The external JIT tiers owned by mochijitty are persisted in one per-arch
+dictionary named `mochijitty-<arch>.mbcd`. Every engine binary (`mbjs`,
+`mbjsc`, `mbvm`, and the `cmochi` CLI) auto-detects it at startup: the
+current directory is searched first, then the directory of the running
+executable. The exact `mochijitty-<arch>.mbcd` name wins; any other nearby
+`mochijitty*.mbcd` is accepted when no exact match exists.
+
+- Tier 0 (MochiLLI) stays internal to the interpreter (no `.mbcd` entry) and
+  remains switchable with `--mochilli=full|off|auto`, `--no-mochilli`, or
+  `MBJS_MOCHILLI`.
+- `--mochilli=off` / `--no-mochilli` keeps the pure stack-interpreter
+  contract and suppresses the external lookup too.
+- `MOCHIJITTY_CACHE=<dir>` searches a specific directory, `MOCHIJITTY_MBCD=<file>`
+  selects one file explicitly, `MOCHIJITTY_TIER=2..5` restricts the tier, and
+  `MOCHIJITTY_TRACE=1` logs the detected dictionary and tier hits.
 
 `mbjs_jit_new(MBJS_JIT_BACKEND_AUTO, ...)` tries Tier 0/1 first and uses the CC
 backend for sources outside the supported subset. Passing
@@ -90,7 +109,7 @@ if (p != NULL) {
 
 Through `mbjs-jit.h`, the same source goes through
 `mbjs_jit_compile()`, `mbjs_jit_call()` or `mbjs_jit_observe()` and the tier is
-reported by `mbjs_jit_tier_name()` (`"none"`, `"mochijit"`, `"turbojet"`,
+reported by `mbjs_jit_tier_name()` (`"none"`, `"mochijitty"`, `"turbojet"`,
 `"cc"`).
 
 ## Benchmarks

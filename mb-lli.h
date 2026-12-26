@@ -2,7 +2,7 @@
  * mb-lli.h - MochiLLI: the MochiBerry Low-Level Interpreter (Tier 0).
  *
  * This is an INTERNAL part of the engine core, not a plugin and not a
- * separate process (unlike mochijit, which compiles hot blocks to native
+ * separate process (unlike mochijitty, which compiles hot blocks to native
  * code). It executes MochiBerry bytecode directly, in the same address
  * space, with the same value representation as the rest of the VM, so a
  * tier-up to native code needs no marshalling at all.

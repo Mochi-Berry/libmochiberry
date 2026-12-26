@@ -16,7 +16,7 @@ fail_msg() { echo "FAIL: $*"; fail=1; }
 # that ship timers only as the Node-compat patch. runpatch loads that patch for
 # the fetch stub.
 runmbjs() { "$MBJS" --std "$@"; }
-runpatch() { "$MBJS" -I patches/patch_v8compat.js "$@"; }
+runpatch() { "$MBJS" -I patchess/patch_v8compat.js "$@"; }
 
 # ── 1. console.log / print of an Error: stack + cause, not "{}" ─────────
 runmbjs tests/host_console_error.js 2>/dev/null | noise >"$tmp/err.txt"

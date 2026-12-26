@@ -157,7 +157,7 @@ if(WIN32)
         # Clang frontend (clang.exe) targeting the MSVC ABI (using lld-link)
         set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Xlinker /STACK:8388608")
     else()
-        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--stack,8388608")
+        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--stack,33554432")
     endif()
 endif()
 
@@ -291,8 +291,22 @@ set(mbjs_sources
 # TU mbjs-mochijitty.c includes "mochijitty.h" from the sibling repo, so it is
 # only compiled when that provider checkout is present (same policy as the
 # Makefile's wildcard source candidates).
-set(MOCHIJITTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../mochijitty" CACHE PATH "mochijitty provider directory")
-if(EXISTS "${MOCHIJITTY_DIR}/include/mochijitty.h")
+# Sibling checkout may sit at ../mochijitty (org layout), ../../mochijitty
+# (nested workspace) or ./mochijitty; first hit wins. Without any provider
+# the stub bridge is compiled so a fresh clone still links and runs.
+set(MOCHIJITTY_DIR "" CACHE PATH "mochijitty provider directory")
+if(NOT MOCHIJITTY_DIR)
+    foreach(_mj_candidate
+            "${CMAKE_CURRENT_SOURCE_DIR}/../mochijitty"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../mochijitty"
+            "${CMAKE_CURRENT_SOURCE_DIR}/mochijitty")
+        if(EXISTS "${_mj_candidate}/include/mochijitty.h")
+            set(MOCHIJITTY_DIR "${_mj_candidate}")
+            break()
+        endif()
+    endforeach()
+endif()
+if(MOCHIJITTY_DIR AND EXISTS "${MOCHIJITTY_DIR}/include/mochijitty.h")
     include_directories("${MOCHIJITTY_DIR}/include")
     list(APPEND mbjs_sources
         mbjs-mochijitty.c
@@ -302,10 +316,20 @@ if(EXISTS "${MOCHIJITTY_DIR}/include/mochijitty.h")
         "${MOCHIJITTY_DIR}/src/mj_load.c"
         "${MOCHIJITTY_DIR}/src/mj_cache.c"
         "${MOCHIJITTY_DIR}/src/mj_engine.c"
-        "${MOCHIJITTY_DIR}/src/mj_llvm.c"
     )
+    if(WIN32)
+        list(APPEND mbjs_sources "${MOCHIJITTY_DIR}/src/mj_llvm.c")
+    else()
+        # mj_llvm.c is Windows-only (LoadLibrary/GetProcAddress); POSIX gets
+        # the unavailable-tier stub. mj_load.c uses mmap without including
+        # <sys/mman.h> on POSIX, so force-include it for that TU only.
+        list(APPEND mbjs_sources mbjs-mochijitty-llvm-stub.c)
+        set_source_files_properties("${MOCHIJITTY_DIR}/src/mj_load.c"
+            PROPERTIES COMPILE_OPTIONS "-include;sys/mman.h")
+    endif()
 else()
-    message(STATUS "mochijitty provider not found at ${MOCHIJITTY_DIR}; mbjs-mochijitty.c skipped")
+    message(STATUS "mochijitty provider not found; compiling stub bridge (tiers 2-5 inactive)")
+    list(APPEND mbjs_sources mbjs-mochijitty-stub.c)
 endif()
 # mbjs-mem/mbjs-jit/mbjs-llvm/mbjs-mulch/mbjs-superset are the supporting TUs
 # of the split build; they are produced by scripts/split_mbjs.py +
@@ -341,10 +365,10 @@ endif()
 # dynalib loader + mochinode_net + mochinode_sqlite are compiled straight into
 # mbjs and registered from MBJS_NewCustomContext like mbjs:std. Only when the
 # fused source layer is present; otherwise the engine builds exactly as before.
-# The fused bridges are Windows-only for now (mochinode_net.c includes
-# <winsock2.h> unconditionally), so on other platforms they are skipped and
-# the engine builds without them instead of failing to compile.
-if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/libmochiberry/mochinode/mochinode_fused.h")
+# The fused bridges are multiplatform: mochinode_net.c uses Winsock2 on
+# Windows and POSIX sockets (sys/socket.h + getaddrinfo) on Linux/macOS,
+# dynalib uses LoadLibrary/dlopen. ws2_32 is linked on Windows only.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/libmochiberry/mochinode/mochinode_fused.h")
     list(APPEND mbjs_sources
         mochi_modules/libmochiberry/mochinode/mochinode_dynalib.c
         mochi_modules/libmochiberry/mochinode/mochinode_net.c
@@ -372,8 +396,7 @@ if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/libmochiberry/moc
     message(STATUS "mochiberry: fusing libmochiberry bridges into the engine "
                    "(dynalib + mochiaddon + net + sqlite)")
 elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/libmochiberry/mochinode/mochinode_fused.h")
-    message(STATUS "mochiberry: skipping fused libmochiberry bridges on "
-                   "non-Windows platforms (mochinode_net needs Winsock2); "
+    message(STATUS "mochiberry: fused libmochiberry bridges not present; "
                    "the engine builds without them")
 endif()
 list(APPEND mbjs_defines _GNU_SOURCE)
@@ -400,6 +423,14 @@ if(M_LIBRARIES OR CMAKE_C_COMPILER_ID STREQUAL "TinyCC")
 endif()
 
 add_library(mbjs ${mbjs_sources})
+if("mbjs-turboj.c" IN_LIST mbjs_sources)
+    # mbjs.c only referenced the whole-program TurboJet hook through weak
+    # declarations, so a static-library link never extracted
+    # mbjs-turboj.c.obj and the hook stayed NULL at runtime (the engine ran
+    # without TurboJet). The TU is part of this library: make the reference
+    # strong so the linker includes it.
+    target_compile_definitions(mbjs PRIVATE MBJS_TURBOJ_STRONG_REF=1)
+endif()
 target_compile_definitions(mbjs PRIVATE ${mbjs_defines})
 target_include_directories(mbjs PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
@@ -677,6 +708,14 @@ add_executable(test-turboj
 target_include_directories(test-turboj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(test-turboj PRIVATE ${mbjs_defines})
 target_link_libraries(test-turboj PRIVATE mbjs)
+
+# MochiBerry bytecode superinstructions (OP_cmp_if_false, OP_add_loc_loc).
+add_executable(test-superop
+    tests/test_superop.c
+)
+target_include_directories(test-superop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(test-superop PRIVATE ${mbjs_defines})
+target_link_libraries(test-superop PRIVATE mbjs)
 
 # Unicode generator
 #

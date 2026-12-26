@@ -135,6 +135,8 @@ struct MBJSJit {
     size_t turbo_count;
     size_t turbo_cap;
     int allow_turbo;            /* AUTO requests Tier 0/1 before CC       */
+    int allow_external;         /* provider allowed (false for BACKEND_NONE) */
+    int used_external;          /* mochijitty .mbcd provider produced code */
     char last_error[256];
 };
 
@@ -1080,6 +1082,18 @@ static MBJSTurboProgram *jit_turbo_get(MBJSJit *jit, const char *source,
  * tiers, so the engine can hand JIT ownership to a module. */
 static MBJSExternalJitFn jit_external = NULL;
 
+#if defined(__GNUC__)
+extern MBJSJitFn mbjs_mochijitty_compile(MBJSContext *ctx,
+                                         const char *source,
+                                         const char *name, char *err,
+                                         size_t errsz) __attribute__((weak));
+#else
+extern MBJSJitFn mbjs_mochijitty_compile(MBJSContext *ctx,
+                                         const char *source,
+                                         const char *name, char *err,
+                                         size_t errsz);
+#endif
+
 void mbjs_jit_set_external(MBJSExternalJitFn fn)
 {
     jit_external = fn;
@@ -1090,12 +1104,13 @@ void mbjs_jit_set_external(MBJSExternalJitFn fn)
 static MBJSJitFn jit_compile_any(MBJSJit *jit, MBJSContext *ctx,
                                  const char *source, const char *name)
 {
-    if (jit_external != NULL) {
+    if (jit->allow_external && jit_external != NULL) {
         char xerr[256];
         MBJSJitFn xfn = jit_external(ctx, source, name, xerr, sizeof(xerr));
         if (xfn != NULL) {
             jit->stats.compile_attempts++;
             jit->stats.compile_ok++;
+            jit->used_external = 1;
             return xfn;
         }
     }
@@ -1117,9 +1132,15 @@ MBJSJit *mbjs_jit_new(MBJSJitBackend backend, const MBJSJitOptions *opts)
     const char *cc = NULL;
     int cc_ok = 0;
     int want_turbo = (backend == MBJS_JIT_BACKEND_AUTO);
+    int requested_none = (backend == MBJS_JIT_BACKEND_NONE);
 
     if (jit == NULL)
         return NULL;
+
+    /* Auto-detect the mochijitty dictionary provider unless the embedder
+     * already installed its own external provider. */
+    if (jit_external == NULL && mbjs_mochijitty_compile != NULL)
+        jit_external = mbjs_mochijitty_compile;
 
 #ifdef MBJS_JIT_USE_DLOPEN
     if (opts != NULL && opts->cc != NULL && opts->cc[0] != '\0')
@@ -1140,7 +1161,9 @@ MBJSJit *mbjs_jit_new(MBJSJitBackend backend, const MBJSJitOptions *opts)
 
     jit->backend = backend;
     jit->cc_available = (backend == MBJS_JIT_BACKEND_CC) && cc_ok;
-    jit->allow_turbo = want_turbo && backend == MBJS_JIT_BACKEND_CC;
+    /* Tier 0/1 direct code only needs executable memory, not a C compiler. */
+    jit->allow_turbo = want_turbo;
+    jit->allow_external = !requested_none;
     jit->hot_threshold = (opts != NULL && opts->hot_threshold)
                              ? opts->hot_threshold
                              : 100;
@@ -1265,10 +1288,14 @@ const char *mbjs_jit_backend_name(const MBJSJit *jit)
 
 MBJSJitTier mbjs_jit_tier(const MBJSJit *jit)
 {
-    if (jit == NULL || jit->backend == MBJS_JIT_BACKEND_NONE)
+    if (jit == NULL)
         return MBJS_JIT_TIER_NONE;
+    if (jit->used_external)
+        return MBJS_JIT_TIER_MOCHIJITTY;
     if (jit->stats.turbo_compiles > 0)
         return MBJS_JIT_TIER_TURBO;
+    if (jit->backend == MBJS_JIT_BACKEND_NONE)
+        return MBJS_JIT_TIER_NONE;
     if (jit->stats.compile_ok > 0 || jit->stats.cache_disk_hits > 0)
         return MBJS_JIT_TIER_CC;
     return MBJS_JIT_TIER_NONE;
@@ -1278,11 +1305,13 @@ const char *mbjs_jit_tier_name(const MBJSJit *jit)
 {
     switch (mbjs_jit_tier(jit)) {
     case MBJS_JIT_TIER_MOCHI:
-        return "mochijit";
+        return "mochijitty";
     case MBJS_JIT_TIER_TURBO:
         return "turbojet";
     case MBJS_JIT_TIER_CC:
         return "cc";
+    case MBJS_JIT_TIER_MOCHIJITTY:
+        return "mochijitty";
     default:
         return "none";
     }
@@ -1298,7 +1327,9 @@ MBJSJitFn mbjs_jit_compile(MBJSJit *jit, MBJSContext *ctx, const char *source,
 {
     if (jit == NULL)
         return NULL;
-    if (jit->backend != MBJS_JIT_BACKEND_CC && jit_external == NULL) {
+    if (jit->backend != MBJS_JIT_BACKEND_CC &&
+        !(jit->allow_external && jit_external != NULL) &&
+        !jit->allow_turbo) {
         jit_seterr(jit, "jit: backend is \"none\" (interpreter only)");
         jit->stats.compile_failed++;
         return NULL;
@@ -1321,10 +1352,12 @@ MBJSValue mbjs_jit_call(MBJSJit *jit, MBJSContext *ctx, const char *source,
         return MBJS_UNDEFINED;
     }
 
-    if (jit->backend == MBJS_JIT_BACKEND_CC) {
+    if (jit->backend == MBJS_JIT_BACKEND_CC ||
+        (jit->allow_external && jit_external != NULL) ||
+        jit->allow_turbo) {
         /* Fast path: a previously compiled fn for this source. The first
-         * call compiles (cc + dlopen) and caches; hot loops then dispatch
-         * straight to native code. */
+         * call compiles (mochijitty dictionary, direct code, or cc + dlopen)
+         * and caches; hot loops then dispatch straight to native code. */
         e = jit_cache_find(jit, source, name);
         if (e != NULL) {
             jit->stats.cache_hits++;

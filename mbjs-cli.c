@@ -34,6 +34,7 @@
 
 #include "cutils.h"
 #include "mbjs.h"
+#include "mbjs-mochijitty.h"
 #include "mbjs-libc.h"
 #include "mbts.h"
 
@@ -63,6 +64,15 @@ MBJSContext *MBJS_NewCustomContext(MBJSRuntime *rt);
 
 static int mbjs__argc;
 static char **mbjs__argv;
+
+static void mbjs_cli_leak_handler(MBJSRuntime *rt, size_t bytes,
+                                   size_t blocks, void *opaque)
+{
+    (void)rt;
+    (void)opaque;
+    fprintf(stderr, "mbjs: memory leak detected: %zu bytes in %zu block%s\n",
+            bytes, blocks, blocks == 1 ? "" : "s");
+}
 
 // Must match standalone.js
 #define TRAILER_SIZE 12
@@ -532,6 +542,7 @@ void help(int exit_status)
 
 int main(int argc, char **argv)
 {
+    (void)mbjs_mochijitty_init();
     MBJSRuntime *rt;
     MBJSContext *ctx;
     struct trace_malloc_data trace_data = { NULL };
@@ -561,7 +572,9 @@ int main(int argc, char **argv)
     char *include_list[32];
     int i, include_count = 0;
     int64_t memory_limit = -1;
-    int64_t stack_size = 128 * 1024 * 1024; /* matches PE stack reserve */
+    int64_t stack_size = -1; /* use the engine default (1 MiB) so deep JS
+                                recursion raises RangeError before the real
+                                C stack is exhausted on every platform */
 
     /* save for later */
     mbjs__argc = argc;
@@ -812,6 +825,7 @@ start:
         fprintf(stderr, "mbjs: cannot allocate JS runtime\n");
         exit(2);
     }
+    MBJS_SetLeakHandler(rt, mbjs_cli_leak_handler, NULL);
     if (mochilli_mode >= 0) {
         if (MBJS_SetMochiLLI(rt, mochilli_mode)) {
             fprintf(stderr, "mbjs: bad --mochilli mode\n");

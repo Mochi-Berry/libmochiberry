@@ -76,7 +76,19 @@ typedef struct MBJSMemBlock {
 
 typedef struct MBJSMemHandleNode MBJSMemHandleNode;
 
-typedef struct MBJSMemArena {
+typedef struct MBJSMemArena MBJSMemArena;
+typedef struct MBJSMemAudit {
+    size_t handles_total;   /* handles still registered at audit time */
+    size_t taken;           /* ... of which still TAKEN (potential leaks) */
+    size_t borrowed;        /* ... of which still BORROWED */
+    size_t bytes;           /* bytes those handles cover */
+} MBJSMemAudit;
+
+/* Called when reset/destroy finds handles still registered on the arena. */
+typedef void (*MBJSMemLeakHandler)(MBJSMemArena *a, MBJSMemAudit audit,
+                                    void *opaque);
+
+struct MBJSMemArena {
     MBJSMemBlock *head;              /* current (active) block */
     size_t block_size;               /* default block capacity */
     size_t total;                    /* bytes currently handed out */
@@ -86,8 +98,15 @@ typedef struct MBJSMemArena {
     MBJSMemHandleNode *handles;      /* live handles registered on this arena */
     void *region;                    /* non-NULL: fixed region mode (bare-metal) */
     size_t region_size;              /* size of the fixed region, in bytes */
+    size_t fail_limit;               /* allocations refused by the hard budget */
+    size_t fail_oom;                 /* allocations refused by the system */
+    size_t leak_events;              /* resets/destroys with live handles */
+    size_t leaked_handles;           /* total live handles reported */
+    size_t leaked_bytes;             /* total bytes covered by those handles */
+    MBJSMemLeakHandler leak_handler;  /* optional callback on leak report */
+    void *leak_opaque;
     uint32_t magic;                  /* MBJS_MEM_ARENA_MAGIC */
-} MBJSMemArena;
+};
 
 #define MBJS_MEM_ARENA_MAGIC 0x4d454d41u /* "MEMA" */
 #define MBJS_MEM_DEFAULT_BLOCK_SIZE (64 * 1024)
@@ -212,16 +231,15 @@ bool mbjs_mem_handle_valid(MBJSMemHandle h);
 /* Auditing                                                             */
 /* ------------------------------------------------------------------ */
 
-typedef struct MBJSMemAudit {
-    size_t handles_total;   /* handles still registered at audit time */
-    size_t taken;           /* ... of which still TAKEN (potential leaks) */
-    size_t borrowed;        /* ... of which still BORROWED */
-    size_t bytes;           /* bytes those handles cover */
-} MBJSMemAudit;
-
 /* Walk the live-handle registry and report how many handles are still open.
  * A non-zero `taken` after mbjs_mem_arena_reset() is a leak. */
 MBJSMemAudit mbjs_mem_arena_audit(MBJSMemArena *a);
+
+/* Install a callback invoked when reset/destroy finds live handles still
+ * registered. The audit snapshot is passed and the event is also counted in
+ * a->leak_events / leaked_handles / leaked_bytes. */
+void mbjs_mem_arena_set_leak_handler(MBJSMemArena *a, MBJSMemLeakHandler cb,
+                                      void *opaque);
 
 /* ------------------------------------------------------------------ */
 /* Arena-backed allocator for MBJS_NewRuntime2()                       */

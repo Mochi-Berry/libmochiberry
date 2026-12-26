@@ -372,6 +372,16 @@ DEF(        is_null, 1, 1, 1, none)
 DEF(typeof_is_undefined, 1, 1, 1, none)
 DEF( typeof_is_function, 1, 1, 1, none)
 
+/* MochiBerry superinstructions (not in quickjs-ng). Appended AFTER the short
+ * opcodes on purpose: the precompiled boot prelude bytecode
+ * (builtin-bootprelude-bc.h) and cached bytecode keep their opcode numbers.
+ * resolve_labels fuses the patterns; the interpreter and MochiLLI's
+ * translator handle them directly, so hot loops need fewer dispatches.
+ * The opcode space is 256 entries and 252 were already used, so the
+ * comparison kind is a small u16 operand instead of eight opcodes. */
+DEF(   cmp_if_false, 7, 2, 0, label_u16)    /* a b kind -> branch if !(a cmp b) */
+DEF(      add_loc_loc, 3, 0, 0, u16)        /* local[lo8] += local[hi8]        */
+
 #undef DEF
 #undef def
 #endif  /* DEF */

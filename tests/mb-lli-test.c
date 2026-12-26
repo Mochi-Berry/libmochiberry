@@ -118,6 +118,71 @@ int main(void)
         }
     }
 
+    /* ---- regression: constant-local mod, mod by zero, switch false ---- */
+    {
+        static const uint8_t p_false[] = { MB_LLI_OP_false, MB_LLI_OP_return };
+        static const uint8_t p_mod[] = {
+            MB_LLI_OP_push_i32, 7, 0, 0, 0,
+            MB_LLI_OP_put_loc, 0, 0,
+            MB_LLI_OP_push_i32, 100, 0, 0, 0,
+            MB_LLI_OP_get_loc, 0, 0,
+            MB_LLI_OP_mod,
+            MB_LLI_OP_return
+        };
+        static const uint8_t p_mod0[] = {
+            MB_LLI_OP_push_i32, 0, 0, 0, 0,
+            MB_LLI_OP_put_loc, 0, 0,
+            MB_LLI_OP_push_i32, 100, 0, 0, 0,
+            MB_LLI_OP_get_loc, 0, 0,
+            MB_LLI_OP_mod,
+            MB_LLI_OP_return
+        };
+        MbLliVM m1, m2, m3;
+        void *fn = NULL, *buf = NULL;
+        size_t sz = 0;
+
+        memset(&m1, 0, sizeof m1);
+        mb_lli_exec_threaded(&m1, p_false);
+        memset(&m2, 0, sizeof m2);
+        mb_lli_exec_switch(&m2, p_false);
+        CHECK(m1.ret.tag == MB_LLI_TAG_BOOL && m1.ret.u == 0,
+              "threaded: false is a boolean");
+        CHECK(m2.ret.tag == MB_LLI_TAG_BOOL && m2.ret.u == 0,
+              "switch: false is a boolean");
+
+        memset(&m1, 0, sizeof m1);
+        mb_lli_exec_threaded(&m1, p_mod);
+        memset(&m2, 0, sizeof m2);
+        mb_lli_exec_switch(&m2, p_mod);
+        CHECK(m1.ret.tag == MB_LLI_TAG_INT && (int32_t)m1.ret.u == 2,
+              "threaded: constant-local mod");
+        CHECK(m2.ret.tag == MB_LLI_TAG_INT && (int32_t)m2.ret.u == 2,
+              "switch: constant-local mod");
+        if (mb_lli_cp_compile(p_mod, &fn, &buf, &sz)) {
+            memset(&m3, 0, sizeof m3);
+            ((void (*)(MbLliVM *))fn)(&m3);
+            mb_lli_cp_free(buf, sz);
+            CHECK(m3.ret.tag == MB_LLI_TAG_INT && (int32_t)m3.ret.u == 2,
+                  "cp: constant-local mod");
+        }
+
+        memset(&m1, 0, sizeof m1);
+        mb_lli_exec_threaded(&m1, p_mod0);
+        memset(&m2, 0, sizeof m2);
+        mb_lli_exec_switch(&m2, p_mod0);
+        CHECK(m1.ret.tag == MB_LLI_TAG_UNDEFINED,
+              "threaded: mod by zero is undefined");
+        CHECK(m2.ret.tag == MB_LLI_TAG_UNDEFINED,
+              "switch: mod by zero is undefined");
+        if (mb_lli_cp_compile(p_mod0, &fn, &buf, &sz)) {
+            memset(&m3, 0, sizeof m3);
+            ((void (*)(MbLliVM *))fn)(&m3);
+            mb_lli_cp_free(buf, sz);
+            CHECK(m3.ret.tag == MB_LLI_TAG_UNDEFINED,
+                  "cp: mod by zero is undefined");
+        }
+    }
+
     /* ---- guard rails behave ---- */
     {
         MbLliVM v3;

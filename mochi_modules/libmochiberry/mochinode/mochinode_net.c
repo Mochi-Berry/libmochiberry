@@ -4,7 +4,8 @@
  * Purpose: give the MochiBerry engine a real networking primitive. The
  * engine's own built-ins (mbjs:os) expose setReadHandler/setWriteHandler but
  * NO socket primitives, so a pure-JS HTTP server is impossible. This module
- * wraps Winsock2 and hands the JS layer an accept/read/write/close API. The
+ * wraps Winsock2 (Windows) / POSIX sockets (Linux, macOS) and hands the JS
+ * layer a connect/accept/read/write/close API. The
  * JS side (the mochinode shim) builds the request/response framing on top.
  *
  * Model is deliberately blocking and single-threaded: one request at a time,
@@ -23,6 +24,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <unistd.h>
 typedef int SOCKET;
 #define INVALID_SOCKET (-1)
@@ -199,6 +201,60 @@ static MBJSValue net_httpClose(MBJSContext *ctx, MBJSValueConst this_val,
     return MBJS_UNDEFINED;
 }
 
+
+/* tcpConnect(host, port) -> connfd, or -1 on error.
+ * Native TCP client: DNS via getaddrinfo (ws2tcpip on Windows, netdb.h on
+ * POSIX), then socket()+connect(). Pair with httpWrite/httpRead/httpClose,
+ * which are plain send/recv/close on the fd. This is the internet path:
+ * no curl, no shell. */
+static MBJSValue net_tcpConnect(MBJSContext *ctx, MBJSValueConst this_val,
+                                int argc, MBJSValueConst *argv)
+{
+    const char *host;
+    char port_str[16];
+    double d = 0;
+    struct addrinfo hints, *res = NULL, *ai;
+    SOCKET s = INVALID_SOCKET;
+
+    (void)this_val;
+    if (argc < 2)
+        return MBJS_NewInt32(ctx, -1);
+    host = rt.ToCStringLen(ctx, NULL, argv[0], false);
+    if (!host)
+        return MBJS_NewInt32(ctx, -1);
+    if (rt.ToFloat64(ctx, &d, argv[1]) < 0 || d < 1 || d > 65535) {
+        rt.FreeCString(ctx, host);
+        return MBJS_NewInt32(ctx, -1);
+    }
+    snprintf(port_str, sizeof(port_str), "%d", (int)d);
+    if (wsa_init() < 0) {
+        rt.FreeCString(ctx, host);
+        return MBJS_NewInt32(ctx, -1);
+    }
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    if (getaddrinfo(host, port_str, &hints, &res) != 0) {
+        rt.FreeCString(ctx, host);
+        return MBJS_NewInt32(ctx, -1);
+    }
+    rt.FreeCString(ctx, host);
+    for (ai = res; ai; ai = ai->ai_next) {
+        s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == INVALID_SOCKET)
+            continue;
+        if (connect(s, ai->ai_addr, (int)ai->ai_addrlen) == 0)
+            break;
+        closesocket(s);
+        s = INVALID_SOCKET;
+    }
+    freeaddrinfo(res);
+    if (s == INVALID_SOCKET)
+        return MBJS_NewInt32(ctx, -1);
+    return MBJS_NewFloat64(ctx, fd_to_js(s));
+}
+
 /* ------------------------------------------------------------------ */
 /* module plumbing                                                     */
 /* ------------------------------------------------------------------ */
@@ -211,8 +267,9 @@ static int net_mod_init(MBJSContext *ctx, MBJSModuleDef *m)
         MBJS_CFUNC_DEF("httpRead", 2, net_httpRead),
         MBJS_CFUNC_DEF("httpWrite", 2, net_httpWrite),
         MBJS_CFUNC_DEF("httpClose", 1, net_httpClose),
+        MBJS_CFUNC_DEF("tcpConnect", 2, net_tcpConnect),
     };
-    return rt.SetModuleExportList(ctx, m, tab, 5);
+    return rt.SetModuleExportList(ctx, m, tab, 6);
 }
 
 static MBJSModuleDef *mbjs_init_module_net_i(MBJSContext *ctx,
@@ -224,6 +281,7 @@ static MBJSModuleDef *mbjs_init_module_net_i(MBJSContext *ctx,
         MBJS_CFUNC_DEF("httpRead", 2, net_httpRead),
         MBJS_CFUNC_DEF("httpWrite", 2, net_httpWrite),
         MBJS_CFUNC_DEF("httpClose", 1, net_httpClose),
+        MBJS_CFUNC_DEF("tcpConnect", 2, net_tcpConnect),
     };
     const char *missing = mbjs_runtime_resolve(&rt);
     MBJSModuleDef *m;
@@ -233,7 +291,7 @@ static MBJSModuleDef *mbjs_init_module_net_i(MBJSContext *ctx,
     m = rt.NewCModule(ctx, name ? name : "mochinode_net", net_mod_init);
     if (!m)
         return NULL;
-    if (rt.AddModuleExportList(ctx, m, tab, 5) != 0)
+    if (rt.AddModuleExportList(ctx, m, tab, 6) != 0)
         return NULL;
     return m;
 }

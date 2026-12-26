@@ -56,8 +56,14 @@
 /* Optional whole-program TurboJet hook (mbjs-turboj.c). Declared weak so
  * engines built without the direct-code tier still link; it stays NULL there
  * and the interpreter path is taken unchanged. Opt-in at runtime through the
- * MBJS_TURBO_WHOLE environment variable. */
-#if defined(__GNUC__)
+ * MBJS_TURBO_WHOLE environment variable.
+ *
+ * MBJS_TURBOJ_STRONG_REF is set by build systems (CMake) that know
+ * mbjs-turboj.c is part of the engine library: a weak-only reference does
+ * not make a static linker extract the archive member, so the hook would
+ * silently stay NULL at runtime. With the strong reference the linker must
+ * include it. */
+#if defined(__GNUC__) && !defined(MBJS_TURBOJ_STRONG_REF)
 extern int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source,
                                      int source_len, int nparams,
                                      MBJSValue this_val, int argc,
@@ -67,8 +73,6 @@ extern int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source,
 extern int mbjs_turbo_run_prog(MBJSContext *ctx, void *prog, int argc,
                                MBJSValueConst *argv, MBJSValue *out)
     __attribute__((weak));
-const char *mbjs_turbo_resolve_global_source(MBJSContext *ctx, const char *name,
-                                             int *out_len);
 #else
 extern int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source,
                                      int source_len, int nparams,
@@ -78,6 +82,20 @@ extern int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source,
 extern int mbjs_turbo_run_prog(MBJSContext *ctx, void *prog, int argc,
                                MBJSValueConst *argv, MBJSValue *out);
 #endif
+#if defined(__GNUC__)
+extern int mbjs_mochijitty_try_call(MBJSContext *ctx, const char *source,
+                                     int source_len, MBJSValue this_val,
+                                     int argc, MBJSValueConst *argv,
+                                     MBJSValue *out)
+    __attribute__((weak));
+#else
+extern int mbjs_mochijitty_try_call(MBJSContext *ctx, const char *source,
+                                     int source_len, MBJSValue this_val,
+                                     int argc, MBJSValueConst *argv,
+                                     MBJSValue *out);
+#endif
+const char *mbjs_turbo_resolve_global_source(MBJSContext *ctx, const char *name,
+                                             int *out_len);
 
 #ifdef MBJS_SUNAT_GC
 /* Sunat GC build: the garbage collector is circumcised out of the runtime.
@@ -440,6 +458,15 @@ struct MBJSRuntime {
     /* true if inside MBJS_FreeRuntime */
     bool in_free;
 
+    /* Strengthened OOM / leak handling. */
+    MBJSOOMHandler *oom_handler;
+    void *oom_opaque;
+    MBJSLeakHandler *leak_handler;
+    void *leak_opaque;
+    size_t oom_requested;
+    bool in_oom_gc;
+    bool initialized;
+
     struct MBJSStackFrame *current_stack_frame;
 
     MBJSInterruptHandler *interrupt_handler;
@@ -454,11 +481,13 @@ struct MBJSRuntime {
     int lli_trace;  /* -1 = follow MBJS_MOCHILLI_TRACE; else 0/1 */
     struct MBJSLLICacheEntry lli_cache[8];
     int lli_cache_next;
-    /* Last-hit cache for MochiLLI: pointer+length of the bytecode maps to
-     * its entry without hashing or scanning on every call. */
+    /* Last-hit cache for MochiLLI: pointer+length+hash of the bytecode maps
+     * to its entry. The hash is required because bytecode buffers are freed
+     * and reused by later functions at the same address. */
     const uint8_t *lli_last_ptr;
     int lli_last_len;
     int lli_last_argc;
+    uint32_t lli_last_hash;
     struct MBJSLLICacheEntry *lli_last;
     /* One-entry fast cache for whole-call TurboJet programs: after the first
      * successful native call, the same bytecode function skips the source
@@ -987,6 +1016,7 @@ typedef struct MBJSFunctionBytecode {
     uint8_t jit_skip;
 #define MBJS_JIT_SKIP_LLI 0x01
 #define MBJS_JIT_SKIP_TJ  0x02
+#define MBJS_JIT_SKIP_EXT 0x04
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
     MBJSAtom func_name;
@@ -2161,29 +2191,75 @@ static void mbjs_arena_free_all(MBJSRuntime *rt)
     }
 }
 
+/* Overflow-safe memory-limit test. When malloc_limit is 0 the budget is
+ * unlimited. The limit reserves one byte (limit - 1) like the original
+ * allocator contract. */
+static int mbjs_limit_exceeded(MBJSMallocState *s, size_t add)
+{
+    size_t limit = s->malloc_limit;
+    if (limit == 0)
+        return 0;
+    if (add >= limit)
+        return 1;
+    return s->malloc_size > limit - 1 - add;
+}
+
+/* On an allocation failure, collect cycles once and let the caller retry
+ * instead of immediately surfacing OOM. Never runs during runtime bootstrap,
+ * inside GC or while an OOM exception is already being raised. */
+static int mbjs_oom_try_gc(MBJSRuntime *rt)
+{
+#ifdef MBJS_SUNAT_GC
+    (void)rt;
+    return 0;
+#else
+    if (!rt || !rt->initialized || rt->gc_phase != MBJS_GC_PHASE_NONE ||
+        rt->in_free || rt->in_out_of_memory || rt->in_oom_gc)
+        return 0;
+    rt->in_oom_gc = true;
+    MBJS_RunGC(rt);
+    rt->in_oom_gc = false;
+    return 1;
+#endif
+}
+
 void *mbjs_calloc_rt(MBJSRuntime *rt, size_t count, size_t size)
 {
     void *ptr;
     MBJSMallocState *s;
+    size_t total;
+    size_t add;
 
     /* Do not allocate zero bytes: behavior is platform dependent */
     assert(count != 0 && size != 0);
 
-    if (size > 0)
-        if (unlikely(count != (count * size) / size))
-            return NULL;
-
-    s = &rt->malloc_state;
-    /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (unlikely(s->malloc_size + (count * size) > s->malloc_limit - 1))
+    if (size > 0 && count > (size_t)-1 / size)
         return NULL;
+    total = count * size;
+    s = &rt->malloc_state;
+    rt->oom_requested = total;
+
+    if (unlikely(mbjs_limit_exceeded(s, total))) {
+        if (!mbjs_oom_try_gc(rt) || mbjs_limit_exceeded(s, total))
+            return NULL;
+    }
 
     ptr = mbjs_arena_calloc(rt, count, size);
-    if (!ptr)
-        return NULL;
+    if (!ptr) {
+        if (!mbjs_oom_try_gc(rt))
+            return NULL;
+        ptr = mbjs_arena_calloc(rt, count, size);
+        if (!ptr)
+            return NULL;
+    }
 
+    add = mbjs_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
+    if (unlikely(mbjs_limit_exceeded(s, add))) {
+        mbjs_arena_free(rt, ptr);
+        return NULL;
+    }
     s->malloc_count++;
-    s->malloc_size += mbjs_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
+    s->malloc_size += add;
     return ptr;
 }
 
@@ -2191,22 +2267,36 @@ void *mbjs_malloc_rt(MBJSRuntime *rt, size_t size)
 {
     void *ptr;
     MBJSMallocState *s;
+    size_t add;
 
     /* Do not allocate zero bytes: behavior is platform dependent */
     if (unlikely(size == 0))
         return NULL;
 
     s = &rt->malloc_state;
-    /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (unlikely(s->malloc_size + size > s->malloc_limit - 1))
-        return NULL;
+    rt->oom_requested = size;
+
+    if (unlikely(mbjs_limit_exceeded(s, size))) {
+        if (!mbjs_oom_try_gc(rt) || mbjs_limit_exceeded(s, size))
+            return NULL;
+    }
 
     ptr = mbjs_arena_malloc(rt, size);
-    if (!ptr)
-        return NULL;
+    if (!ptr) {
+        if (!mbjs_oom_try_gc(rt))
+            return NULL;
+        ptr = mbjs_arena_malloc(rt, size);
+        if (!ptr)
+            return NULL;
+    }
 
+    add = mbjs_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
+    if (unlikely(mbjs_limit_exceeded(s, add))) {
+        mbjs_arena_free(rt, ptr);
+        return NULL;
+    }
     s->malloc_count++;
-    s->malloc_size += mbjs_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
+    s->malloc_size += add;
     return ptr;
 }
 
@@ -2244,13 +2334,24 @@ void *mbjs_realloc_rt(MBJSRuntime *rt, void *ptr, size_t size)
     }
     old_size = mbjs_arena_usable_size(rt, ptr);
     s = &rt->malloc_state;
-    /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (s->malloc_size + size - old_size > s->malloc_limit - 1)
-        return NULL;
+    rt->oom_requested = size;
+    if (size > old_size && mbjs_limit_exceeded(s, size - old_size)) {
+        if (!mbjs_oom_try_gc(rt) ||
+            mbjs_limit_exceeded(s, size - old_size))
+            return NULL;
+    }
 
-    ptr = mbjs_arena_realloc(rt, ptr, size);
-    if (!ptr)
-        return NULL;
+    {
+        void *old_ptr = ptr;
+        ptr = mbjs_arena_realloc(rt, old_ptr, size);
+        if (!ptr) {
+            if (!mbjs_oom_try_gc(rt))
+                return NULL;
+            ptr = mbjs_arena_realloc(rt, old_ptr, size);
+            if (!ptr)
+                return NULL;
+        }
+    }
 
     s->malloc_size += mbjs_arena_usable_size(rt, ptr) - old_size;
     return ptr;
@@ -2676,6 +2777,7 @@ MBJSRuntime *MBJS_NewRuntime2(const MBJSMallocFunctions *mf, void *opaque)
     MBJS_UpdateStackTop(rt);
 
     rt->current_exception = MBJS_UNINITIALIZED;
+    rt->initialized = true;
 
     return rt;
  fail:
@@ -2842,6 +2944,25 @@ void *MBJS_GetSunatArena(MBJSRuntime *rt)
 void MBJS_SetMemoryLimit(MBJSRuntime *rt, size_t limit)
 {
     rt->malloc_state.malloc_limit = limit;
+}
+
+size_t MBJS_GetMemoryLimit(MBJSRuntime *rt)
+{
+    return rt ? rt->malloc_state.malloc_limit : 0;
+}
+
+void MBJS_SetOOMHandler(MBJSRuntime *rt, MBJSOOMHandler *cb, void *opaque)
+{
+    if (!rt) return;
+    rt->oom_handler = cb;
+    rt->oom_opaque = opaque;
+}
+
+void MBJS_SetLeakHandler(MBJSRuntime *rt, MBJSLeakHandler *cb, void *opaque)
+{
+    if (!rt) return;
+    rt->leak_handler = cb;
+    rt->leak_opaque = opaque;
 }
 
 void MBJS_SetDumpFlags(MBJSRuntime *rt, uint64_t flags)
@@ -3018,10 +3139,12 @@ static int mbjs_lli_prepare(MBJSRuntime *rt, MBJSFunctionBytecode *b,
     /* Hot path: the same function called again (1M-call workloads). The
      * bc pointer+len+argc triple identifies the entry; the hash is only
      * needed when inserting/looking up a different function. */
+    hash = mbjs_lli_hash(b->byte_code_buf, b->byte_code_len);
     if (e != NULL &&
         rt->lli_last_ptr == b->byte_code_buf &&
         rt->lli_last_len == b->byte_code_len &&
-        rt->lli_last_argc == b->arg_count) {
+        rt->lli_last_argc == b->arg_count &&
+        rt->lli_last_hash == hash) {
         if (e->state != 1 || e->deopt_skip)
             return 0;
         *out_code = e->code;
@@ -3030,13 +3153,12 @@ static int mbjs_lli_prepare(MBJSRuntime *rt, MBJSFunctionBytecode *b,
         return 1;
     }
 
-    hash = mbjs_lli_hash(b->byte_code_buf, b->byte_code_len);
     for (i = 0; i < nslot; i++) {
         e = &rt->lli_cache[i];
         if (e->state == 0)
             continue;
         if (e->bc_ptr == b->byte_code_buf && e->bc_len == b->byte_code_len &&
-            e->arg_count == b->arg_count) {
+            e->arg_count == b->arg_count && e->hash == hash) {
             if (e->state != 1)
                 return 0;
             goto have_entry;
@@ -3097,6 +3219,7 @@ have_entry:
     rt->lli_last_ptr = b->byte_code_buf;
     rt->lli_last_len = b->byte_code_len;
     rt->lli_last_argc = b->arg_count;
+    rt->lli_last_hash = hash;
     if (e->deopt_skip)
         return 0;
     if (e->cp_state == 0) {
@@ -3468,6 +3591,7 @@ void MBJS_FreeRuntime(MBJSRuntime *rt)
 {
     struct list_head *el, *el1;
     bool leak = false;
+    bool abort_leak = check_dump_flag(rt, MBJS_ABORT_ON_LEAKS);
     int i;
 
     rt->in_free = true;
@@ -3664,13 +3788,37 @@ void MBJS_FreeRuntime(MBJSRuntime *rt)
     }
 #endif
 
-    leak &= check_dump_flag(rt, MBJS_ABORT_ON_LEAKS);
+
 
     mbjs_lli_cache_free_all(rt);
 
     if (rt->superset) {
         mbjs_free_rt(rt, rt->superset);
         rt->superset = NULL;
+    }
+
+    /* Unconditional leak accounting: independent of ENABLE_DUMPS. Reports
+     * allocations still alive after every normal teardown step and invokes
+     * the embedder's leak handler. Sunat builds reclaim the whole arena at
+     * once, so only the non-Sunat build can assert per-object cleanup. */
+#ifndef MBJS_SUNAT_GC
+    {
+        MBJSMallocState *ls = &rt->malloc_state;
+        if (ls->malloc_count > 1) {
+            size_t leaked_blocks = (size_t)(ls->malloc_count - 1);
+            size_t leaked_bytes = ls->malloc_size > sizeof(MBJSRuntime)
+                                     ? ls->malloc_size - sizeof(MBJSRuntime) : 0;
+            leak = true;
+            if (rt->leak_handler)
+                rt->leak_handler(rt, leaked_bytes, leaked_blocks,
+                                  rt->leak_opaque);
+        }
+    }
+#endif
+    {
+        const char *env_abort = getenv("MBJS_ABORT_ON_LEAKS");
+        if (env_abort && env_abort[0] && strcmp(env_abort, "0") != 0)
+            abort_leak = true;
     }
 
     mbjs_arena_free_all(rt);
@@ -3690,7 +3838,7 @@ void MBJS_FreeRuntime(MBJSRuntime *rt)
 #endif
     }
 
-    if (leak)
+    if (leak && abort_leak)
         abort();
 }
 
@@ -5863,6 +6011,7 @@ const char *MBJS_ToCStringLen2(MBJSContext *ctx, size_t *plen, MBJSValueConst va
         *plen = str_new->len;
     return (const char *)str8(str_new);
 fail:
+    MBJS_FreeValue(ctx, val);
     if (plen)
         *plen = 0;
     return NULL;
@@ -9538,8 +9687,16 @@ MBJSValue MBJS_ThrowOutOfMemory(MBJSContext *ctx)
 {
     MBJSRuntime *rt = ctx->rt;
     if (!rt->in_out_of_memory) {
+        size_t limit = rt->malloc_state.malloc_limit;
         rt->in_out_of_memory = true;
+        if (rt->oom_handler)
+            rt->oom_handler(rt, rt->oom_requested, rt->oom_opaque);
+        /* Reserve the OOM path itself: building the InternalError must not
+         * be starved by the very limit that triggered it, otherwise the
+         * exception is lost (the qjsng OOM pitfall). */
+        rt->malloc_state.malloc_limit = 0;
         MBJS_ThrowInternalError(ctx, "out of memory");
+        rt->malloc_state.malloc_limit = limit;
         rt->in_out_of_memory = false;
     }
     return MBJS_EXCEPTION;
@@ -19310,6 +19467,24 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
         if (unlikely(lli_mode < 0))
             lli_mode = MBJS_GetMochiLLI(rt);
 
+        /* External tiers 2-5 from mochijitty-<arch>.mbcd, when the function
+         * is already baked there. Lookup-only: a miss falls through to the
+         * built-in MochiLLI / TurboJet / interpreter order unchanged.
+         * MochiLLI=off keeps the 100% pure stack interpreter contract. */
+        if (lli_mode != MBJS_MOCHILLI_OFF &&
+            mbjs_mochijitty_try_call != NULL &&
+            !(b->jit_skip & MBJS_JIT_SKIP_EXT) &&
+            b->source != NULL && b->source_len > 0) {
+            MBJSValue ext_ret;
+            int xr = mbjs_mochijitty_try_call(caller_ctx, b->source,
+                                               (int)b->source_len, this_obj,
+                                               argc, argv, &ext_ret);
+            if (xr == 1)
+                return ext_ret;
+            if (xr == 2)
+                b->jit_skip |= MBJS_JIT_SKIP_EXT;
+        }
+
         if (lli_mode != MBJS_MOCHILLI_OFF && !(b->jit_skip & MBJS_JIT_SKIP_LLI)) {
             MBJSValue lli_ret;
             if (mbjs_lli_try_call(caller_ctx, b, this_obj, argc, argv, flags,
@@ -22020,6 +22195,82 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
             OP_CMP(OP_neq, !=, mbjs_eq_slow(ctx, sp, 1));
             OP_CMP(OP_strict_eq, ==, mbjs_strict_eq_slow(ctx, sp, 0));
             OP_CMP(OP_strict_neq, !=, mbjs_strict_eq_slow(ctx, sp, 1));
+
+        CASE(OP_cmp_if_false):
+            {
+                /* MochiBerry superinstruction: compare and branch in one
+                 * dispatch. Operand layout: rel32 target, u16 cmp kind. */
+                MBJSValue op1, op2;
+                int res;
+                unsigned kind = get_u16(pc + 4);
+                int32_t rel = (int32_t)get_u32(pc);
+                op1 = sp[-2];
+                op2 = sp[-1];
+                if (likely(MBJS_VALUE_IS_BOTH_INT(op1, op2))) {
+                    int a = MBJS_VALUE_GET_INT(op1);
+                    int b = MBJS_VALUE_GET_INT(op2);
+                    switch (kind) {
+                    case 0: res = (a <  b); break;
+                    case 1: res = (a <= b); break;
+                    case 2: res = (a >  b); break;
+                    case 3: res = (a >= b); break;
+                    case 4: res = (a == b); break;
+                    case 5: res = (a != b); break;
+                    case 6: res = (a == b); break;
+                    default: res = (a != b); break;
+                    }
+                    sp -= 2;
+                } else {
+                    sf->cur_pc = pc;
+                    switch (kind) {
+                    case 0: if (mbjs_relational_slow(ctx, sp, OP_lt)) goto exception; break;
+                    case 1: if (mbjs_relational_slow(ctx, sp, OP_lte)) goto exception; break;
+                    case 2: if (mbjs_relational_slow(ctx, sp, OP_gt)) goto exception; break;
+                    case 3: if (mbjs_relational_slow(ctx, sp, OP_gte)) goto exception; break;
+                    case 4: if (mbjs_eq_slow(ctx, sp, 0)) goto exception; break;
+                    case 5: if (mbjs_eq_slow(ctx, sp, 1)) goto exception; break;
+                    case 6: if (mbjs_strict_eq_slow(ctx, sp, 0)) goto exception; break;
+                    default: if (mbjs_strict_eq_slow(ctx, sp, 1)) goto exception; break;
+                    }
+                    res = MBJS_VALUE_GET_INT(sp[-2]);
+                    sp -= 2;
+                }
+                if (!res)
+                    pc += rel;
+                else
+                    pc += 6;
+                if (unlikely(mbjs_poll_interrupts(ctx)))
+                    goto exception;
+            }
+            BREAK;
+
+        CASE(OP_add_loc_loc):
+            {
+                /* local[pc[0]] += local[pc[1]]: fused get_loc + add_loc */
+                int dst = pc[0];
+                int src = pc[1];
+                MBJSValue *pv = &var_buf[dst];
+                MBJSValue *sv = &var_buf[src];
+                pc += 2;
+                if (likely(MBJS_VALUE_IS_BOTH_INT(*pv, *sv))) {
+                    int64_t r;
+                    r = (int64_t)MBJS_VALUE_GET_INT(*pv) +
+                        MBJS_VALUE_GET_INT(*sv);
+                    if (unlikely((int)r != r))
+                        *pv = __JS_NewFloat64((double)r);
+                    else
+                        *pv = mbjs_int32(r);
+                } else {
+                    MBJSValue ops[2];
+                    sf->cur_pc = pc;
+                    ops[0] = mbjs_dup(*pv);
+                    ops[1] = mbjs_dup(*sv);
+                    if (mbjs_add_slow(ctx, ops + 2))
+                        goto exception;
+                    set_value(ctx, pv, ops[0]);
+                }
+            }
+            BREAK;
 
         CASE(OP_in):
             sf->cur_pc = pc;
@@ -29495,6 +29746,29 @@ static __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flag
                 if (mbjs_parse_seek_token(s, &pos))
                     return -1;
             }
+            /* struct expression (stage 2): `struct Name { ... }` */
+            if (mbjs_ident_is(s, "struct")) {
+                MBJSParsePos pos;
+                int is_struct_expr = 0;
+                mbjs_parse_get_pos(s, &pos);
+                if (next_token(s))
+                    return -1;
+                if (s->token.val == TOK_IDENT && !s->token.u.ident.is_reserved) {
+                    if (next_token(s))
+                        return -1;
+                    if (s->token.val == '{')
+                        is_struct_expr = 1;
+                } else if (s->token.val == '{') {
+                    is_struct_expr = 1;
+                }
+                if (mbjs_parse_seek_token(s, &pos))
+                    return -1;
+                if (is_struct_expr) {
+                    if (mbjs_parse_class(s, true, MBJS_PARSE_EXPORT_NONE, false))
+                        return -1;
+                    break;
+                }
+            }
             if (token_is_pseudo_keyword(s, MBJS_ATOM_async) &&
                 peek_token(s, true) != '\n') {
                 const uint8_t *source_ptr;
@@ -32078,6 +32352,34 @@ static __exception int mbjs_parse_statement_or_decl(MBJSParseState *s,
             pop_break_entry(fd);
             goto done;
         }
+    }
+
+    /* struct / shared struct declaration (stage 2) */
+    if (mbjs_ident_is(s, "struct") || mbjs_ident_is(s, "shared")) {
+        MBJSParsePos pos;
+        int is_shared = mbjs_ident_is(s, "shared");
+        mbjs_parse_get_pos(s, &pos);
+        if (is_shared && next_token(s))
+            goto fail;
+        if (mbjs_ident_is(s, "struct")) {
+            if (next_token(s))
+                goto fail;
+            if (s->token.val == TOK_IDENT && !s->token.u.ident.is_reserved) {
+                if (next_token(s))
+                    goto fail;
+                if (s->token.val == '{') {
+                    if (mbjs_parse_seek_token(s, &pos))
+                        goto fail;
+                    if (is_shared && next_token(s))
+                        goto fail;
+                    if (mbjs_parse_class(s, false, MBJS_PARSE_EXPORT_NONE, false))
+                        goto fail;
+                    goto done;
+                }
+            }
+        }
+        if (mbjs_parse_seek_token(s, &pos))
+            goto fail;
     }
 
     /* module declaration: `module name { ... }` (stage 2) */
@@ -39184,6 +39486,7 @@ static void put_short_code(DynBuf *bc_out, int op, int idx)
 static __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
 {
     int pos, pos_next, bc_len, op, op1, len, i, line_num, col_num, patch_offsets;
+    int cmp_kind = 0;
     const uint8_t *bc_buf;
     DynBuf bc_out;
     LabelSlot *label_slots, *ls;
@@ -39469,9 +39772,13 @@ static __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
             }
             dbuf_putc(&bc_out, op);
             dbuf_put_u32(&bc_out, ls->addr - bc_out.size);
+            if (op == OP_cmp_if_false) {
+                dbuf_putc(&bc_out, cmp_kind);
+                dbuf_putc(&bc_out, 0);
+            }
             if (ls->addr == -1) {
                 /* unresolved yet: create a new relocation entry */
-                if (!add_reloc(ctx, ls, bc_out.size - 4, 4))
+                if (!add_reloc(ctx, ls, bc_out.size - 4 - (op == OP_cmp_if_false ? 2 : 0), 4))
                     goto fail;
             }
             break;
@@ -39828,6 +40135,20 @@ static __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
                     pos_next = cc.pos;
                     break;
                 }
+                /* transformation:
+                   get_loc(n) get_loc(x) add dup put_loc(n) drop -> add_loc_loc(n, x)
+                 */
+                if (code_match(&cc, pos_next, OP_get_loc, -1, OP_add, OP_dup, OP_put_loc, idx, OP_drop, -1) &&
+                    cc.idx < 256) {
+                    if (cc.line_num >= 0) line_num = cc.line_num;
+                    if (cc.col_num >= 0) col_num = cc.col_num;
+                    add_pc2line_info(s, bc_out.size, line_num, col_num);
+                    dbuf_putc(&bc_out, OP_add_loc_loc);
+                    dbuf_putc(&bc_out, idx);
+                    dbuf_putc(&bc_out, cc.idx);
+                    pos_next = cc.pos;
+                    break;
+                }
                 /* transformation: XXX: also do these:
                    get_loc(n) get_loc(x) add dup put_loc(n) drop -> get_loc(x) add_loc(n)
                    get_loc(n) get_arg(x) add dup put_loc(n) drop -> get_arg(x) add_loc(n)
@@ -39930,6 +40251,43 @@ static __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
                     dbuf_putc(&bc_out, OP_put_array_el);
                     pos_next = cc.pos;
                     break;
+                }
+            }
+            goto no_change;
+
+        case OP_lt:
+        case OP_lte:
+        case OP_gt:
+        case OP_gte:
+        case OP_eq:
+        case OP_neq:
+        case OP_strict_eq:
+        case OP_strict_neq:
+            {
+                int kind;
+                switch (op) {
+                case OP_lt: kind = 0; break;
+                case OP_lte: kind = 1; break;
+                case OP_gt: kind = 2; break;
+                case OP_gte: kind = 3; break;
+                case OP_eq: kind = 4; break;
+                case OP_neq: kind = 5; break;
+                case OP_strict_eq: kind = 6; break;
+                default: kind = 7; break;
+                }
+                /* MochiBerry superinstruction: <cmp> if_false(l) ->
+                 * cmp_if_false(l, kind). Skipped when the branch target is
+                 * the very next instruction (the if_false peephole then
+                 * emits a plain drop, which is cheaper than a branch). */
+                if (code_match(&cc, pos_next, OP_if_false, -1) &&
+                    !code_has_label(&cc, cc.pos, cc.label)) {
+                    if (cc.line_num >= 0) line_num = cc.line_num;
+                    if (cc.col_num >= 0) col_num = cc.col_num;
+                    pos_next = cc.pos;
+                    label = cc.label;
+                    op = OP_cmp_if_false;
+                    cmp_kind = kind;
+                    goto has_label;
                 }
             }
             goto no_change;
@@ -40251,6 +40609,7 @@ static __exception int compute_stack_size(MBJSContext *ctx,
             break;
         case OP_if_true:
         case OP_if_false:
+        case OP_cmp_if_false:
             diff = get_u32(bc_buf + pos + 1);
             if (ss_check(ctx, s, pos + 1 + diff, op, stack_len, catch_pos))
                 goto fail;
@@ -42648,7 +43007,10 @@ static int MBJS_WriteModule(BCWriterState *s, MBJSValueConst obj)
     bc_put_leb128(s, m->import_entries_count);
     for(i = 0; i < m->import_entries_count; i++) {
         MBJSImportEntry *mi = &m->import_entries[i];
-        bc_put_leb128(s, mi->var_idx);
+        /* phase lives in the high bits of var_idx (0 for normal imports, so
+         * pre-phase bytecode stays byte-identical and readable). */
+        bc_put_leb128(s, (uint32_t)mi->var_idx |
+                       ((uint32_t)mi->phase << 30));
         bc_put_atom(s, mi->import_name);
         bc_put_leb128(s, mi->req_module_idx);
     }
@@ -43781,8 +44143,13 @@ static MBJSValue MBJS_ReadModule(BCReaderState *s)
             goto fail;
         for(i = 0; i < m->import_entries_count; i++) {
             MBJSImportEntry *mi = &m->import_entries[i];
-            if (bc_get_leb128_int(s, &mi->var_idx))
-                goto fail;
+            {
+                int var_phase;
+                if (bc_get_leb128_int(s, &var_phase))
+                    goto fail;
+                mi->var_idx = var_phase & 0x3FFFFFFF;
+                mi->phase = (uint8_t)((uint32_t)var_phase >> 30);
+            }
             if (bc_get_atom(s, &mi->import_name))
                 goto fail;
             if (bc_get_leb128_int(s, &mi->req_module_idx))
@@ -59714,6 +60081,7 @@ static MBJSValue mbjs_async_dispose_step(MBJSContext *ctx, MBJSValueConst this_v
         then_args[0] = resolve_fn;
         then_args[1] = reject_fn;
         result = MBJS_Invoke(ctx, ret_promise, MBJS_ATOM_then, 2, vc(then_args));
+        MBJS_PromiseMarkAsHandled(ctx, ret_promise);
         MBJS_FreeValue(ctx, resolve_fn);
         MBJS_FreeValue(ctx, reject_fn);
         MBJS_FreeValue(ctx, ret_promise);
@@ -59837,6 +60205,7 @@ static MBJSValue mbjs_disposable_stack_dispose(MBJSContext *ctx,
             then_args[0] = resolve_fn;
             then_args[1] = reject_fn;
             new_chain = MBJS_Invoke(ctx, chain, MBJS_ATOM_then, 2, vc(then_args));
+            MBJS_PromiseMarkAsHandled(ctx, chain);
             MBJS_FreeValue(ctx, resolve_fn);
             MBJS_FreeValue(ctx, reject_fn);
             MBJS_FreeValue(ctx, chain);
@@ -59858,6 +60227,7 @@ static MBJSValue mbjs_disposable_stack_dispose(MBJSContext *ctx,
             }
             then_args[0] = undef_fn;
             new_chain = MBJS_Invoke(ctx, chain, MBJS_ATOM_then, 1, vc(then_args));
+            MBJS_PromiseMarkAsHandled(ctx, chain);
             MBJS_FreeValue(ctx, undef_fn);
             MBJS_FreeValue(ctx, chain);
             return new_chain;

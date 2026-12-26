@@ -489,7 +489,7 @@ static inline bool MBJS_VALUE_IS_NAN(MBJSValue v)
 #define MBJS_PROP_REFLECT_DEFINE_PROPERTY (1 << 19) /* internal use */
 
 #ifndef MBJS_DEFAULT_STACK_SIZE
-#define MBJS_DEFAULT_STACK_SIZE (1024 * 1024)
+#define MBJS_DEFAULT_STACK_SIZE (10 * 1024 * 1024)
 #endif
 
 /* MBJS_Eval() flags */
@@ -554,6 +554,17 @@ typedef struct MBJSMallocFunctions {
 // is no longer usable.
 typedef void MBJSRuntimeFinalizer(MBJSRuntime *rt, void *arg);
 
+/* Called when an allocation cannot be satisfied (requested bytes passed).
+ * Installed with MBJS_SetOOMHandler(); the engine still raises the standard
+ * uncatchable InternalError "out of memory" afterwards. */
+typedef void MBJSOOMHandler(MBJSRuntime *rt, size_t requested, void *opaque);
+
+/* Called from MBJS_FreeRuntime() when allocations are still alive (bytes and
+ * block count of the leaked accounting, excluding the runtime itself).
+ * Installed with MBJS_SetLeakHandler(). */
+typedef void MBJSLeakHandler(MBJSRuntime *rt, size_t bytes, size_t blocks,
+                              void *opaque);
+
 typedef struct MBJSGCObjectHeader MBJSGCObjectHeader;
 
 MBJS_EXTERN MBJSRuntime *MBJS_NewRuntime(void);
@@ -561,6 +572,12 @@ MBJS_EXTERN MBJSRuntime *MBJS_NewRuntime(void);
 MBJS_EXTERN void MBJS_SetRuntimeInfo(MBJSRuntime *rt, const char *info);
 /* use 0 to disable memory limit */
 MBJS_EXTERN void MBJS_SetMemoryLimit(MBJSRuntime *rt, size_t limit);
+MBJS_EXTERN size_t MBJS_GetMemoryLimit(MBJSRuntime *rt);
+/* Stronger OOM/leak reporting hooks (optional; NULL clears them). */
+MBJS_EXTERN void MBJS_SetOOMHandler(MBJSRuntime *rt, MBJSOOMHandler *cb,
+                                     void *opaque);
+MBJS_EXTERN void MBJS_SetLeakHandler(MBJSRuntime *rt, MBJSLeakHandler *cb,
+                                      void *opaque);
 MBJS_EXTERN void MBJS_SetDumpFlags(MBJSRuntime *rt, uint64_t flags);
 MBJS_EXTERN uint64_t MBJS_GetDumpFlags(MBJSRuntime *rt);
 MBJS_EXTERN size_t MBJS_GetGCThreshold(MBJSRuntime *rt);

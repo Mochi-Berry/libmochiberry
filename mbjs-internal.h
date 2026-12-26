@@ -353,6 +353,15 @@ struct MBJSRuntime {
     /* true if inside MBJS_FreeRuntime */
     bool in_free;
 
+    /* Strengthened OOM / leak handling. */
+    MBJSOOMHandler *oom_handler;
+    void *oom_opaque;
+    MBJSLeakHandler *leak_handler;
+    void *leak_opaque;
+    size_t oom_requested;
+    bool in_oom_gc;
+    bool initialized;
+
     struct MBJSStackFrame *current_stack_frame;
 
     MBJSInterruptHandler *interrupt_handler;
@@ -932,6 +941,7 @@ typedef struct MBJSImportEntry {
     int var_idx; /* closure variable index */
     MBJSAtom import_name;
     int req_module_idx; /* in req_module_entries */
+    uint8_t phase; /* MBJS_IMPORT_PHASE_* (serialized in var_idx high bits) */
 } MBJSImportEntry;
 
 typedef enum {

@@ -178,9 +178,12 @@ sh scripts/build-native.sh my-app.js my-app --o3 --native --lto --strip
 
 The AOT binary embeds the app's bytecode and the engine, so it is a real standalone executable — the same JS runs identically in the interpreter and in the compiled binary (`make bench` proves the results agree).
 
-## MochiVM — `mbvm`, the `.mbc` bytecode runner
+## MochiVM — `mbvm`, the `.mbc`/`.mbcc` bytecode runner
 
-`mbvm` runs **only** `.mbc` bytecode images (`mbjsc -b -o app.mbc app.js`); other inputs are rejected with a hint. `make mbvm` builds it.
+`mbvm` runs `.mbc` bytecode images (`mbjsc -b -o app.mbc app.js`) and
+`.mbcc` listings with an embedded `mbcc_image[]`; other inputs are rejected
+with a hint. It also compiles `.mbcc` to `.mbc`, native executables, objects,
+`.S` assembly and LLVM IR. `make mbvm` builds it.
 
 ```sh
 mbjsc -b -o app.mbc app.js
@@ -250,22 +253,67 @@ gcc -x c -DMBCC_MAIN -O2 app.mbcc -o app && ./app 1 1000000
 
 # engine AOT binary (bytecode image + libmochiberry)
 gcc -x c -DMBCC_MAIN -DMBCC_ENGINE -I. app.mbcc <engine sources> -lm -o app-aot
+
+# mbvm treats .mbcc as a first-class program:
+mbvm app.mbcc                              # run the embedded bytecode image
+mbvm --emit-mbc app.mbc app.mbcc           # extract a runnable .mbc
+mbvm --emit-mbc app.mbc --native app.mbcc  # emit .mbc AND native runner
+mbvm --native app.mbcc                     # host native runner
+mbvm --target x86_64-linux --native app.mbcc   # ELF via zig
+mbvm --target aarch64-linux --obj app.mbcc     # ARM64 ELF object
+mbvm --asm app.mbcc                        # app.S (assemble with gcc/clang -c)
+mbvm --llvm app.mbcc                       # app.ll (clang LLVM IR)
+mbvm --llvm --native app.mbcc              # native built from LLVM IR
+mbvm --native --cc mcc app.mbcc            # native runner via MochiCC/TCC
+mbvm --native --cc mochicc app.mbcc        # native runner via mochicc
 ```
+
+`--native/--obj/--asm` accept `--target host|x86_64-windows|x86_64-linux|
+aarch64-linux|aarch64-android|x86_64-android|x86_64-macos|aarch64-macos`;
+cross targets use zig (`$ZIG`, `PATH`, or the VS Code zig extension) or the
+Android NDK for Android targets.
+
+`mbvm` loads the same embedded ES2025/2026/2027+ boot patches as `mbjs`, so
+programs compiled by `mbjsc` keep their full ECMAScript surface. Module
+`text`/`bytes`/`json` import attributes and `import source` / `import defer`
+phases survive `.mbc` serialization as well (verified with `test262.js`:
+273 assertions through `mbjsc -b -m` → `mbvm`, and through the engine AOT
+build). `cmochi` output can be compiled by `mcc`/`mochicc` too (including the
+Windows-fiber async runtime).
 
 What a `.mbcc` carries:
 
-- **MLIR-ish header**: `mbcc.module @name { mbcc.func ... mbcc.tier0 ... }` (ABI `MBCC1` / `MBABI1`, image size, per-function args/vars/stack).
-- **Per-function assembly**: every function that **MochiLLI** (`mb-lli.h`) can lower is emitted as native C code using the MochiLLI opcode mnemonics (`MBCC_OP_checked_add()`, `MBCC_OP_get_loc_check(2)`, `MBCC_OP_goto(L_0023)`) with basic-block labels and a `MBCC_OP_GUARD()` deopt edge; the guard/overflow/`-0`/TDZ semantics mirror `mb-lli.c`. Functions outside the subset get a bytecode listing in comments plus an image-only stub.
-- **Embedded MBC1 image** (`mbcc_image[]`): the AOT bytecode payload the engine executes; `mbcc_entries[]` records each function (name, native or image-only, args, vars, bytecode length).
-- **Optional entry point**: `-DMBCC_MAIN -DMBCC_ENGINE` builds the engine AOT binary via `mbjs_std_eval_binary`; `-DMBCC_MAIN` alone builds the standalone runner that calls a lowered function natively (`./app <func-index> [int args...]`), which is how the compiled MochiLLI functions are verified against the interpreter (e.g., `acc(1000000) = 256782`).
+- **MLIR-ish header**: `mbcc.module @name { mbcc.func ... mbcc.tier0 ... }`
+  (ABI `MBCC1` / `MBABI1`, image size, per-function args/vars/stack).
+- **Per-function assembly**: every function that **MochiLLI** (`mb-lli.h`)
+  can lower is emitted as native C code using the MochiLLI opcode mnemonics
+  (`MBCC_OP_checked_add()`, `MBCC_OP_get_loc_check(2)`, `MBCC_OP_goto(L_0023)`)
+  with basic-block labels and a `MBCC_OP_GUARD()` deopt edge; the guard/overflow/
+  `-0`/TDZ semantics mirror `mb-lli.c`. Functions outside the subset get a
+  bytecode listing in comments plus an image-only stub.
+- **Embedded MBC1 image** (`mbcc_image[]`): the AOT bytecode payload the engine
+  executes; `mbcc_entries[]` records each function (name, native or image-only,
+  args, vars, bytecode length).
+- **Optional entry point**: `-DMBCC_MAIN -DMBCC_ENGINE` builds the engine AOT
+  binary via `mbjs_std_eval_binary`; `-DMBCC_MAIN` alone builds the standalone
+  runner that calls a lowered function natively (`./app <func-index> [int args...]`),
+  which is how the compiled MochiLLI functions are verified against the
+  interpreter (e.g. `acc(1000000) = 256782`).
 
-The module record is enriched with:
-
-- `mbcc.image`: byte size and `fnv1a32` fingerprint of the image.
-- `mbcc.arch`: pointer width and OS.
-- `mbcc.stats`: lowered/image-only split and total MochiLLI IR bytes.
-- `mbcc.ops`: aggregated MochiLLI opcode histogram (`push_i32 x3, checked_add x1, ...`).
-- `mbcc.func @name`: uses the real JS function name (`@acc`, `@fib`) when the bytecode carries one (via `MBJS_GetFunctionBytecodeName`), falling back to `mbcc_fn_<i>` for anonymous bodies. Non-lowered functions get a decoded bytecode listing (operands, resolved branch targets `-> 0012`, constant-pool values such as `#3 <1.5>` or `#0 <"text">`) instead of raw hex.
+The module record is enriched: `mbcc.image` carries the byte size and a
+`fnv1a32` fingerprint of the image, `mbcc.arch` the pointer width/OS,
+`mbcc.stats` the lowered/image-only split and total MochiLLI IR bytes,
+`mbcc.opt` the peephole optimizer report (constant `push_i32` arithmetic/bitwise
+pairs folded, `checked_nop`/goto-to-next removed, branch displacements
+remapped), `mbcc.tiers` the mochijitty Tier 2-5 dictionary mapping, `mbcc.ops`
+the aggregated MochiLLI opcode histogram (`push_i32 x3, checked_add x1, ...`),
+and each `mbcc.func @name { symbol = mbcc_fn_name,
+args/vars/stack/closures, mlli = native|bytecode-image (N bytes) }` uses the
+the real JS function name (`@acc`, `@fib`) when the bytecode carries one (via
+`MBJS_GetFunctionBytecodeName`), falling back to `mbcc_fn_<i>` for anonymous
+bodies. Non-lowered functions get a decoded bytecode
+listing (operands, resolved branch targets `-> 0012`, constant-pool values
+such as `#3 <1.5>` or `#0 <"text">`) instead of raw hex.
 
 Convenience tools:
 
@@ -279,7 +327,11 @@ make mbcc-test                             # tests/test_mbcc_mbvm.sh
 make mbcc-engine-test                      # + slow engine-AOT build check
 ```
 
-Tests: `sh tests/test_mbcc_mbvm.sh` covers emission, the `gcc`/`clang`/`mcc`/`mochicc` compile matrix, `mbvm` `.mbc`-only input, JIT/AOT parity, MochiLLI mode parity, isolated vs non-isolated runs, `--info`, `--emit-mbcc`, `--verbose`, and the `scripts/mbcc.sh` driver.
+Tests: `sh tests/test_mbcc_mbvm.sh` covers emission, the gcc/clang/mcc/mochicc
+compile matrix, mbvm `.mbc` input and direct `.mbcc` execution, `--emit-mbc`
+round-trip, host native/`.S`/LLVM-IR builds, cross-target ELF builds, JIT/AOT
+parity, MochiLLI mode parity, isolated vs non-isolated runs, `--info`,
+`--emit-mbcc`, `--verbose` and the `scripts/mbcc.sh` driver.
 
 ## JIT — native speed when you want it
 
@@ -297,6 +349,27 @@ make bench     # interpreter vs JIT vs AOT-native on the same workload
 ```
 
 `make bench` runs one identical workload (`examples/bench_fib.js`) through all three engines and reports wall times plus a speedup column. The interpreter and AOT binary produce byte-identical output; the JIT numbers show the compile-once + cached-dispatch tier on top of the interpreter (`compile_ok=2 cache_hits=38 native_calls=40` for the stock workload). A second JIT booted against the same `cache_dir` reports `cache_disk_hits=2 compile_attempts=0` (~50 ms vs ~1000 ms for the cold boot).
+### mochijitty `.mbcd` dictionary (Tier 2-5)
+
+`mbjs`, `mbjsc` and `mbvm` also link the `mochijitty` provider. External tiers
+2-5 (VectorJet(2), VectorJet(3), MochiTurboJ(4), TurboJet(5)) live in
+`mochijitty-<arch>.mbcd`; the binaries auto-detect it next to the current
+directory or the executable (`./mochijitty*.mbcd`, exact arch first). Tier 0
+MochiLLI stays internal to the interpreter and remains switchable with
+`--mochilli=full|off|auto` / `--no-mochilli` / `MBJS_MOCHILLI`. Useful
+environment switches: `MOCHIJITTY_CACHE`, `MOCHIJITTY_MBCD`,
+`MOCHIJITTY_TIER=2..5`, `MOCHIJITTY_TRACE=1`.
+
+`make bench` runs one identical workload (`examples/bench_fib.js`) through
+all three engines and reports wall times plus a speedup column. The
+interpreter and the AOT binary produce byte-identical output; the JIT
+numbers show the compile-once + cached-dispatch tier on top of the
+interpreter (`compile_ok=2 cache_hits=38 native_calls=40` for the stock
+workload — the first two calls compile, everything after is a cache hit).
+The bench then boots a **second JIT against the same `cache_dir`**: the
+`JIT2` line reports `cache_disk_hits=2 compile_attempts=0`, i.e. the shims
+from the first boot are dlopen'd and the C compiler is never invoked
+again (~50 ms vs ~1000 ms for the cold boot).
 
 ```c
 MBJSJit *jit = mbjs_jit_new(MBJS_JIT_BACKEND_AUTO, NULL);
@@ -374,13 +447,36 @@ The check runs in CI (`purity` job) and as `make purify`. If a merge ever re-int
 
 ## Memory management — no GC, explicit ownership only
 
-`mbjs-mem` is the fork's own memory-management foundation. It is deliberately **not** a garbage collector:
+`mbjs-mem` is the fork's own memory-management foundation. It is deliberately
+**not** a garbage collector:
 
-- **Bump arena**: allocations are carved from blocks; individual frees are no-ops; `mbjs_mem_arena_reset()` / `destroy()` reclaim everything in bulk.
-- **Ownership-marked handles**: every pointer can be tagged `MBJS_MEM_TAKEN` (owner must release), `MBJS_MEM_BORROWED` (may read, never free), or `MBJS_MEM_FREE`. Ownership moves only through explicit `mbjs_mem_take()` / `mbjs_mem_borrow()` / `mbjs_mem_release()` / `mbjs_mem_abandon()` — the "parameter diambil" marker for APIs that transfer ownership to the callee.
-- **Leak audit**: `mbjs_mem_arena_audit()` reports handles still open when the arena resets; forgetting to release becomes a test failure, not a leak.
-- **Engine integration**: `mbjs_mem_mf()` provides the allocator functions for `MBJS_NewRuntime2()`, so the whole runtime can run on the arena with a hard byte limit.
-- **Bare-metal region mode ("kosongan")**: `mbjs_mem_arena_init_region(a, region, size)` seeds the arena with a caller-owned fixed memory region — no `malloc`, no `free`, no libc. Compile with `-DMBJS_MEM_NO_LIBC` and the object file contains **zero** libc references (verified by `make baremetal-check`).
+- **Bump arena.** Allocations are carved from blocks; individual frees are
+  no-ops; `mbjs_mem_arena_reset()`/`destroy()` reclaim everything in bulk.
+- **Ownership-marked handles.** Every pointer can be tagged
+  `MBJS_MEM_TAKEN` (owner must release), `MBJS_MEM_BORROWED` (may read, never
+  free) or `MBJS_MEM_FREE`. Ownership moves only through explicit
+  `mbjs_mem_take()` / `mbjs_mem_borrow()` / `mbjs_mem_release()` /
+  `mbjs_mem_abandon()` — the "parameter diambil" marker for APIs that transfer
+  ownership to the callee.
+- **Leak audit.** `mbjs_mem_arena_audit()` reports handles still open when
+  the arena resets; forgetting to release becomes a test failure, not a leak.
+- **Engine integration.** `mbjs_mem_mf()` provides the allocator functions
+  for `MBJS_NewRuntime2()`, so the whole runtime can run on the arena with a
+  hard byte limit.
+- **Bare-metal region mode ("kosongan").** `mbjs_mem_arena_init_region(a,
+  region, size)` seeds the arena with a caller-owned fixed memory region —
+  no malloc, no free, no libc. Compile with `-DMBJS_MEM_NO_LIBC` and the
+  object file contains **zero** libc references (verified by
+  `make baremetal-check`).
+- **Hardened OOM and leak handling.** `MBJS_SetOOMHandler(rt, cb, opaque)` is
+  called with the failing size before the standard uncatchable
+  `InternalError: out of memory` is raised; the engine runs one GC cycle and
+  retries before failing, and reserves room to construct the OOM error even
+  when the limit is exhausted. `MBJS_SetLeakHandler(rt, cb, opaque)` reports
+  allocations still alive at `MBJS_FreeRuntime()` even in release builds;
+  `MBJS_ABORT_ON_LEAKS=1` turns any leak into an abort. The arena has the
+  matching `mbjs_mem_arena_set_leak_handler()` and overflow-safe hard-limit
+  accounting (`fail_limit` / `fail_oom` / `leak_events` counters).
 
 ```c
 MBJSMemArena a;

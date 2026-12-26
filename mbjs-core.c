@@ -992,29 +992,75 @@ void mbjs_arena_free_all(MBJSRuntime *rt)
     }
 }
 
+/* Overflow-safe memory-limit test. When malloc_limit is 0 the budget is
+ * unlimited. The limit reserves one byte (limit - 1) like the original
+ * allocator contract. */
+static int mbjs_limit_exceeded(MBJSMallocState *s, size_t add)
+{
+    size_t limit = s->malloc_limit;
+    if (limit == 0)
+        return 0;
+    if (add >= limit)
+        return 1;
+    return s->malloc_size > limit - 1 - add;
+}
+
+/* On an allocation failure, collect cycles once and let the caller retry
+ * instead of immediately surfacing OOM. Never runs during runtime bootstrap,
+ * inside GC or while an OOM exception is already being raised. */
+static int mbjs_oom_try_gc(MBJSRuntime *rt)
+{
+#ifdef MBJS_SUNAT_GC
+    (void)rt;
+    return 0;
+#else
+    if (!rt || !rt->initialized || rt->gc_phase != MBJS_GC_PHASE_NONE ||
+        rt->in_free || rt->in_out_of_memory || rt->in_oom_gc)
+        return 0;
+    rt->in_oom_gc = true;
+    MBJS_RunGC(rt);
+    rt->in_oom_gc = false;
+    return 1;
+#endif
+}
+
 void *mbjs_calloc_rt(MBJSRuntime *rt, size_t count, size_t size)
 {
     void *ptr;
     MBJSMallocState *s;
+    size_t total;
+    size_t add;
 
     /* Do not allocate zero bytes: behavior is platform dependent */
     assert(count != 0 && size != 0);
 
-    if (size > 0)
-        if (unlikely(count != (count * size) / size))
-            return NULL;
-
-    s = &rt->malloc_state;
-    /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (unlikely(s->malloc_size + (count * size) > s->malloc_limit - 1))
+    if (size > 0 && count > (size_t)-1 / size)
         return NULL;
+    total = count * size;
+    s = &rt->malloc_state;
+    rt->oom_requested = total;
+
+    if (unlikely(mbjs_limit_exceeded(s, total))) {
+        if (!mbjs_oom_try_gc(rt) || mbjs_limit_exceeded(s, total))
+            return NULL;
+    }
 
     ptr = mbjs_arena_calloc(rt, count, size);
-    if (!ptr)
-        return NULL;
+    if (!ptr) {
+        if (!mbjs_oom_try_gc(rt))
+            return NULL;
+        ptr = mbjs_arena_calloc(rt, count, size);
+        if (!ptr)
+            return NULL;
+    }
 
+    add = mbjs_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
+    if (unlikely(mbjs_limit_exceeded(s, add))) {
+        mbjs_arena_free(rt, ptr);
+        return NULL;
+    }
     s->malloc_count++;
-    s->malloc_size += mbjs_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
+    s->malloc_size += add;
     return ptr;
 }
 
@@ -1022,22 +1068,36 @@ void *mbjs_malloc_rt(MBJSRuntime *rt, size_t size)
 {
     void *ptr;
     MBJSMallocState *s;
+    size_t add;
 
     /* Do not allocate zero bytes: behavior is platform dependent */
     if (unlikely(size == 0))
         return NULL;
 
     s = &rt->malloc_state;
-    /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (unlikely(s->malloc_size + size > s->malloc_limit - 1))
-        return NULL;
+    rt->oom_requested = size;
+
+    if (unlikely(mbjs_limit_exceeded(s, size))) {
+        if (!mbjs_oom_try_gc(rt) || mbjs_limit_exceeded(s, size))
+            return NULL;
+    }
 
     ptr = mbjs_arena_malloc(rt, size);
-    if (!ptr)
-        return NULL;
+    if (!ptr) {
+        if (!mbjs_oom_try_gc(rt))
+            return NULL;
+        ptr = mbjs_arena_malloc(rt, size);
+        if (!ptr)
+            return NULL;
+    }
 
+    add = mbjs_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
+    if (unlikely(mbjs_limit_exceeded(s, add))) {
+        mbjs_arena_free(rt, ptr);
+        return NULL;
+    }
     s->malloc_count++;
-    s->malloc_size += mbjs_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
+    s->malloc_size += add;
     return ptr;
 }
 
@@ -1075,13 +1135,24 @@ void *mbjs_realloc_rt(MBJSRuntime *rt, void *ptr, size_t size)
     }
     old_size = mbjs_arena_usable_size(rt, ptr);
     s = &rt->malloc_state;
-    /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (s->malloc_size + size - old_size > s->malloc_limit - 1)
-        return NULL;
+    rt->oom_requested = size;
+    if (size > old_size && mbjs_limit_exceeded(s, size - old_size)) {
+        if (!mbjs_oom_try_gc(rt) ||
+            mbjs_limit_exceeded(s, size - old_size))
+            return NULL;
+    }
 
-    ptr = mbjs_arena_realloc(rt, ptr, size);
-    if (!ptr)
-        return NULL;
+    {
+        void *old_ptr = ptr;
+        ptr = mbjs_arena_realloc(rt, old_ptr, size);
+        if (!ptr) {
+            if (!mbjs_oom_try_gc(rt))
+                return NULL;
+            ptr = mbjs_arena_realloc(rt, old_ptr, size);
+            if (!ptr)
+                return NULL;
+        }
+    }
 
     s->malloc_size += mbjs_arena_usable_size(rt, ptr) - old_size;
     return ptr;
@@ -1428,6 +1499,7 @@ MBJSRuntime *MBJS_NewRuntime2(const MBJSMallocFunctions *mf, void *opaque)
     MBJS_UpdateStackTop(rt);
 
     rt->current_exception = MBJS_UNINITIALIZED;
+    rt->initialized = true;
 
     return rt;
  fail:
@@ -1563,6 +1635,25 @@ void *MBJS_GetSunatArena(MBJSRuntime *rt)
 void MBJS_SetMemoryLimit(MBJSRuntime *rt, size_t limit)
 {
     rt->malloc_state.malloc_limit = limit;
+}
+
+size_t MBJS_GetMemoryLimit(MBJSRuntime *rt)
+{
+    return rt ? rt->malloc_state.malloc_limit : 0;
+}
+
+void MBJS_SetOOMHandler(MBJSRuntime *rt, MBJSOOMHandler *cb, void *opaque)
+{
+    if (!rt) return;
+    rt->oom_handler = cb;
+    rt->oom_opaque = opaque;
+}
+
+void MBJS_SetLeakHandler(MBJSRuntime *rt, MBJSLeakHandler *cb, void *opaque)
+{
+    if (!rt) return;
+    rt->leak_handler = cb;
+    rt->leak_opaque = opaque;
 }
 
 void MBJS_SetDumpFlags(MBJSRuntime *rt, uint64_t flags)
@@ -1797,6 +1888,7 @@ void MBJS_FreeRuntime(MBJSRuntime *rt)
 {
     struct list_head *el, *el1;
     bool leak = false;
+    bool abort_leak = check_dump_flag(rt, MBJS_ABORT_ON_LEAKS);
     int i;
 
     rt->in_free = true;
@@ -1993,11 +2085,35 @@ void MBJS_FreeRuntime(MBJSRuntime *rt)
     }
 #endif
 
-    leak &= check_dump_flag(rt, MBJS_ABORT_ON_LEAKS);
+
 
     if (rt->superset) {
         mbjs_free_rt(rt, rt->superset);
         rt->superset = NULL;
+    }
+
+    /* Unconditional leak accounting: independent of ENABLE_DUMPS. Reports
+     * allocations still alive after every normal teardown step and invokes
+     * the embedder's leak handler. Sunat builds reclaim the whole arena at
+     * once, so only the non-Sunat build can assert per-object cleanup. */
+#ifndef MBJS_SUNAT_GC
+    {
+        MBJSMallocState *ls = &rt->malloc_state;
+        if (ls->malloc_count > 1) {
+            size_t leaked_blocks = (size_t)(ls->malloc_count - 1);
+            size_t leaked_bytes = ls->malloc_size > sizeof(MBJSRuntime)
+                                     ? ls->malloc_size - sizeof(MBJSRuntime) : 0;
+            leak = true;
+            if (rt->leak_handler)
+                rt->leak_handler(rt, leaked_bytes, leaked_blocks,
+                                  rt->leak_opaque);
+        }
+    }
+#endif
+    {
+        const char *env_abort = getenv("MBJS_ABORT_ON_LEAKS");
+        if (env_abort && env_abort[0] && strcmp(env_abort, "0") != 0)
+            abort_leak = true;
     }
 
     mbjs_arena_free_all(rt);
@@ -2017,7 +2133,7 @@ void MBJS_FreeRuntime(MBJSRuntime *rt)
 #endif
     }
 
-    if (leak)
+    if (leak && abort_leak)
         abort();
 }
 
@@ -4150,6 +4266,7 @@ const char *MBJS_ToCStringLen2(MBJSContext *ctx, size_t *plen, MBJSValueConst va
         *plen = str_new->len;
     return (const char *)str8(str_new);
 fail:
+    MBJS_FreeValue(ctx, val);
     if (plen)
         *plen = 0;
     return NULL;
@@ -7742,8 +7859,16 @@ MBJSValue MBJS_ThrowOutOfMemory(MBJSContext *ctx)
 {
     MBJSRuntime *rt = ctx->rt;
     if (!rt->in_out_of_memory) {
+        size_t limit = rt->malloc_state.malloc_limit;
         rt->in_out_of_memory = true;
+        if (rt->oom_handler)
+            rt->oom_handler(rt, rt->oom_requested, rt->oom_opaque);
+        /* Reserve the OOM path itself: building the InternalError must not
+         * be starved by the very limit that triggered it, otherwise the
+         * exception is lost (the qjsng OOM pitfall). */
+        rt->malloc_state.malloc_limit = 0;
         MBJS_ThrowInternalError(ctx, "out of memory");
+        rt->malloc_state.malloc_limit = limit;
         rt->in_out_of_memory = false;
     }
     return MBJS_EXCEPTION;

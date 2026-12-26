@@ -181,12 +181,24 @@ if [ -x /e/mochicc/mcc.exe ]; then
         || { fail_msg "mbvm --emit-mbcc --obj --cc mcc failed"; tail -5 "$tmp/pmcc.err"; }
     test -s "$tmp/pmcc.o" || fail_msg "--obj --cc mcc produced no object"
     ok_msg "mbvm --emit-mbcc --obj --cc mcc"
+    cp "$tmp/sample.mbcc" "$tmp/mcc_native.mbcc"
+    "$MBVM" --native --cc mcc "$tmp/mcc_native.mbcc" >/dev/null 2>"$tmp/mcc_native.err" \
+        || { fail_msg "mbvm --native --cc mcc failed"; tail -5 "$tmp/mcc_native.err"; }
+    v=$("$tmp/mcc_native.exe" 1 1000000 2>&1)
+    [ "$v" = "256782" ] || fail_msg "mcc native runner acc(1000000) = '$v'"
+    ok_msg "mbvm --native --cc mcc builds and runs a native runner"
 fi
 if [ -x /e/mochicc/mochicc.exe ]; then
     "$MBVM" --emit-mbcc "$tmp/pmochicc.mbcc" --obj --cc mochicc "$tmp/sample.mbc" >/dev/null 2>"$tmp/pmochicc.err" \
         || { fail_msg "mbvm --emit-mbcc --obj --cc mochicc failed"; tail -5 "$tmp/pmochicc.err"; }
     test -s "$tmp/pmochicc.o" || fail_msg "--obj --cc mochicc produced no object"
     ok_msg "mbvm --emit-mbcc --obj --cc mochicc"
+    cp "$tmp/sample.mbcc" "$tmp/mochicc_native.mbcc"
+    "$MBVM" --native --cc mochicc "$tmp/mochicc_native.mbcc" >/dev/null 2>"$tmp/mochicc_native.err" \
+        || { fail_msg "mbvm --native --cc mochicc failed"; tail -5 "$tmp/mochicc_native.err"; }
+    v=$("$tmp/mochicc_native.exe" 1 1000000 2>&1)
+    [ "$v" = "256782" ] || fail_msg "mochicc native runner acc(1000000) = '$v'"
+    ok_msg "mbvm --native --cc mochicc builds and runs a native runner"
 fi
 # --native without --emit-mbcc: default out path <name>.mbcc next to the .mbc
 if command -v gcc >/dev/null 2>&1; then
@@ -230,6 +242,89 @@ fi
     || fail_msg "mbvm --emit-mbcc - failed: $(cat "$tmp/stdout.err")"
 grep -q "MochiBerry Compiled Code (MBCC1)" "$tmp/stdout.mbcc" || fail_msg "--emit-mbcc - did not write .mbcc to stdout"
 ok_msg "mbvm --emit-mbcc - writes the .mbcc to stdout"
+
+# ── 3c. .mbcc as a first-class input: run, -> .mbc, -> native/.S/ELF ─────
+grep -q "mbcc.opt" "$tmp/sample.mbcc" || fail_msg ".mbcc has no mbcc.opt optimizer record"
+grep -q "mbcc.tiers" "$tmp/sample.mbcc" || fail_msg ".mbcc has no mbcc.tiers record"
+o=$("$MBVM" "$tmp/sample.mbcc" 2>&1)
+[ "$o" = "$out" ] || fail_msg "mbvm .mbcc output '$o' (want '$out')"
+ok_msg "mbvm runs a .mbcc directly through its embedded image"
+
+"$MBVM" --emit-mbc "$tmp/from_mbcc.mbc" "$tmp/sample.mbcc" >/dev/null 2>"$tmp/emb.err" \
+    || { fail_msg "mbvm --emit-mbc failed"; cat "$tmp/emb.err"; }
+cmp -s "$tmp/sample.mbc" "$tmp/from_mbcc.mbc" || fail_msg "--emit-mbc image differs from original .mbc"
+ok_msg "mbvm --emit-mbc extracts the exact bytecode image from .mbcc"
+if command -v gcc >/dev/null 2>&1; then
+    rm -f "$tmp/combo.mbc" "$tmp/named.mbcc" "$tmp/named.exe"
+    cp "$tmp/sample.mbcc" "$tmp/named.mbcc"
+    "$MBVM" --emit-mbc "$tmp/combo.mbc" --native "$tmp/named.mbcc" >/dev/null 2>"$tmp/combo.err" \
+        || { fail_msg "combined --emit-mbc --native failed"; tail -5 "$tmp/combo.err"; }
+    test -s "$tmp/combo.mbc" || fail_msg "combined pipeline produced no .mbc"
+    test -x "$tmp/named.exe" || fail_msg "combined pipeline produced no native exe"
+    v=$("$tmp/named.exe" 1 1000000 2>&1)
+    [ "$v" = "256782" ] || fail_msg "combined native runner acc(1000000) = '$v'"
+    ok_msg "one mbvm call emits both .mbc and native runner from .mbcc"
+fi
+
+"$MBVM" --info "$tmp/sample.mbcc" 2>&1 | grep -q "MochiLLI-native" \
+    || fail_msg "mbvm --info does not accept .mbcc"
+ok_msg "mbvm --info accepts .mbcc"
+
+# module program: import source/defer + text/bytes attributes must survive
+# bytecode serialization and run through mbvm.
+mkdir -p "$tmp/modattr"
+printf 'export const s = 1;\n' > "$tmp/modattr/mod_source.mjs"
+printf 'export const v = 99;\n' > "$tmp/modattr/mod_defer.mjs"
+printf 'hello\n' > "$tmp/modattr/mod_text.txt"
+printf '\000\001\377' > "$tmp/modattr/mod_bytes.bin"
+cat > "$tmp/modattr/mod_main.mjs" <<'EOF'
+import source src from "./mod_source.mjs";
+import defer * as dns from "./mod_defer.mjs";
+import txt from "./mod_text.txt" with { type: "text" };
+import bytes from "./mod_bytes.bin" with { type: "bytes" };
+print(txt.trim() + "|" + Array.from(bytes).join(",") + "|" + dns.v + "|" + Object.prototype.toString.call(src));
+EOF
+"$MBJSC" -b -m -o "$tmp/modattr/mod_main.mbc" "$tmp/modattr/mod_main.mjs" \
+    || fail_msg "mbjsc -b -m failed on module with attributes"
+mout=$("$MBVM" "$tmp/modattr/mod_main.mbc" 2>&1)
+[ "$mout" = "hello|0,1,255|99|[object ModuleSource]" ] \
+    || fail_msg "mbvm module output '$mout' (want text|bytes|defer|source)"
+ok_msg "mbvm runs module bytecode (import source/defer + text/bytes attributes)"
+
+if command -v gcc >/dev/null 2>&1; then
+    cp "$tmp/sample.mbcc" "$tmp/native_in.mbcc"
+    "$MBVM" --native "$tmp/native_in.mbcc" >/dev/null 2>"$tmp/nat2.err" \
+        || { fail_msg "mbvm --native .mbcc failed"; tail -5 "$tmp/nat2.err"; }
+    v=$("$tmp/native_in.exe" 1 1000000 2>&1)
+    [ "$v" = "256782" ] || fail_msg "mbvm --native .mbcc acc(1000000) = '$v'"
+    ok_msg "mbvm --native builds a host runner from .mbcc"
+    "$MBVM" --asm "$tmp/native_in.mbcc" >/dev/null 2>"$tmp/asm.err" \
+        || { fail_msg "mbvm --asm failed"; tail -5 "$tmp/asm.err"; }
+    test -s "$tmp/native_in.S" || fail_msg "mbvm --asm produced no .S"
+    gcc -c "$tmp/native_in.S" -o "$tmp/native_in_asm.o" 2>"$tmp/asmcc.err" \
+        || { fail_msg "gcc cannot assemble the emitted .S"; head -5 "$tmp/asmcc.err"; }
+    ok_msg "mbvm --asm emits .S that gcc can assemble"
+    if "$MBVM" --llvm "$tmp/native_in.mbcc" >/dev/null 2>"$tmp/llvm.err"; then
+        test -s "$tmp/native_in.ll" || fail_msg "mbvm --llvm produced no .ll"
+        grep -q "define.*@main" "$tmp/native_in.ll" || fail_msg "LLVM IR lacks @main"
+        ok_msg "mbvm --llvm emits LLVM IR"
+    else
+        grep -q "needs clang" "$tmp/llvm.err" && echo "skip: mbvm --llvm (no clang)" \
+            || { fail_msg "mbvm --llvm failed"; tail -5 "$tmp/llvm.err"; }
+    fi
+else
+    echo "skip: mbvm --native/--asm .mbcc (no gcc)"
+fi
+
+"$MBVM" --target x86_64-linux --native "$tmp/sample.mbcc" >/dev/null 2>"$tmp/lin.err"
+if [ $? -eq 0 ]; then
+    magic=$(head -c 4 "$tmp/sample" | od -An -tx1 | tr -d ' \n')
+    [ "$magic" = "7f454c46" ] || fail_msg "cross native is not ELF (magic=$magic)"
+    ok_msg "mbvm --target x86_64-linux --native app.mbcc emits an ELF executable"
+else
+    grep -q "needs zig" "$tmp/lin.err" && echo "skip: cross ELF from .mbcc (no zig)" \
+        || { fail_msg "cross ELF from .mbcc failed"; tail -5 "$tmp/lin.err"; }
+fi
 
 "$MBVM" --version 2>&1 | grep -q "MochiVM (mbvm) version" || fail_msg "mbvm --version missing"
 "$MBVM" --verbose "$tmp/sample.mbc" 2>"$tmp/vb.err" >/dev/null
@@ -281,6 +376,9 @@ echo "$iso" | grep -q "a set shared" || fail_msg "isolated run did not execute f
 "$MBVM" --help 2>&1 | grep -q -- "--engine" || fail_msg "mbvm --help has no --engine"
 "$MBVM" --help 2>&1 | grep -q -- "--run" || fail_msg "mbvm --help has no --run"
 "$MBVM" --help 2>&1 | grep -q -- "--no-cache" || fail_msg "mbvm --help has no --no-cache"
+"$MBVM" --help 2>&1 | grep -q -- "--emit-mbc" || fail_msg "mbvm --help has no --emit-mbc"
+"$MBVM" --help 2>&1 | grep -q -- "--asm" || fail_msg "mbvm --help has no --asm"
+"$MBVM" --help 2>&1 | grep -q -- "--target" || fail_msg "mbvm --help has no --target"
 if "$MBVM" --run "$tmp/sample.mbc" >"$tmp/runbad.out" 2>&1; then
     fail_msg "--run without --native/--engine was accepted"
 else

@@ -110,6 +110,8 @@ static void cp_free_mem(void *p, size_t n)
 
 #define CP_MAX_PATCH 8192
 #define CP_MAX_MARK  8192
+#define CP_MAX_BC    8192
+#define CP_STACK_WORDS (MB_LLI_MAX_STACK / 64)
 
 typedef struct { int32_t bc_off; uint32_t code_off; } CpMark;
 typedef struct {
@@ -135,6 +137,22 @@ typedef struct {
     int      ntargets;
 
     int32_t  bail_off;
+
+    /* Local slots whose value is known to be a constant int32 for the whole
+     * run (written once, in the leading straight-line prologue). Lets the
+     * fusion switch turn `get_loc K; mod` into magic-number modulo. */
+    int32_t  lconst[MB_LLI_MAX_LOCALS];
+    uint8_t  lconst_ok[MB_LLI_MAX_LOCALS];
+
+    /* "Definitely INT" abstract state at each instruction start: bit i of
+     * type_loc says local i is INT, type_tos says the top of stack is INT,
+     * type_under says the value that a pop would restore is INT. */
+    uint64_t type_loc[CP_MAX_BC];
+    uint8_t  type_tos[CP_MAX_BC];
+    uint8_t  type_under[CP_MAX_BC];
+    uint64_t cur_loc_int;
+    int      cur_tos_int;
+    int      cur_under_int;
 } CpEmit;
 
 static int32_t cp_rd_i32(const uint8_t *p)
@@ -266,15 +284,6 @@ static void cp_alu_imm32(CpEmit *e, int digit, int dst, uint32_t imm)
     cp_u8(e, 0x81);
     cp_u8(e, (uint8_t)(0xC0 | ((digit & 7) << 3) | (dst & 7)));
     cp_u32(e, imm);
-}
-
-/* 83 /digit r32, imm8 sign-extended */
-static void cp_alu_imm8(CpEmit *e, int digit, int dst, int8_t imm)
-{
-    cp_rex(e, 0, 0, dst);
-    cp_u8(e, 0x83);
-    cp_u8(e, (uint8_t)(0xC0 | ((digit & 7) << 3) | (dst & 7)));
-    cp_u8(e, (uint8_t)imm);
 }
 
 /* 83 /digit dword [base+disp32], imm8 (add=0 cmp=7) */
@@ -471,19 +480,14 @@ int mb_lli_cp_poll(MbLliVM *vm)
     return 0;
 }
 
-/* Emit the poll fast path (+ slow call) inline. Preserves rax/rdx (TOS). */
+/* Emit the poll fast path (+ slow call) inline. Preserves rax/rdx (TOS).
+ * The fast path is only the counter decrement: the poll pointer is tested in
+ * the slow path (once per poll_interval backedges), so a tight loop pays
+ * two instructions per iteration instead of a load+test+je+dec+jg. */
 static void cp_emit_poll(CpEmit *e)
 {
     int idx[6];
     int n = 0;
-    /* mov r10, [rbx+POLL] */
-    cp_ld(e, R10, RBX, CP_OFF_POLL, 1);
-    /* test r10, r10 */
-    cp_alu_rr32(e, 0x85, R10, R10);
-    /* je skip */
-    cp_u8(e, 0x0F); cp_u8(e, 0x84);
-    idx[n++] = cp_add_patch(e, (uint32_t)e->used, 1, 0);
-    cp_u32(e, 0);
     /* dec dword [rbx+POLL_COUNTER] : FF /1 */
     cp_u8(e, 0xFF); cp_u8(e, 0x8B);
     cp_u32(e, (uint32_t)CP_OFF_POLL_COUNTER);
@@ -551,6 +555,9 @@ static void cp_local_put_const(CpEmit *e, int idx, int32_t k)
 /* bail out unless local tag == tag */
 static void cp_check_local_tag(CpEmit *e, int idx, uint32_t tag)
 {
+    if (tag == MB_LLI_TAG_INT && idx >= 0 && idx < MB_LLI_MAX_LOCALS &&
+        ((e->cur_loc_int >> idx) & 1u))
+        return;                                   /* proven INT */
     if (tag <= 127) {
         cp_alu_mem32_imm8(e, 7, RBX, cp_ldisp(idx) + 8, (int8_t)tag);
     } else {
@@ -561,11 +568,19 @@ static void cp_check_local_tag(CpEmit *e, int idx, uint32_t tag)
     cp_jcc_bail(e, CC_NE);
 }
 
+/* bail out unless RDX tag == tag; known_int says RDX is already INT */
+static void cp_check_rdx_tag(CpEmit *e, uint32_t tag, int known_int)
+{
+    if (tag == MB_LLI_TAG_INT && known_int)
+        return;
+    cp_alu_imm32(e, 7, RDX, tag);
+    cp_jcc_bail(e, CC_NE);
+}
+
 /* bail out unless TOS tag == tag */
 static void cp_check_tos_tag(CpEmit *e, uint32_t tag)
 {
-    cp_alu_imm32(e, 7, RDX, tag);
-    cp_jcc_bail(e, CC_NE);
+    cp_check_rdx_tag(e, tag, e->cur_tos_int);
 }
 
 /* result of a comparison in TOS: bool flag in al -> packed BOOL */
@@ -793,11 +808,72 @@ static int cp_is_putloc(uint8_t op)
            op == MB_LLI_OP_put_loc_check_init;
 }
 
+static int cp_local_const(const CpEmit *e, int idx, int32_t *out)
+{
+    if (idx < 0 || idx >= MB_LLI_MAX_LOCALS) return 0;
+    if (!e->lconst_ok[idx]) return 0;
+    *out = e->lconst[idx];
+    return 1;
+}
+
+/* Signed modulo by a positive constant k. Non-negative inputs use the
+ * magic-number sequence; negative inputs fall back to idiv (matching C/JS
+ * truncation toward zero, which is what the untyped mod op does). */
+static void cp_emit_const_mod_signed(CpEmit *e, uint32_t k)
+{
+    int pneg, pdone;
+    cp_alu_rr32(e, 0x85, RAX, RAX);
+    cp_u8(e, 0x0F); cp_u8(e, 0x88);             /* js slow */
+    pneg = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+    cp_u32(e, 0);
+    cp_emit_mod_magic(e, k);
+    cp_u8(e, 0xE9);
+    pdone = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+    cp_u32(e, 0);
+    cp_patch_here(e, pneg);
+    cp_mov_rr(e, R10, RAX, 0);
+    cp_mov_imm32(e, R8, k);
+    cp_u8(e, 0x99);                              /* cdq */
+    cp_idiv_reg(e, R8);
+    cp_mov_rr(e, RAX, RDX, 0);
+    cp_zero32(e, RDX);
+    cp_patch_here(e, pdone);
+}
+
+static void cp_fused_local_imm(CpEmit *e, uint8_t op, int a, int32_t k);
+static void cp_fused_imm_bin(CpEmit *e, uint8_t op, int32_t k);
+
 /* emit an untyped binary op on TOS with local A and local B */
 static void cp_fused_ll_bin(CpEmit *e, uint8_t op, int a, int b)
 {
+    int32_t kb;
     cp_spill(e);                                /* old TOS below result */
     cp_ld(e, RAX, RBX, cp_ldisp(a), 0);
+    if (cp_local_const(e, b, &kb)) {
+        if (op == MB_LLI_OP_mod) {
+            if (kb == 0) {
+                cp_zero32(e, RAX);
+                cp_mov_imm32(e, RDX, MB_LLI_TAG_UNDEFINED);
+            } else if (kb > 0) {
+                cp_emit_const_mod_signed(e, (uint32_t)kb);
+            } else {
+                cp_mov_rr(e, R10, RAX, 0);
+                cp_mov_imm32(e, R8, (uint32_t)kb);
+                cp_u8(e, 0x99);
+                cp_idiv_reg(e, R8);
+                cp_mov_rr(e, RAX, RDX, 0);
+                cp_zero32(e, RDX);
+            }
+            return;
+        }
+        if (op == MB_LLI_OP_lt) {
+            cp_alu_imm32(e, 7, RAX, (uint32_t)kb);
+            cp_tos_bool(e, CC_L);
+            return;
+        }
+        cp_fused_imm_bin(e, op, kb);
+        return;
+    }
     switch (op) {
     case MB_LLI_OP_add:
         cp_alu_rm32(e, 0x03, RAX, RBX, cp_ldisp(b));
@@ -835,7 +911,7 @@ static void cp_fused_ll_bin(CpEmit *e, uint8_t op, int a, int b)
     }
     case MB_LLI_OP_lt: {
         cp_ld(e, R10, RBX, cp_ldisp(b), 0);
-        cp_alu_rr32(e, 0x39, R10, RAX);         /* cmp r10d, eax = a - b */
+        cp_alu_rr32(e, 0x39, RAX, R10);         /* cmp eax, r10d = a - b */
         cp_tos_bool(e, CC_L);
         break;
     }
@@ -912,18 +988,22 @@ static void cp_fused_imm_bin(CpEmit *e, uint8_t op, int32_t k)
     case MB_LLI_OP_checked_mul: {
         int ok;
         cp_check_tos_tag(e, MB_LLI_TAG_INT);
-        cp_mov_rr(e, R10, RAX, 0);
+        if (k <= 0) cp_mov_rr(e, R10, RAX, 0);
         cp_u8(e, 0x69); cp_u8(e, 0xC0); cp_i32(e, k);
         cp_jo_bail(e);
-        cp_alu_rr32(e, 0x85, RAX, RAX);
-        cp_u8(e, 0x0F); cp_u8(e, 0x85);
-        ok = cp_add_patch(e, (uint32_t)e->used, 1, 0);
-        cp_u32(e, 0);
-        cp_mov_imm32(e, R11, (uint32_t)k);
-        cp_alu_rr32(e, 0x09, R10, R11);
-        cp_alu_rr32(e, 0x85, R10, R10);
-        cp_jcc_bail(e, CC_S);
-        cp_patch_here(e, ok);
+        if (k <= 0) {
+            /* k > 0 can never produce -0 (0 * k = +0), so only k <= 0
+             * needs the negative-zero guard. */
+            cp_alu_rr32(e, 0x85, RAX, RAX);
+            cp_u8(e, 0x0F); cp_u8(e, 0x85);
+            ok = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+            cp_u32(e, 0);
+            cp_mov_imm32(e, R11, (uint32_t)k);
+            cp_alu_rr32(e, 0x09, R10, R11);
+            cp_alu_rr32(e, 0x85, R10, R10);
+            cp_jcc_bail(e, CC_S);
+            cp_patch_here(e, ok);
+        }
         cp_zero32(e, RDX); break;
     }
     case MB_LLI_OP_checked_mod: {
@@ -934,6 +1014,10 @@ static void cp_fused_imm_bin(CpEmit *e, uint8_t op, int32_t k)
         cp_emit_mod_magic(e, (uint32_t)k);
         break;
     }
+    case MB_LLI_OP_lt:
+        cp_alu_imm32(e, 7, RAX, (uint32_t)k);
+        cp_tos_bool(e, CC_L);
+        break;
     case MB_LLI_OP_checked_lt:
         cp_check_tos_tag(e, MB_LLI_TAG_INT);
         cp_alu_imm32(e, 7, RAX, (uint32_t)k);
@@ -963,19 +1047,23 @@ static void cp_fused_local_imm(CpEmit *e, uint8_t op, int a, int32_t k)
         cp_zero32(e, RDX); break;
     case MB_LLI_OP_mul: case MB_LLI_OP_checked_mul: {
         int ok;
-        cp_mov_rr(e, R10, RAX, 0);
+        if (op == MB_LLI_OP_checked_mul && k <= 0)
+            cp_mov_rr(e, R10, RAX, 0);
         cp_u8(e, 0x69); cp_u8(e, 0xC0); cp_i32(e, k);
         if (op == MB_LLI_OP_checked_mul) {
             cp_jo_bail(e);
-            cp_alu_rr32(e, 0x85, RAX, RAX);
-            cp_u8(e, 0x0F); cp_u8(e, 0x85);
-            ok = cp_add_patch(e, (uint32_t)e->used, 1, 0);
-            cp_u32(e, 0);
-            cp_mov_imm32(e, R11, (uint32_t)k);
-            cp_alu_rr32(e, 0x09, R10, R11);
-            cp_alu_rr32(e, 0x85, R10, R10);
-            cp_jcc_bail(e, CC_S);
-            cp_patch_here(e, ok);
+            if (k <= 0) {
+                /* k > 0 can never produce -0 (0 * k = +0). */
+                cp_alu_rr32(e, 0x85, RAX, RAX);
+                cp_u8(e, 0x0F); cp_u8(e, 0x85);
+                ok = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+                cp_u32(e, 0);
+                cp_mov_imm32(e, R11, (uint32_t)k);
+                cp_alu_rr32(e, 0x09, R10, R11);
+                cp_alu_rr32(e, 0x85, R10, R10);
+                cp_jcc_bail(e, CC_S);
+                cp_patch_here(e, ok);
+            }
         }
         cp_zero32(e, RDX); break;
     }
@@ -987,8 +1075,16 @@ static void cp_fused_local_imm(CpEmit *e, uint8_t op, int a, int32_t k)
             cp_emit_mod_magic(e, (uint32_t)k);
             break;
         }
+        if (k == 0) {
+            cp_zero32(e, RAX);
+            cp_mov_imm32(e, RDX, MB_LLI_TAG_UNDEFINED);
+            break;
+        }
+        if (k > 0) {
+            cp_emit_const_mod_signed(e, (uint32_t)k);
+            break;
+        }
         cp_mov_rr(e, R10, RAX, 0);
-        cp_mov_rr(e, RAX, R10, 0);
         cp_mov_imm32(e, R8, (uint32_t)k);
         cp_u8(e, 0x99);
         cp_idiv_reg(e, R8);
@@ -1008,6 +1104,21 @@ static void cp_fused_local_imm(CpEmit *e, uint8_t op, int a, int32_t k)
 /* get_loc A; <binop>  -> TOS = TOS op localA (stack depth unchanged) */
 static void cp_fused_tos_local(CpEmit *e, uint8_t op, int a)
 {
+    int32_t k;
+    if (cp_local_const(e, a, &k)) {
+        if (op == MB_LLI_OP_mod && k > 0) {
+            cp_emit_const_mod_signed(e, (uint32_t)k);
+            return;
+        }
+        if (op == MB_LLI_OP_add || op == MB_LLI_OP_sub ||
+            op == MB_LLI_OP_mul || op == MB_LLI_OP_lt ||
+            op == MB_LLI_OP_checked_add || op == MB_LLI_OP_checked_sub ||
+            op == MB_LLI_OP_checked_mul || op == MB_LLI_OP_checked_mod ||
+            op == MB_LLI_OP_checked_lt) {
+            cp_fused_imm_bin(e, op, k);
+            return;
+        }
+    }
     cp_ld(e, R11, RBX, cp_ldisp(a), 0);        /* b = local A payload */
     switch (op) {
     case MB_LLI_OP_add:
@@ -1085,6 +1196,347 @@ static void cp_fused_tos_local(CpEmit *e, uint8_t op, int a)
 /* compile                                                            */
 /* ------------------------------------------------------------------ */
 
+/* Abstract interpretation: which locals and stack slots are definitely INT
+ * at each instruction start. The lattice is a bitset of "definitely INT"
+ * facts; merges intersect. A checked op's tag guard is skipped when the
+ * operand is proven INT on every path reaching it; unknown/conflicting
+ * states simply leave the bits clear, so the guard is emitted as before. */
+#define CP_BIT_GET(arr, idx)                                                 \
+    (((idx) >= 0 && (idx) < MB_LLI_MAX_STACK)                                \
+         ? (int)(((arr)[(idx) >> 6] >> ((idx) & 63)) & 1u) : 0)
+#define CP_BIT_SET(arr, idx, v)                                              \
+    do {                                                                      \
+        if ((idx) >= 0 && (idx) < MB_LLI_MAX_STACK) {                        \
+            if (v) (arr)[(idx) >> 6] |= (uint64_t)1 << ((idx) & 63);         \
+            else (arr)[(idx) >> 6] &= ~((uint64_t)1 << ((idx) & 63));        \
+        }                                                                     \
+    } while (0)
+
+static void cp_find_int_types(CpEmit *e, const uint8_t *code, size_t len)
+{
+    uint64_t loc_int[CP_MAX_BC];
+    uint64_t stk_int[CP_MAX_BC][CP_STACK_WORDS];
+    int16_t  depth[CP_MAX_BC];
+    uint8_t  tos_int[CP_MAX_BC];
+    uint8_t  seen[CP_MAX_BC];
+    uint8_t  poison[CP_MAX_BC];
+    uint8_t  is_start[CP_MAX_BC];
+    size_t   off;
+    int i, pass, converged = 0;
+
+    for (i = 0; i < CP_MAX_BC; i++) {
+        e->type_loc[i] = 0;
+        e->type_tos[i] = 0;
+        e->type_under[i] = 0;
+    }
+    if (!code || len == 0 || len > CP_MAX_BC) return;
+
+    for (i = 0; i < (int)len; i++) is_start[i] = 0;
+    {
+        size_t off = 0;
+        while (off < len) {
+            int sz = cp_insn_size(code[off]);
+            if (sz <= 0) return;
+            is_start[off] = 1;
+            off += (size_t)sz;
+        }
+    }
+
+    for (i = 0; i < (int)len; i++) {
+        int w;
+        loc_int[i] = 0;
+        depth[i] = 0;
+        tos_int[i] = 0;
+        seen[i] = 0;
+        poison[i] = 0;
+        for (w = 0; w < CP_STACK_WORDS; w++) stk_int[i][w] = 0;
+    }
+    seen[0] = 1;
+
+    for (pass = 0; pass < 32; pass++) {
+        int changed = 0;
+        size_t off = 0;
+        while (off < len) {
+            uint8_t op = code[off];
+            int sz = cp_insn_size(op);
+            uint64_t ol;
+            uint64_t os[CP_STACK_WORDS];
+            int od, ot, opz, w;
+            int32_t succ[2];
+            int nsucc = 0, si;
+
+            if (sz <= 0) break;
+            if (!seen[off]) { off += (size_t)sz; continue; }
+            ol = loc_int[off];
+            for (w = 0; w < CP_STACK_WORDS; w++) os[w] = stk_int[off][w];
+            od = depth[off];
+            ot = tos_int[off];
+            opz = poison[off];
+
+            if (!opz) {
+                switch (op) {
+                case MB_LLI_OP_nop: case MB_LLI_OP_checked_nop:
+                case MB_LLI_OP_goto:
+                    break;
+                case MB_LLI_OP_push_i32:
+                    if (od < MB_LLI_MAX_STACK) {
+                        if (od >= 1) CP_BIT_SET(os, od - 1, ot);
+                        ot = 1; od++;
+                    } else opz = 1;
+                    break;
+                case MB_LLI_OP_true: case MB_LLI_OP_false:
+                case MB_LLI_OP_null: case MB_LLI_OP_undefined:
+                    if (od < MB_LLI_MAX_STACK) {
+                        if (od >= 1) CP_BIT_SET(os, od - 1, ot);
+                        ot = 0; od++;
+                    } else opz = 1;
+                    break;
+                case MB_LLI_OP_get_loc: case MB_LLI_OP_get_arg:
+                case MB_LLI_OP_get_loc_check: {
+                    int idx = cp_rd_u16(code + off + 1);
+                    int isint = (idx >= 0 && idx < MB_LLI_MAX_LOCALS)
+                                     ? (int)((ol >> idx) & 1u) : 0;
+                    if (od < MB_LLI_MAX_STACK) {
+                        if (od >= 1) CP_BIT_SET(os, od - 1, ot);
+                        ot = isint; od++;
+                    } else opz = 1;
+                    break;
+                }
+                case MB_LLI_OP_dup:
+                    if (od >= 1 && od < MB_LLI_MAX_STACK) {
+                        CP_BIT_SET(os, od - 1, ot);
+                        od++;
+                    } else opz = 1;
+                    break;
+                case MB_LLI_OP_post_inc: case MB_LLI_OP_post_dec:
+                    if (od < MB_LLI_MAX_STACK) {
+                        if (od >= 1) CP_BIT_SET(os, od - 1, ot);
+                        ot = 1; od++;
+                    } else opz = 1;
+                    break;
+                case MB_LLI_OP_put_loc: case MB_LLI_OP_put_arg:
+                case MB_LLI_OP_put_loc_check:
+                case MB_LLI_OP_put_loc_check_init: {
+                    int idx = cp_rd_u16(code + off + 1);
+                    if (idx >= 0 && idx < MB_LLI_MAX_LOCALS) {
+                        if (ot) ol |= (uint64_t)1 << idx;
+                        else ol &= ~((uint64_t)1 << idx);
+                    }
+                    if (od >= 1) {
+                        ot = (od >= 2) ? CP_BIT_GET(os, od - 2) : 0;
+                        od--;
+                    } else opz = 1;
+                    break;
+                }
+                case MB_LLI_OP_set_loc: case MB_LLI_OP_set_arg: {
+                    int idx = cp_rd_u16(code + off + 1);
+                    if (idx >= 0 && idx < MB_LLI_MAX_LOCALS) {
+                        if (ot) ol |= (uint64_t)1 << idx;
+                        else ol &= ~((uint64_t)1 << idx);
+                    }
+                    break;
+                }
+                case MB_LLI_OP_set_loc_uninit: {
+                    int idx = cp_rd_u16(code + off + 1);
+                    if (idx >= 0 && idx < MB_LLI_MAX_LOCALS)
+                        ol &= ~((uint64_t)1 << idx);
+                    break;
+                }
+                case MB_LLI_OP_inc_loc: case MB_LLI_OP_dec_loc:
+                case MB_LLI_OP_checked_inc_loc: {
+                    int idx = code[off + 1];
+                    if (idx < MB_LLI_MAX_LOCALS)
+                        ol |= (uint64_t)1 << idx;
+                    break;
+                }
+                case MB_LLI_OP_add_loc: {
+                    int idx = code[off + 1];
+                    if (idx < MB_LLI_MAX_LOCALS)
+                        ol |= (uint64_t)1 << idx;
+                    if (od >= 1) {
+                        ot = (od >= 2) ? CP_BIT_GET(os, od - 2) : 0;
+                        od--;
+                    } else opz = 1;
+                    break;
+                }
+                case MB_LLI_OP_drop:
+                case MB_LLI_OP_if_false: case MB_LLI_OP_if_true:
+                case MB_LLI_OP_checked_if_false:
+                    if (od >= 1) {
+                        ot = (od >= 2) ? CP_BIT_GET(os, od - 2) : 0;
+                        od--;
+                    } else opz = 1;
+                    break;
+                case MB_LLI_OP_add: case MB_LLI_OP_sub:
+                case MB_LLI_OP_mul:
+                case MB_LLI_OP_checked_add: case MB_LLI_OP_checked_sub:
+                case MB_LLI_OP_checked_mul: case MB_LLI_OP_checked_mod:
+                case MB_LLI_OP_shl: case MB_LLI_OP_sar: case MB_LLI_OP_shr:
+                case MB_LLI_OP_and: case MB_LLI_OP_xor: case MB_LLI_OP_or:
+                    if (od >= 2) { od--; ot = 1; } else opz = 1;
+                    break;
+                case MB_LLI_OP_mod:
+                    /* untyped mod by zero yields undefined, not INT */
+                    if (od >= 2) { od--; ot = 0; } else opz = 1;
+                    break;
+                case MB_LLI_OP_lt: case MB_LLI_OP_checked_lt:
+                case MB_LLI_OP_lte: case MB_LLI_OP_gt:
+                case MB_LLI_OP_gte: case MB_LLI_OP_eq: case MB_LLI_OP_neq:
+                case MB_LLI_OP_strict_eq: case MB_LLI_OP_strict_neq:
+                    if (od >= 2) { od--; ot = 0; } else opz = 1;
+                    break;
+                case MB_LLI_OP_neg: case MB_LLI_OP_bitnot:
+                    if (od >= 1) ot = 1; else opz = 1;
+                    break;
+                case MB_LLI_OP_lnot:
+                    ot = 0;
+                    break;
+                case MB_LLI_OP_return: case MB_LLI_OP_checked_return:
+                    break;
+                default:
+                    opz = 1;
+                    break;
+                }
+            }
+
+            if (op == MB_LLI_OP_goto) {
+                succ[nsucc++] = off + 5 + cp_rd_i32(code + off + 1);
+            } else if (op == MB_LLI_OP_if_false || op == MB_LLI_OP_if_true ||
+                       op == MB_LLI_OP_checked_if_false) {
+                succ[nsucc++] = (int32_t)off + 5;
+                succ[nsucc++] = (int32_t)off + 5 + cp_rd_i32(code + off + 1);
+            } else if (op != MB_LLI_OP_return &&
+                       op != MB_LLI_OP_checked_return) {
+                succ[nsucc++] = (int32_t)off + sz;
+            }
+
+            for (si = 0; si < nsucc; si++) {
+                int32_t t = succ[si];
+                if (t < 0 || (size_t)t >= len || !is_start[t]) continue;
+                if (!seen[t]) {
+                    seen[t] = 1;
+                    loc_int[t] = ol;
+                    depth[t] = (int16_t)od;
+                    tos_int[t] = (uint8_t)ot;
+                    poison[t] = (uint8_t)opz;
+                    for (w = 0; w < CP_STACK_WORDS; w++)
+                        stk_int[t][w] = os[w];
+                    changed = 1;
+                } else {
+                    uint64_t nl = loc_int[t] & ol;
+                    int nt = tos_int[t] & ot;
+                    int np = poison[t] | opz;
+                    uint64_t ns[CP_STACK_WORDS];
+                    int nd = depth[t];
+                    for (w = 0; w < CP_STACK_WORDS; w++) {
+                        ns[w] = stk_int[t][w] & os[w];
+                        if (ns[w] != stk_int[t][w]) changed = 1;
+                    }
+                    if (depth[t] != od) np = 1;
+                    if (nl != loc_int[t] || nt != tos_int[t] ||
+                        np != poison[t] || nd != od) changed = 1;
+                    loc_int[t] = nl;
+                    tos_int[t] = (uint8_t)nt;
+                    poison[t] = (uint8_t)np;
+                    for (w = 0; w < CP_STACK_WORDS; w++)
+                        stk_int[t][w] = ns[w];
+                }
+            }
+            off += (size_t)sz;
+        }
+        if (!changed) { converged = 1; break; }
+    }
+    if (!converged) return;
+
+    for (off = 0; off < len; ) {
+        int sz = cp_insn_size(code[off]);
+        if (sz <= 0) break;
+        if (seen[off] && !poison[off]) {
+            e->type_loc[off] = loc_int[off];
+            e->type_tos[off] = tos_int[off];
+            if (depth[off] >= 2) {
+                int slot = depth[off] - 2;
+                e->type_under[off] =
+                    (uint8_t)((stk_int[off][slot >> 6] >> (slot & 63)) & 1u);
+            }
+        }
+        off += (size_t)sz;
+    }
+}
+
+#undef CP_BIT_GET
+#undef CP_BIT_SET
+
+/* Find locals that hold a known int32 constant for the whole run: the
+ * leading straight-line prologue is a sequence of `push_i32 K; put_loc idx`
+ * (plus nop markers), and the local is written nowhere else in the program.
+ * Branch targets inside the prologue are harmless (the value is either not
+ * yet written or already equal to K), and every execution starts at offset 0,
+ * so the read is always after the single write. */
+static void cp_find_consts(CpEmit *e, const uint8_t *code, size_t len)
+{
+    int wcount[MB_LLI_MAX_LOCALS];
+    int i;
+    size_t off = 0;
+
+    for (i = 0; i < MB_LLI_MAX_LOCALS; i++) {
+        wcount[i] = 0;
+        e->lconst[i] = 0;
+        e->lconst_ok[i] = 0;
+    }
+
+    while (off < len) {
+        uint8_t op = code[off];
+        int sz = cp_insn_size(op);
+        if (sz <= 0) break;
+        if (op == MB_LLI_OP_nop || op == MB_LLI_OP_checked_nop) {
+            off += (size_t)sz;
+            continue;
+        }
+        if (op == MB_LLI_OP_push_i32 && off + 5 < len) {
+            int32_t k = cp_rd_i32(code + off + 1);
+            size_t off1 = off + 5;
+            uint8_t op1 = code[off1];
+            if (cp_is_putloc(op1) && cp_insn_size(op1) == 3 &&
+                off1 + 3 <= len) {
+                int idx = cp_rd_u16(code + off1 + 1);
+                if (idx < MB_LLI_MAX_LOCALS && !e->lconst_ok[idx]) {
+                    e->lconst_ok[idx] = 1;
+                    e->lconst[idx] = k;
+                }
+                off = off1 + 3;
+                continue;
+            }
+        }
+        break;
+    }
+
+    off = 0;
+    while (off < len) {
+        uint8_t op = code[off];
+        int sz = cp_insn_size(op);
+        int idx = -1;
+        if (sz <= 0) break;
+        switch (op) {
+        case MB_LLI_OP_put_loc: case MB_LLI_OP_put_arg:
+        case MB_LLI_OP_set_loc: case MB_LLI_OP_set_arg:
+        case MB_LLI_OP_put_loc_check: case MB_LLI_OP_put_loc_check_init:
+        case MB_LLI_OP_set_loc_uninit:
+            if (off + 2 < len) idx = cp_rd_u16(code + off + 1);
+            break;
+        case MB_LLI_OP_dec_loc: case MB_LLI_OP_add_loc:
+        case MB_LLI_OP_inc_loc: case MB_LLI_OP_checked_inc_loc:
+            if (off + 1 < len) idx = code[off + 1];
+            break;
+        default: break;
+        }
+        if (idx >= 0 && idx < MB_LLI_MAX_LOCALS) wcount[idx]++;
+        off += (size_t)sz;
+    }
+    for (i = 0; i < MB_LLI_MAX_LOCALS; i++)
+        if (e->lconst_ok[i] && wcount[i] != 1) e->lconst_ok[i] = 0;
+}
+
 int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
                           void **out_buf, size_t *out_size)
 {
@@ -1106,6 +1558,9 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
     if (!len || cp_scan(&e, code, len) != len) { cp_free_mem(mem, CP_BUF_BYTES); return 0; }
     if (e.failed) { cp_free_mem(mem, CP_BUF_BYTES); return 0; }
 
+    cp_find_consts(&e, code, len);
+    cp_find_int_types(&e, code, len);
+
     cp_prologue(&e);
 
     for (pc = code; !e.failed && (size_t)(pc - code) < len; ) {
@@ -1113,6 +1568,15 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
         uint8_t op = *pc;
         int sz = cp_insn_size(op);
         cp_mark(&e, off);
+        if (off >= 0 && off < CP_MAX_BC) {
+            e.cur_loc_int = e.type_loc[off];
+            e.cur_tos_int = e.type_tos[off];
+            e.cur_under_int = e.type_under[off];
+        } else {
+            e.cur_loc_int = 0;
+            e.cur_tos_int = 0;
+            e.cur_under_int = 0;
+        }
 
         /* ---------------- fusions ---------------- */
         if (cp_is_getloc(op) && off + sz < (int32_t)len) {
@@ -1137,6 +1601,23 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
                     pc = code + off1 + 1;
                     continue;
                 }
+            }
+
+            /* get_loc A; add_loc B -> B += A, TOS unchanged. Without this
+             * fusion get_loc spills TOS and add_loc fills it back (4 memory
+             * ops) on every loop iteration of `s += i`. */
+            if (op1 == MB_LLI_OP_add_loc && !cp_is_target(&e, off1) &&
+                off1 + 2 <= (int32_t)len) {
+                int idxB = code[off1 + 1];
+                cp_check_local_tag(&e, idxA, MB_LLI_TAG_INT);
+                cp_check_local_tag(&e, idxB, MB_LLI_TAG_INT);
+                cp_ld(&e, R10, RBX, cp_ldisp(idxA), 0);
+                cp_ld(&e, R11, RBX, cp_ldisp(idxB), 0);
+                cp_alu_rr32(&e, 0x01, R11, R10); /* add r11d, r10d */
+                cp_jo_bail(&e);
+                cp_store_local_i32(&e, idxB, R11);
+                pc = code + off1 + 2;
+                continue;
             }
 
             /* get_loc A; get_loc B; <compare>; if_false/checked_if_false */
@@ -1165,14 +1646,23 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
                     code[off2 + 1] == want_if) {
                     int32_t off3 = off2 + 1;
                     int32_t tgt = off3 + 5 + cp_rd_i32(code + off3 + 1);
+                    int32_t kb;
+                    int bconst = cp_local_const(&e, idxB, &kb);
                     if (tgt < off) cp_emit_poll(&e);
                     if (needs_check) {
                         cp_check_local_tag(&e, idxA, MB_LLI_TAG_INT);
-                        cp_check_local_tag(&e, idxB, MB_LLI_TAG_INT);
+                        if (!bconst)
+                            cp_check_local_tag(&e, idxB, MB_LLI_TAG_INT);
                     }
-                    cp_ld(&e, RAX, RBX, cp_ldisp(idxA), 0);
-                    cp_ld(&e, R10, RBX, cp_ldisp(idxB), 0);
-                    cp_alu_rr32(&e, 0x39, RAX, R10);
+                    /* Use scratch registers only: the condition leaves TOS
+                     * untouched, and RAX/RDX hold it for later ops. */
+                    cp_ld(&e, R10, RBX, cp_ldisp(idxA), 0);
+                    if (bconst) {
+                        cp_alu_imm32(&e, 7, R10, (uint32_t)kb);
+                    } else {
+                        cp_ld(&e, R11, RBX, cp_ldisp(idxB), 0);
+                        cp_alu_rr32(&e, 0x39, R10, R11);
+                    }
                     cp_jcc_bc(&e, cmpi, tgt);
                     pc = code + off3 + 5;
                     continue;
@@ -1279,7 +1769,9 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
                     }
                     cp_local_put_const(&e, idxB, k);
                     if (op1 == MB_LLI_OP_set_loc || op1 == MB_LLI_OP_set_arg) {
-                        /* push K + set_loc leaves K in TOS */
+                        /* push K + set_loc leaves K in TOS and grows the
+                         * operand stack by one: spill the old TOS first. */
+                        cp_spill(&e);
                         cp_mov_imm32(&e, RAX, (uint32_t)k);
                         cp_zero32(&e, RDX);
                     }
@@ -1413,13 +1905,33 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
         }
         case MB_LLI_OP_if_false: {
             int32_t tgt = off + 5 + cp_rd_i32(pc + 1);
+            int p1, p2, p3, pdone;
+            /* Both sides must restore the value below the condition, so
+             * test TOS first and only fill after deciding which path. */
             cp_alu_imm32(&e, 7, RDX, 2);
-            cp_jcc_bc(&e, CC_E, tgt);
+            cp_u8(&e, 0x0F); cp_u8(&e, 0x84);
+            p1 = cp_add_patch(&e, (uint32_t)e.used, 1, 0);
+            cp_u32(&e, 0);
             cp_alu_imm32(&e, 7, RDX, 3);
-            cp_jcc_bc(&e, CC_E, tgt);
+            cp_u8(&e, 0x0F); cp_u8(&e, 0x84);
+            p2 = cp_add_patch(&e, (uint32_t)e.used, 1, 0);
+            cp_u32(&e, 0);
             cp_alu_rr32(&e, 0x85, RAX, RAX);
-            cp_jcc_bc(&e, CC_E, tgt);
+            cp_u8(&e, 0x0F); cp_u8(&e, 0x84);
+            p3 = cp_add_patch(&e, (uint32_t)e.used, 1, 0);
+            cp_u32(&e, 0);
+            /* truthy: fill and fall through */
             cp_fill(&e);
+            cp_u8(&e, 0xE9);
+            pdone = cp_add_patch(&e, (uint32_t)e.used, 1, 0);
+            cp_u32(&e, 0);
+            /* falsy: fill and branch to target */
+            cp_patch_here(&e, p1);
+            cp_patch_here(&e, p2);
+            cp_patch_here(&e, p3);
+            cp_fill(&e);
+            cp_jmp_bc(&e, tgt);
+            cp_patch_here(&e, pdone);
             break;
         }
         case MB_LLI_OP_checked_if_false:
@@ -1544,7 +2056,7 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
             cp_check_tos_tag(&e, MB_LLI_TAG_INT);
             cp_mov_rr(&e, R8, RAX, 0);          /* b payload */
             cp_fill(&e);                        /* a -> rax/rdx */
-            cp_check_tos_tag(&e, MB_LLI_TAG_INT);
+            cp_check_rdx_tag(&e, MB_LLI_TAG_INT, e.cur_under_int);
             switch (op) {
             case MB_LLI_OP_lte: cp_alu_rr32(&e, 0x39, RAX, R8); cp_tos_bool(&e, CC_LE); break;
             case MB_LLI_OP_gt:  cp_alu_rr32(&e, 0x39, RAX, R8); cp_tos_bool(&e, CC_G); break;
