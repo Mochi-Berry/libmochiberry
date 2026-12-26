@@ -34,7 +34,7 @@ jobs:
           RPM_VERSION="${VERSION%%[-_~+]*}"
           if [ "$RPM_VERSION" != "$VERSION" ]; then
             PRE_TAG="${VERSION#"$RPM_VERSION"}"
-            PRE_TAG="$(printf '%s' "${PRE_TAG#[-_~+]}" | tr '-_' '..')"
+            PRE_TAG="$(printf '%s' "${PRE_TAG#[-_~+]}" | tr -- '-_' '..')"
             RPM_RELEASE="0.${PRE_TAG}"
           else
             RPM_RELEASE="1"
