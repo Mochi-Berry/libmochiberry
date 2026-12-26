@@ -1,0 +1,5 @@
+1. Bekukan basis: snapshot daftar file + hash tostring sebelum aksi apa pun.
+2. Lanjut Fase B: karantina 46 cache/build (mis. `__pycache__`, `.cache`, `node_modules/.cache`, `*.pyc`) dulu, verifikasi uploads tetap terbaca.
+3. Fase C: karantina 20 `.git` (termasuk nested), pastikan tak ada uploads bergantung padanya.
+4. Isolasi 1 file berbeda — jangan hapus, simpan terpisah + catat alasan beda hash.
+5. Sapu ulang semua folder uploads dengan dedup tostring yang sama, laporkan ringkasan (identik/karantina/beda) sebelum purge final.
