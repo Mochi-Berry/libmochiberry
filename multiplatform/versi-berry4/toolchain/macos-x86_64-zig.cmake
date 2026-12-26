@@ -1,0 +1,17 @@
+# berry4: macOS x86_64 cross from Linux via zig cc. Runtime UNTESTED.
+# Same notes as macos-arm64-zig.cmake; OPENSSL_ROOT_DIR=out/openssl-macos-x86_64.
+set(CMAKE_SYSTEM_NAME Darwin)
+set(CMAKE_SYSTEM_PROCESSOR x86_64)
+get_filename_component(_tc_dir "${CMAKE_CURRENT_LIST_FILE}" DIRECTORY)
+set(CMAKE_C_COMPILER   "${_tc_dir}/zig-cc-macos-x86_64.sh")
+set(CMAKE_CXX_COMPILER "${_tc_dir}/zig-cxx-macos-x86_64.sh")
+set(CMAKE_AR      "${_tc_dir}/zig-ar.sh")
+set(CMAKE_RANLIB  "${_tc_dir}/zig-ranlib.sh")
+set(CMAKE_OSX_ARCHITECTURES x86_64)
+set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "")
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+set(CMAKE_SHARED_LIBRARY_SUFFIX ".dylib")
+set(CMAKE_INSTALL_RPATH "@loader_path")

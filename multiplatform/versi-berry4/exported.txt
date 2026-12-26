@@ -1,0 +1,1 @@
+_mbjs_init_module
