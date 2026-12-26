@@ -6263,6 +6263,8 @@ static void mbjs_std_promise_rejection_check(MBJSContext *ctx)
     MBJSThreadState *ts = mbjs_get_thread_state(rt);
     struct list_head *el;
 
+    if (!ts)
+        return; /* host never called mbjs_std_init_handlers */
     if (unlikely(!list_empty(&ts->rejected_promise_list))) {
         list_for_each(el, &ts->rejected_promise_list) {
             MBJSRejectedPromiseEntry *rp = list_entry(el, MBJSRejectedPromiseEntry, link);
@@ -6307,7 +6309,7 @@ int mbjs_std_loop(MBJSContext *ctx)
 
         mbjs_std_promise_rejection_check(ctx);
 
-        if (!ts->can_js_os_poll || mbjs_os_poll(ctx))
+        if (!ts || !ts->can_js_os_poll || mbjs_os_poll(ctx))
             break;
     }
 done:

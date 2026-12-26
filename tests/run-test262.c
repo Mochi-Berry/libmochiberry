@@ -611,6 +611,7 @@ static void agent_start(void *arg)
         fatal(1, "MBJS_NewRuntime failure");
     }
     MBJS_SetRuntimeOpaque(rt, tls);
+    mbjs_std_init_handlers(rt); /* std_loop/rejection tracker need thread state */
     ctx = MBJS_NewContext(rt);
     if (ctx == NULL) {
         MBJS_FreeRuntime(rt);
@@ -1860,6 +1861,7 @@ int run_test_buf(ThreadLocalStorage *tls, const char *filename, char *harness,
      * is recorded and turned into this test's verdict below. */
     MBJS_SetExitIntercept(rt, 1);
     MBJS_SetRuntimeOpaque(rt, tls);
+    mbjs_std_init_handlers(rt); /* std_loop/rejection tracker need thread state */
     ctx = MBJS_NewCustomContext(rt);
     if (ctx == NULL) {
         MBJS_FreeRuntime(rt);
@@ -2158,6 +2160,7 @@ int run_test262_harness_test(ThreadLocalStorage *tls, const char *filename,
     MBJS_SetDumpFlags(rt, MBJS_DUMP_LEAKS);
     MBJS_SetExitIntercept(rt, 1);
     MBJS_SetRuntimeOpaque(rt, tls);
+    mbjs_std_init_handlers(rt); /* std_loop/rejection tracker need thread state */
     ctx = MBJS_NewContext(rt);
     if (ctx == NULL) {
         MBJS_FreeRuntime(rt);
@@ -2529,6 +2532,7 @@ int main(int argc, char **argv)
     namelist_free(&test_list);
     namelist_free(&exclude_list);
     namelist_free(&exclude_dir_list);
+    bool had_error_file = error_file != NULL;
     free(harness_dir);
     free(harness_features);
     free(harness_exclude);
@@ -2538,6 +2542,11 @@ int main(int argc, char **argv)
     free(stats_min_filename);
     free(stats_max_filename);
 
-    /* Signal that the error file is out of date. */
-    return new_errors || changed_errors || fixed_errors;
+    /* Signal that the error file is out of date. Without an error file
+       (local suite, tests.conf) new_errors merely counts error messages
+       printed for tests whose verdict is decided elsewhere (std.exit,
+       expected errors), so the verdict is test_failed. */
+    if (had_error_file)
+        return new_errors || changed_errors || fixed_errors;
+    return test_failed != 0;
 }

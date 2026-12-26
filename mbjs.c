@@ -2802,13 +2802,13 @@ void MBJS_SetRuntimeOpaque(MBJSRuntime *rt, void *opaque)
    struct is defined in two places: mbjs.c and mbjs-internal.h, and adding
    fields to both caused cross-TU ABI mismatch → NULL runtime in split TUs). */
 static int std_exit_intercept = 0;
-static int std_exit_status = -1;
+static int std_exit_status = -2; /* -2 = no exit requested (see mbjs.h) */
 
 void MBJS_SetExitIntercept(MBJSRuntime *rt, int enable)
 {
     (void)rt;
     std_exit_intercept = enable ? 1 : 0;
-    std_exit_status = -1;
+    std_exit_status = -2;
 }
 
 int MBJS_ExitIntercept(MBJSRuntime *rt, int status)
@@ -42102,7 +42102,9 @@ static MBJSValue __JS_EvalInternal(MBJSContext *ctx, MBJSValueConst this_obj,
     if (m != NULL)
         m->has_tla = fd->has_await;
 
-    /* create the function object and all the enclosed functions */
+    /* create the function object and all the enclosed functions.
+       mbjs_create_function frees fd, so capture what is needed after. */
+    is_strict_mode = fd->is_strict_mode;
     fun_obj = mbjs_create_function(ctx, fd);
     if (MBJS_IsException(fun_obj))
         goto fail1;
@@ -42123,7 +42125,7 @@ static MBJSValue __JS_EvalInternal(MBJSContext *ctx, MBJSValueConst this_obj,
         if (eval_type == MBJS_EVAL_TYPE_GLOBAL ||
             eval_type == MBJS_EVAL_TYPE_INDIRECT) {
             call_this = ctx->global_obj;
-        } else if (fd->is_strict_mode) {
+        } else if (is_strict_mode) {
             call_this = MBJS_UNDEFINED;
         }
         ret_val = MBJS_EvalFunctionInternal(ctx, fun_obj, call_this, var_refs, sf);

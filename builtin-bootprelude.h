@@ -5201,7 +5201,8 @@ static const unsigned char mbjs_builtin_bootprelude_src[] = {
     97,103,101,46,106,115,39,32,43,32,34,58,32,34,32,43,
     32,40,101,32,38,38,32,101,46,109,101,115,115,97,103,101,
     41,41,59,32,125,10,125,10,
+    0
 };
-#define mbjs_builtin_bootprelude_len (sizeof(mbjs_builtin_bootprelude_src))
+#define mbjs_builtin_bootprelude_len (sizeof(mbjs_builtin_bootprelude_src) - 1)
 
 #endif /* MBJS_BUILTIN_BOOTPRELUDE_H */

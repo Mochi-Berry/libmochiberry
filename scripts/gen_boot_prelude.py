@@ -66,8 +66,8 @@ h.write("static const unsigned char mbjs_builtin_bootprelude_src[] = {\n")
 for i in range(0, len(src_bytes), 16):
     chunk = src_bytes[i:i+16]
     h.write("    " + ",".join(str(b) for b in chunk) + ",\n")
-h.write("};\n")
-h.write("#define mbjs_builtin_bootprelude_len (sizeof(mbjs_builtin_bootprelude_src))\n\n")
+h.write("    0\n};\n")
+h.write("#define mbjs_builtin_bootprelude_len (sizeof(mbjs_builtin_bootprelude_src) - 1)\n\n")
 h.write("#endif /* MBJS_BUILTIN_BOOTPRELUDE_H */\n")
 
 io.open(OUT, "w", encoding="utf-8", newline="\n").write(h.getvalue())
