@@ -177,7 +177,8 @@ MBJS_ENGINE_MISSING = $(filter-out $(MBJS_ENGINE_SRC),$(MBJS_ENGINE_CANDIDATES))
 # libmochiberry bridges fused into the engine (dynalib + net + sqlite), the
 # same layer CMakeLists.txt appends when mochinode_fused.h is present.
 # Without these the Makefile build has no mbjs:mochinode_* modules and no
-# global dynalib() bridge.
+# global dynalib() bridge. Multiplatform: Winsock2 on Windows, POSIX
+# sockets on Linux/macOS (PR #5 gated this Windows-only before the port).
 MOCHINODE_DIR = mochi_modules/libmochiberry
 MOCHINODE_CANDIDATES = $(MOCHINODE_DIR)/mochinode/mochinode_dynalib.c \
                        $(MOCHINODE_DIR)/mochinode/mochinode_net.c \

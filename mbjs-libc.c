@@ -3772,12 +3772,17 @@ static int mbjs_os_poll_internal(MBJSContext *ctx, int timeout_ms, int flags)
     // linear-ish in practice because we bail out on the first hit,
     // i.e., it's probably good enough for now
     ret = 0;
-    nfds = poll(pfds, nfds, min_delay);
-    if (nfds < 0) {
+    /* poll() returns the number of ready fds, not an index bound:
+       every entry must be scanned for revents, otherwise a ready fd
+       past that count (e.g. the second registered handler) is never
+       dispatched and the caller busy-spins re-polling it. */
+    if (poll(pfds, nfds, min_delay) < 0) {
         ret = -1;
         goto done;
     }
-    for (pfd = pfds; nfds-- > 0; pfd++) {
+    for (pfd = pfds; pfd < pfds + nfds; pfd++) {
+        if (!pfd->revents)
+            continue;
         rh = find_rh(ts, pfd->fd);
         if (rh) {
             r = (POLLERR|POLLHUP|POLLNVAL|POLLIN) * !MBJS_IsNull(rh->rw_func[0]);
@@ -6347,10 +6352,15 @@ MBJSValue mbjs_std_await(MBJSContext *ctx, MBJSValue obj)
             if (err < 0) {
                 mbjs_std_dump_error(ctx1);
             }
-            if (err == 0)
+            if (err == 0) {
                 mbjs_std_promise_rejection_check(ctx);
-            if (ts->can_js_os_poll)
-                mbjs_os_poll(ctx);
+                /* Only wait for OS events when no job ran; polling after
+                   every job sleeps until the next timer (up to the
+                   longest registered interval) and starves microtasks
+                   scheduled by async code. */
+                if (ts->can_js_os_poll)
+                    mbjs_os_poll(ctx);
+            }
         } else {
             /* not a promise */
             ret = obj;

@@ -60501,7 +60501,12 @@ static void fulfill_or_reject_promise(MBJSContext *ctx, MBJSValueConst promise,
         }
     }
 
-    call_promise_rejection_tracker(ctx, promise, false);
+    /* Only report when nobody is listening: a queued reject reaction
+       (await/catch/then) handles it, or propagates to the derived
+       promise which is then tracked itself. Reporting here anyway
+       made every caught rejection log as unhandled. */
+    if (!is_reject || list_empty(&s->promise_reactions[1]))
+        call_promise_rejection_tracker(ctx, promise, false);
 
     list_for_each_safe(el, el1, &s->promise_reactions[is_reject]) {
         rd = list_entry(el, MBJSPromiseReactionData, link);
