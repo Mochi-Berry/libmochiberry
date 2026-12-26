@@ -25,11 +25,11 @@
 /* ── MochiBerry release (product version) ─────────────────────────────── */
 #define MOCHIBERRY_VERSION_MAJOR 0
 #define MOCHIBERRY_VERSION_MINOR 0
-#define MOCHIBERRY_VERSION_PATCH 4
-#define MOCHIBERRY_VERSION_SUFFIX "_alpha"
+#define MOCHIBERRY_VERSION_PATCH 5
+#define MOCHIBERRY_VERSION_SUFFIX "_beta"
 
 /* Version immediately before this one (line history, documented). */
-#define MOCHIBERRY_VERSION_PREVIOUS "0.0.3_alpha"
+#define MOCHIBERRY_VERSION_PREVIOUS "0.0.4_alpha"
 
 /* ── quickjs-ng base provenance ───────────────────────────────────────── */
 /* Version of the upstream quickjs-ng this tree was last synced from.
@@ -54,7 +54,7 @@
 #define MBJS_VER_STR2_(x) #x
 #define MBJS_VER_STR_(x)  MBJS_VER_STR2_(x)
 
-/* "0.0.3_alpha" — stringifies the numeric MBJS_VERSION_* at expansion site. */
+/* "0.0.5_beta" — stringifies the numeric MBJS_VERSION_* at expansion site. */
 #define MBJS_VERSION_STRING \
     MBJS_VER_STR_(MBJS_VERSION_MAJOR) "." MBJS_VER_STR_(MBJS_VERSION_MINOR) \
     "." MBJS_VER_STR_(MBJS_VERSION_PATCH) MBJS_VERSION_SUFFIX

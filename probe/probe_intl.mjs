@@ -1,4 +1,4 @@
-import "./test262_prelude_intl.js";
+import "../test262_prelude_intl.js";
 print("prelude=" + JSON.stringify(globalThis.__mbjs_prelude));
 var lf = new Intl.ListFormat("en", {type:"unit"});
 print(lf.format(["a","b"]));

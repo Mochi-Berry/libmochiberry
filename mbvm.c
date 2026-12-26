@@ -102,8 +102,8 @@ static void help(void)
            "                mcc, mochicc (mcc/mochicc from $MCC/$MOCHICC or\n"
            "                /e/mochicc)\n"
            "  --run         after --native/--engine, execute the built binary\n"
-           "  --no-cache    force --engine to rebuild even on a cache hit\n"
-           "                (env MBVM_NO_CACHE=1 has the same effect)\n"
+           "  --no-cache    force --obj/--native/--engine to rebuild even on a\n"
+           "                cache hit (env MBVM_NO_CACHE=1 has the same effect)\n"
            "  -v --verbose  print the selected mode/runtime to stderr\n"
            "  --version     print the mbvm version\n"
            "  -h --help     show this help\n",
@@ -771,6 +771,19 @@ static int compile_mbcc_engine(const char *mbcc, const char *out_exe,
     return rc;
 }
 
+/* Cache key for --obj / --native: tag + compiler name + .mbcc bytes. */
+static uint64_t mbcc_output_cache_key(const char *tag, const char *cc,
+                                      const char *mbcc)
+{
+    uint64_t h = 1469598103934665603ULL;
+
+    h = mbvm_hash_bytes(h, tag, strlen(tag) + 1);
+    h = mbvm_hash_bytes(h, cc, strlen(cc) + 1);
+    if (mbvm_hash_file(mbcc, &h) != 0)
+        return 0;
+    return h ? h : 1;
+}
+
 /* Execute a freshly built binary, inheriting stdout/stderr. */
 static int run_built(const char *exe, int verbose)
 {
@@ -799,21 +812,43 @@ static int mbcc_pipeline(VmEnv *env, const char *mbc, const char *mbcc_out,
     }
     path_swap_ext(mbcc_out, ".mbcc", "", base, sizeof(base));
     if (do_obj) {
+        uint64_t key;
+        int cached = 0;
         snprintf(out, sizeof(out), "%s.o", base);
-        if (compile_mbcc_obj(mbcc_out, out, cc, verbose) != 0 || !file_exists(out)) {
-            fprintf(stderr, PROG_NAME ": %s compile failed for %s\n", cc, mbcc_out);
-            return 1;
+        key = no_cache ? 0 : mbcc_output_cache_key("mbcc-obj-cache-v1", cc, mbcc_out);
+        if (key && engine_cache_lookup(out, key)) {
+            fprintf(stderr, PROG_NAME ": --obj cache hit (%s)\n", out);
+            cached = 1;
         }
-        fprintf(stderr, PROG_NAME ": wrote %s\n", out);
+        if (!cached) {
+            if (compile_mbcc_obj(mbcc_out, out, cc, verbose) != 0 || !file_exists(out)) {
+                fprintf(stderr, PROG_NAME ": %s compile failed for %s\n", cc, mbcc_out);
+                return 1;
+            }
+            if (key)
+                engine_cache_store(out, key);
+            fprintf(stderr, PROG_NAME ": wrote %s\n", out);
+        }
     }
     if (do_native) {
+        uint64_t key;
+        int cached = 0;
         snprintf(out, sizeof(out), "%s%s", base, MBVM_EXE_SUFFIX);
-        if (compile_mbcc_native(mbcc_out, out, cc, verbose) != 0 || !file_exists(out)) {
-            fprintf(stderr, PROG_NAME ": native compile failed for %s\n", mbcc_out);
-            return 1;
+        key = no_cache ? 0 : mbcc_output_cache_key("mbcc-native-cache-v1", cc, mbcc_out);
+        if (key && engine_cache_lookup(out, key)) {
+            fprintf(stderr, PROG_NAME ": --native cache hit (%s)\n", out);
+            cached = 1;
         }
-        fprintf(stderr, PROG_NAME ": wrote %s (standalone MochiLLI runner: %s <fn> [int args])\n",
-                out, out);
+        if (!cached) {
+            if (compile_mbcc_native(mbcc_out, out, cc, verbose) != 0 || !file_exists(out)) {
+                fprintf(stderr, PROG_NAME ": native compile failed for %s\n", mbcc_out);
+                return 1;
+            }
+            if (key)
+                engine_cache_store(out, key);
+            fprintf(stderr, PROG_NAME ": wrote %s (standalone MochiLLI runner: %s <fn> [int args])\n",
+                    out, out);
+        }
         snprintf(run_path, sizeof(run_path), "%s", out);
     }
     if (do_engine) {

@@ -116,6 +116,7 @@ make purify           # purity gate: fails if any legacy QuickJS token leaks in
 make native           # AOT-compile the demo app to a native executable
 make cross            # cross-compile matrix report (see below)
 make baremetal-check  # verify the memory foundation has zero libc refs
+make version-check    # all version-bearing files match mbjs-version.h
 ```
 
 Run a script:
@@ -123,6 +124,31 @@ Run a script:
 ```sh
 build/mbjs examples/app_mochiberry.js
 ```
+
+### Versioning
+
+The single source of truth is `mbjs-version.h` (`MOCHIBERRY_VERSION_*`).
+Never edit the version by hand in several places — bump and verify with:
+
+```sh
+./update-version.sh 0.0.5_beta     # updates header, meson, package/mochi json, rc files, BENCH_MATRIX
+sh scripts/check-version.sh        # fails if any version-bearing file is stuck on an old release
+make version-check                 # same check as a make target
+```
+
+`update-version.sh` records the previous release in
+`MOCHIBERRY_VERSION_PREVIOUS`, updates `mbjs.rc`/`mbjsc.rc`
+(`FILEVERSION`, `PRODUCTVERSION`, `FileVersion`, `ProductVersion`),
+`meson.build`, `package.json`, `mochi.json` and the version line in
+`benchmarks/BENCH_MATRIX.md`; it is idempotent when run with the current
+version.
+
+### Probes
+
+Ad-hoc development probes live in `probe/` (scripts `probe*.js`/`probe*.mjs`,
+a small test262-style harness root in `probe/probe_root/`, and a short
+README). Keep scratch probes out of the repository root and out of `tests/`;
+`tests/` is reserved for real regression tests.
 
 ## AOT — compile a JS app to a native binary (Bun/Clang style)
 
@@ -197,6 +223,19 @@ mbvm --emit-mbcc app.mbcc --engine app.mbc          # app.mbcc + app-engine.exe 
 mbvm --emit-mbcc app.mbcc --engine --run app.mbc    # build + run; 2nd run: cache hit
 mbvm --emit-mbcc - app.mbc > app.mbcc               # listing on stdout
 ```
+  `--engine` builds the engine AOT binary `<base>-engine[.exe]`
+  (`-DMBCC_MAIN -DMBCC_ENGINE`, linked against the engine sources in
+  `$MBJS_ENGINE_DIR` or the current directory, or against `$MBJS_LIB` when
+  set). All three builds are cached with a sidecar `.cache` stamp holding an
+  fnv1a64 over the compiler name, `.mbcc` bytes and (for `--engine`) every
+  engine source used. A repeat run prints `--obj cache hit` / `--native cache
+  hit` / `--engine cache hit` and skips the compile (the engine build saves
+  ~1 minute). `--no-cache` (or `MBVM_NO_CACHE=1`) forces a rebuild. `--run`
+  executes the built binary right after `--native`/`--engine` (engine binary
+  wins when both are given):
+
+  `-v/--verbose` prints the selected mode/runtime and compiler commands;
+  `--version` prints the runner version.
 
 ## `.mbcc` — MochiBerry Compiled Code
 

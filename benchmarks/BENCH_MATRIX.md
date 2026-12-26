@@ -4,7 +4,7 @@ Host: Windows x64 (MinGW-w64 gcc 15.1). Same workload for every engine:
 `benchmarks/bench_workload.js` = `20 x (fib(26) + sumTo(100000))`,
 result `BENCH_RESULT 100003427860` (verified identical on all engines).
 
-Versions: node v26.4.0, bun 1.4.5, MochiBerry 0.0.4_alpha (quickjs-ng 0.18.0).
+Versions: node v26.4.0, bun 1.4.5, MochiBerry 0.0.5_beta (quickjs-ng 0.18.0).
 
 ## A. Whole program, process wall-clock (startup included), interleaved
 

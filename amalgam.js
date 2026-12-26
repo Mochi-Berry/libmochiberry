@@ -19,6 +19,7 @@ const mbjs_libc_c = loadFile("mbjs-libc.c")
 const mbjs_libc_h = loadFile("mbjs-libc.h")
 const mbjs_opcode_h = loadFile("mbjs-opcode.h")
 const gen_builtin_array_fromasync_h = loadFile("builtin-array-fromasync.h")
+const gen_builtin_async_iterator_h = loadFile("builtin-async-iterator.h")
 const gen_builtin_iterator_zip_h = loadFile("builtin-iterator-zip.h")
 const gen_builtin_iterator_zip_keyed_h = loadFile("builtin-iterator-zip-keyed.h")
 
@@ -47,6 +48,8 @@ source = source.replace(/#include "mbjs-opcode.h"/g, mbjs_opcode_h)
 source = source.replace(/#include "libregexp-opcode.h"/g, libregexp_opcode_h)
 source = source.replace(/#include "builtin-array-fromasync.h"/g,
                         gen_builtin_array_fromasync_h)
+source = source.replace(/#include "builtin-async-iterator.h"/g,
+                        gen_builtin_async_iterator_h)
 source = source.replace(/#include "builtin-iterator-zip.h"/g,
                         gen_builtin_iterator_zip_h)
 source = source.replace(/#include "builtin-iterator-zip-keyed.h"/g,

@@ -286,6 +286,27 @@ set(mbjs_sources
     mb-lli-cp.c
     mb-lli-mbjs.c
 )
+
+# External mochijitty provider (tiers 2-5 + .mbcd dictionary). The bridge
+# TU mbjs-mochijitty.c includes "mochijitty.h" from the sibling repo, so it is
+# only compiled when that provider checkout is present (same policy as the
+# Makefile's wildcard source candidates).
+set(MOCHIJITTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../mochijitty" CACHE PATH "mochijitty provider directory")
+if(EXISTS "${MOCHIJITTY_DIR}/include/mochijitty.h")
+    include_directories("${MOCHIJITTY_DIR}/include")
+    list(APPEND mbjs_sources
+        mbjs-mochijitty.c
+        "${MOCHIJITTY_DIR}/src/mbcd.c"
+        "${MOCHIJITTY_DIR}/src/mj_slice.c"
+        "${MOCHIJITTY_DIR}/src/mj_emit_c99.c"
+        "${MOCHIJITTY_DIR}/src/mj_load.c"
+        "${MOCHIJITTY_DIR}/src/mj_cache.c"
+        "${MOCHIJITTY_DIR}/src/mj_engine.c"
+        "${MOCHIJITTY_DIR}/src/mj_llvm.c"
+    )
+else()
+    message(STATUS "mochijitty provider not found at ${MOCHIJITTY_DIR}; mbjs-mochijitty.c skipped")
+endif()
 # mbjs-mem/mbjs-jit/mbjs-llvm/mbjs-mulch/mbjs-superset are the supporting TUs
 # of the split build; they are produced by scripts/split_mbjs.py +
 # build_mbjs_split.sh (SRC=<those .c files>) and are NOT tracked in this repo.
@@ -293,7 +314,12 @@ set(mbjs_sources
 # fresh clone instead of dying on "No rule to make target 'mbjs-mem.c'".
 set(mbjs_missing_sources "")
 foreach(mbjs_src ${mbjs_sources})
-    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${mbjs_src}")
+    if(IS_ABSOLUTE "${mbjs_src}")
+        set(_mbjs_src_path "${mbjs_src}")
+    else()
+        set(_mbjs_src_path "${CMAKE_CURRENT_SOURCE_DIR}/${mbjs_src}")
+    endif()
+    if(NOT EXISTS "${_mbjs_src_path}")
         list(REMOVE_ITEM mbjs_sources "${mbjs_src}")
         list(APPEND mbjs_missing_sources "${mbjs_src}")
     endif()
