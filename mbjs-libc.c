@@ -1617,6 +1617,258 @@ static char *mbjs_resolve_bare_specifier(const char *name)
     return NULL;
 }
 
+
+
+/* Walk up from cwd resolving node_modules/<pkg>[/sub] directly, without
+   the core->mochi<name> remap. Needed for @mochi:fs: canonical fs is the
+   node:fs face in fs/, while mochifs is the primitive layer below it. */
+static char *mbjs_resolve_package_walk(const char *pkg, const char *sub)
+{
+    char cwd[4096];
+    char out[8192];
+    if (!getcwd(cwd, sizeof(cwd)))
+        return NULL;
+    for (;;) {
+        if (mbjs_try_package(cwd, pkg, sub, out, sizeof(out)))
+            return mbjs_dup_str(out);
+        {
+            char *ls = strrchr(cwd, '/');
+            if (!ls)
+                break;
+            *ls = '\0';
+            if (strlen(cwd) <= 2)
+                break;
+        }
+    }
+    return NULL;
+}
+
+/* --- @mochi: / @mochi/ / node: alias canonicalization ---------------------
+   One canonical implementation, many specifiers (multiplatform/mochi-alias).
+   Canonicalization MUST happen in the normalize step, before the engine's
+   loaded-module cache lookup keyed by module name; resolving aliases only
+   in the loader would still create one instance per specifier spelling
+   and break singletons (Buffer, EventEmitter, process, stream, ...).
+   Colon lives only in specifiers, never in folder names. */
+typedef struct {
+    const char *canonical; /* short name: events, fs, os, ... */
+    const char *old_alias; /* legacy mochi<name> folder/specifier, or NULL */
+    const char *builtin;   /* embedded builtin specifier, or NULL */
+    int node_compat;       /* reachable via node:<name> */
+} MBJSMochiAlias;
+
+static const MBJSMochiAlias mbjs_mochi_aliases[] = {
+    { "events", "mochievents", "mbjs:mochievents", 1 },
+    { "path", "mochipath", "mbjs:mochipath", 1 },
+    { "util", "mochiutil", "mbjs:mochiutil", 1 },
+    { "buffer", "mochibuffer", "mbjs:mochibuffer", 1 },
+    { "stream", "mochistream", "mbjs:mochistream", 1 },
+    { "os", "mochios", "mbjs:mochios", 1 },
+    { "url", "mochiurl", "mbjs:mochiurl", 1 },
+    { "async_hooks", "mochiasync_hooks", "mbjs:mochiasync_hooks", 1 },
+    { "fs", NULL, NULL, 1 }, /* mochifs is the primitive layer, not fs */
+    { "fs-primitives", "mochifs", NULL, 0 },
+    { "http", "mochihttp", NULL, 1 },
+    { "https", "mochihttps", NULL, 1 },
+    { "module", "mochimodule", NULL, 1 },
+    { "diagnostics_channel", "mochidiagnostics_channel", NULL, 1 },
+    { "process", "mochiprocess", NULL, 1 },
+    { "net", "mochinet", NULL, 1 },
+    { "perf_hooks", "mochiperf_hooks", NULL, 1 },
+    { "timers", "mochitimers", NULL, 1 },
+    { "worker_threads", "mochiworker_threads", NULL, 1 },
+    { "crypto", "mochicrypto", NULL, 1 },
+    { "tls", "mochitls", NULL, 1 },
+    { "zlib", "mochizlib", NULL, 1 },
+    { "fetch", "mochifetch", NULL, 0 },
+    { "globals", "mochiglobals", NULL, 0 },
+    { "express", NULL, NULL, 0 },
+    { "dynalib", NULL, NULL, 0 },
+    { "metal", "mochimetal", NULL, 0 },
+    { "mmtool", NULL, NULL, 0 },
+    { "jsnative-stub", "mochijsnative_stub", NULL, 0 },
+    { "neon-arm", "mochineon-arm", NULL, 0 },
+    { "sand_shell", "mochisand_shell", NULL, 0 },
+    { "node", "mochinode", NULL, 0 },
+    { "ws", "mochiws", NULL, 0 },
+    { "wasmy", "wasmyberry", NULL, 0 },
+    /* Node core names the bare resolver already maps to mochi<name> */
+    { "assert", NULL, NULL, 1 },
+    { "child_process", NULL, NULL, 1 },
+    { "dns", NULL, NULL, 1 },
+    { "dgram", NULL, NULL, 1 },
+    { "querystring", NULL, NULL, 1 },
+    { "readline", NULL, NULL, 1 },
+    { "string_decoder", NULL, NULL, 1 },
+    { "tty", NULL, NULL, 1 },
+    { "vm", NULL, NULL, 1 },
+    { NULL, NULL, NULL, 0 }
+};
+
+static const MBJSMochiAlias *mbjs_mochi_alias_find(const char *name, size_t len)
+{
+    int i;
+    for (i = 0; mbjs_mochi_aliases[i].canonical; i++) {
+        const MBJSMochiAlias *a = &mbjs_mochi_aliases[i];
+        if ((strlen(a->canonical) == len && !memcmp(a->canonical, name, len)) ||
+            (a->old_alias && strlen(a->old_alias) == len &&
+             !memcmp(a->old_alias, name, len)))
+            return a;
+    }
+    return NULL;
+}
+
+static char *mbjs_ctx_strdup(MBJSContext *ctx, const char *s)
+{
+    size_t len = strlen(s) + 1;
+    char *p = mbjs_malloc(ctx, len);
+    if (p)
+        memcpy(p, s, len);
+    return p;
+}
+
+/* Relative specifiers: same leading ./ ../ handling as the engine default
+   normalizer (mbjs_default_module_normalize_name in mbjs.c), which this
+   function replaces once installed. */
+static char *mbjs_normalize_relative(MBJSContext *ctx, const char *base_name,
+                                     const char *name)
+{
+    const char *r = strrchr(base_name, '/');
+    size_t blen = r ? (size_t)(r - base_name) : 0;
+    size_t cap = blen + strlen(name) + 2;
+    char *filename = mbjs_malloc(ctx, cap);
+    const char *p;
+    if (!filename)
+        return NULL;
+    memcpy(filename, base_name, blen);
+    filename[blen] = '\0';
+    r = name;
+    for (;;) {
+        if (r[0] == '.' && r[1] == '/') {
+            r += 2;
+        } else if (r[0] == '.' && r[1] == '.' && r[2] == '/') {
+            char *q;
+            if (filename[0] == '\0')
+                break;
+            q = strrchr(filename, '/');
+            p = q ? q + 1 : filename;
+            if (!strcmp(p, ".") || !strcmp(p, ".."))
+                break;
+            if (q)
+                *q = '\0';
+            else
+                filename[0] = '\0';
+            r += 3;
+        } else {
+            break;
+        }
+    }
+    if (filename[0] != '\0')
+        strcat(filename, "/");
+    strcat(filename, r);
+    return filename;
+}
+
+char *mbjs_module_normalize(MBJSContext *ctx, const char *base_name,
+                            const char *name, void *opaque)
+{
+    const char *rest = NULL;
+    int is_node = 0;
+    (void)opaque;
+    if (name[0] == '.')
+        return mbjs_normalize_relative(ctx, base_name, name);
+    if (!strncmp(name, "@mochi:", 7))
+        rest = name + 7;
+    else if (!strncmp(name, "@mochi/", 7))
+        rest = name + 7;
+    else if (!strncmp(name, "node:", 5)) {
+        rest = name + 5;
+        is_node = 1;
+    } else if (!strncmp(name, "mbjs:mochi", 10)) {
+        /* embedded builtin spelling joins the same singleton */
+        const MBJSMochiAlias *a = mbjs_mochi_alias_find(name + 5, strlen(name + 5));
+        if (a && a->builtin)
+            return mbjs_ctx_strdup(ctx, a->builtin);
+        return mbjs_ctx_strdup(ctx, name);
+    } else {
+        return mbjs_ctx_strdup(ctx, name);
+    }
+    {
+        const char *slash = strchr(rest, '/');
+        size_t nlen = slash ? (size_t)(slash - rest) : strlen(rest);
+        const char *sub = slash ? slash : ""; /* includes leading '/' */
+        const MBJSMochiAlias *a;
+        size_t i;
+        /* lowercase names only: no case-insensitive FS collisions */
+        for (i = 0; i < nlen; i++) {
+            char c = rest[i];
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                  c == '_' || c == '-')) {
+                MBJS_ThrowReferenceError(ctx, "invalid mochi module name '%s'", name);
+                return NULL;
+            }
+        }
+        if (nlen == 0 || strstr(sub, "..") || strchr(sub, ':') ||
+            strchr(sub, '\\') || strstr(sub, "//") || strstr(sub, "/./") ||
+            strchr(rest, '?') || strchr(rest, '#')) {
+            MBJS_ThrowReferenceError(ctx, "invalid mochi module name '%s'", name);
+            return NULL;
+        }
+        a = mbjs_mochi_alias_find(rest, nlen);
+        if (!a) {
+            if (is_node) {
+                MBJS_ThrowReferenceError(ctx, "unknown node: module '%s'", name);
+                return NULL;
+            }
+            MBJS_ThrowReferenceError(ctx, "unknown mochi module '%s'", name);
+            return NULL;
+        }
+        if (is_node && !a->node_compat && strcmp(a->canonical, "ws") != 0) {
+            MBJS_ThrowReferenceError(ctx, "unknown node: module '%s'", name);
+            return NULL;
+        }
+        if (a->builtin && sub[0] == '\0')
+            return mbjs_ctx_strdup(ctx, a->builtin);
+        {
+            /* Canonicalize to the resolved package FILE PATH: the engine
+               cache is keyed by module name and file modules are named
+               by path, so every spelling must normalize to that same
+               path or each spelling gets its own instance. */
+            char cand[512];
+            char *resolved = NULL;
+            char *out;
+            if (!a->old_alias)
+                resolved = mbjs_resolve_package_walk(a->canonical,
+                                                     sub[0] ? sub + 1 : NULL);
+            if (!resolved) {
+                snprintf(cand, sizeof(cand), "%s%s", a->canonical, sub);
+                resolved = mbjs_resolve_bare_specifier(cand);
+            }
+            if (!resolved && a->old_alias) {
+                snprintf(cand, sizeof(cand), "%s%s", a->old_alias, sub);
+                resolved = mbjs_resolve_bare_specifier(cand);
+            }
+            if (!resolved) {
+                snprintf(cand, sizeof(cand), "mochi%s%s", a->canonical, sub);
+                resolved = mbjs_resolve_bare_specifier(cand);
+            }
+            if (resolved) {
+                out = mbjs_ctx_strdup(ctx, resolved);
+                free(resolved);
+                return out;
+            }
+            /* not installed: keep canonical key, loader throws clearly */
+            {
+                size_t cap = strlen(a->canonical) + strlen(sub) + 8;
+                out = mbjs_malloc(ctx, cap);
+                if (out)
+                    snprintf(out, cap, "@mochi:%s%s", a->canonical, sub);
+                return out;
+            }
+        }
+    }
+}
+
 MBJSModuleDef *mbjs_module_loader(MBJSContext *ctx, const char *module_name,
                               void *opaque, MBJSValueConst attributes)
 {
@@ -1626,6 +1878,41 @@ MBJSModuleDef *mbjs_module_loader(MBJSContext *ctx, const char *module_name,
         return m;
     if (mbjs__has_suffix(module_name, MBJS_NATIVE_MODULE_SUFFIX))
         return mbjs_module_loader_so(ctx, module_name);
+    if (!strncmp(module_name, "@mochi:", 7)) {
+        /* canonical alias key from mbjs_module_normalize: resolve the
+           package by canonical name, then legacy mochi<name> folder */
+        const char *canon = module_name + 7;
+        const char *slash = strchr(canon, '/');
+        size_t nlen = slash ? (size_t)(slash - canon) : strlen(canon);
+        const MBJSMochiAlias *a = mbjs_mochi_alias_find(canon, nlen);
+        char cand[512];
+        char *resolved = NULL;
+        if (a && !a->old_alias) {
+            char pkg[256];
+            snprintf(pkg, sizeof(pkg), "%.*s", (int)nlen, canon);
+            resolved = mbjs_resolve_package_walk(pkg, slash ? slash + 1 : NULL);
+        }
+        if (!resolved)
+            resolved = mbjs_resolve_bare_specifier(canon);
+        if (!resolved && a && a->old_alias) {
+            snprintf(cand, sizeof(cand), "%s%s", a->old_alias,
+                     slash ? slash : "");
+            resolved = mbjs_resolve_bare_specifier(cand);
+        }
+        if (!resolved) {
+            snprintf(cand, sizeof(cand), "mochi%s", canon);
+            resolved = mbjs_resolve_bare_specifier(cand);
+        }
+        if (resolved) {
+            m = mbjs_module_load(ctx, resolved, opaque, attributes,
+                                 mbjs_load_file);
+            free(resolved);
+            return m;
+        }
+        MBJS_ThrowReferenceError(ctx, "could not load mochi module '%s'",
+                                 module_name);
+        return NULL;
+    }
     /* Bare specifiers are not file paths; try node_modules before giving up. */
     if (!mbjs_name_is_path(module_name)) {
         char *resolved = mbjs_resolve_bare_specifier(module_name);
@@ -4914,7 +5201,7 @@ static void worker_func(void *opaque)
     }
     mbjs_std_init_handlers(rt);
 
-    MBJS_SetModuleLoaderFunc2(rt, NULL, mbjs_module_loader, mbjs_module_check_attributes, NULL);
+    MBJS_SetModuleLoaderFunc2(rt, mbjs_module_normalize, mbjs_module_loader, mbjs_module_check_attributes, NULL);
 
     /* set the pipe to communicate with the parent */
     ts = mbjs_get_thread_state(rt);

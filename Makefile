@@ -43,7 +43,7 @@ endif
 # directory": mbjs-turboj.c here is a one-line shim that #includes
 # ../../mochijitty/src/mbjs-turboj.c, and that file #includes "mbjs-turboj.h"
 # which only exists in THIS directory. -I. is what makes the shim resolve.
-CFLAGS ?= -std=c11 -O2 -Wall -D_GNU_SOURCE -I.
+CFLAGS ?= -std=c11 -O2 -Wall -D_GNU_SOURCE -DMBJS_NG_BUILD -I.
 
 BUILD_DIR=build
 BUILD_TYPE?=Release
@@ -189,8 +189,12 @@ endif
 # CMake's WINDOWS_EXPORT_ALL_SYMBOLS on mbjs_exe.
 ifeq ($(OS),Windows_NT)
 MBJS_EXPORT_LDFLAGS = -Wl,--export-all-symbols
+else ifeq ($(shell uname -s),Darwin)
+# Apple: export host MBJS_* (default visibility via MBJS_EXTERN) for dlopen plugins
+MBJS_EXPORT_LDFLAGS = -Wl,-export_dynamic
 else
-MBJS_EXPORT_LDFLAGS =
+# Linux/ELF: -rdynamic puts default-visibility MBJS_* in .dynsym for dlopen plugins
+MBJS_EXPORT_LDFLAGS = -rdynamic
 endif
 
 # CMake's mbjsc target is mbjsc.c PLUS the five split TUs below; leaving them

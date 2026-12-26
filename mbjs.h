@@ -112,7 +112,13 @@ extern "C" {
 #  define MBJS_EXTERN /* nothing */
 # endif
 #else
-# if defined(BUILDING_MBJS_SHARED) && defined(MBJS_NG_CC_GNULIKE)
+# if (defined(BUILDING_MBJS_SHARED) || defined(MBJS_NG_BUILD)) && defined(MBJS_NG_CC_GNULIKE)
+#  /* MBJS_NG_BUILD: engine/host build (incl. static lib linked into the
+#     mbjs executable). Native modules resolve MBJS_* from the host image
+#     via dlopen, so the public API must keep default visibility even
+#     under -fvisibility=hidden; -rdynamic/-export_dynamic alone cannot
+#     export hidden symbols. Only MBJS_EXTERN API is opened, internals
+#     stay hidden. */
 #  define MBJS_EXTERN __attribute__((visibility("default")))
 # else
 #  define MBJS_EXTERN /* nothing */

@@ -836,7 +836,7 @@ start:
     }
 
     /* loader for ES6 modules */
-    MBJS_SetModuleLoaderFunc2(rt, NULL, mbjs_module_loader, mbjs_module_check_attributes, NULL);
+    MBJS_SetModuleLoaderFunc2(rt, mbjs_module_normalize, mbjs_module_loader, mbjs_module_check_attributes, NULL);
 
     /* exit on unhandled promise rejections */
     MBJS_SetHostPromiseRejectionTracker(rt, mbjs_std_promise_rejection_tracker, NULL);

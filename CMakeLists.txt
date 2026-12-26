@@ -490,6 +490,13 @@ set_target_properties(mbjs_exe PROPERTIES
     ENABLE_EXPORTS TRUE
     WINDOWS_EXPORT_ALL_SYMBOLS TRUE
 )
+# ENABLE_EXPORTS maps to -rdynamic (ELF) / -export_dynamic (Apple) on most
+# generators; spell it out so the host ABI export does not depend on that.
+if(APPLE)
+    target_link_options(mbjs_exe PRIVATE -Wl,-export_dynamic)
+elseif(UNIX AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "WASI")
+    target_link_options(mbjs_exe PRIVATE -rdynamic)
+endif()
 endif()
 
 # WASI Reactor

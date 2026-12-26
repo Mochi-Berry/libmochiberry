@@ -67,6 +67,9 @@ MBJS_LIBC_EXTERN uint8_t *mbjs_load_file(MBJSContext *ctx, size_t *pbuf_len,
                                      const char *filename);
 MBJS_LIBC_EXTERN int mbjs_module_set_import_meta(MBJSContext *ctx, MBJSValueConst func_val,
                                              bool use_realpath, bool is_main);
+MBJS_LIBC_EXTERN char *mbjs_module_normalize(MBJSContext *ctx,
+                                             const char *base_name,
+                                             const char *name, void *opaque);
 MBJS_LIBC_EXTERN MBJSModuleDef *mbjs_module_loader(MBJSContext *ctx,
                                              const char *module_name, void *opaque,
                                              MBJSValueConst attributes);
