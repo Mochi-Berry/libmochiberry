@@ -1,0 +1,253 @@
+SCOPE old_list=53 present=50 missing=['mochijsnative', 'mochilara', 'mochimetal']
+TOTAL files=5609 bytes=214165649 MiB=204.2 unique_sha256=3097 dup_copies_beyond_first=2512 dup_groups=869
+DUP1 libwasmyberry total=4 identical=3 different=1 orphan=0 reclaim_bytes=916139 diff_ex=['.zig-cache/z/61965a35c54857d3242d4e38cd515df5 (1)'] orphan_ex=[]
+DUP1 mochiasync_hooks total=17 identical=17 different=0 orphan=0 reclaim_bytes=34855 diff_ex=[] orphan_ex=[]
+DUP1_TOTAL total=21 identical=20 different=1 orphan=0 reclaim_bytes=950994 reclaim_MiB=0.91
+PAIR events vs mochievents: a=43 b=49 common=39 identical=20 different=19 only_a=4 only_b=10 diff_ex=['.git/config', '.git/index', '.git/logs/HEAD', '.git/logs/refs/heads/main', '.git/logs/refs/remotes/origin/HEAD', '.git/packed-refs', '.git/refs/heads/main', 'README.md', 'docs/01_architecture.md', 'docs/02_abi_reference.md', 'docs/03_sandbox_security.md', 'manifest.json'] only_a_ex=['.git/objects/pack/pack-1d83401fd112eca27ca4e0ef78eec2bb242721d6.idx', '.git/objects/pack/pack-1d83401fd112eca27ca4e0ef78eec2bb242721d6.pack', '.git/objects/pack/pack-1d83401fd112eca27ca4e0ef78eec2bb242721d6.rev', 'mochiberry/svg/events-architecture.svg'] only_b_ex=['.git/objects/pack/pack-411e9005d6d3ddedd48359be0ab8b4047a2f497a.idx', '.git/objects/pack/pack-411e9005d6d3ddedd48359be0ab8b4047a2f497a.pack', '.git/objects/pack/pack-411e9005d6d3ddedd48359be0ab8b4047a2f497a.rev', '.github/workflows/ci.yml', 'mochi.json', 'mochi_modules/mochi.json', 'mochiberry/svg/mochievents-architecture.svg', 'node_modules/mochi.json']
+PAIR_HASH events vs mochievents: unique_a=41 unique_b=47 common_hashes=20
+PAIR fs vs mochifs: a=43 b=62 common=39 identical=19 different=20 only_a=4 only_b=23 diff_ex=['.git/config', '.git/index', '.git/logs/HEAD', '.git/logs/refs/heads/main', '.git/logs/refs/remotes/origin/HEAD', '.git/packed-refs', '.git/refs/heads/main', '.gitignore', 'README.md', 'docs/01_architecture.md', 'docs/02_abi_reference.md', 'docs/03_sandbox_security.md'] only_a_ex=['.git/objects/pack/pack-4c46b1a5e76ed24285e2db9906435dacc91cf0cc.idx', '.git/objects/pack/pack-4c46b1a5e76ed24285e2db9906435dacc91cf0cc.pack', '.git/objects/pack/pack-4c46b1a5e76ed24285e2db9906435dacc91cf0cc.rev', 'mochiberry/svg/fs-architecture.svg'] only_b_ex=['.git/objects/pack/pack-2a848765ddf1d49b1659ea9e90fa99fd99dce9b7.idx', '.git/objects/pack/pack-2a848765ddf1d49b1659ea9e90fa99fd99dce9b7.pack', '.git/objects/pack/pack-2a848765ddf1d49b1659ea9e90fa99fd99dce9b7.rev', '.github/workflows/ci.yml', 'CMakeLists.txt', 'Makefile', 'mochi.json', 'mochi_modules/CMakeLists.txt']
+PAIR_HASH fs vs mochifs: unique_a=41 unique_b=58 common_hashes=19
+PAIR sevm vs shm: a=420 b=556 common=341 identical=311 different=30 only_a=79 only_b=215 diff_ex=['.git/config', '.git/index', '.git/logs/HEAD', '.git/logs/refs/heads/main', '.git/logs/refs/remotes/origin/HEAD', '.git/packed-refs', '.git/refs/heads/main', 'AGENTS.md', 'README.md', 'libdynalib/dynalib.c', 'mochi_modules/manifest.json', 'mochi_modules/mochijsnative/CMakeLists.txt'] only_a_ex=['.git/FETCH_HEAD', '.git/logs/refs/remotes/upstream/HEAD', '.git/logs/refs/remotes/upstream/main', '.git/objects/pack/pack-532951605e275d01ec68cc3d5a86f0782a48e267.idx', '.git/objects/pack/pack-532951605e275d01ec68cc3d5a86f0782a48e267.pack', '.git/objects/pack/pack-532951605e275d01ec68cc3d5a86f0782a48e267.rev', '.git/refs/remotes/upstream/HEAD', '.git/refs/remotes/upstream/main'] only_b_ex=['.git/objects/pack/pack-20c4dade3506d7b5227d8234bbbaf8a51db7c181.idx', '.git/objects/pack/pack-20c4dade3506d7b5227d8234bbbaf8a51db7c181.pack', '.git/objects/pack/pack-20c4dade3506d7b5227d8234bbbaf8a51db7c181.rev', 'examples/shm-app/README.md', 'examples/shm-app/package.json', 'examples/shm-app/public/index.html', 'examples/shm-app/src/hono-only.js', 'examples/shm-app/src/server.js']
+PAIR_HASH sevm vs shm: unique_a=395 unique_b=438 common_hashes=296
+PAIR dynalib vs events: a=43 b=43 common=39 identical=20 different=19 only_a=4 only_b=4 diff_ex=['.git/config', '.git/index', '.git/logs/HEAD', '.git/logs/refs/heads/main', '.git/logs/refs/remotes/origin/HEAD', '.git/packed-refs', '.git/refs/heads/main', 'README.md', 'docs/01_architecture.md', 'docs/02_abi_reference.md', 'docs/03_sandbox_security.md', 'manifest.json'] only_a_ex=['.git/objects/pack/pack-274ac85bb902bd1ff8a9442c1ea0417ebd25f821.idx', '.git/objects/pack/pack-274ac85bb902bd1ff8a9442c1ea0417ebd25f821.pack', '.git/objects/pack/pack-274ac85bb902bd1ff8a9442c1ea0417ebd25f821.rev', 'mochiberry/svg/dynalib-architecture.svg'] only_b_ex=['.git/objects/pack/pack-1d83401fd112eca27ca4e0ef78eec2bb242721d6.idx', '.git/objects/pack/pack-1d83401fd112eca27ca4e0ef78eec2bb242721d6.pack', '.git/objects/pack/pack-1d83401fd112eca27ca4e0ef78eec2bb242721d6.rev', 'mochiberry/svg/events-architecture.svg']
+PAIR_HASH dynalib vs events: unique_a=41 unique_b=41 common_hashes=20
+PAIR mochiberry_atomics vs mochiberry_tostring: a=353 b=683 common=344 identical=335 different=9 only_a=9 only_b=339 diff_ex=['build/CMakeCache.txt', 'build/CMakeFiles/CMakeConfigureLog.yaml', 'build_manual/dtoa.o', 'build_manual/libregexp.o', 'build_manual/libunicode.o', 'build_manual/mbjs-libc.o', 'build_manual/mbjs-mem.o', 'build_manual/mbts.o', 'mbjs.c'] only_a_ex=['build/mbjs.exe', 'build/mbjsc.exe', 'build/out.c', 'build_manual/libmbjs_base.a', 'build_manual/mbjs_baseline.c', 'build_manual/mbjs_baseline.o', 'build_manual/run-test262-base.exe', 'results_full4.err'] only_b_ex=['.patchtest/mbjs.c', '.tmpbuild/cmake.log', 'build/CMakeFiles/4.4.4/CMakeCCompiler.cmake', 'build/CMakeFiles/4.4.4/CMakeDetermineCompilerABI_C.bin', 'build/CMakeFiles/4.4.4/CMakeRCCompiler.cmake', 'build/CMakeFiles/4.4.4/CompilerIdC/CMakeCCompilerId.c', 'build/CMakeFiles/4.4.4/CompilerIdC/a.exe', 'build/CMakeFiles/CMakeDirectoryInformation.cmake']
+PAIR_HASH mochiberry_atomics vs mochiberry_tostring: unique_a=350 unique_b=548 common_hashes=334
+BIN_EXT {'.exe': 178, '.dll': 52, '.pdb': 1, '.lib': 2, '.a': 8, '.so': 5}
+BIN_BY {"cmochicode": {".dll": 2, ".exe": 87}, "cmochicode-aot": {".dll": 1, ".exe": 79}, "libwasmyberry": {".dll": 1, ".exe": 1, ".lib": 2, ".pdb": 1}, "mochiberry_atomics": {".a": 1, ".exe": 3}, "mochiberry_tostring": {".a": 7, ".exe": 7}, "mochicrypto": {".dll": 1, ".so": 1}, "mochifs": {".dll": 1}, "mochinode": {".dll": 1}, "mochinode_dynalib": {".dll": 1}, "mochinode_net": {".dll": 1, ".so": 1}, "mochinode_sqlite": {".dll": 1}, "mochiossil": {".dll": 1, ".so": 1}, "mochisand_shell": {".exe": 1}, "mochisandbox": {".dll": 1}, "mochitls": {".dll": 1, ".so": 1}, "mochiwasmy": {".dll": 1}, "mochiws": {".dll": 1, ".so": 1}, "mochiyuva": {".dll": 1}, "mochizlib": {".dll": 1}, "sevm": {".dll": 18}, "shm": {".dll": 15}, "takegawa": {".dll": 2}}
+TEXT excl_dup1=True
+ PAT default_win32_x64 lines=46 files=28 top=[('sevm', 9), ('shm', 9), ('takegawa', 7), ('mochiberry_tostring', 4), ('mochinode', 4), ('mochiberry_atomics', 3), ('mochios', 3), ('mochiprocess', 3)]
+  HIT mochiberry_atomics/examples/test_fib.js:4:const isWin = os.platform === 'win32';
+  HIT mochiberry_atomics/examples/test_point.js:4:const isWin = os.platform === 'win32';
+  HIT mochiberry_atomics/tests/test_std.js:5:const isWin = os.platform === 'win32';
+  HIT mochiberry_tostring/examples/test_fib.js:4:const isWin = os.platform === 'win32';
+  HIT mochiberry_tostring/examples/test_point.js:4:const isWin = os.platform === 'win32';
+  HIT mochiberry_tostring/tests/test_std.js:5:const isWin = os.platform === 'win32';
+  HIT mochiberry_tostring/tests/tests/test_std.js:5:const isWin = os.platform === 'win32';
+  HIT mochinode/node_modules/src/index.js:269:const a = (typeof process !== 'undefined' && process && process.arch) || 'x64';
+  HIT mochinode/node_modules/src/index.js:278:const _plat=(typeof process!=='undefined'&&process&&process.platform)||globalThis.__MOCHI_PLATFORM__||'linux'; const exts = ext ? [ext[0]] : _plat==='win32'?['.dll']:(_plat==='darw
+  HIT mochinode/node_modules/src/index.js:323:const _plat=(typeof process!=='undefined'&&process&&process.platform)||globalThis.__MOCHI_PLATFORM__||'linux'; const exts = ext ? [ext[0]] : _plat==='win32'?['.dll']:(_plat==='darw
+  HIT mochinode/node_modules/src/lib/process.js:36:return plat === 'win32' ? ['cmd.exe', '/c', String(cmd)]
+  HIT mochios/node_modules/src/index.js:12:export const arch = () => globalThis.__MOCHI_ARCH__ || globalThis.process?.arch || 'x64';
+  HIT mochios/node_modules/src/index.js:15:export const tmpdir = () => (envString('TMPDIR') || envString('TEMP') || envString('TMP') || (platform()==='win32'?'.':'/tmp')).replace(/\\/g, '/');
+  HIT mochios/node_modules/src/index.js:22:export const EOL = os.platform === 'win32' ? '\r\n' : '\n';
+  HIT mochipath/node_modules/src/index.js:1:const _isWin=(globalThis.__MOCHI_PLATFORM__||globalThis.process?.platform)==='win32';
+  HIT mochiprocess/node_modules/src/index.js:15:export const arch = String(globalThis.__MOCHI_ARCH__ || 'x64');
+  HIT mochiprocess/node_modules/src/index.js:22:if (platform !== 'win32') { if (typeof os.getpid==='function') realPid=os.getpid(); throw 0; }
+  HIT mochiprocess/node_modules/src/index.js:33:export const execPath = globalThis.__MOCHI_EXEC_PATH__ || (platform==='win32'?'mbjs.exe':'mbjs');
+  HIT mochiyuva/node_modules/src/index.js:21:if (platform === 'win32') return ['dll'];
+  HIT mochiyuva/node_modules/src/index.js:27:const arch = String(os.arch || globalThis.process?.arch || 'x64').toLowerCase();
+  HIT mochiyuva/node_modules/src/index.js:28:if (arch === 'x64' || arch === 'x86_64' || arch === 'amd64') return 'x86_64';
+  HIT sevm/node_modules/mochinode/index.js:383:const a = (typeof process !== 'undefined' && process && process.arch) || 'x64';
+  HIT sevm/node_modules/mochios/index.js:11:export const platform = () => os.platform || 'win32';
+  HIT sevm/node_modules/mochios/index.js:12:export const arch = () => globalThis.process?.arch || 'x64';
+  HIT sevm/node_modules/mochios/index.js:18:export const type = () => os.platform === 'win32' ? 'Windows_NT' : 'Unknown';
+  HIT sevm/node_modules/mochios/index.js:22:export const EOL = os.platform === 'win32' ? '\r\n' : '\n';
+  HIT sevm/node_modules/mochipath/index.js:6:return String(globalThis.__MOCHI_PLATFORM__ || 'win32');
+  HIT sevm/node_modules/mochiprocess/index.js:14:export const platform = String(globalThis.__MOCHI_PLATFORM__ || 'win32');
+  HIT sevm/node_modules/mochiprocess/index.js:15:export const arch = String(globalThis.__MOCHI_ARCH__ || 'x64');
+  HIT sevm/selftest/compat_func.js:14:ok('process.platform', process.platform === 'win32' || process.platform === 'linux' || process.platform === 'android');
+  HIT shm/node_modules/mochinode/index.js:383:const a = (typeof process !== 'undefined' && process && process.arch) || 'x64';
+  HIT shm/node_modules/mochios/index.js:11:export const platform = () => os.platform || 'win32';
+  HIT shm/node_modules/mochios/index.js:12:export const arch = () => globalThis.process?.arch || 'x64';
+  HIT shm/node_modules/mochios/index.js:18:export const type = () => os.platform === 'win32' ? 'Windows_NT' : 'Unknown';
+  HIT shm/node_modules/mochios/index.js:22:export const EOL = os.platform === 'win32' ? '\r\n' : '\n';
+  HIT shm/node_modules/mochipath/index.js:6:return String(globalThis.__MOCHI_PLATFORM__ || 'win32');
+  HIT shm/node_modules/mochiprocess/index.js:14:export const platform = String(globalThis.__MOCHI_PLATFORM__ || 'win32');
+  HIT shm/node_modules/mochiprocess/index.js:15:export const arch = String(globalThis.__MOCHI_ARCH__ || 'x64');
+  HIT shm/selftest/compat_func.js:14:ok('process.platform', process.platform === 'win32' || process.platform === 'linux' || process.platform === 'android');
+  HIT takegawa/lib/kernel.js:57:return os.platform === "win32";
+ PAT default_mbjs_exe lines=33 files=29 top=[('sevm', 17), ('shm', 16)]
+  HIT sevm/mochi_modules/manifest.json:17:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe",
+  HIT sevm/mochi_modules/mochicrypto/manifest.json:36:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT sevm/mochi_modules/mochifs/manifest.json:31:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT sevm/mochi_modules/mochijsnative/manifest.json:162:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe",
+  HIT sevm/mochi_modules/mochimulti/manifest.json:56:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe",
+  HIT sevm/mochi_modules/mochinode_dynalib/manifest.json:33:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT sevm/mochi_modules/mochinode_net/manifest.json:26:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT sevm/mochi_modules/mochinode_sqlite/manifest.json:42:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT sevm/mochi_modules/mochisandbox/manifest.json:27:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT sevm/mochi_modules/mochitls/manifest.json:27:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT sevm/mochi_modules/mochiwasmy/manifest.json:31:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT sevm/mochi_modules/mochiws/manifest.json:26:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT sevm/mochi_modules/mochizlib/manifest.json:27:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT sevm/node_modules/mochiprocess/index.js:32:export const execPath = globalThis.__MOCHI_EXEC_PATH__ || 'mbjs.exe';
+  HIT sevm/script/gen_manifests.py:124:"verified": "verified — exercised against mbjs.exe",
+  HIT sevm/script/gen_manifests.py:245:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe",
+  HIT sevm/script/gen_manifests.py:263:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe",
+  HIT shm/mochi_modules/manifest.json:17:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe",
+  HIT shm/mochi_modules/mochicrypto/manifest.json:36:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT shm/mochi_modules/mochifs/manifest.json:31:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT shm/mochi_modules/mochijsnative/manifest.json:85:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe",
+  HIT shm/mochi_modules/mochinode_dynalib/manifest.json:33:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT shm/mochi_modules/mochinode_net/manifest.json:26:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT shm/mochi_modules/mochinode_sqlite/manifest.json:42:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT shm/mochi_modules/mochisandbox/manifest.json:27:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT shm/mochi_modules/mochitls/manifest.json:27:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT shm/mochi_modules/mochiwasmy/manifest.json:31:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT shm/mochi_modules/mochiws/manifest.json:26:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT shm/mochi_modules/mochizlib/manifest.json:27:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe"
+  HIT shm/node_modules/mochiprocess/index.js:32:export const execPath = globalThis.__MOCHI_EXEC_PATH__ || 'mbjs.exe';
+  HIT shm/script/gen_manifests.py:124:"verified": "verified — exercised against mbjs.exe",
+  HIT shm/script/gen_manifests.py:245:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe",
+  HIT shm/script/gen_manifests.py:263:"engine": "E:/bcf/mochiberry/build_manual/mbjs.exe",
+ PAT kernel32_dll lines=13 files=10 top=[('sevm', 9), ('shm', 3), ('mochiprocess', 1)]
+  HIT mochiprocess/node_modules/src/index.js:24:const mod = dynalib('kernel32.dll', null, null, null);
+  HIT sevm/MISSING_SHIMS.json:116:"note": "MEASURED 2026-11-27: dynalib('kernel32.dll') module handle -> mod.sym('GetCurrentProcessId',0,'u32()').call() = 17368 (real PID), mod.sym('GetCommandLineA',0,'ptr()').call
+  HIT sevm/examples/dynalib_test.js:89:const tick = dynalib('C:/Windows/System32/kernel32.dll', 0,
+  HIT sevm/examples/dynalib_test.js:96:const pid = dynalib('C:/Windows/System32/kernel32.dll', 0,
+  HIT sevm/examples/sevm-app/src/server_c99.js:10:const cGetModuleFileName = ffi("kernel32.dll", "GetModuleFileNameA", "i64(handle,str,u64)");
+  HIT sevm/examples/sevm-app/src/server_c99.js:11:const cSleep = ffi("kernel32.dll", "Sleep", "void(u32)");
+  HIT sevm/node_modules/mochiprocess/index.js:23:const mod = dynalib('kernel32.dll', null, null, null);
+  HIT sevm/selftest/mochi-dynalib.js:11:const mod = dynalib('kernel32.dll', null, null, null);   /* module handle */
+  HIT sevm/tools/aot/bundle-c99.cjs:514:const cGetModuleFileName = ffi("kernel32.dll", "GetModuleFileNameA", "i64(handle,str,u64)");
+  HIT sevm/tools/aot/bundle-c99.cjs:582:const cSleep = ffi("kernel32.dll", "Sleep", "void(u32)");
+  HIT shm/MISSING_SHIMS.json:116:"note": "MEASURED 2026-11-27: dynalib('kernel32.dll') module handle -> mod.sym('GetCurrentProcessId',0,'u32()').call() = 17368 (real PID), mod.sym('GetCommandLineA',0,'ptr()').call
+  HIT shm/node_modules/mochiprocess/index.js:23:const mod = dynalib('kernel32.dll', null, null, null);
+  HIT shm/selftest/mochi-dynalib.js:11:const mod = dynalib('kernel32.dll', null, null, null);   /* module handle */
+ PAT win_abs_path lines=3325 files=177 top=[('mochiberry_tostring', 3008), ('sevm', 132), ('shm', 102), ('cmochicode-aot', 28), ('cmochicode', 7), ('mochisand_shell', 7), ('mochinode_sqlite', 6), ('takegawa', 6)]
+ PAT loadNative_dll lines=64 files=54 top=[('sevm', 29), ('shm', 21), ('cmochicode-aot', 5), ('cmochicode', 3), ('mochisand_shell', 2), ('mochicrypto', 1), ('mochiprocess', 1), ('mochitls', 1)]
+  HIT cmochicode-aot/README.md:79:const cm = await import('path/to/cmochicode.dll');
+  HIT cmochicode-aot/mochi_modules/src/cmochicode.c:4:*   const cm = await import('cmochicode.dll');
+  HIT cmochicode-aot/test/test_native.mjs:2:const cm = await import('E:/cmochicode/mochi_modules/lib/cmochicode_x86_64.dll');
+  HIT cmochicode-aot/test/test_native.mjs:25:const fs = await import('E:/sevm/native/mochinode_poke.dll');
+  HIT cmochicode-aot/test/test_native.mjs:27:const { execSync } = await import('E:/sevm/native/mochinode_poke.dll');
+  HIT cmochicode/README.md:78:const cm = await import('path/to/cmochicode.dll');
+  HIT cmochicode/mochi_modules/src/cmochicode.c:4:*   const cm = await import('cmochicode.dll');
+  HIT cmochicode/test/test_native.mjs:2:const cm = await import('E:/cmochicode/mochi_modules/lib/cmochicode_x86_64.dll');
+  HIT mochicrypto/mochi_modules/lib/rp.js:1:const mod = await import("./mochicrypto_x86_64.dll");
+  HIT mochiprocess/node_modules/src/index.js:24:const mod = dynalib('kernel32.dll', null, null, null);
+  HIT mochisand_shell/sandbox/runner.mjs:152:const native = await loadNative('mochiws.dll', paths.MOCHI_MODULES);
+  HIT mochisand_shell/sandbox/runner.mjs:230:const sbxNative = await loadNative('mochisandbox.dll', paths.MOCHI_MODULES);
+  HIT mochitls/mochi_modules/include/mochitls_abi.h:6:* (mochinode.loadNative('mochitls.dll')) rather than through these prototypes.
+  HIT sevm/MISSING_SHIMS.json:116:"note": "MEASURED 2026-11-27: dynalib('kernel32.dll') module handle -> mod.sym('GetCurrentProcessId',0,'u32()').call() = 17368 (real PID), mod.sym('GetCommandLineA',0,'ptr()').call
+  HIT sevm/examples/dynalib_myberry_test.js:121:dynalib('E:/sevm/mochi_modules/myberry_test/lib/tidak_ada.dll', 0, 'x', 'i32()');
+  HIT sevm/examples/dynalib_test.js:84:const sqrt = dynalib('C:/Windows/System32/msvcrt.dll', 0, 'sqrt',
+  HIT sevm/examples/dynalib_test.js:89:const tick = dynalib('C:/Windows/System32/kernel32.dll', 0,
+  HIT sevm/examples/dynalib_test.js:96:const pid = dynalib('C:/Windows/System32/kernel32.dll', 0,
+  HIT sevm/examples/sevm-app/src/server.js:114:const sqrt = dynalib('C:/Windows/System32/msvcrt.dll', 0,
+  HIT sevm/examples/sevm-app-test/src/server.js:106:const sqrt = dynalib('C:/Windows/System32/msvcrt.dll', 0,
+  HIT sevm/mochi_modules/mochicrypto/README.md:44:`node_modules/mochicrypto/index.js` loads the binary via `mochinode.loadNative('mochicrypto.dll')`.
+  HIT sevm/mochi_modules/mochifs/README.md:39:`node_modules/mochifs/index.js` loads the binary via `mochinode.loadNative('mochifs.dll')`.
+  HIT sevm/mochi_modules/mochijsnative/README.md:73:`node_modules/mochijsnative/index.js` loads the binary via `mochinode.loadNative('mochijsnative.dll')`.
+  HIT sevm/mochi_modules/mochijsnative/script/native.js:9:nativeHandle = await mrequire('mochijsnative.dll', cwd());
+  HIT sevm/mochi_modules/mochinode_dynalib/README.md:41:`node_modules/mochinode_dynalib/index.js` loads the binary via `mochinode.loadNative('mochinode_dynalib.dll')`.
+  HIT sevm/mochi_modules/mochinode_net/README.md:34:`node_modules/mochinode_net/index.js` loads the binary via `mochinode.loadNative('mochinode_net.dll')`.
+  HIT sevm/mochi_modules/mochinode_sqlite/README.md:50:`node_modules/mochinode_sqlite/index.js` loads the binary via `mochinode.loadNative('mochinode_sqlite.dll')`.
+  HIT sevm/mochi_modules/mochisandbox/README.md:35:`node_modules/mochisandbox/index.js` loads the binary via `mochinode.loadNative('mochisandbox.dll')`.
+  HIT sevm/mochi_modules/mochitls/include/mochitls_abi.h:6:* (mochinode.loadNative('mochitls.dll')) rather than through these prototypes.
+  HIT sevm/mochi_modules/mochiwasmy/README.md:38:`node_modules/mochiwasmy/index.js` loads the binary via `mochinode.loadNative('mochiwasmy.dll')`.
+  HIT sevm/mochi_modules/mochiws/README.md:34:`node_modules/mochiws/index.js` loads the binary via `mochinode.loadNative('mochiws.dll')`.
+  HIT sevm/mochi_modules/mochizlib/README.md:35:`node_modules/mochizlib/index.js` loads the binary via `mochinode.loadNative('mochizlib.dll')`.
+  HIT sevm/mochiberry/module-loader-contract.md:9:1. JS calls `mochinode.loadNative('<module>.dll')`.
+  HIT sevm/mochiberry/module-loader-contract.md:40:const ns = await loadNative('mochizlib.dll');
+  HIT sevm/node_modules/mochijsnative/native.js:9:nativeHandle = await mrequire('mochijsnative.dll', cwd());
+  HIT sevm/node_modules/mochiprocess/index.js:23:const mod = dynalib('kernel32.dll', null, null, null);
+  HIT sevm/script/create_org_mod.py:319:if (!_m) _m = await loadNative('{mod}.dll');
+  HIT sevm/script/create_org_mod.py:421:integration_script(mod, meta).replace("loadNative('{mod}.dll')",
+  HIT sevm/script/create_org_mod.py:422:f"loadNative('{mod}.dll')"))
+  HIT sevm/script/gen_manifests.py:282:"`node_modules/%s/index.js` loads the binary via `mochinode.loadNative('%s.dll')`." % (name, name), "",
+ PAT dll_string lines=398 files=230 top=[('sevm', 161), ('shm', 94), ('cmochicode', 16), ('cmochicode-aot', 15), ('takegawa', 14), ('mochinode_sqlite', 10), ('mochiyuva', 10), ('mochizlib', 9)]
+ PAT dll_any lines=1229 files=540 top=[('sevm', 377), ('shm', 293), ('mochiberry_tostring', 58), ('mochiyuva', 36), ('cmochicode', 33), ('mochinode_sqlite', 33), ('cmochicode-aot', 28), ('mochinode', 25)]
+ PAT dll_build_target lines=61 files=46 top=[('sevm', 10), ('mochiberry_tostring', 8), ('shm', 8), ('mochisand_shell', 4), ('cmochicode', 2), ('mochicrypto', 2), ('mochifs', 2), ('mochinode', 2)]
+ PAT ref_dup1 lines=53 files=31 top=[('cmochicode', 26), ('mochiberry_tostring', 14), ('mochiberry_atomics', 9), ('sevm', 2), ('cmochicode-aot', 1), ('takegawa', 1)]
+  HIT cmochicode-aot/runtime/cmochicode_rt.h:747:while (1) {
+  HIT cmochicode/expr.c:1372:} else if (1) {
+  HIT cmochicode/expr.c:1375:} else if (1) {
+  HIT cmochicode/expr.c:1385:} else if (1) {
+  HIT cmochicode/expr.c:1397:} else if (1) {
+  HIT cmochicode/expr.c:1497:} else if (1) {
+  HIT cmochicode/expr.c:1505:} else if (1) {
+  HIT cmochicode/expr.c:1530:} else if (1) {
+  HIT cmochicode/expr.c:1544:} else if (1) {
+  HIT cmochicode/expr.c:1709:} else if (1) {
+  HIT cmochicode/expr.c:1765:} else if (1) {
+  HIT cmochicode/expr.c:1834:} else if (1) {
+  HIT cmochicode/expr.c:2529:} else if (1) {
+  HIT cmochicode/expr.c:2559:} else if (1) {
+  HIT cmochicode/expr.c:2566:} else if (1) {
+  HIT cmochicode/expr.c:2712:} else if (1) {
+  HIT cmochicode/expr.c:2718:} else if (1) {
+  HIT cmochicode/expr.c:2775:} else if (1) {
+  HIT cmochicode/expr.c:2782:} else if (1) {
+  HIT cmochicode/expr.c:3036:} else if (1) {
+  HIT cmochicode/expr.c:3060:} else if (1) {
+  HIT cmochicode/expr.c:3078:} else if (1) {
+  HIT cmochicode/.bak-pre-sync-20261203/runtime/cmochicode_rt.h:1515:while (1) {
+  HIT cmochicode/ccompiler/opt.c:18:*   3. constant condition     — `if (1) {...}` / `if (0) {...}` reduce to the
+  HIT cmochicode/examples/opt_probe.js:13:if (1) console.log("onepath", a, b, c, d, e, f, g, h, i, j, k);
+  HIT cmochicode/examples/opt_stress.js:59:if (1) out.push("cond1=if-true"); else out.push("cond1=if-false");
+  HIT cmochicode/runtime/cmochicode_rt.h:1875:while (1) {
+  HIT mochiberry_atomics/mbjs.h:113:* Otherwise, if we are either (1) not building mbjs-NG, (2) libc is built as
+  HIT mochiberry_atomics/unicode_gen.c:2548:/* maximum length of decomposition: 18 chars (1), then 8 */
+  HIT mochiberry_atomics/beasm/beasm.c:462:while (1) {
+  HIT mochiberry_atomics/beasm/beasm.c:2228:while (1) {
+  HIT mochiberry_atomics/tests/bug741.js:3:while (1) label: break
+  HIT mochiberry_atomics/tests/test_array_to_gc.js:65:// Sort places `undefined` at the end, so the single defined value (1) is first.
+  HIT mochiberry_atomics/tests/test_builtin.js:560:assert(eval("if (1) 2; else 3;"), 2);
+  HIT mochiberry_atomics/tests/test_language.js:434:if (1)
+  HIT mochiberry_atomics/tests/test_loop.js:177:while (1) {
+  HIT mochiberry_tostring/mbjs.h:113:* Otherwise, if we are either (1) not building mbjs-NG, (2) libc is built as
+  HIT mochiberry_tostring/unicode_gen.c:2548:/* maximum length of decomposition: 18 chars (1), then 8 */
+  HIT mochiberry_tostring/beasm/beasm.c:462:while (1) {
+  HIT mochiberry_tostring/beasm/beasm.c:2228:while (1) {
+TEXT excl_dup1=False
+ PAT default_win32_x64 lines=46 files=28 top=[('sevm', 9), ('shm', 9), ('takegawa', 7), ('mochiberry_tostring', 4), ('mochinode', 4), ('mochiberry_atomics', 3), ('mochios', 3), ('mochiprocess', 3)]
+ PAT default_mbjs_exe lines=33 files=29 top=[('sevm', 17), ('shm', 16)]
+ PAT kernel32_dll lines=13 files=10 top=[('sevm', 9), ('shm', 3), ('mochiprocess', 1)]
+ PAT win_abs_path lines=3325 files=177 top=[('mochiberry_tostring', 3008), ('sevm', 132), ('shm', 102), ('cmochicode-aot', 28), ('cmochicode', 7), ('mochisand_shell', 7), ('mochinode_sqlite', 6), ('takegawa', 6)]
+ PAT loadNative_dll lines=64 files=54 top=[('sevm', 29), ('shm', 21), ('cmochicode-aot', 5), ('cmochicode', 3), ('mochisand_shell', 2), ('mochicrypto', 1), ('mochiprocess', 1), ('mochitls', 1)]
+ PAT dll_string lines=398 files=230 top=[('sevm', 161), ('shm', 94), ('cmochicode', 16), ('cmochicode-aot', 15), ('takegawa', 14), ('mochinode_sqlite', 10), ('mochiyuva', 10), ('mochizlib', 9)]
+ PAT dll_any lines=1229 files=540 top=[('sevm', 377), ('shm', 293), ('mochiberry_tostring', 58), ('mochiyuva', 36), ('cmochicode', 33), ('mochinode_sqlite', 33), ('cmochicode-aot', 28), ('mochinode', 25)]
+ PAT dll_build_target lines=61 files=46 top=[('sevm', 10), ('mochiberry_tostring', 8), ('shm', 8), ('mochisand_shell', 4), ('cmochicode', 2), ('mochicrypto', 2), ('mochifs', 2), ('mochinode', 2)]
+ PAT ref_dup1 lines=53 files=31 top=[('cmochicode', 26), ('mochiberry_tostring', 14), ('mochiberry_atomics', 9), ('sevm', 2), ('cmochicode-aot', 1), ('takegawa', 1)]
+FOLDER cmochicode-aot files=431 MiB=4.05
+FOLDER cmochicode files=806 MiB=10.70
+FOLDER docs files=7 MiB=0.13
+FOLDER dynalib files=43 MiB=0.05
+FOLDER events files=43 MiB=0.05
+FOLDER express files=43 MiB=0.06
+FOLDER fs files=43 MiB=0.05
+FOLDER include files=2 MiB=0.01
+FOLDER libwasmyberry files=191 MiB=20.82
+FOLDER mochiasync_hooks files=60 MiB=0.08
+FOLDER mochiberry_atomics files=353 MiB=42.73
+FOLDER mochiberry_tostring files=683 MiB=86.99
+FOLDER mochibuffer files=49 MiB=0.08
+FOLDER mochicrypto files=65 MiB=0.27
+FOLDER mochidiagnostics_channel files=43 MiB=0.05
+FOLDER mochievents files=49 MiB=0.06
+FOLDER mochifetch files=44 MiB=0.05
+FOLDER mochifs files=62 MiB=0.20
+FOLDER mochiglobals files=44 MiB=0.06
+FOLDER mochihttp files=49 MiB=0.07
+FOLDER mochihttps files=50 MiB=0.06
+FOLDER mochijsnative_stub files=43 MiB=0.05
+FOLDER mochimodule files=43 MiB=0.04
+FOLDER mochineon-arm files=33 MiB=0.05
+FOLDER mochinet files=50 MiB=0.08
+FOLDER mochinode files=62 MiB=0.19
+FOLDER mochinode_dynalib files=62 MiB=0.24
+FOLDER mochinode_net files=64 MiB=0.22
+FOLDER mochinode_sqlite files=62 MiB=0.19
+FOLDER mochios files=49 MiB=0.06
+FOLDER mochiossil files=64 MiB=8.19
+FOLDER mochipath files=49 MiB=0.06
+FOLDER mochiperf_hooks files=43 MiB=0.05
+FOLDER mochiprocess files=43 MiB=0.05
+FOLDER mochisand_shell files=45 MiB=0.53
+FOLDER mochisandbox files=64 MiB=0.25
+FOLDER mochistream files=49 MiB=0.07
+FOLDER mochitimers files=44 MiB=0.05
+FOLDER mochitls files=61 MiB=0.26
+FOLDER mochiurl files=49 MiB=0.07
+FOLDER mochiutil files=49 MiB=0.07
+FOLDER mochiwasmy files=62 MiB=0.20
+FOLDER mochiworker_threads files=43 MiB=0.05
+FOLDER mochiws files=70 MiB=0.30
+FOLDER mochiyuva files=71 MiB=0.36
+FOLDER mochizlib files=62 MiB=0.20
+FOLDER sevm files=420 MiB=13.56
+FOLDER shm files=556 MiB=11.42
+FOLDER takegawa files=133 MiB=0.67
+FOLDER wasmyberry files=4 MiB=0.10
