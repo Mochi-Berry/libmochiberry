@@ -4053,10 +4053,19 @@ static int mbjs_os_poll_internal(MBJSContext *ctx, int timeout_ms, int flags)
     // linear-ish in practice because we bail out on the first hit,
     // i.e., it's probably good enough for now
     ret = 0;
-    nfds = poll(pfds, nfds, min_delay);
-    if (nfds < 0) {
-        ret = -1;
-        goto done;
+    /* berry3: poll() returns the ready count, not the fd count; keep the
+       total so the scan below visits every entry, not just the first
+       `ready` ones (test_std.js test_poll_handler_order). */
+    {
+        int total_fds = nfds;
+        do {
+            nfds = poll(pfds, total_fds, min_delay);
+        } while (nfds < 0 && errno == EINTR);
+        if (nfds < 0) {
+            ret = -1;
+            goto done;
+        }
+        nfds = total_fds;
     }
     for (pfd = pfds; nfds-- > 0; pfd++) {
         rh = find_rh(ts, pfd->fd);
