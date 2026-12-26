@@ -1015,7 +1015,8 @@ static int mbjs_oom_try_gc(MBJSRuntime *rt)
     return 0;
 #else
     if (!rt || !rt->initialized || rt->gc_phase != MBJS_GC_PHASE_NONE ||
-        rt->in_free || rt->in_out_of_memory || rt->in_oom_gc)
+        rt->in_free || rt->in_out_of_memory || rt->in_oom_gc ||
+        rt->in_context_creation > 0)
         return 0;
     rt->in_oom_gc = true;
     MBJS_RunGC(rt);
@@ -2142,21 +2143,26 @@ MBJSContext *MBJS_NewContextRaw(MBJSRuntime *rt)
     MBJSContext *ctx;
     int i;
 
-    ctx = mbjs_mallocz_rt(rt, sizeof(MBJSContext));
-    if (!ctx)
-        return NULL;
-    MBJS_REF_COUNT(ctx) = 1;
-    add_gc_object(rt, &ctx->header, MBJS_GC_OBJ_TYPE_JS_CONTEXT);
+    rt->in_context_creation++;
 
+    ctx = mbjs_mallocz_rt(rt, sizeof(MBJSContext));
+    if (!ctx) {
+        rt->in_context_creation--;
+        return NULL;
+    }
+    MBJS_REF_COUNT(ctx) = 1;
+    ctx->rt = rt;
+    init_list_head(&ctx->loaded_modules);
+    /* Do not publish ctx to the GC yet: allocating class_proto can run
+       an OOM GC, and MBJS_MarkContext would walk the still-NULL
+       class_proto and the uninitialized loaded_modules list. Publish
+       only once every field the marker touches is initialized. */
     ctx->class_proto = mbjs_malloc_rt(rt, sizeof(ctx->class_proto[0]) *
                                     rt->class_count);
     if (!ctx->class_proto) {
-        remove_gc_object(&ctx->header);
         mbjs_free_rt(rt, ctx);
-        return NULL;
+        rt->in_context_creation--; return NULL;
     }
-    ctx->rt = rt;
-    list_add_tail(&ctx->link, &rt->context_list);
     for(i = 0; i < rt->class_count; i++)
         ctx->class_proto[i] = MBJS_NULL;
     ctx->array_ctor = MBJS_NULL;
@@ -2176,11 +2182,14 @@ MBJSContext *MBJS_NewContextRaw(MBJSRuntime *rt)
         ctx->random_state = 1;
     ctx->hash_seed = xorshift64star(&ctx->random_state);
 
+    add_gc_object(rt, &ctx->header, MBJS_GC_OBJ_TYPE_JS_CONTEXT);
+    list_add_tail(&ctx->link, &rt->context_list);
+
     if (MBJS_AddIntrinsicBasicObjects(ctx)) {
         MBJS_FreeContext(ctx);
-        return NULL;
+        rt->in_context_creation--; return NULL;
     }
-    return ctx;
+    rt->in_context_creation--; return ctx;
 }
 
 MBJSContext *MBJS_NewContext(MBJSRuntime *rt)
@@ -2189,6 +2198,7 @@ MBJSContext *MBJS_NewContext(MBJSRuntime *rt)
     ctx = MBJS_NewContextRaw(rt);
     if (!ctx)
         return NULL;
+    rt->in_context_creation++;
 
     /* Size tiers, selected at build time.  The language core (Object,
      * Function, Array, String, Number, Boolean, Symbol, Error, Math,
@@ -2235,9 +2245,11 @@ MBJSContext *MBJS_NewContext(MBJSRuntime *rt)
 #endif
         ) {
         MBJS_FreeContext(ctx);
+        rt->in_context_creation--;
         return NULL;
     }
 
+    rt->in_context_creation--;
     return ctx;
 }
 
@@ -3476,14 +3488,32 @@ bool MBJS_IsEmptyString(MBJSValueConst v)
 
 /* MBJSClass support */
 
+/* Class IDs are process-wide, not per-runtime: Intl/Temporal keep their
+   class ids in process-wide statics and register them into every runtime
+   (mbjs_register_class_once), so a per-runtime allocator hands the same
+   id to a user class in a fresh runtime and the later forced
+   registration silently overwrites it. Allocate from one global counter
+   (as upstream QuickJS does) so ids never collide across runtimes. */
+#if defined(CONFIG_ATOMICS)
+static _Atomic MBJSClassID mbjs_class_id_alloc_global = MBJS_CLASS_INIT_COUNT;
+#else
+static MBJSClassID mbjs_class_id_alloc_global = MBJS_CLASS_INIT_COUNT;
+#endif
+
 /* a new class ID is allocated if *pclass_id == 0, otherwise *pclass_id is left unchanged */
 MBJSClassID MBJS_NewClassID(MBJSRuntime *rt, MBJSClassID *pclass_id)
 {
     MBJSClassID class_id = *pclass_id;
     if (class_id == 0) {
-        class_id = rt->mbjs_class_id_alloc++;
+#if defined(CONFIG_ATOMICS)
+        class_id = atomic_fetch_add(&mbjs_class_id_alloc_global, 1);
+#else
+        class_id = mbjs_class_id_alloc_global++;
+#endif
         *pclass_id = class_id;
     }
+    if (rt != NULL && rt->mbjs_class_id_alloc <= class_id)
+        rt->mbjs_class_id_alloc = class_id + 1;
     return class_id;
 }
 

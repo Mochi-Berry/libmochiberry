@@ -204,6 +204,10 @@ typedef struct MBJSThreadState {
     struct list_head port_list; /* list of MBJSWorkerMessageHandler.link */
     struct list_head rejected_promise_list; /* list of MBJSRejectedPromiseEntry.link */
     int eval_script_recurse; /* only used in the main thread */
+    /* Embedder interrupt handler saved while evalScript installs its
+       SIGINT handler; chained during eval and restored afterwards. */
+    MBJSInterruptHandler *eval_prev_interrupt_handler;
+    void *eval_prev_interrupt_opaque;
     int64_t next_timer_id; /* for setTimeout / setInterval */
     bool can_js_os_poll;
     /* not used in the main thread */
@@ -1776,7 +1780,17 @@ static MBJSValue mbjs_std_gc(MBJSContext *ctx, MBJSValueConst this_val,
 
 static int interrupt_handler(MBJSContext *ctx, void *opaque)
 {
-    return (os_pending_signals >> SIGINT) & 1;
+    /* opaque is the thread state: chain the embedder's handler that
+       evalScript displaced, otherwise an embedder timeout handler is
+       silently disabled for the whole evalScript call and a script
+       like for(;;){} can never be interrupted by it. */
+    MBJSThreadState *ts = (MBJSThreadState *)opaque;
+    if ((os_pending_signals >> SIGINT) & 1)
+        return 1;
+    if (ts != NULL && ts->eval_prev_interrupt_handler != NULL)
+        return ts->eval_prev_interrupt_handler(
+            ctx, ts->eval_prev_interrupt_opaque);
+    return 0;
 }
 
 static MBJSValue mbjs_evalScript(MBJSContext *ctx, MBJSValueConst this_val,
@@ -1838,8 +1852,13 @@ static MBJSValue mbjs_evalScript(MBJSContext *ctx, MBJSValueConst this_val,
             return MBJS_EXCEPTION;
     }
     if (!ts->recv_pipe && ++ts->eval_script_recurse == 1) {
-        /* install the interrupt handler */
-        MBJS_SetInterruptHandler(MBJS_GetRuntime(ctx), interrupt_handler, NULL);
+        /* install the SIGINT interrupt handler, saving (and chaining)
+           any handler the embedder already installed */
+        ts->eval_prev_interrupt_handler = (MBJSInterruptHandler *)
+            mbjs_std_cmd(/*GetInterruptHandler*/5, rt);
+        ts->eval_prev_interrupt_opaque = (void *)
+            mbjs_std_cmd(/*GetInterruptOpaque*/6, rt);
+        MBJS_SetInterruptHandler(rt, interrupt_handler, ts);
     }
     flags = compile_module ? MBJS_EVAL_TYPE_MODULE : MBJS_EVAL_TYPE_GLOBAL;
     if (backtrace_barrier)
@@ -1856,8 +1875,11 @@ static MBJSValue mbjs_evalScript(MBJSContext *ctx, MBJSValueConst this_val,
     }
     MBJS_FreeCString(ctx, str);
     if (!ts->recv_pipe && --ts->eval_script_recurse == 0) {
-        /* remove the interrupt handler */
-        MBJS_SetInterruptHandler(MBJS_GetRuntime(ctx), NULL, NULL);
+        /* restore the embedder's interrupt handler */
+        MBJS_SetInterruptHandler(rt, ts->eval_prev_interrupt_handler,
+                                 ts->eval_prev_interrupt_opaque);
+        ts->eval_prev_interrupt_handler = NULL;
+        ts->eval_prev_interrupt_opaque = NULL;
         os_pending_signals &= ~((uint64_t)1 << SIGINT);
         /* convert the uncatchable "interrupted" error into a normal error
            so that it can be caught by the REPL */

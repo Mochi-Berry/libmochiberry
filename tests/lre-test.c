@@ -50,14 +50,20 @@ static void oob_save_index(void)
 {
     // Bytecode with REOP_save_start index=100, but capture_count=1.
     // Without validation this causes a heap-buffer-overflow in lre_exec_backtrack.
+    // Opcode numbers are the 0.0.5_beta numbering: REOP_buffer_start/end/
+    // end_nl (\A \z \Z) sit after REOP_line_end_m in libregexp-opcode.h,
+    // shifting goto..save_start by +3 versus upstream (save_start was
+    // 0x13, match was 0x10). The embedded boot-prelude regexp bytecode
+    // is compiled with this numbering, so it must not be renumbered
+    // without regenerating the prelude.
     uint8_t bc[] = {
         0x00, 0x00,              // RE_HEADER_FLAGS = 0
         0x01,                    // RE_HEADER_CAPTURE_COUNT = 1
         0x00,                    // RE_HEADER_REGISTER_COUNT = 0
         0x04, 0x00, 0x00, 0x00, // RE_HEADER_BYTECODE_LEN = 4 (little-endian)
         0x06,                    // REOP_any
-        0x13, 0x64,             // REOP_save_start, index=100
-        0x10,                    // REOP_match
+        0x16, 0x64,             // REOP_save_start, index=100
+        0x13,                    // REOP_match
     };
 
     uint8_t *capture[2] = {NULL, NULL};

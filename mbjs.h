@@ -489,7 +489,7 @@ static inline bool MBJS_VALUE_IS_NAN(MBJSValue v)
 #define MBJS_PROP_REFLECT_DEFINE_PROPERTY (1 << 19) /* internal use */
 
 #ifndef MBJS_DEFAULT_STACK_SIZE
-#define MBJS_DEFAULT_STACK_SIZE (10 * 1024 * 1024)
+#define MBJS_DEFAULT_STACK_SIZE (1024 * 1024)
 #endif
 
 /* MBJS_Eval() flags */

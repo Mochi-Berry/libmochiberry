@@ -360,6 +360,7 @@ struct MBJSRuntime {
     void *leak_opaque;
     size_t oom_requested;
     bool in_oom_gc;
+    int in_context_creation; /* OOM GC unsafe mid-construction */
     bool initialized;
 
     struct MBJSStackFrame *current_stack_frame;
