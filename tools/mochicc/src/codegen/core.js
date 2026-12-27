@@ -20,6 +20,158 @@ class CGen {
     this.warnings = [];
     this.classes = {};            // name -> {fields, methods, parent}
     this.currentThis = null;
+    this.cellNames = new Set();   // nama binding yang ditangkap closure/callback
+    this.continueLabels = [];     // label update loop sinkron (continue -> goto)
+  }
+
+  /* ---------- heap cell capture (by-reference) ---------- */
+  isCellName(name) { return this.cellNames.has(name); }
+  cellPtrType(type) { return this.cTypeName(type) + ' *'; }
+  makeCellSym(name, type, elemType) {
+    const cell = this.cName(name) + '__cell_' + (this.tmp++);
+    return { cname: '(*' + cell + ')', type, elemType, cell };
+  }
+  symFromCaptured(c) {
+    return { cname: c.cname, type: c.resolver || c.type,
+      elemType: c.elemType, cell: c.cell || null };
+  }
+  capturedFromSym(name, v) {
+    const type = this.asyncNormType ? this.asyncNormType(v.type) : v.type;
+    return { name, cname: v.cname, type, elemType: v.elemType,
+      cell: v.cell || null, field: v.cell || v.cname };
+  }
+  capturedField(c) { return c.field || c.cell || c.cname; }
+  capturedFieldDecl(c) {
+    return '    ' + (c.cell ? this.cellPtrType(c.type) : this.cTypeName(c.type)) +
+      ' ' + this.capturedField(c) + ';';
+  }
+  capturedDeclFromCtx(c) {
+    return '    ' + (c.cell ? this.cellPtrType(c.type) : this.cTypeName(c.type)) +
+      ' ' + (c.cell || c.cname) + ' = __ctx->' + this.capturedField(c) + ';';
+  }
+  capturedCopyLine(c, ctxVar) {
+    return ctxVar + '->' + this.capturedField(c) + ' = ' +
+      (c.src || c.cell || c.cname) + ';';
+  }
+  declareCaptured(c) { this.declare(c.name, this.symFromCaptured(c)); }
+  capturedDeclLines(list, skipNames) {
+    const seen = new Set();
+    const ls = [];
+    for (const c of list) {
+      if ((skipNames || []).includes(c.name)) continue;
+      const declName = c.cell || c.cname;
+      if (seen.has(declName)) continue;
+      seen.add(declName);
+      ls.push(this.capturedDeclFromCtx(c));
+    }
+    return ls;
+  }
+  /* Deklarasi variabel: binding tertangkap jadi heap cell pointer,
+     semua baca/tulis lewat (*cell) sehingga mutasi setelah antre
+     terlihat callback dan sebaliknya. Top-level cell jadi static
+     global supaya fungsi lain bisa mengakses binding yang sama. */
+  declareVarLines(name, type, elemType, initCode, initType, opts = {}) {
+    const init = this.coerce(initCode, initType, type);
+    if (!this.isCellName(name)) {
+      const sym = { cname: this.cName(name), type, elemType };
+      this.declare(name, sym);
+      return { sym, lines: [this.cTypeName(type) + ' ' + sym.cname + ' = ' + init + ';'] };
+    }
+    const top = this.scopes[this.scopes.length - 1];
+    const existing = top && top.get(name);
+    if (existing && existing.cell && existing.globalCell && opts.global) {
+      const alloc = '(' + this.cellPtrType(existing.type) +
+        ')mochi_alloc(sizeof(*' + existing.cell + '))';
+      return { sym: existing,
+        lines: [existing.cell + ' = ' + alloc + ';', '*' + existing.cell + ' = ' + init + ';'] };
+    }
+    if (opts.reuse && existing && existing.cell) {
+      return { sym: existing, lines: ['*' + existing.cell + ' = ' + init + ';'] };
+    }
+    const sym = this.makeCellSym(name, type, elemType);
+    this.declare(name, sym);
+    const alloc = '(' + this.cellPtrType(type) + ')mochi_alloc(sizeof(*' + sym.cell + '))';
+    if (opts.global) {
+      sym.globalCell = true;
+      this.structDefs.push('static ' + this.cellPtrType(type) + ' ' + sym.cell + ';');
+      return { sym, lines: [sym.cell + ' = ' + alloc + ';', '*' + sym.cell + ' = ' + init + ';'] };
+    }
+    return { sym, lines: [this.cellPtrType(type) + ' ' + sym.cell + ' = ' + alloc + ';',
+      '*' + sym.cell + ' = ' + init + ';'] };
+  }
+  /* Pra-pindai: nama bebas di fungsi bersarang mana pun (callback
+     queueMicrotask/then/catch/finally, closure, async fn yang membaca
+     global) harus jadi heap cell. Over-approx per nama: binding lain
+     bernama sama ikut cell, tetap benar secara semantik. */
+  scanCellNames(program) {
+    const names = new Set();
+    const patternNames = (n, out) => {
+      if (!n || typeof n !== 'object') return;
+      if (n.type === 'Identifier') out.add(n.name);
+      else if (n.type === 'ObjectPattern') n.properties.forEach(p => patternNames(p.value || p.argument, out));
+      else if (n.type === 'ArrayPattern') n.elements.forEach(e => patternNames(e, out));
+      else if (n.type === 'AssignmentPattern') patternNames(n.left, out);
+      else if (n.type === 'RestElement') patternNames(n.argument, out);
+    };
+    const collectDeclared = (n, out) => {
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(x => collectDeclared(x, out)); return; }
+      if (n.type === 'VariableDeclarator') patternNames(n.id, out);
+      if (n.type === 'FunctionDeclaration' && n.id) out.add(n.id.name);
+      if (n.type === 'ClassDeclaration' && n.id) out.add(n.id.name);
+      if (n.type === 'CatchClause' && n.param) patternNames(n.param, out);
+      Object.keys(n).forEach(k => { if (k !== 'loc') collectDeclared(n[k], out); });
+    };
+    const collectUsed = (n, out) => {
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(x => collectUsed(x, out)); return; }
+      if (n.type === 'Identifier') { out.add(n.name); return; }
+      if (n.type === 'MemberExpression') {
+        collectUsed(n.object, out);
+        if (n.computed) collectUsed(n.property, out);
+        return;
+      }
+      if (n.type === 'Property') {
+        if (n.computed) collectUsed(n.key, out);
+        collectUsed(n.value, out);
+        return;
+      }
+      if (n.type === 'VariableDeclarator') { collectUsed(n.init, out); return; }
+      if (n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression' ||
+          n.type === 'ArrowFunctionExpression') {
+        (n.params || []).forEach(p => {
+          if (p.type === 'AssignmentPattern') collectUsed(p.right, out);
+        });
+        collectUsed(n.body, out);
+        return;
+      }
+      if (n.type === 'ClassDeclaration' || n.type === 'ClassExpression') {
+        if (n.superClass) collectUsed(n.superClass, out);
+        collectUsed(n.body, out);
+        return;
+      }
+      if (n.type === 'MethodDefinition') { collectUsed(n.value, out); return; }
+      Object.keys(n).forEach(k => { if (k !== 'loc') collectUsed(n[k], out); });
+    };
+    const visit = (n) => {
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(visit); return; }
+      if (n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression' ||
+          n.type === 'ArrowFunctionExpression') {
+        const declared = new Set();
+        (n.params || []).forEach(p => patternNames(p, declared));
+        collectDeclared(n.body, declared);
+        const used = new Set();
+        collectUsed(n.body, used);
+        (n.params || []).forEach(p => {
+          if (p.type === 'AssignmentPattern') collectUsed(p.right, used);
+        });
+        for (const nm of used) if (!declared.has(nm)) names.add(nm);
+      }
+      Object.keys(n).forEach(k => { if (k !== 'loc') visit(n[k]); });
+    };
+    visit(program);
+    this.cellNames = names;
   }
 
   /* ---------- scope / symbols ---------- */
@@ -135,6 +287,7 @@ class CGen {
   /* ---------- expressions ---------- */
   generate(program) {
     const prog = program.type === 'Program' ? program : program;
+    this.scanCellNames(prog);
     // hoist function declarations so recursion & forward refs work
     const hoisted = new Map();
     for (const st of prog.body) {
@@ -196,6 +349,25 @@ class CGen {
       }
     }
 
+    // Binding top-level tertangkap: cell global dideklarasikan sebelum
+    // fungsi diemit supaya fungsi bisa membaca/menulis binding sama;
+    // alokasi+init tetap saat deklarasi dieksekusi di main.
+    for (const st of prog.body) {
+      if (st.type !== 'VariableDeclaration') continue;
+      for (const d of st.declarations) {
+        if (d.id.type !== 'Identifier' || !this.isCellName(d.id.name)) continue;
+        if (d.init && (d.init.type === 'ArrowFunctionExpression' ||
+            d.init.type === 'FunctionExpression')) continue;
+        if (this.lookup(d.id.name)) continue;
+        let t = d.init ? this.inferExprType(d.init) : 'double';
+        if (t === 'unknown' || t === 'void') t = 'double';
+        if (t === 'null') t = 'string';
+        const sym = this.makeCellSym(d.id.name, t, null);
+        sym.globalCell = true;
+        this.declare(d.id.name, sym);
+        this.structDefs.push('static ' + this.cellPtrType(t) + ' ' + sym.cell + ';');
+      }
+    }
     // emit helper funcs (printers) + structs + user functions
     const fnLines = [];
     for (const [name, fn] of hoisted) {
@@ -217,7 +389,8 @@ class CGen {
     if (this.fnPtrTypedefs.length) out += '\n' + this.fnPtrTypedefs.join('\n');
     const allFn = [...classLines, ...fnLines, ...(this.fnLines || [])];
     if (allFn.length) out += '\n' + allFn.join('\n');
-    out += '\nint main(void) {\n' + mainBody.join('\n') + '\n    mochi_run_microtasks();\n    return 0;\n}\n';
+    out += '\nint main(void) {\n' + mainBody.join('\n') +
+      '\n    mochi_run_microtasks();\n    return mochi_unhandled_rejections();\n}\n';
     this.popScope();
     return { code: out, warnings: this.warnings };
   }

@@ -166,7 +166,7 @@ Object.assign(CGen.prototype, {
       if (['then','catch','finally'].includes(prop) &&
           (objType === 'promise' || objType === 'unknown')) return 'promise';
       if (callee.object.type === 'Identifier' && callee.object.name === 'Promise' &&
-          ['resolve','reject','all','race','any'].includes(prop)) return 'promise';
+          ['resolve','reject','all','race','any','allSettled'].includes(prop)) return 'promise';
       if (objType === 'arr') {
         if (prop === 'push' || prop === 'pop' || prop === 'join' || prop === 'length') return 'int';
       }
@@ -462,6 +462,7 @@ Object.assign(CGen.prototype, {
     if (obj.type === 'arr' && prop === 'length') return { code: `((int)((${o})->len))`, type: 'int', pre };
     if (obj.type === 'string' && prop === 'length') { this.headers.add('string.h'); return { code: `((int)strlen(${o}))`, type: 'int', pre }; }
     if (obj.type === 'mochi_val' && prop === 'length') return { code: `((int)mochi_val_length(${o}))`, type: 'int', pre };
+    if (obj.type === 'mochi_val') return { code: `mochi_val_get(${o}, ${cStr(prop)})`, type: 'mochi_val', pre };
     if (typeof obj.type === 'string' && obj.type.startsWith('class:')) {
       const clsName = obj.type.slice(6);
       const fields = this.classes[clsName] ? this.classes[clsName].fields : {};
@@ -614,8 +615,15 @@ Object.assign(CGen.prototype, {
   },
   emitFunctionBody(node, sym) {
     this.pushScope();
-    sym.params.forEach((p) => this.declare(p.name, { cname: this.cName(p.name), type: p.type }));
     const body = [];
+    sym.params.forEach((p) => {
+      if (this.isCellName(p.name)) {
+        const decl = this.declareVarLines(p.name, p.type, null, this.cName(p.name), p.type);
+        for (const l of decl.lines) body.push('    ' + l);
+      } else {
+        this.declare(p.name, { cname: this.cName(p.name), type: p.type });
+      }
+    });
     this.ind++;
     if (node.body.type === 'BlockStatement') {
       for (const st of node.body.body) {
@@ -645,6 +653,29 @@ Object.assign(CGen.prototype, {
         const savedInd = this.ind; this.ind = 1;
         const stmts = exec.body.type === 'BlockStatement' ? exec.body.body
           : [{ type: 'ExpressionStatement', expression: exec.body }];
+        if (exec.async) {
+          // Executor async = async fn sendiri: throw me-reject promise
+          // async-nya (unhandled bila diabaikan), bukan promise ini.
+          const execPromise = '__exec_promise_' + (this.tmp++);
+          const capturedIn = [{ name: '__promise', cname: execPromise,
+            type: 'promise', cell: null, field: execPromise }];
+          if (exec.params[0]) capturedIn.push({ name: this.paramName(exec.params[0], 0),
+            cname: promVar, type: 'promise', cell: null,
+            field: promVar + '_resolve', resolver: 'promise_resolver' });
+          if (exec.params[1]) capturedIn.push({ name: this.paramName(exec.params[1], 1),
+            cname: promVar, type: 'promise', cell: null,
+            field: promVar + '_reject', resolver: 'promise_rejecter' });
+          pre.push('mochi_promise *' + execPromise + ' = mochi_promise_new();');
+          const segLines = this.emitAsyncSegment(stmts,
+            this.analyzeFunction(exec, promVar + '_exec'), capturedIn, 0,
+            { returnMode: 'break', declareFromCtx: false, promiseVar: execPromise });
+          pre.push('do {');
+          for (const l of segLines) pre.push(l.trim());
+          pre.push('} while (0);');
+          this.ind = savedInd;
+          this.popScope();
+          return { code: promVar, type: 'promise', pre };
+        }
         for (const st of stmts) {
           if (st.type === 'ReturnStatement') continue;
           if (st.type === 'ThrowStatement') {
@@ -796,9 +827,9 @@ Object.assign(CGen.prototype, {
     const m = node.callee;
     const isCb = (a) => a && (a.type === 'ArrowFunctionExpression' ||
       a.type === 'FunctionExpression' || a.type === 'Identifier');
-    // Promise.resolve/reject/all/race/any
+    // Promise.resolve/reject/all/race/any/allSettled
     if (!m.computed && m.object.type === 'Identifier' && m.object.name === 'Promise' &&
-        ['resolve','reject','all','race','any'].includes(m.property.name)) {
+        ['resolve','reject','all','race','any','allSettled'].includes(m.property.name)) {
       const prop = m.property.name;
       const a0 = node.arguments[0] ? this.emitExpr(node.arguments[0])
         : { code: '0', type: 'undefined', pre: [] };
@@ -819,7 +850,7 @@ Object.assign(CGen.prototype, {
         this.warnings.push('Promise.' + prop + ' atas non-array');
         arrCode = 'mochi_array_new()';
       }
-      return { code: 'mochi_promise_' + prop + '(' + arrCode + ')', type: 'promise', pre };
+      return { code: (prop === 'allSettled' ? 'mochi_promise_all_settled' : 'mochi_promise_' + prop) + '(' + arrCode + ')', type: 'promise', pre };
     }
     const obj = this.emitExpr(m.object);
     const pre = [...(obj.pre || [])];
@@ -1047,8 +1078,9 @@ Object.assign(CGen.prototype, {
     const code = `(fprintf(${stream}, ${cStr(fmt + '\n').replace(/\?\?/g, '?\\?')}${fargs.length ? ', ' + fargs.join(', ') : ''}))`;
     return { code, type: 'null', pre };
   },
-  /* Capture variabel lokal bebas callback (by-value ke ctx heap).
-     Mutasi variabel asal setelah antre tidak terlihat callback. */
+  /* Capture variabel lokal bebas callback: binding tertangkap adalah
+     heap cell, ctx membawa pointer cell yang sama (by-reference);
+     mutasi setelah antre terlihat callback dan sebaliknya. */
   callbackCaptures(cbs) {
     const declared = new Set();
     const collectDeclared = (n) => {
@@ -1091,9 +1123,16 @@ Object.assign(CGen.prototype, {
       if (declared.has(nm)) continue;
       const v = this.lookup(nm);
       if (!v || v.params || !v.cname || !v.type) continue;
-      if (typeof v.type === 'string' && (v.type.startsWith('classref:') ||
-          v.type === 'promise_resolver' || v.type === 'promise_rejecter')) continue;
-      captured.push({ name: nm, cname: v.cname, type: this.asyncNormType(v.type), elemType: v.elemType });
+      if (typeof v.type === 'string' && v.type.startsWith('classref:')) continue;
+      if (v.type === 'promise_resolver' || v.type === 'promise_rejecter') {
+        // resolve/reject dipanggil belakangan dari callback: tangkap
+        // pointer promise-nya ke ctx thunk.
+        captured.push({ name: nm, cname: this.cName(nm), type: 'promise',
+          cell: null, field: this.cName(nm) + '_' + v.cname,
+          src: v.cname, resolver: v.type });
+        continue;
+      }
+      captured.push(this.capturedFromSym(nm, v));
     }
     return captured;
   },
@@ -1105,14 +1144,14 @@ Object.assign(CGen.prototype, {
     const name = '__cb_' + (this.tmp++);
     const captured = this.callbackCaptures([cbF, cbR]);
     const ctxName = '__cb_ctx_' + (this.tmp++);
-    const fields = captured.map(c => '    ' + this.cTypeName(c.type) + ' ' + c.cname + ';');
+    const fields = captured.map(c => this.capturedFieldDecl(c));
     fields.push('    mochi_promise *__out;');
     this.structDefs.push('struct ' + ctxName + ' {\n' + fields.join('\n') + '\n};');
     this.structDefs.push('static void ' + name + '(void *__arg, mochi_val __value, int __rejected);');
     const bodyFor = (cb) => {
       const lines = [];
       this.pushScope();
-      for (const c of captured) this.declare(c.name, { cname: c.cname, type: c.type, elemType: c.elemType });
+      for (const c of captured) this.declareCaptured(c);
       if (cb.type === 'Identifier') {
         const s = this.lookup(cb.name);
         if (s && s.params) {
@@ -1137,8 +1176,8 @@ Object.assign(CGen.prototype, {
       const param = cb.params && cb.params[0];
       if (param && mode !== 'finally') {
         const nm = this.paramName(param, 0);
-        this.declare(nm, { cname: this.cName(nm), type: 'mochi_val' });
-        lines.push('    mochi_val ' + this.cName(nm) + ' = __value;');
+        const decl = this.declareVarLines(nm, 'mochi_val', null, '__value', 'mochi_val');
+        for (const l of decl.lines) lines.push('    ' + l);
       }
       const savedInd = this.ind;
       this.ind = 1;
@@ -1207,7 +1246,7 @@ Object.assign(CGen.prototype, {
         const capturedIn = captured.map(c => ({ ...c }));
         if (param && mode !== 'finally') {
           const nm = this.paramName(param, 0);
-          capturedIn.push({ name: nm, cname: this.cName(nm), type: 'mochi_val' });
+          capturedIn.push(this.capturedFromSym(nm, this.lookup(nm)));
         }
         capturedIn.push({ name: '__promise', cname: '__promise', type: 'promise' });
         const stmts = cb.body.type === 'BlockStatement' ? cb.body.body
@@ -1234,9 +1273,7 @@ Object.assign(CGen.prototype, {
     };
     const lines = [];
     lines.push('    struct ' + ctxName + ' *__ctx = (struct ' + ctxName + ' *)__arg;');
-    for (const c of captured) {
-      lines.push('    ' + this.cTypeName(c.type) + ' ' + c.cname + ' = __ctx->' + c.cname + ';');
-    }
+    lines.push(...this.capturedDeclLines(captured));
     if (mode === 'finally') {
       lines.push(...bodyFor(cbF));
     } else if (cbF && cbR) {
@@ -1269,7 +1306,7 @@ Object.assign(CGen.prototype, {
     pre = pre || [];
     pre.push('struct ' + thunk.ctxName + ' *' + ctxVar + ' = (struct ' + thunk.ctxName +
       ' *)mochi_alloc(sizeof(struct ' + thunk.ctxName + '));');
-    for (const c of thunk.captured) pre.push(ctxVar + '->' + c.cname + ' = ' + c.cname + ';');
+    for (const c of thunk.captured) pre.push(this.capturedCopyLine(c, ctxVar));
     pre.push('mochi_promise *' + outVar + ' = mochi_promise_new();');
     pre.push(ctxVar + '->__out = ' + outVar + ';');
     if (sourceCode) pre.push('mochi_promise_then(' + sourceCode + ', ' + thunk.name + ', ' + ctxVar + ');');
@@ -1303,11 +1340,20 @@ Object.assign(CGen.prototype, {
     };
     const top = this.scopes[this.scopes.length - 1];
     const saved = [];
+    const paramCellLines = [];
     const bind = (paramNode, cname, type) => {
       if (!paramNode) return;
       const nm = this.paramName(paramNode, 0);
       saved.push([nm, top.has(nm) ? top.get(nm) : undefined]);
-      top.set(nm, { cname, type });
+      if (this.isCellName(nm)) {
+        const sym = this.makeCellSym(nm, type, null);
+        top.set(nm, sym);
+        paramCellLines.push(this.cellPtrType(type) + ' ' + sym.cell +
+          ' = (' + this.cellPtrType(type) + ')mochi_alloc(sizeof(*' + sym.cell + '));');
+        paramCellLines.push('*' + sym.cell + ' = ' + this.coerce(cname, type, type) + ';');
+      } else {
+        top.set(nm, { cname, type });
+      }
     };
     const unbind = () => { for (const [nm, v] of saved) { if (v === undefined) top.delete(nm); else top.set(nm, v); } };
     // Badan callback dievaluasi di dalam loop: pre-lines + statement block
@@ -1334,6 +1380,7 @@ Object.assign(CGen.prototype, {
     const loop = (bodyLines) => {
       pre.push('for (size_t ' + idx + ' = 0; ' + idx + ' < (' + o + ')->len; ' + idx + '++) {');
       pre.push('    ' + elemDecl());
+      for (const l of paramCellLines) pre.push('    ' + l);
       for (const l of bodyLines) pre.push('    ' + l);
       pre.push('}');
     };

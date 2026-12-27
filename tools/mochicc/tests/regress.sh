@@ -15,7 +15,10 @@ for s in lib/default/examples/hello.js lib/default/examples/math.js \
   tests/examples/destructuring.js tests/examples/template.js \
   tests/examples/array_methods.js tests/examples/array_methods_typed.js \
   tests/examples/async_microtask.js tests/examples/async_nested.js \
-  tests/examples/promise_chain.js tests/examples/async_try.js; do
+  tests/examples/promise_chain.js tests/examples/async_try.js \
+  tests/examples/capture_ref.js tests/examples/async_finally.js \
+  tests/examples/promise_allsettled.js tests/examples/await_loop_test.js \
+  tests/examples/unhandled_rejection.js; do
   for mode in "" "--aot"; do
     if node bin/mcc.js $mode "$s" --emit-c >/dev/null 2>&1; then
       pass=$((pass+1)); echo "ok   $s $mode"
@@ -30,16 +33,45 @@ if command -v gcc >/dev/null && command -v node >/dev/null; then
   tmp=$(mktemp -d)
   for s in tests/examples/array_methods.js tests/examples/array_methods_typed.js \
     tests/examples/async_await.js tests/examples/async_microtask.js \
-    tests/examples/async_nested.js tests/examples/promise_chain.js tests/examples/async_try.js; do
+    tests/examples/async_nested.js tests/examples/promise_chain.js tests/examples/async_try.js \
+    tests/examples/capture_ref.js tests/examples/async_finally.js \
+    tests/examples/promise_allsettled.js tests/examples/await_loop_test.js; do
     for mode in "" "--aot"; do
       if node bin/mcc.js $mode "$s" --emit-c > "$tmp/out.c" 2>/dev/null &&
          gcc -I lib/default/runtime "$tmp/out.c" -o "$tmp/out" -lm 2>/dev/null &&
-         [ "$(node "$s")" = "$("$tmp/out")" ]; then
+         [ "$(node "$s")" = "$(timeout 10 "$tmp/out")" ]; then
         pass=$((pass+1)); echo "run-ok   $s $mode"
       else
         fail=$((fail+1)); echo "RUN-FAIL $s $mode"
       fi
     done
+  done
+  # Unhandled rejection: stdout tetap jalan, stderr lapor, exit 1.
+  # Promise tertangani (promise_chain): exit 0, tanpa laporan.
+  for mode in "" "--aot"; do
+    if node bin/mcc.js $mode tests/examples/unhandled_rejection.js --emit-c > "$tmp/out.c" 2>/dev/null &&
+       gcc -I lib/default/runtime "$tmp/out.c" -o "$tmp/out" -lm 2>/dev/null; then
+      timeout 10 "$tmp/out" > "$tmp/stdout.txt" 2> "$tmp/stderr.txt"; rc=$?
+      if [ "$rc" -eq 1 ] && grep -q "micro jalan" "$tmp/stdout.txt" &&
+         grep -q "UnhandledPromiseRejection: tidak tertangani" "$tmp/stderr.txt"; then
+        pass=$((pass+1)); echo "unhandled-ok   $mode"
+      else
+        fail=$((fail+1)); echo "UNHANDLED-FAIL $mode rc=$rc"
+      fi
+    else
+      fail=$((fail+1)); echo "UNHANDLED-FAIL $mode emit/gcc"
+    fi
+    if node bin/mcc.js $mode tests/examples/promise_chain.js --emit-c > "$tmp/out.c" 2>/dev/null &&
+       gcc -I lib/default/runtime "$tmp/out.c" -o "$tmp/out" -lm 2>/dev/null; then
+      timeout 10 "$tmp/out" > "$tmp/stdout.txt" 2> "$tmp/stderr.txt"; rc=$?
+      if [ "$rc" -eq 0 ] && ! grep -q "UnhandledPromiseRejection" "$tmp/stderr.txt"; then
+        pass=$((pass+1)); echo "handled-ok   $mode"
+      else
+        fail=$((fail+1)); echo "HANDLED-FAIL $mode rc=$rc"
+      fi
+    else
+      fail=$((fail+1)); echo "HANDLED-FAIL $mode emit/gcc"
+    fi
   done
   rm -rf "$tmp"
   echo "total pass=$pass fail=$fail"
