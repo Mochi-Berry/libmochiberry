@@ -25,6 +25,28 @@ QJS_      →  MBJS_             (build options, env vars)
 quickjs   →  mbjs              (files, docs, module specifiers)
 ```
 
+## Peta Modul: @mochi × Native × Alat
+
+Tiga kelompok, jangan dicampur:
+
+| Kelompok | Lokasi | Isi |
+|---|---|---|
+| Modul `@mochi` (shim JS gaya `node:`) | `modules/@mochi/` | express, mochibuffer, mochievents, mochifetch, mochiglobals, mochihttp/https, mochinet, mochios, mochipath, mochistream, mochitimers, mochiurl, mochiutil, mochiworker_threads, dll. Nama paket `@mochi/<nama>`. |
+| Modul native (C, `.so`/`.dll`) | `mochi_modules/` | mochicrypto, mochifs, mochiossil, mochitls, keluarga mochinode, mochiws, mochizlib, dynalib, libwasmyberry, dll. Simbol `MBJS_*` diambil dari host `mbjs` saat `dlopen`. |
+| Alat (CLI di atas modul) | `tools/` | `mochi-cli` (dispatcher), `cmochicode` + `cmochicode-aot` (compiler JS→C99, awalan C), `takegawa` (package manager), `kori` (dialek TS/JS statis). |
+
+Gabungan ala opencode/npx — modul jadi library, alat jadi CLI, satu perintah:
+
+```bash
+npx @mochi/cli <alat>        # Node: ide | takegawa | cmochicode | kori
+mbjs tools/mochi-cli/bin/mochi.js <alat>   # MBJS langsung
+takegawa run <alat>          # npx-nya MochiBerry
+```
+
+Native module di Linux/macOS: host `mbjs` mengekspor API `MBJS_*`
+(visibility default via `MBJS_EXTERN` + `-rdynamic`/`-export_dynamic`),
+dicek CI di `tests/check-host-exports.sh` dan `.github/workflows/modules.yml`.
+
 ## Table of Contents
 
 - [Overview](#overview)

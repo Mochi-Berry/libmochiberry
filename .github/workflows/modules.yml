@@ -1,0 +1,79 @@
+name: Modules & Tools
+
+on:
+  push:
+    branches: ["versi-berry*", main]
+    paths:
+      - "modules/@mochi/**"
+      - "mochi_modules/**"
+      - "tools/mochi-cli/**"
+      - "tools/cmochicode/**"
+      - "tools/cmochicode-aot/**"
+      - "mbjs.h"
+      - "Makefile"
+      - "CMakeLists.txt"
+      - "tests/check-host-exports.sh"
+      - ".github/workflows/modules.yml"
+  pull_request:
+    paths:
+      - "modules/@mochi/**"
+      - "mochi_modules/**"
+      - "tools/**"
+      - "mbjs.h"
+
+jobs:
+  host-exports:
+    name: Host MBJS_* exports + native module load
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build mbjs (CMake)
+        run: |
+          cmake -S . -B build-ci -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-ci --target mbjs_exe -j4
+      - name: Check MBJS_* visibility in .dynsym
+        run: bash tests/check-host-exports.sh build-ci/mbjs
+      - name: Build + load native C module (fib.so)
+        run: |
+          gcc -shared -fPIC -DMBJS_NG_MODULE_BUILD -I. -o /tmp/fib.so examples/fib.c
+          out=$(./build-ci/mbjs -e 'import("/tmp/fib.so").then(m=>console.log("fib10="+m.fib(10)))')
+          echo "$out"
+          test "$out" = "fib10=55"
+
+  mochi-cli:
+    name: "@mochi/cli dispatcher"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: mochi --help + unknown tool rejected
+        run: |
+          node tools/mochi-cli/bin/mochi.js --help
+          ! node tools/mochi-cli/bin/mochi.js alat-tidak-ada
+
+  module-tree:
+    name: Module tree sanity (@mochi / native / tools)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Every @mochi module has package.json named @mochi/*
+        run: |
+          fail=0
+          for d in modules/@mochi/*/; do
+            name=$(basename "$d")
+            [ "$name" = "README.md" ] && continue
+            if [ ! -f "$d/package.json" ]; then echo "missing $d/package.json"; fail=1; continue; fi
+            grep -q "\"name\": \"@mochi/$name\"" "$d/package.json" \
+              || { echo "name mismatch in $d/package.json"; fail=1; }
+          done
+          exit $fail
+      - name: Native modules and tools present
+        run: |
+          test -d mochi_modules/mochizlib
+          test -d tools/cmochicode
+          test -d tools/cmochicode-aot
+          test -d tools/takegawa
+          test -d tools/kori
+          ls modules/@mochi mochi_modules tools
