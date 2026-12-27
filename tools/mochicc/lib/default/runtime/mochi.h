@@ -385,6 +385,7 @@ static inline void mochi_queue_microtask(mochi_microtask_fn fn, void *arg) {
     if (mochi_mt_tail) mochi_mt_tail->next = job; else mochi_mt_head = job;
     mochi_mt_tail = job;
 }
+static inline void mochi_check_unhandled(void);
 static inline void mochi_run_microtasks(void) {
     while (mochi_mt_head) {
         mochi_microtask *job = mochi_mt_head;
@@ -392,6 +393,7 @@ static inline void mochi_run_microtasks(void) {
         if (!mochi_mt_head) mochi_mt_tail = NULL;
         job->fn(job->arg);
     }
+    mochi_check_unhandled();
 }
 
 
@@ -412,7 +414,11 @@ struct mochi_promise {
     mochi_val value;
     mochi_reaction *head;
     mochi_reaction *tail;
+    int handled;   /* reaction terpasang (sinkron, saat then/catch/finally) */
+    int reported;  /* unhandled rejection sudah dilaporkan */
+    struct mochi_promise *next_all;
 };
+static mochi_promise *mochi_all_promises = NULL;
 typedef struct mochi_reaction_job {
     mochi_promise_fn fn;
     void *ctx;
@@ -431,7 +437,9 @@ static inline void mochi_promise_queue(mochi_promise_fn fn, void *ctx, mochi_val
 }
 static inline mochi_promise *mochi_promise_new(void) {
     mochi_promise *p = (mochi_promise *)mochi_alloc(sizeof(mochi_promise));
-    if (p) { p->state = 0; p->value = mochi_undef(); p->head = NULL; p->tail = NULL; }
+    if (p) { p->state = 0; p->value = mochi_undef(); p->head = NULL; p->tail = NULL;
+             p->handled = 0; p->reported = 0;
+             p->next_all = mochi_all_promises; mochi_all_promises = p; }
     return p;
 }
 static inline void mochi_promise_settle(mochi_promise *p, mochi_val value, int rejected) {
@@ -451,6 +459,7 @@ static inline void mochi_promise_adopt(void *ctx, mochi_val value, int rejected)
 }
 static inline void mochi_promise_then(mochi_promise *p, mochi_promise_fn fn, void *ctx) {
     if (!p) { mochi_promise_queue(fn, ctx, mochi_undef(), 0); return; }
+    p->handled = 1; /* sinkron saat reaction dipasang, bukan saat jalan */
     if (p->state != 0) { mochi_promise_queue(fn, ctx, p->value, p->state == 2); return; }
     mochi_reaction *r = (mochi_reaction *)mochi_alloc(sizeof(mochi_reaction));
     if (!r) return;
@@ -571,6 +580,76 @@ static inline mochi_promise *mochi_promise_any(mochi_array *inputs) {
         mochi_promise_then(mochi_promise_resolved(inputs->items[i]), mochi_any_react, any);
     return out;
 }
+/* Unhandled rejection: dicek sekali setelah antrean microtask kosong
+   total (checkpoint). Promise rejected tanpa reaction terpasang sampai
+   titik itu dilaporkan ke stderr dan program berhenti nonzero, meniru
+   mode throw Node. Handler yang dipasang di microtask mana pun sebelum
+   checkpoint membuat handled=1 sehingga tidak dilaporkan. */
+static inline void mochi_check_unhandled(void) {
+    for (mochi_promise *p = mochi_all_promises; p; p = p->next_all) {
+        if (p->state == 2 && !p->handled && !p->reported) {
+            p->reported = 1;
+            fprintf(stderr, "UnhandledPromiseRejection: %s\n", mochi_val_str(p->value));
+            exit(1);
+        }
+    }
+}
+
+/* Promise.allSettled: satu reaction dua callback (fn menerima flag
+   rejected) per elemen, hasil ditulis per indeks input, promise hasil
+   tidak pernah reject karena elemen. Elemen sparse terwakili undef
+   sehingga fulfilled undefined. */
+typedef struct mochi_settled {
+    int magic; /* 0x5e771ed */
+    const char *status;
+    mochi_val value;
+    mochi_val reason;
+} mochi_settled;
+static inline mochi_val mochi_settled_get(mochi_val x, const char *prop) {
+    if (x.kind != MOCHI_OBJ || !x.v.obj) return mochi_undef();
+    mochi_settled *st = (mochi_settled *)x.v.obj;
+    if (st->magic != 0x5e771ed) return mochi_undef();
+    if (strcmp(prop, "status") == 0) return mochi_str(st->status);
+    if (strcmp(prop, "value") == 0) return st->value;
+    if (strcmp(prop, "reason") == 0) return st->reason;
+    return mochi_undef();
+}
+typedef struct mochi_settled_ctx { mochi_promise *out; mochi_array *results; int remaining; } mochi_settled_ctx;
+typedef struct mochi_settled_item { mochi_settled_ctx *all; int index; } mochi_settled_item;
+static inline void mochi_settled_react(void *ctx, mochi_val value, int rejected) {
+    mochi_settled_item *item = (mochi_settled_item *)ctx;
+    mochi_settled *st = (mochi_settled *)mochi_alloc(sizeof(mochi_settled));
+    st->magic = 0x5e771ed;
+    st->status = rejected ? "rejected" : "fulfilled";
+    st->value = rejected ? mochi_undef() : value;
+    st->reason = rejected ? value : mochi_undef();
+    mochi_array_set(item->all->results, item->index, mochi_obj_box(st));
+    if (--item->all->remaining == 0)
+        mochi_promise_resolve(item->all->out, mochi_arr_box(item->all->results));
+}
+static inline mochi_promise *mochi_promise_allSettled(mochi_array *inputs) {
+    mochi_promise *out = mochi_promise_new();
+    if (!inputs || inputs->len == 0) {
+        mochi_promise_resolve(out, mochi_arr_box(mochi_array_new()));
+        return out;
+    }
+    mochi_settled_ctx *all = (mochi_settled_ctx *)mochi_alloc(sizeof(mochi_settled_ctx));
+    all->out = out; all->results = mochi_array_new(); all->remaining = (int)inputs->len;
+    for (size_t i = 0; i < inputs->len; i++) mochi_array_push(all->results, mochi_undef());
+    for (size_t i = 0; i < inputs->len; i++) {
+        mochi_settled_item *item = (mochi_settled_item *)mochi_alloc(sizeof(mochi_settled_item));
+        item->all = all; item->index = (int)i;
+        /* attach sinkron sebelum return, termasuk yang sudah rejected */
+        mochi_promise_then(mochi_promise_resolved(inputs->items[i]), mochi_settled_react, item);
+    }
+    return out;
+}
+static inline mochi_promise *mochi_promise_allSettled_val(mochi_val v) {
+    if (v.kind != MOCHI_ARR)
+        return mochi_promise_rejected(mochi_str("TypeError: Promise.allSettled argument is not iterable"));
+    return mochi_promise_allSettled(v.v.arr);
+}
+
 /* finally: setelah cb (dan promise hasil cb) selesai, state asal diteruskan;
    cb yang reject mengganti state jadi rejected. */
 typedef struct mochi_finally_ctx {

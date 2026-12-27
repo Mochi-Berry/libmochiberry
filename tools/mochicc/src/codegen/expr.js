@@ -462,6 +462,8 @@ Object.assign(CGen.prototype, {
     if (obj.type === 'arr' && prop === 'length') return { code: `((int)((${o})->len))`, type: 'int', pre };
     if (obj.type === 'string' && prop === 'length') { this.headers.add('string.h'); return { code: `((int)strlen(${o}))`, type: 'int', pre }; }
     if (obj.type === 'mochi_val' && prop === 'length') return { code: `((int)mochi_val_length(${o}))`, type: 'int', pre };
+    if (obj.type === 'mochi_val' && ['status','value','reason'].includes(prop))
+      return { code: `mochi_settled_get(${o}, "${prop}")`, type: 'mochi_val', pre };
     if (typeof obj.type === 'string' && obj.type.startsWith('class:')) {
       const clsName = obj.type.slice(6);
       const fields = this.classes[clsName] ? this.classes[clsName].fields : {};
@@ -519,7 +521,11 @@ Object.assign(CGen.prototype, {
     const pre = [`mochi_array *${arr} = mochi_array_new();`];
     let elemType = null;
     for (const el of node.elements) {
-      if (!el) continue;
+      if (!el) { /* hole sparse: slot tetap ada sebagai undefined */
+        pre.push(`mochi_array_push(${arr}, mochi_undef());`);
+        if (elemType === null) elemType = 'mochi_val';
+        continue;
+      }
       const e = this.emitExpr(el);
       pre.push(...(e.pre || []));
       const val = this.box(e.code, e.type);
@@ -798,7 +804,7 @@ Object.assign(CGen.prototype, {
       a.type === 'FunctionExpression' || a.type === 'Identifier');
     // Promise.resolve/reject/all/race/any
     if (!m.computed && m.object.type === 'Identifier' && m.object.name === 'Promise' &&
-        ['resolve','reject','all','race','any'].includes(m.property.name)) {
+        ['resolve','reject','all','race','any','allSettled'].includes(m.property.name)) {
       const prop = m.property.name;
       const a0 = node.arguments[0] ? this.emitExpr(node.arguments[0])
         : { code: '0', type: 'undefined', pre: [] };
@@ -809,6 +815,13 @@ Object.assign(CGen.prototype, {
       }
       if (prop === 'reject') {
         return { code: 'mochi_promise_rejected(' + this.box(a0.code, a0.type) + ')', type: 'promise', pre };
+      }
+      if (prop === 'allSettled' && a0.type === 'mochi_val') {
+        return { code: 'mochi_promise_allSettled_val(' + a0.code + ')', type: 'promise', pre };
+      }
+      if (prop === 'allSettled' && a0.type !== 'arr') {
+        /* non-iterable: rejection promise hasil, bukan throw sinkron */
+        return { code: 'mochi_promise_rejected(mochi_str("TypeError: Promise.allSettled argument is not iterable"))', type: 'promise', pre };
       }
       let arrCode = a0.code;
       if (a0.type === 'mochi_val') {
