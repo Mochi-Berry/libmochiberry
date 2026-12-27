@@ -95,8 +95,10 @@ Object.assign(CGen.prototype, {
     if (!sawRet && fn.body.type !== 'BlockStatement') { ret = this.inferExprType(fn.body); sawRet = true; }
     if (!sawRet) ret = 'void';
     if (ret === 'unknown') ret = 'double';
+    const valueType = ret;
+    if (fn.async) ret = 'promise';
 
-    return { cname, type: ret, params: fn.params.map((p, i) => ({ name: this.paramName(p, i), type: paramTypes[i], def: this.paramDefault(p) })), node: fn };
+    return { cname, type: ret, valueType, async: !!fn.async, params: fn.params.map((p, i) => ({ name: this.paramName(p, i), type: paramTypes[i], def: this.paramDefault(p) })), node: fn };
   },
   inferExprType(node) {
     if (!node) return 'void';
@@ -140,7 +142,9 @@ Object.assign(CGen.prototype, {
       case 'AssignmentExpression': return this.inferExprType(node.right);
       case 'SequenceExpression': return this.inferExprType(node.expressions[node.expressions.length - 1]);
       case 'TemplateLiteral': return 'string';
-      case 'NewExpression': return 'unknown';
+      case 'NewExpression':
+        return node.callee.type === 'Identifier' && node.callee.name === 'Promise' ? 'promise' : 'unknown';
+      case 'AwaitExpression': return 'mochi_val';
       case 'ThisExpression': return this.currentThis ? this.currentThis.type : 'unknown';
       default: return 'unknown';
     }
@@ -159,6 +163,10 @@ Object.assign(CGen.prototype, {
     if (callee.type === 'MemberExpression') {
       const objType = this.inferExprType(callee.object);
       const prop = callee.computed ? null : callee.property.name;
+      if (['then','catch','finally'].includes(prop) &&
+          (objType === 'promise' || objType === 'unknown')) return 'promise';
+      if (callee.object.type === 'Identifier' && callee.object.name === 'Promise' &&
+          ['resolve','reject','all','race','any'].includes(prop)) return 'promise';
       if (objType === 'arr') {
         if (prop === 'push' || prop === 'pop' || prop === 'join' || prop === 'length') return 'int';
       }
@@ -224,8 +232,10 @@ Object.assign(CGen.prototype, {
       }
       case 'NewExpression': return this.emitNew(node);
       case 'AwaitExpression': {
-        this.warnings.push('await not supported');
-        return this.emitExpr(node.argument);
+        this.warnings.push('await di luar segment async: nilai promise saat ini dipakai');
+        const a = this.emitExpr(node.argument);
+        if (a.type === 'promise') return { code: '(' + a.code + ')->value', type: 'mochi_val', pre: a.pre || [] };
+        return a;
       }
       case 'ParenthesizedExpression': return this.emitExpr(node.expression);
       default:
@@ -440,6 +450,9 @@ Object.assign(CGen.prototype, {
         this.headers.add('string.h');
         return { code: `mochi_char_at(${o}, ${this.toInt(idx.code, idx.type)})`, type: 'string', pre };
       }
+      if (obj.type === 'mochi_val') {
+        return { code: `mochi_array_get((${o}).v.arr, ${this.toInt(idx.code, idx.type)})`, type: 'mochi_val', pre };
+      }
       // generic object computed access -> unknown
       this.warnings.push('computed member access on non-array/string');
       return { code: `${o}->__get__`, type: 'unknown', pre };
@@ -580,16 +593,18 @@ Object.assign(CGen.prototype, {
     return { code, type: 'string', pre: [] };
   },
   emitFunctionExpr(node) {
-    const name = node.id ? node.id.name : ('fn_' + (this.fnCounter++));
+    const name = node.id ? node.id.name : (this.pendingFnName || ('fn_' + (this.fnCounter++)));
     const cname = this.cName(name);
-    const sym = this.analyzeFunction(node, cname);
+    const existing = this.lookup(name);
+    const sym = existing && existing.preRegisteredNode === node
+      ? existing : this.analyzeFunction(node, cname);
     this.declare(name, sym);
     // generate a static function
     const params = sym.params.map((p) => `${this.cTypeName(p.type)} ${this.cName(p.name)}`).join(', ');
-    const body = this.emitFunctionBody(node, sym);
-    const fnName = cname + '_impl';
+    const body = node.async ? this.emitAsyncFunctionBody(node, sym) : this.emitFunctionBody(node, sym);
+    const fnName = sym.cname.endsWith('_impl') ? sym.cname : cname + '_impl';
     this.fnLines = this.fnLines || [];
-    this.fnLines.push(`static ${this.cTypeName(sym.type)} ${fnName}(${params}) {\n${body.join('\n')}\n}`);
+    this.fnLines.push(`static ${this.cTypeName(sym.type)} ${fnName}(${params || 'void'}) {\n${body.join('\n')}\n}`);
     // function pointer typedef
     const tname = 'fnptr_' + (this.fnPtrCounter++);
     this.fnPtrTypedefs.push(`typedef ${this.cTypeName(sym.type)} (*${tname})(${params});`);
@@ -617,6 +632,36 @@ Object.assign(CGen.prototype, {
     return body;
   },
   emitNew(node) {
+    if (node.callee.type === 'Identifier' && node.callee.name === 'Promise') {
+      const promVar = '__prom_' + (this.tmp++);
+      const pre = ['mochi_promise *' + promVar + ' = mochi_promise_new();'];
+      const exec = node.arguments[0];
+      if (exec && (exec.type === 'ArrowFunctionExpression' || exec.type === 'FunctionExpression')) {
+        this.pushScope();
+        if (exec.params[0]) this.declare(this.paramName(exec.params[0], 0),
+          { cname: promVar, type: 'promise_resolver' });
+        if (exec.params[1]) this.declare(this.paramName(exec.params[1], 1),
+          { cname: promVar, type: 'promise_rejecter' });
+        const savedInd = this.ind; this.ind = 1;
+        const stmts = exec.body.type === 'BlockStatement' ? exec.body.body
+          : [{ type: 'ExpressionStatement', expression: exec.body }];
+        for (const st of stmts) {
+          if (st.type === 'ReturnStatement') continue;
+          if (st.type === 'ThrowStatement') {
+            const e = this.emitExpr(st.argument);
+            for (const l of (e.pre || [])) pre.push(l.trim());
+            pre.push('mochi_promise_reject(' + promVar + ', ' + this.box(e.code, e.type) + ');');
+            continue;
+          }
+          for (const l of this.emitStmt(st)) pre.push(l.trim());
+        }
+        this.ind = savedInd;
+        this.popScope();
+      } else {
+        this.warnings.push('new Promise executor bukan fungsi inline');
+      }
+      return { code: promVar, type: 'promise', pre };
+    }
     if (node.callee.type === 'Identifier' && (node.callee.name === 'Array' || node.callee.name === 'Object')) {
       if (node.callee.name === 'Array') {
         const arr = this.temp('arr');
@@ -655,8 +700,19 @@ Object.assign(CGen.prototype, {
     if (callee.type === 'Identifier') {
       const name = callee.name;
       if (name === 'queueMicrotask' && node.arguments[0] &&
-          (node.arguments[0].type === 'ArrowFunctionExpression' || node.arguments[0].type === 'FunctionExpression')) {
+          (node.arguments[0].type === 'ArrowFunctionExpression' ||
+           node.arguments[0].type === 'FunctionExpression' ||
+           node.arguments[0].type === 'Identifier')) {
         return this.emitMicrotaskCallback(node.arguments[0], null);
+      }
+      const resolverSym = this.lookup(name);
+      if (resolverSym && (resolverSym.type === 'promise_resolver' ||
+          resolverSym.type === 'promise_rejecter')) {
+        const a = node.arguments[0] ? this.emitExpr(node.arguments[0])
+          : { code: '0', type: 'undefined', pre: [] };
+        const fn = resolverSym.type === 'promise_resolver' ? 'mochi_promise_resolve' : 'mochi_promise_reject';
+        return { code: '(' + fn + '(' + resolverSym.cname + ', ' +
+          this.box(a.code, a.type) + '), 0)', type: 'null', pre: a.pre || [] };
       }
       const args = node.arguments.map(a => this.emitExpr(a));
       const pre = args.reduce((acc, a) => acc.concat(a.pre || []), []);
@@ -738,27 +794,46 @@ Object.assign(CGen.prototype, {
   },
   emitMemberCall(node) {
     const m = node.callee;
-    // Promise.resolve(v).then(cb) -> microtask FIFO, cb menerima v
-    if (!m.computed && m.property.name === 'then' &&
-        m.object.type === 'CallExpression' &&
-        m.object.callee.type === 'MemberExpression' && !m.object.callee.computed &&
-        m.object.callee.object.type === 'Identifier' && m.object.callee.object.name === 'Promise' &&
-        m.object.callee.property.name === 'resolve' &&
-        node.arguments[0] &&
-        (node.arguments[0].type === 'ArrowFunctionExpression' || node.arguments[0].type === 'FunctionExpression')) {
-      const value = m.object.arguments[0] ? this.emitExpr(m.object.arguments[0])
+    const isCb = (a) => a && (a.type === 'ArrowFunctionExpression' ||
+      a.type === 'FunctionExpression' || a.type === 'Identifier');
+    // Promise.resolve/reject/all/race/any
+    if (!m.computed && m.object.type === 'Identifier' && m.object.name === 'Promise' &&
+        ['resolve','reject','all','race','any'].includes(m.property.name)) {
+      const prop = m.property.name;
+      const a0 = node.arguments[0] ? this.emitExpr(node.arguments[0])
         : { code: '0', type: 'undefined', pre: [] };
-      return this.emitMicrotaskCallback(node.arguments[0], value);
-    }
-    // Promise.resolve(v) sendiri -> nilai terbungkus
-    if (!m.computed && m.property.name === 'resolve' &&
-        m.object.type === 'Identifier' && m.object.name === 'Promise') {
-      const v = node.arguments[0] ? this.emitExpr(node.arguments[0])
-        : { code: '0', type: 'undefined', pre: [] };
-      return { code: this.box(v.code, v.type), type: 'mochi_val', pre: v.pre || [] };
+      const pre = [...(a0.pre || [])];
+      if (prop === 'resolve') {
+        if (a0.type === 'promise') return { code: a0.code, type: 'promise', pre };
+        return { code: 'mochi_promise_resolved(' + this.box(a0.code, a0.type) + ')', type: 'promise', pre };
+      }
+      if (prop === 'reject') {
+        return { code: 'mochi_promise_rejected(' + this.box(a0.code, a0.type) + ')', type: 'promise', pre };
+      }
+      let arrCode = a0.code;
+      if (a0.type === 'mochi_val') {
+        const t = this.temp('promarr');
+        pre.push('mochi_array *' + t + ' = ' + a0.code + '.kind == MOCHI_ARR ? ' + a0.code + '.v.arr : mochi_array_new();');
+        arrCode = t;
+      } else if (a0.type !== 'arr') {
+        this.warnings.push('Promise.' + prop + ' atas non-array');
+        arrCode = 'mochi_array_new()';
+      }
+      return { code: 'mochi_promise_' + prop + '(' + arrCode + ')', type: 'promise', pre };
     }
     const obj = this.emitExpr(m.object);
     const pre = [...(obj.pre || [])];
+    // promise.then/catch/finally: rantai, capture lokal, return diteruskan
+    if (!m.computed && ['then','catch','finally'].includes(m.property.name) &&
+        (obj.type === 'promise' || obj.type === 'mochi_val')) {
+      const src = obj.type === 'promise' ? obj.code
+        : 'mochi_promise_resolved(' + obj.code + ')';
+      const cb0 = isCb(node.arguments[0]) ? node.arguments[0] : null;
+      const cb1 = isCb(node.arguments[1]) ? node.arguments[1] : null;
+      if (m.property.name === 'then') return this.emitPromiseCallback(src, cb0, cb1, 'then', pre);
+      if (m.property.name === 'catch') return this.emitPromiseCallback(src, null, cb0, 'then', pre);
+      return this.emitPromiseCallback(src, cb0, null, 'finally', pre);
+    }
     // array methods dengan callback: inline, jangan emit arrow jadi fn dulu
     if (obj.type === 'arr' && !m.computed &&
         ['map','filter','reduce','find','forEach','some','every'].includes(m.property.name) &&
@@ -806,6 +881,9 @@ Object.assign(CGen.prototype, {
       }
     }
 
+    if (obj.type === 'mochi_val' && prop === 'join') {
+      return { code: `mochi_array_join((${o}).v.arr, ${this.toStr(arg(0).code, arg(0).type)})`, type: 'string', pre };
+    }
     if (obj.type === 'string' || (obj.type === 'mochi_val' &&
         ['toUpperCase','toLowerCase','charAt','substring','substr','indexOf','trim','endsWith','slice','replace','split','includes','startsWith'].includes(prop))) {
       const s = obj.type === 'mochi_val' ? `mochi_val_str(${o})` : o;
@@ -969,43 +1047,243 @@ Object.assign(CGen.prototype, {
     const code = `(fprintf(${stream}, ${cStr(fmt + '\n').replace(/\?\?/g, '?\\?')}${fargs.length ? ', ' + fargs.join(', ') : ''}))`;
     return { code, type: 'null', pre };
   },
-  /* Callback -> thunk microtask. Tanpa capture lokal (fungsi/global saja);
-     param pertama menerima nilai Promise.resolve bila ada. */
-  emitMicrotaskCallback(cb, value) {
-    const name = '__mt_' + (this.tmp++);
-    const pre = [];
-    let argCode = 'NULL';
-    if (value) {
-      const box = this.temp('mtval');
-      pre.push(...(value.pre || []));
-      pre.push('mochi_val *' + box + ' = (mochi_val *)mochi_alloc(sizeof(mochi_val));');
-      pre.push('*' + box + ' = ' + this.box(value.code, value.type) + ';');
-      argCode = box;
-    }
-    const lines = [];
-    this.pushScope();
-    const param = cb.params && cb.params[0];
-    if (param) {
-      const nm = this.paramName(param, 0);
-      this.declare(nm, { cname: this.cName(nm), type: 'mochi_val' });
-      lines.push('    mochi_val ' + this.cName(nm) + ' = __arg ? *(mochi_val *)__arg : mochi_undef();');
-    }
-    const savedInd = this.ind;
-    this.ind = 1;
-    const emitBodyStmt = (st) => {
-      if (st.type === 'ReturnStatement') {
-        if (st.argument) lines.push(...this.emitStmt({ type: 'ExpressionStatement', expression: st.argument }));
-        lines.push('    return;');
-      } else lines.push(...this.emitStmt(st));
+  /* Capture variabel lokal bebas callback (by-value ke ctx heap).
+     Mutasi variabel asal setelah antre tidak terlihat callback. */
+  callbackCaptures(cbs) {
+    const declared = new Set();
+    const collectDeclared = (n) => {
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(collectDeclared); return; }
+      if (n.type === 'VariableDeclarator' && n.id.type === 'Identifier') declared.add(n.id.name);
+      if (n.type === 'FunctionDeclaration' && n.id) declared.add(n.id.name);
+      if (n.type === 'ClassDeclaration' && n.id) declared.add(n.id.name);
+      if (n.type === 'CatchClause' && n.param && n.param.type === 'Identifier') declared.add(n.param.name);
+      Object.keys(n).forEach(k => { if (k !== 'loc') collectDeclared(n[k]); });
     };
-    if (cb.body.type === 'BlockStatement') cb.body.body.forEach(emitBodyStmt);
-    else lines.push(...this.emitStmt({ type: 'ExpressionStatement', expression: cb.body }));
-    this.ind = savedInd;
-    this.popScope();
+    const used = new Set();
+    const collectUsed = (n) => {
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(collectUsed); return; }
+      if (n.type === 'Identifier') { used.add(n.name); return; }
+      if (n.type === 'MemberExpression') {
+        collectUsed(n.object);
+        if (n.computed) collectUsed(n.property);
+        return;
+      }
+      if (n.type === 'Property') {
+        if (n.computed) collectUsed(n.key);
+        collectUsed(n.value);
+        return;
+      }
+      if (n.type === 'VariableDeclarator') { collectUsed(n.init); return; }
+      if (n.type === 'ArrowFunctionExpression' || n.type === 'FunctionExpression' ||
+          n.type === 'FunctionDeclaration') { collectUsed(n.body); return; }
+      Object.keys(n).forEach(k => { if (k !== 'loc') collectUsed(n[k]); });
+    };
+    for (const cb of cbs) {
+      if (!cb || (cb.type !== 'ArrowFunctionExpression' && cb.type !== 'FunctionExpression')) continue;
+      (cb.params || []).forEach((prm, i) => declared.add(this.paramName(prm, i)));
+      collectDeclared(cb.body);
+      collectUsed(cb.body);
+    }
+    const captured = [];
+    for (const nm of used) {
+      if (declared.has(nm)) continue;
+      const v = this.lookup(nm);
+      if (!v || v.params || !v.cname || !v.type) continue;
+      if (typeof v.type === 'string' && (v.type.startsWith('classref:') ||
+          v.type === 'promise_resolver' || v.type === 'promise_rejecter')) continue;
+      captured.push({ name: nm, cname: v.cname, type: this.asyncNormType(v.type), elemType: v.elemType });
+    }
+    return captured;
+  },
+  /* Thunk callback Promise/microtask: ctx berisi capture + __out
+     (promise hasil rantai). Return cb me-resolve __out (adopsi bila
+     promise), tanpa return resolve undefined; finally meneruskan
+     state asal. cbFulfilled/cbRejected boleh null (passthrough). */
+  emitCallbackThunk(cbF, cbR, mode) {
+    const name = '__cb_' + (this.tmp++);
+    const captured = this.callbackCaptures([cbF, cbR]);
+    const ctxName = '__cb_ctx_' + (this.tmp++);
+    const fields = captured.map(c => '    ' + this.cTypeName(c.type) + ' ' + c.cname + ';');
+    fields.push('    mochi_promise *__out;');
+    this.structDefs.push('struct ' + ctxName + ' {\n' + fields.join('\n') + '\n};');
+    this.structDefs.push('static void ' + name + '(void *__arg, mochi_val __value, int __rejected);');
+    const bodyFor = (cb) => {
+      const lines = [];
+      this.pushScope();
+      for (const c of captured) this.declare(c.name, { cname: c.cname, type: c.type, elemType: c.elemType });
+      if (cb.type === 'Identifier') {
+        const s = this.lookup(cb.name);
+        if (s && s.params) {
+          const arg = s.params.length
+            ? this.coerce('__value', 'mochi_val', s.params[0].type) : '';
+          const call = s.cname + '(' + arg + ')';
+          if (mode === 'finally') {
+            lines.push('    mochi_finally_ctx *__fin = (mochi_finally_ctx *)mochi_alloc(sizeof(mochi_finally_ctx));');
+            lines.push('    __fin->out = __ctx->__out; __fin->value = __value; __fin->rejected = __rejected;');
+            lines.push('    mochi_promise_then(mochi_promise_resolved(' +
+              this.box(call, s.type) + '), mochi_finally_react, __fin);');
+          } else {
+            lines.push('    mochi_promise_resolve(__ctx->__out, ' + this.box(call, s.type) + ');');
+          }
+        } else {
+          this.warnings.push('callback bukan fungsi dikenal: ' + cb.name);
+          lines.push('    mochi_promise_resolve(__ctx->__out, mochi_undef());');
+        }
+        this.popScope();
+        return lines;
+      }
+      const param = cb.params && cb.params[0];
+      if (param && mode !== 'finally') {
+        const nm = this.paramName(param, 0);
+        this.declare(nm, { cname: this.cName(nm), type: 'mochi_val' });
+        lines.push('    mochi_val ' + this.cName(nm) + ' = __value;');
+      }
+      const savedInd = this.ind;
+      this.ind = 1;
+      const settleReturn = (argNode) => {
+        const ls = [];
+        if (mode === 'finally') {
+          ls.push('    mochi_finally_ctx *__fin = (mochi_finally_ctx *)mochi_alloc(sizeof(mochi_finally_ctx));');
+          ls.push('    __fin->out = __ctx->__out; __fin->value = __value; __fin->rejected = __rejected;');
+          if (argNode) {
+            const e = this.emitExpr(argNode);
+            for (const l of (e.pre || [])) ls.push('    ' + l);
+            if (e.type === 'void' || e.type === 'null') ls.push('    ' + e.code + ';');
+            ls.push('    mochi_promise_then(mochi_promise_resolved(' +
+              (e.type === 'void' || e.type === 'null' ? 'mochi_undef()' : this.box(e.code, e.type)) +
+              '), mochi_finally_react, __fin);');
+          } else {
+            ls.push('    mochi_promise_then(mochi_promise_resolved(mochi_undef()), mochi_finally_react, __fin);');
+          }
+        } else if (argNode) {
+          const e = this.emitExpr(argNode);
+          for (const l of (e.pre || [])) ls.push('    ' + l);
+          if (e.type === 'void' || e.type === 'null') {
+            ls.push('    ' + e.code + ';');
+            ls.push('    mochi_promise_resolve(__ctx->__out, mochi_undef());');
+          } else {
+            ls.push('    mochi_promise_resolve(__ctx->__out, ' + this.box(e.code, e.type) + ');');
+          }
+        } else {
+          ls.push('    mochi_promise_resolve(__ctx->__out, mochi_undef());');
+        }
+        ls.push('    return;');
+        return ls;
+      };
+      const emitCbStmts = (stmts) => {
+        const ls = [];
+        for (const st of stmts) {
+          if (st.type === 'ReturnStatement') { ls.push(...settleReturn(st.argument)); return ls; }
+          if (st.type === 'ThrowStatement') {
+            const e = this.emitExpr(st.argument);
+            for (const l of (e.pre || [])) ls.push('    ' + l);
+            ls.push('    mochi_promise_reject(__ctx->__out, ' + this.box(e.code, e.type) + ');');
+            ls.push('    return;');
+            return ls;
+          }
+          if (st.type === 'BlockStatement') { ls.push(...emitCbStmts(st.body)); continue; }
+          if (st.type === 'IfStatement' &&
+              (JSON.stringify(st).includes('ReturnStatement'))) {
+            const cond = this.emitExpr(st.test);
+            for (const l of (cond.pre || [])) ls.push('    ' + l);
+            ls.push('    if (' + this.toBool(cond.code, cond.type) + ') {');
+            ls.push(...emitCbStmts(st.consequent.type === 'BlockStatement' ? st.consequent.body : [st.consequent]).map(l => '    ' + l));
+            if (st.alternate) {
+              ls.push('    } else {');
+              ls.push(...emitCbStmts(st.alternate.type === 'BlockStatement' ? st.alternate.body : [st.alternate]).map(l => '    ' + l));
+            }
+            ls.push('    }');
+            continue;
+          }
+          ls.push(...this.emitStmt(st));
+        }
+        return ls;
+      };
+      if (cb.async) {
+        // Callback async: badan segment, __promise dalam diadopsi __out.
+        const sym = this.analyzeFunction(cb, name + '_async');
+        const capturedIn = captured.map(c => ({ ...c }));
+        if (param && mode !== 'finally') {
+          const nm = this.paramName(param, 0);
+          capturedIn.push({ name: nm, cname: this.cName(nm), type: 'mochi_val' });
+        }
+        capturedIn.push({ name: '__promise', cname: '__promise', type: 'promise' });
+        const stmts = cb.body.type === 'BlockStatement' ? cb.body.body
+          : [{ type: 'ReturnStatement', argument: cb.body }];
+        lines.push('    mochi_promise *__promise = mochi_promise_new();');
+        if (mode === 'finally') {
+          lines.push('    mochi_finally_ctx *__fin = (mochi_finally_ctx *)mochi_alloc(sizeof(mochi_finally_ctx));');
+          lines.push('    __fin->out = __ctx->__out; __fin->value = __value; __fin->rejected = __rejected;');
+          lines.push('    mochi_promise_then(__promise, mochi_finally_react, __fin);');
+        } else {
+          lines.push('    mochi_promise_then(__promise, mochi_promise_adopt, __ctx->__out);');
+        }
+        lines.push(...this.emitAsyncSegment(stmts, sym, capturedIn, 0,
+          { returnMode: 'void', declareFromCtx: false }));
+      } else if (cb.body.type === 'BlockStatement') {
+        lines.push(...emitCbStmts(cb.body.body));
+        lines.push(...settleReturn(null));
+      } else {
+        lines.push(...settleReturn(cb.body));
+      }
+      this.ind = savedInd;
+      this.popScope();
+      return lines;
+    };
+    const lines = [];
+    lines.push('    struct ' + ctxName + ' *__ctx = (struct ' + ctxName + ' *)__arg;');
+    for (const c of captured) {
+      lines.push('    ' + this.cTypeName(c.type) + ' ' + c.cname + ' = __ctx->' + c.cname + ';');
+    }
+    if (mode === 'finally') {
+      lines.push(...bodyFor(cbF));
+    } else if (cbF && cbR) {
+      lines.push('    if (__rejected) {');
+      lines.push(...bodyFor(cbR).map(l => '    ' + l));
+      lines.push('    } else {');
+      lines.push(...bodyFor(cbF).map(l => '    ' + l));
+      lines.push('    }');
+    } else if (cbF) {
+      lines.push('    if (__rejected) { mochi_promise_reject(__ctx->__out, __value); return; }');
+      lines.push(...bodyFor(cbF));
+    } else if (cbR) {
+      lines.push('    if (!__rejected) { mochi_promise_resolve(__ctx->__out, __value); return; }');
+      lines.push(...bodyFor(cbR));
+    } else {
+      lines.push('    if (__rejected) mochi_promise_reject(__ctx->__out, __value);');
+      lines.push('    else mochi_promise_resolve(__ctx->__out, __value);');
+    }
     this.fnLines = this.fnLines || [];
-    this.fnLines.push('static void ' + name + '(void *__arg) {\n' +
-      (lines.length ? lines.join('\n') + '\n' : '    (void)__arg;\n') + '}');
-    return { code: '(mochi_queue_microtask(' + name + ', ' + argCode + '), 0)', type: 'null', pre };
+    this.fnLines.push('static void ' + name + '(void *__arg, mochi_val __value, int __rejected) {\n' +
+      lines.join('\n') + '\n}');
+    return { name, captured, ctxName };
+  },
+  /* Buat ctx + promise hasil, daftarkan thunk ke promise sumber
+     (atau antrekan langsung untuk queueMicrotask). */
+  emitPromiseCallback(sourceCode, cbF, cbR, mode, pre) {
+    const thunk = this.emitCallbackThunk(cbF, cbR, mode);
+    const ctxVar = '__cb_ctxv_' + (this.tmp++);
+    const outVar = '__prom_' + (this.tmp++);
+    pre = pre || [];
+    pre.push('struct ' + thunk.ctxName + ' *' + ctxVar + ' = (struct ' + thunk.ctxName +
+      ' *)mochi_alloc(sizeof(struct ' + thunk.ctxName + '));');
+    for (const c of thunk.captured) pre.push(ctxVar + '->' + c.cname + ' = ' + c.cname + ';');
+    pre.push('mochi_promise *' + outVar + ' = mochi_promise_new();');
+    pre.push(ctxVar + '->__out = ' + outVar + ';');
+    if (sourceCode) pre.push('mochi_promise_then(' + sourceCode + ', ' + thunk.name + ', ' + ctxVar + ');');
+    else pre.push('mochi_promise_queue(' + thunk.name + ', ' + ctxVar + ', mochi_undef(), 0);');
+    return { code: outVar, type: 'promise', pre };
+  },
+  emitMicrotaskCallback(cb, value) {
+    // queueMicrotask / Promise.resolve(v).then(cb) jalur lama
+    if (value) {
+      const src = 'mochi_promise_resolved(' + this.box(value.code, value.type) + ')';
+      return this.emitPromiseCallback(src, cb, null, 'then', [...(value.pre || [])]);
+    }
+    const r = this.emitPromiseCallback(null, cb, null, 'then', []);
+    return { code: '(' + r.code + ', 0)', type: 'null', pre: r.pre };
   },
   emitArrayMethod(node, obj, pre) {
     const prop = node.callee.property.name;

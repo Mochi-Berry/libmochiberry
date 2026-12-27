@@ -85,7 +85,10 @@ Object.assign(CGen.prototype, {
       for (const p of sym.params) params.push(this.cTypeName(p.type) + ' ' + this.cName(p.name));
       const prevThis = this.currentThis;
       this.currentThis = m.static ? null : { code: 'self', type: 'class:' + name };
-      const body = this.emitFunctionBody(fn, sym);
+      const body = fn.async
+        ? this.emitAsyncFunctionBody(fn, sym, m.static ? [] :
+            [{ name: 'self', cname: 'self', type: 'class:' + name }])
+        : this.emitFunctionBody(fn, sym);
       this.currentThis = prevThis;
       out.push(this.cTypeName(sym.type) + ' ' + cname + '(' + (params.join(', ') || 'void') + ') {');
       out.push(...body);

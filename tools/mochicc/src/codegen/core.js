@@ -77,6 +77,7 @@ class CGen {
     if (type === 'int' || type === 'double') return `mochi_num_to_str(${this.toNum(code, type)})`;
     if (type === 'bool') return `((${code}) ? "true" : "false")`;
     if (type === 'mochi_val') return `mochi_val_str(${code})`;
+    if (type === 'promise') return `mochi_promise_str(${code})`;
     if (type === 'null') return '"null"';
     return code;
   }
@@ -85,6 +86,7 @@ class CGen {
     if (type === 'string') return `((${code})[0] != 0)`;
     if (type === 'mochi_val') return `mochi_val_bool(${code})`;
     if (type === 'arr') return `((${code})->len > 0)`;
+    if (type === 'promise') return '1';
     return `((${code}) != 0)`;
   }
 
@@ -97,6 +99,7 @@ class CGen {
     if (target === 'string') return this.toStr(code, type);
     if (target === 'bool') return this.toBool(code, type);
     if (target === 'mochi_val') return this.box(code, type);
+    if (target === 'promise') return type === 'promise' ? code : `mochi_promise_resolved(${this.box(code, type)})`;
     return code;
   }
   box(code, type) {
@@ -106,6 +109,7 @@ class CGen {
     if (type === 'bool') return `mochi_bool(${code})`;
     if (type === 'null') return 'mochi_null()';
     if (type === 'arr') return `mochi_arr_box(${code})`;
+    if (type === 'promise') return `mochi_promise_box(${code})`;
     if (isObj(type)) return `mochi_obj_box(${code})`;
     if (type === 'undefined') return 'mochi_undef()';
     return `mochi_num(${this.toNum(code, type)})`;
@@ -119,6 +123,7 @@ class CGen {
       case 'null': return 'void *';
       case 'arr': return 'mochi_array *';
       case 'mochi_val': return 'mochi_val';
+      case 'promise': return 'mochi_promise *';
       case 'void': return 'void';
       default:
         if (isObj(type)) return 'struct ' + type.slice(4) + ' *';
@@ -172,6 +177,23 @@ class CGen {
       const cname = this.cName(name);
       const sym = this.analyzeFunction(fn, cname);
       this.declare(name, sym);
+    }
+    // const f = async () => {} dipakai fungsi lain sebelum deklarasinya
+    // dievaluasi di main: daftarkan sym-nya dulu (impl dibuat sekali).
+    for (const st of prog.body) {
+      if (st.type !== 'VariableDeclaration') continue;
+      for (const d of st.declarations) {
+        if (d.id.type === 'Identifier' && d.init &&
+            (d.init.type === 'ArrowFunctionExpression' || d.init.type === 'FunctionExpression')) {
+          const sym = this.analyzeFunction(d.init, this.cName(d.id.name) + '_impl');
+          sym.preRegisteredNode = d.init;
+          this.declare(d.id.name, sym);
+          const protoParams = sym.params.map(q =>
+            this.cTypeName(q.type) + ' ' + this.cName(q.name)).join(', ');
+          this.structDefs.push('static ' + this.cTypeName(sym.type) + ' ' + sym.cname +
+            '(' + (protoParams || 'void') + ');');
+        }
+      }
     }
 
     // emit helper funcs (printers) + structs + user functions
