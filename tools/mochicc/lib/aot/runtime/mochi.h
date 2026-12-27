@@ -523,7 +523,12 @@ static inline void mochi_promise_thenable_job(void *ctx, mochi_val value, int re
 }
 static inline void mochi_promise_resolve(mochi_promise *p, mochi_val value) {
     if (!p || p->state != 0) return;
-    if (value.kind == MOCHI_PROMISE && value.v.prom && value.v.prom != p) {
+    if (value.kind == MOCHI_PROMISE && value.v.prom == p) {
+        /* Self-resolution: reject TypeError, jangan adopt diri sendiri. */
+        mochi_promise_settle(p, mochi_str("TypeError: Chaining cycle detected for promise"), 1);
+        return;
+    }
+    if (value.kind == MOCHI_PROMISE && value.v.prom) {
         mochi_adopt_job *job = (mochi_adopt_job *)mochi_alloc(sizeof(mochi_adopt_job));
         job->out = p; job->inner = value.v.prom;
         mochi_promise_queue(mochi_promise_thenable_job, job, mochi_undef(), 0);

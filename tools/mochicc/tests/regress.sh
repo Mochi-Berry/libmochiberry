@@ -18,7 +18,8 @@ for s in lib/default/examples/hello.js lib/default/examples/math.js \
   tests/examples/promise_chain.js tests/examples/async_try.js \
   tests/examples/capture_ref.js tests/examples/async_finally.js \
   tests/examples/promise_allsettled.js tests/examples/await_loop_test.js \
-  tests/examples/unhandled_rejection.js; do
+  tests/examples/unhandled_rejection.js \
+  tests/examples/promise_self_late.js; do
   for mode in "" "--aot"; do
     if node bin/mcc.js $mode "$s" --emit-c >/dev/null 2>&1; then
       pass=$((pass+1)); echo "ok   $s $mode"
@@ -35,7 +36,8 @@ if command -v gcc >/dev/null && command -v node >/dev/null; then
     tests/examples/async_await.js tests/examples/async_microtask.js \
     tests/examples/async_nested.js tests/examples/promise_chain.js tests/examples/async_try.js \
     tests/examples/capture_ref.js tests/examples/async_finally.js \
-    tests/examples/promise_allsettled.js tests/examples/await_loop_test.js; do
+    tests/examples/promise_allsettled.js tests/examples/await_loop_test.js \
+    tests/examples/promise_self_late.js; do
     for mode in "" "--aot"; do
       if node bin/mcc.js $mode "$s" --emit-c > "$tmp/out.c" 2>/dev/null &&
          gcc -I lib/default/runtime "$tmp/out.c" -o "$tmp/out" -lm 2>/dev/null &&

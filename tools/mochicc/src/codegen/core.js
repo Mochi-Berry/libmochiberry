@@ -21,6 +21,7 @@ class CGen {
     this.classes = {};            // name -> {fields, methods, parent}
     this.currentThis = null;
     this.cellNames = new Set();   // nama binding yang ditangkap closure/callback
+    this.globalCells = [];        // cell top-level: alokasi sekali di awal main
     this.continueLabels = [];     // label update loop sinkron (continue -> goto)
   }
 
@@ -80,10 +81,12 @@ class CGen {
     const top = this.scopes[this.scopes.length - 1];
     const existing = top && top.get(name);
     if (existing && existing.cell && existing.globalCell && opts.global) {
-      const alloc = '(' + this.cellPtrType(existing.type) +
-        ')mochi_alloc(sizeof(*' + existing.cell + '))';
-      return { sym: existing,
-        lines: [existing.cell + ' = ' + alloc + ';', '*' + existing.cell + ' = ' + init + ';'] };
+      /* Cell global sudah dialokasi sekali di awal main (lihat
+         globalCells): deklarasi hanya mengisi, jangan alokasi ulang —
+         callback yang menangkap pointer cell sebelum deklarasi
+         dieksekusi (mis. const p = Promise.resolve().then(() => p))
+         harus melihat cell yang sama. */
+      return { sym: existing, lines: ['*' + existing.cell + ' = ' + init + ';'] };
     }
     if (opts.reuse && existing && existing.cell) {
       return { sym: existing, lines: ['*' + existing.cell + ' = ' + init + ';'] };
@@ -364,6 +367,7 @@ class CGen {
         if (t === 'null') t = 'string';
         const sym = this.makeCellSym(d.id.name, t, null);
         sym.globalCell = true;
+        this.globalCells.push(sym);
         this.declare(d.id.name, sym);
         this.structDefs.push('static ' + this.cellPtrType(t) + ' ' + sym.cell + ';');
       }
@@ -376,6 +380,13 @@ class CGen {
 
     // top-level body -> main()
     const mainBody = [];
+    // Alokasi cell global sekali di awal main, sebelum pernyataan
+    // apa pun menangkap pointer-nya; isi awal nol (undefined-ish).
+    for (const sym of this.globalCells) {
+      mainBody.push('    ' + sym.cell + ' = (' + this.cellPtrType(sym.type) +
+        ')mochi_alloc(sizeof(*' + sym.cell + '));');
+      mainBody.push('    memset(' + sym.cell + ', 0, sizeof(*' + sym.cell + '));');
+    }
     for (const st of prog.body) {
       if (st.type !== 'FunctionDeclaration' && st.type !== 'ClassDeclaration') {
         mainBody.push(...this.emitStmt(st));
