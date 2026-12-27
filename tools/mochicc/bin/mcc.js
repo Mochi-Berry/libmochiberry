@@ -17,10 +17,14 @@ const { spawnSync } = require('child_process');
 const VERSION = '0.1.0';
 let args = process.argv.slice(2);
 let mode = 'default';
-if (args[0] === 'aot' || args[0] === '--aot') { mode = 'aot'; args = args.slice(1); }
+if (args[0] === 'aot') { mode = 'aot'; args = args.slice(1); }
+// Flag gabungan (saran SubQ, diadaptasi Berry): --aot di posisi mana pun,
+// --emit-c = hanya emit C99 (alias --stdout kedua mode).
+if (args.includes('--aot')) { mode = 'aot'; args = args.filter(a => a !== '--aot'); }
+args = args.map(a => a === '--emit-c' ? '--stdout' : a);
 if (args[0] === '--help' || args[0] === '-h' || args.length === 0) {
   console.log('MochiCC (mcc) ' + VERSION + ' — JS -> C99 compiler MochiBerry');
-  console.log('usage: mcc [--aot|aot] <input.js> [-o output.c] [--stdout] [--lib]');
+  console.log('usage: mcc [aot] <input.js> [-o output.c] [--stdout|--emit-c] [--lib] [--aot]');
   console.log('  mode default : cmochicode');
   console.log('  mode aot     : cmochicode-aot');
   process.exit(args.length === 0 ? 1 : 0);
