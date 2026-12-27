@@ -1,8 +1,16 @@
 {
   "name": "@mochi/cli",
-  "version": "0.0.5_beta",
-  "description": "Gabungan @mochi x alat: satu entry sekali perintah, ala npx opencode",
-  "bin": { "mochi": "./bin/mochi.js" },
+  "version": "0.0.5-beta",
+  "description": "Gabungan @mochi x alat MochiBerry: satu entry sekali perintah, ala npx opencode",
+  "keywords": ["mochiberry", "mbjs", "cli", "mochi"],
+  "homepage": "https://github.com/Mochi-Berry/libmochiberry",
+  "repository": { "type": "git", "url": "git+https://github.com/Mochi-Berry/libmochiberry.git", "directory": "tools/mochi-cli" },
+  "license": "SEE LICENSE IN README.md",
   "type": "module",
-  "exports": { ".": "./src/index.js" }
+  "bin": { "mochi": "./bin/mochi.js" },
+  "exports": { ".": "./src/index.js" },
+  "files": ["bin", "src", "tools.json", "README.md"],
+  "engines": { "node": ">=18" },
+  "publishConfig": { "access": "public" },
+  "scripts": { "test": "node bin/mochi.js --help" }
 }
