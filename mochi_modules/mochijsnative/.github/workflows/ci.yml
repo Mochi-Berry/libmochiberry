@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  build:
+    name: native core (mochijsnative)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: fetch the MochiBerry engine headers
+        run: git clone --depth 1 https://github.com/Mochi-Berry/libmochiberry.git engine
+      - name: toolchain
+        run: choco install -y cmake msys2 make
+      - name: configure
+        shell: bash
+        run: cmake -S mochi_modules/mochijsnative -B build -DENGINE_INC=$GITHUB_WORKSPACE/engine
+      - name: build
+        shell: bash
+        run: cmake --build build --config Release
+      - name: binary exists and exports the ABI symbol
+        shell: bash
+        run: |
+          test -s mochi_modules/mochijsnative/lib/mochijsnative_x86_64.dll
+          objdump -p mochi_modules/mochijsnative/lib/mochijsnative_x86_64.dll | grep -q mbjs_init_module || \
+          nm mochi_modules/mochijsnative/lib/mochijsnative_x86_64.dll | grep -q mbjs_init_module
+
+  manifests:
+    name: manifests (mochijsnative)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: the three mochi.json levels parse as JSON
+        shell: bash
+        run: |
+          python -c "import json; [json.load(open(p)) for p in ['mochi.json','mochi_modules/mochijsnative/mochi.json','node_modules/mochi.json']]"
+      - name: every manifest names the package
+        shell: bash
+        run: |
+          grep -q 'mochijsnative' mochi.json
+          grep -q 'mochijsnative' mochi_modules/mochijsnative/mochi.json
+          grep -q 'mochijsnative' node_modules/mochi.json
+      - name: the native layer declares the ABI entry symbol
+        shell: bash
+        run: grep -q 'mbjs_init_module' mochi_modules/mochijsnative/mochi.json

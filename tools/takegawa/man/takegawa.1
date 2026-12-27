@@ -1,0 +1,145 @@
+.TH TAKEGAWA 1 "December 2026" "TGPM 0.2.0" "MochiBerry"
+.SH NAME
+takegawa \- Takegawa Package Manager (TGPM), the MochiBerry package manager
+.SH SYNOPSIS
+.B takegawa
+.I command
+.RI [ options ]
+.br
+.B takegawa
+.B \-\-version
+.br
+.B takegawa
+.B help
+.SH DESCRIPTION
+.B takegawa
+manages packages for the MochiBerry JavaScript runtime. It runs on the
+MochiBerry engine itself (\(lqzero Node.js\(rq) and embeds that engine, so the
+same machine that runs your code runs the package manager.
+.PP
+Two kinds of package are installed into two different directories
+.PP
+.RS
+.PD 0
+.TP
+.B node_modules/
+JS packages (ESM)
+.TP
+.B mochi_modules/
+native modules (compiled, ABI-tagged)
+.RE
+.PP
+Every installed package is content-addressed in \fB~/.takegawa/store\fR and
+linked into the project, so two projects sharing a dependency share one copy
+on disk.
+.SH COMMANDS
+.SS "Package management"
+.TP
+.B init \fB[\-\-mochi]\fR
+Create \fBpackage.json\fR (and \fBmochi.json\fR with \fB\-\-mochi\fR).
+.TP
+.B add \fI<spec>\fR
+Resolve, install and record a dependency.
+.TP
+.B install \fB[\-\-frozen\-lockfile]\fR
+Install everything the lockfile describes.
+.TP
+.B remove \fI<name>\fR
+Uninstall a dependency.
+.TP
+.B update \fI[<name>]\fR \fB[\-\-all]\fR
+Re-resolve and install the newest allowed versions.
+.TP
+.B ci
+Verify that the tree matches the lockfile, without touching the network.
+.SS "Inspection"
+.TP
+.B list
+Print the installed tree.
+.TP
+.B resolve
+Print the resolution tree.
+.TP
+.B info \fI<spec>\fR
+Print a package's metadata and entry point.
+.TP
+.B outdated
+Print dependencies with a newer allowed version.
+.TP
+.B why \fI<name>\fR
+Explain why a package is in the tree.
+.SS "Store"
+.TP
+.B store
+Print the store, cache and global-directory paths.
+.TP
+.B gc
+Delete store entries no lockfile references.
+.TP
+.B verify
+Re-hash the store and compare against the lockfile.
+.TP
+.B doctor
+Check the engine, the store and the environment.
+.SS "Publishing"
+.TP
+.B pack
+Write a \fB.tgz\fR of the current package.
+.TP
+.B publish \fB[--dry\-run]\fR
+Publish to a GitHub Releases registry.
+.SH "SPEC FORMATS"
+.TP
+.B ^1.2.3
+Any 1.x release at or above 1.2.3 (semver caret)
+.TP
+.B ~1.2.3
+Any 1.2.x release at or above 1.2.3 (semver tilde)
+.TP
+.B 1.2 \- 1.8
+An inclusive hyphen range
+.TP
+.B file:./vendor/pkg
+A local directory
+.TP
+.B file:./pkg-1.2.3.tgz
+A local tarball
+.SH FILES
+.TP
+.I ./package.json
+Manifest and dependency ranges
+.TP
+.I ./mochi.json
+The MochiBerry side: kind, ABI and targets
+.TP
+.I ./package-lock.json
+npm-v3 shaped lockfile, keyed \fInode_modules/<name>\fR or \fImochi_modules/<name>\fR
+.TP
+.I ~/.takegawa/store
+The content-addressed store (SHA-256 tree hashes)
+.SH ENVIRONMENT
+.TP
+.B TAKEGAWA_SRC
+Force the JS entry point (used by the launcher).
+.TP
+.B MOCHIBERRY_DIR
+Where the engine sources live, used when building the launcher.
+.SH "EXIT STATUS"
+.TP
+.B 0
+Success
+.TP
+.B 1
+Failure, with the reason on stderr.
+.SH EXAMPLES
+.PP
+.RS
+.nf
+takegawa init \-\-mochi
+takegawa add file:./vendor/memcore
+takegawa add leftpad@^1.3.0
+takegawa ci
+.fi
+.RE
+.SH AUTHORS
+MochiBerry project \(emq https://github.com/Mochi-Berry

@@ -1,0 +1,30 @@
+{
+  "name": "mochijsnative",
+  "version": "0.4.0",
+  "kind": "native-module",
+  "runtime": "mochiberry",
+  "description": "Native-first meta-programming bridge for MochiBerry (JS to engine context/value/symbol APIs).",
+  "license": "MIT",
+  "private": false,
+  "lookup": [
+    "mochi_modules",
+    "node_modules"
+  ],
+  "modules": {
+    "mochijsnative": "./mochi_modules/mochijsnative"
+  },
+  "nodePolyfills": false,
+  "abi": "MB_ABI",
+  "entrySymbol": "mbjs_init_module",
+  "binaries": {
+    "windows-x86_64": {
+      "core": "./mochi_modules/mochijsnative/lib/mochijsnative_x86_64.dll"
+    }
+  },
+  "build": {
+    "engine_include": "$ENGINE_INC",
+    "lib_dir": "./mochi_modules/mochijsnative/lib",
+    "link_libs": []
+  },
+  "entry": "./mochi_modules/mochijsnative/script/index.js"
+}

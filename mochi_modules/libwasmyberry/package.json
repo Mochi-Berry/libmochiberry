@@ -1,0 +1,12 @@
+{
+  "name": "libwasmyberry",
+  "version": "0.1.0",
+  "description": "wasmyberry \u2014 the WebAssembly VM (Zig) that backs the mochiwasmy engine module",
+  "license": "MIT",
+  "private": true,
+  "sourceRepository": true,
+  "layers": {
+    "js": "./node_modules/libwasmyberry/manifest.json",
+    "native": "./mochi_modules/libwasmyberry/manifest.json"
+  }
+}

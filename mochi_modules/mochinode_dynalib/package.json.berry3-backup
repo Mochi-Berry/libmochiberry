@@ -1,0 +1,12 @@
+{
+  "name": "mochinode_dynalib",
+  "version": "0.1.0",
+  "description": "Bridge from the embedded C99 libdynalib to JS (open/resolve/call symbols in any DLL)",
+  "main": "./node_modules/src/index.js",
+  "exports": {
+    ".": "./node_modules/src/index.js",
+    "./manifest": "./manifest.json"
+  },
+  "license": "MIT",
+  "private": false
+}

@@ -1,0 +1,12 @@
+{
+  "name": "mochisandbox",
+  "version": "0.1.0",
+  "description": "Realm-isolated JS: fresh runtime+context per sandbox, memory limit, instruction budget, strict mode, per-realm microtask queue.",
+  "main": "./node_modules/src/index.js",
+  "exports": {
+    ".": "./node_modules/src/index.js",
+    "./manifest": "./manifest.json"
+  },
+  "license": "MIT",
+  "private": false
+}

@@ -1,0 +1,27 @@
+{
+  "layer": "native_core",
+  "name": "mochitls",
+  "version": "0.1.0",
+  "abi_version": "MBC1",
+  "entry_point": "mbjs_init_module",
+  "status": "verified",
+  "targets": {
+    "x86_64-windows": "./lib/mochitls_x86_64.dll"
+  },
+  "exports": [
+    "tlsConnect",
+    "tlsWrite",
+    "tlsRead",
+    "tlsClose",
+    "tlsShutdown",
+    "tlsLastError",
+    "tlsVersion"
+  ],
+  "sources": [
+    "src/mochitls.c"
+  ],
+  "headers": [
+    "include/mochitls.h",
+    "include/mochitls_abi.h"
+  ]
+}

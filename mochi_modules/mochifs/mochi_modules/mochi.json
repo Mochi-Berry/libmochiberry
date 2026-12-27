@@ -1,0 +1,37 @@
+{
+  "name": "mochifs",
+  "version": "0.1.0",
+  "kind": "native-module",
+  "abi": "MB_ABI",
+  "entrySymbol": "mbjs_init_module",
+  "inlineC": {
+    "includeDir": "./include",
+    "headers": [
+      "mochifs.h",
+      "mochifs_abi.h"
+    ]
+  },
+  "targets": {
+    "windows-x86_64": {
+      "core": "./lib/mochifs_x86_64.dll"
+    }
+  },
+  "sources": [
+    "src/mochifs.c"
+  ],
+  "exports": [
+    "appendText",
+    "copyFile",
+    "cwd",
+    "exists",
+    "mkdir",
+    "readText",
+    "readdir",
+    "remove",
+    "rename",
+    "stat",
+    "writeText"
+  ],
+  "requires_native": [],
+  "abi_version": "MBC1"
+}

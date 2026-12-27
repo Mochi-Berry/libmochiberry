@@ -1,0 +1,453 @@
+/*
+ * parse_expr.c — expressions: primary, postfix, prefix, arrow.
+ *
+ * Split out of the former monolithic parse.c;
+ * behaviour is unchanged, only the module boundaries are new.
+ */
+#include "cmochi.h"
+#include "parse_parts.h"
+
+static CmcNode *parse_arrow_params(Parser *p) {
+    /* '(' already consumed; parse a parameter list, then expect ')' and '=>' */
+    CmcNode *fn = new_node(p, N_ARROW);
+    int cap = 4, n = 0;
+    CmcNode **params = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
+    while (!check(p, TK_RPAREN)) {
+        int rest = 0;
+        if (check(p, TK_DOTDOTDOT)) { next(p); rest = 1; }
+        CmcNode *param = parse_binding_target(p);
+        if (rest) param->is_rest = 1;
+        if (accept(p, TK_EQ)) {
+            /* default value: wrap as N_ASSIGN-like marker — store rhs in third */
+            CmcNode *def = new_node(p, N_ASSIGN);
+            def->lhs = param;
+            def->rhs = parse_expr(p, 2);
+            def->is_rest = 1;
+            param = def;
+        }
+        if (n == cap) { cap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(np, params, n * sizeof(CmcNode *)); params = np; }
+        params[n++] = param;
+        if (!accept(p, TK_COMMA)) break;
+    }
+    expect(p, TK_RPAREN);
+    expect(p, TK_ARROW);
+    fn->params = params; fn->nparams = n;
+    fn->is_expr_body = !check(p, TK_LBRACE);
+    fn->body = fn->is_expr_body ? parse_expr(p, 2) : parse_block(p);
+    return fn;
+}
+
+static CmcNode *parse_array_literal(Parser *p) {
+    next(p); /* [ */
+    CmcNode *n = new_node(p, N_ARR);
+    int cap = 4, cnt = 0;
+    CmcNode **elems = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
+    while (!check(p, TK_RBRACKET) && !check(p, TK_EOF)) {
+        if (check(p, TK_COMMA)) {
+            /* a hole (`[1,,2]`): keep the position so the next element
+             * keeps its JS index */
+            next(p);
+            if (cnt == cap) { cap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(np, elems, cnt * sizeof(CmcNode *)); elems = np; }
+            elems[cnt++] = NULL;
+            continue;
+        }
+        int spread = 0;
+            if (check(p, TK_DOTDOTDOT)) { next(p); spread = 1; } /* `...src` splice */
+            CmcNode *e = parse_expr(p, 2);
+            if (e) e->is_spread = spread;
+        if (cnt == cap) { cap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(np, elems, cnt * sizeof(CmcNode *)); elems = np; }
+        elems[cnt++] = e;
+        if (!accept(p, TK_COMMA)) break;
+    }
+    expect(p, TK_RBRACKET);
+    n->elems = elems; n->nelems = cnt;
+    return n;
+}
+
+CmcNode *parse_primary(Parser *p) {
+    CmcTokKind k = p->cur.kind;
+    switch (k) {
+        case TK_NUM: {
+            CmcNode *n = new_node(p, N_NUM);
+            n->num = p->cur.num;
+            next(p);
+            return n;
+        }
+        case TK_BIGINT: {
+            CmcNode *n = new_node(p, N_BIGINT);
+            n->bigint = p->cur.bigint;
+            next(p);
+            return n;
+        }
+        case TK_STR: {
+            CmcNode *n = new_node(p, N_STR);
+            n->str = p->cur.text.ptr;
+            next(p);
+            return n;
+        }
+        case TK_TEMPLATE: {
+            CmcNode *n = parse_template(p, p->cur.text.ptr, p->cur.text.len);
+            next(p);
+            return n;
+        }
+        case TK_TRUE: case TK_FALSE: {
+            CmcNode *n = new_node(p, N_BOOL);
+            n->boolval = k == TK_TRUE;
+            next(p);
+            return n;
+        }
+        case TK_NULL: { CmcNode *n = new_node(p, N_NULL); next(p); return n; }
+        case TK_UNDEFINED: { CmcNode *n = new_node(p, N_UNDEF); next(p); return n; }
+        case TK_THIS: { CmcNode *n = new_node(p, N_THIS); next(p); return n; }
+        case TK_IDENT: {
+            CmcNode *n = new_node(p, N_IDENT);
+            n->name = ident_name(p);
+            return n;
+        }
+        case TK_FUNCTION: {
+            next(p);
+            CmcNode *n = new_node(p, N_ARROW);
+            n->is_async = 0;
+            if (check(p, TK_IDENT)) n->fname = ident_name(p);
+            expect(p, TK_LPAREN);
+            int cap = 4, cnt = 0;
+            CmcNode **params = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
+            while (!check(p, TK_RPAREN)) {
+                int rest = 0;
+                if (check(p, TK_DOTDOTDOT)) { next(p); rest = 1; }
+                CmcNode *param = parse_binding_target(p);
+                if (rest) param->is_rest = 1;
+                if (accept(p, TK_EQ)) { CmcNode *def = new_node(p, N_ASSIGN); def->lhs = param; def->rhs = parse_expr(p, 2); param = def; }
+                if (cnt == cap) { cap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(np, params, cnt * sizeof(CmcNode *)); params = np; }
+                params[cnt++] = param;
+                if (!accept(p, TK_COMMA)) break;
+            }
+            expect(p, TK_RPAREN);
+            n->params = params; n->nparams = cnt;
+            n->is_expr_body = !check(p, TK_LBRACE);
+            n->body = n->is_expr_body ? parse_expr(p, 2) : parse_block(p);
+            return n;
+        }
+        case TK_LPAREN: {
+            next(p);
+            if (check(p, TK_RPAREN)) {
+                next(p);
+                if (accept(p, TK_ARROW)) {
+                    CmcNode *fn = new_node(p, N_ARROW);
+                    fn->nparams = 0;
+                    fn->is_expr_body = !check(p, TK_LBRACE);
+                    fn->body = fn->is_expr_body ? parse_expr(p, 2) : parse_block(p);
+                    return fn;
+                }
+                CmcNode *n = new_node(p, N_SEQ); /* empty parens -> treat as undefined */
+                n->nstmts = 0;
+                return n;
+            }
+            /* Could be arrow params or parenthesized expr. Parse comma list, then check for '=>'. */
+            int cap = 4, cnt = 0;
+            CmcNode **items = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
+            int rf = 0;
+            if (check(p, TK_DOTDOTDOT)) { next(p); rf = 1; }
+            items[cnt++] = parse_expr(p, 1); /* prec 1: allow `b = 10` (default param / assign) */
+            if (rf && items[0]) items[0]->is_rest = 1;
+            while (accept(p, TK_COMMA)) {
+                rf = 0;
+                if (check(p, TK_DOTDOTDOT)) { next(p); rf = 1; }
+                if (cnt == cap) { cap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(np, items, cnt * sizeof(CmcNode *)); items = np; }
+                items[cnt++] = parse_expr(p, 1);
+                if (rf && items[cnt-1]) items[cnt-1]->is_rest = 1;
+            }
+            expect(p, TK_RPAREN);
+            if (check(p, TK_ARROW)) {
+                next(p);
+                CmcNode *fn = new_node(p, N_ARROW);
+                fn->params = items; fn->nparams = cnt;
+                fn->is_expr_body = !check(p, TK_LBRACE);
+                fn->body = fn->is_expr_body ? parse_expr(p, 2) : parse_block(p);
+                return fn;
+            }
+            if (cnt == 1) return items[0]; /* parenthesized */
+            CmcNode *seq = new_node(p, N_SEQ);
+            seq->stmts = items; seq->nstmts = cnt;
+            return seq;
+        }
+        case TK_LBRACKET: return parse_array_literal(p); /* array literal in expression context */
+        case TK_LBRACE: {
+            /* object literal */
+            next(p);
+            CmcNode *n = new_node(p, N_OBJ);
+            int cap = 4, cnt = 0;
+            CmcProp *props = (CmcProp *)cmc_arena_alloc(p->arena, sizeof(CmcProp) * cap);
+            while (!check(p, TK_RBRACE)) {
+                if (check(p, TK_DOTDOTDOT)) {
+                    /* spread: {...src} — record as a special prop */
+                    next(p);
+                    if (cnt == cap) { cap *= 2; CmcProp *np = (CmcProp *)cmc_arena_alloc(p->arena, sizeof(CmcProp) * cap); memcpy(np, props, cnt * sizeof(CmcProp)); props = np; }
+                    props[cnt].key = NULL; props[cnt].computed = 0; props[cnt].spread = 1;
+                    props[cnt].value = parse_expr(p, 2);
+                    cnt++;
+                    if (!accept(p, TK_COMMA)) break;
+                    continue;
+                }
+                const char *key = NULL; int computed = 0;
+                if (check(p, TK_IDENT) || p->cur.kind == TK_STR || p->cur.kind == TK_NUM) {
+                    if (p->cur.kind == TK_IDENT) key = ident_name(p);
+                    else { key = cmc_arena_strndup(p->arena, p->cur.text.ptr, p->cur.text.len); next(p); }
+                } else if (check(p, TK_LBRACKET)) {
+                    computed = 1;
+                    next(p);
+                    CmcNode *ke = parse_expr(p, 2);
+                    key = p_fold_str(p, ke);
+                    if (!key) key = "?";
+                    expect(p, TK_RBRACKET);
+                }
+                if (accept(p, TK_COLON)) {
+                    if (cnt == cap) { cap *= 2; CmcProp *np = (CmcProp *)cmc_arena_alloc(p->arena, sizeof(CmcProp) * cap); memcpy(np, props, cnt * sizeof(CmcProp)); props = np; }
+                    props[cnt].key = key;
+                    props[cnt].computed = computed;
+                    props[cnt].value = parse_expr(p, 2);
+                    cnt++;
+                } else if (check(p, TK_LPAREN)) {
+                    /* shorthand method { f() { ... } } — lower to an arrow fn */
+                    if (cnt == cap) { cap *= 2; CmcProp *np = (CmcProp *)cmc_arena_alloc(p->arena, sizeof(CmcProp) * cap); memcpy(np, props, cnt * sizeof(CmcProp)); props = np; }
+                    props[cnt].key = key; props[cnt].computed = computed;
+                    CmcNode *fn = new_node(p, N_ARROW);
+                    fn->is_expr_body = 0;
+                    /* parse ( params ) { body } as a normal function */
+                    expect(p, TK_LPAREN);
+                    int pcap = 4, pcnt = 0;
+                    CmcNode **params = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * pcap);
+                    while (!check(p, TK_RPAREN)) {
+                        CmcNode *param = parse_binding_target(p);
+                        if (accept(p, TK_EQ)) { CmcNode *def = new_node(p, N_ASSIGN); def->lhs = param; def->rhs = parse_expr(p, 2); param = def; }
+                        if (pcnt == pcap) { pcap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * pcap); memcpy(np, params, pcnt * sizeof(CmcNode *)); params = np; }
+                        params[pcnt++] = param;
+                        if (!accept(p, TK_COMMA)) break;
+                    }
+                    expect(p, TK_RPAREN);
+                    fn->params = params; fn->nparams = pcnt;
+                    fn->body = parse_block(p);
+                    props[cnt].value = fn;
+                    cnt++;
+                } else {
+                    /* shorthand {a} */
+                    if (cnt == cap) { cap *= 2; CmcProp *np = (CmcProp *)cmc_arena_alloc(p->arena, sizeof(CmcProp) * cap); memcpy(np, props, cnt * sizeof(CmcProp)); props = np; }
+                    props[cnt].key = key; props[cnt].computed = 0;
+                    CmcNode *id = new_node(p, N_IDENT); id->name = key;
+                    props[cnt].value = id;
+                    cnt++;
+                }
+                if (!accept(p, TK_COMMA)) break;
+            }
+            expect(p, TK_RBRACE);
+            n->props = props; n->nprops = cnt;
+            return n;
+        }
+        case TK_NEW: {
+            next(p);
+            CmcNode *n = new_node(p, N_CALL);
+            n->is_new = 1;
+            n->obj = parse_primary(p);
+            if (accept(p, TK_LPAREN)) {
+                int cap = 4, cnt = 0;
+                CmcNode **args = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
+                while (!check(p, TK_RPAREN)) {
+                    if (cnt == cap) { cap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(np, args, cnt * sizeof(CmcNode *)); args = np; }
+                    args[cnt++] = parse_expr(p, 2);
+                    if (!accept(p, TK_COMMA)) break;
+                }
+                expect(p, TK_RPAREN);
+                n->args = args; n->nargs = cnt;
+            }
+            return n;
+        }
+        default: {
+            fprintf(stderr, "cmochi:%d:%d: unexpected token %d in expression\n", p->cur.line, p->cur.col, k);
+            p->err = 1;
+            next(p);
+            CmcNode *n = new_node(p, N_NUM); n->num = 0;
+            return n;
+        }
+    }
+}
+
+static CmcNode *parse_postfix(Parser *p, CmcNode *base) {
+    for (;;) {
+        if (check(p, TK_DOT) || check(p, TK_QMARKDOT)) {
+            int optional = check(p, TK_QMARKDOT);
+            next(p);
+            CmcNode *m = new_node(p, N_MEMBER);
+            m->obj = base;
+            m->computed = 0;
+            m->optional = optional;
+            if (check(p, TK_IDENT)) m->prop = new_node(p, N_IDENT), m->prop->name = ident_name(p);
+            else m->prop = new_node(p, N_IDENT), m->prop->name = "";
+            base = m;
+        } else if (check(p, TK_LBRACKET)) {
+            next(p);
+            CmcNode *m = new_node(p, N_MEMBER);
+            m->obj = base;
+            m->computed = 1;
+            m->prop = parse_expr(p, 2);
+            expect(p, TK_RBRACKET);
+            base = m;
+        } else if (check(p, TK_LPAREN)) {
+            next(p);
+            CmcNode *c = new_node(p, N_CALL);
+            c->obj = base;
+            int cap = 4, cnt = 0;
+            CmcNode **args = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap);
+            while (!check(p, TK_RPAREN)) {
+                if (check(p, TK_DOTDOTDOT)) {
+                    /* call spread: only array literals are spliced (v0.1) */
+                    next(p);
+                    CmcNode *sp = parse_expr(p, 2);
+                    if (sp && sp->kind == N_ARR) {
+                        for (int j = 0; j < sp->nelems; j++) {
+                            if (cnt == cap) { cap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(np, args, cnt * sizeof(CmcNode *)); args = np; }
+                            args[cnt++] = sp->elems[j];
+                        }
+                    } else {
+                        /* runtime spread source: keep as a single arg marker;
+                           the emitter expands it into the arg list (arity-aware) */
+                        if (cnt == cap) { cap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(np, args, cnt * sizeof(CmcNode *)); args = np; }
+                        sp->is_spread = 1;
+                        args[cnt++] = sp;
+                    }
+                } else {
+                    if (cnt == cap) { cap *= 2; CmcNode **np = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * cap); memcpy(np, args, cnt * sizeof(CmcNode *)); args = np; }
+                    args[cnt++] = parse_expr(p, 2);
+                }
+                if (!accept(p, TK_COMMA)) break;
+            }
+            expect(p, TK_RPAREN);
+            c->args = args; c->nargs = cnt;
+            base = c;
+        } else if (check(p, TK_PLUSPLUS) || check(p, TK_MINUSMINUS)) {
+            CmcNode *u = new_node(p, N_UPDATE);
+            u->lhs = base;
+            u->op = p->cur.kind == TK_PLUSPLUS ? 1 : -1;
+            u->third = NULL; /* postfix */
+            next(p);
+            base = u;
+        } else break;
+    }
+    return base;
+}
+
+static CmcNode *parse_prefix(Parser *p) {
+    CmcTokKind k = p->cur.kind;
+    if (k == TK_NOT || k == TK_TILDE || k == TK_MINUS || k == TK_PLUS ||
+        k == TK_TYPEOF || k == TK_DELETE || k == TK_VOID) {
+        next(p);
+        CmcNode *u = new_node(p, N_UNARY);
+        u->op = k;
+        u->lhs = parse_expr(p, 15);
+        return u;
+    }
+    if (k == TK_PLUSPLUS || k == TK_MINUSMINUS) {
+        next(p);
+        CmcNode *u = new_node(p, N_UPDATE);
+        u->op = k == TK_PLUSPLUS ? 1 : -1;
+        u->lhs = parse_expr(p, 15);
+        u->third = (CmcNode *)1; /* prefix */
+        return u;
+    }
+    return parse_postfix(p, parse_primary(p));
+}
+
+/* arrow function as bare identifier: `x => ...` */
+static CmcNode *maybe_arrow_from_ident(Parser *p, CmcNode *id) {
+    if (id && id->kind == N_IDENT && check(p, TK_ARROW)) {
+        next(p);
+        CmcNode *fn = new_node(p, N_ARROW);
+        CmcNode **params = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *));
+        params[0] = id;
+        fn->params = params; fn->nparams = 1;
+        fn->is_expr_body = !check(p, TK_LBRACE);
+        fn->body = fn->is_expr_body ? parse_expr(p, 2) : parse_block(p);
+        return fn;
+    }
+    return id;
+}
+
+CmcNode *parse_expr(Parser *p, int min_prec) {
+    CmcNode *lhs = parse_prefix(p);
+    if (lhs && lhs->kind == N_IDENT && check(p, TK_ARROW)) {
+        return maybe_arrow_from_ident(p, lhs);
+    }
+    for (;;) {
+        CmcTokKind op = p->cur.kind;
+        if (op == TK_QMARK) {
+            /* ternary */
+            if (min_prec > 2) break;
+            next(p);
+            CmcNode *c = new_node(p, N_COND);
+            c->lhs = lhs;
+            c->rhs = parse_expr(p, 2);
+            expect(p, TK_COLON);
+            c->third = parse_expr(p, 2);
+            lhs = c;
+            continue;
+        }
+        int prec = prec_of(op);
+        if (prec < 0 || prec < min_prec) break;
+        next(p);
+        int next_min = right_assoc(op) ? prec : prec + 1;
+        CmcNode *rhs = parse_expr(p, next_min);
+        if (is_assign_op(op)) {
+            CmcNode *a = new_node(p, N_ASSIGN);
+            a->lhs = lhs; a->op = op; a->rhs = rhs;
+            lhs = a;
+        } else {
+            CmcNode *b = new_node(p, N_BIN);
+            b->op = op; b->lhs = lhs; b->rhs = rhs;
+            lhs = b;
+        }
+    }
+    return lhs;
+}
+
+/* Sub-parse a JS expression from a raw slice (for template ${...}). */
+static CmcNode *sub_parse_expr(Parser *p, const char *src, size_t len) {
+    Parser sp;
+    cmc_lex_init(&sp.lx, src, len, p->arena);
+    sp.arena = p->arena;
+    sp.err = 0;
+    next(&sp);
+    CmcNode *e = parse_expr(&sp, 1);
+    return e;
+}
+
+/* Parse a template literal body: literal parts + ${expr} interleaved. */
+CmcNode *parse_template(Parser *p, const char *raw, size_t len) {
+    CmcNode *n = new_node(p, N_TEMPLATE);
+    int qcap = 4, ecap = 4, qn = 0, en = 0;
+    CmcNode **quasis = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * qcap);
+    CmcNode **exprs = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * ecap);
+    size_t i = 0, lit = 0;
+    while (i < len) {
+        if (raw[i] == '$' && i + 1 < len && raw[i + 1] == '{') {
+            CmcNode *q = new_node(p, N_STR);
+            q->str = cmc_arena_strndup(p->arena, raw + lit, i - lit);
+            if (qn == qcap) { qcap *= 2; CmcNode **nq = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * qcap); memcpy(nq, quasis, qn * sizeof(CmcNode *)); quasis = nq; }
+            quasis[qn++] = q;
+            size_t j = i + 2; int depth = 1;
+            while (j < len && depth > 0) {
+                if (raw[j] == '{') depth++;
+                else if (raw[j] == '}') depth--;
+                if (depth > 0) j++;
+            }
+            if (en == ecap) { ecap *= 2; CmcNode **ne = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * ecap); memcpy(ne, exprs, en * sizeof(CmcNode *)); exprs = ne; }
+            exprs[en++] = sub_parse_expr(p, raw + i + 2, j - (i + 2));
+            i = j + 1; lit = i;
+        } else i++;
+    }
+    CmcNode *q = new_node(p, N_STR);
+    q->str = cmc_arena_strndup(p->arena, raw + lit, len - lit);
+    if (qn == qcap) { qcap *= 2; CmcNode **nq = (CmcNode **)cmc_arena_alloc(p->arena, sizeof(CmcNode *) * qcap); memcpy(nq, quasis, qn * sizeof(CmcNode *)); quasis = nq; }
+    quasis[qn++] = q;
+    n->quasis = quasis; n->nquasis = qn;
+    n->exprs = exprs; n->nexprs = en;
+    return n;
+}

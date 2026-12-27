@@ -1,0 +1,5 @@
+{
+  "kind": "project",
+  "moduleDirs": ["mochi_modules", "node_modules"],
+  "runtime": { "engine": "mbjs", "abi": "MB_ABI" }
+}

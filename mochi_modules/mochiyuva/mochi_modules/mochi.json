@@ -1,0 +1,72 @@
+{
+  "name": "mochiyuva",
+  "version": "0.2.0",
+  "kind": "native-module",
+  "abi": "MB_ABI",
+  "entrySymbol": "mbjs_init_module",
+  "inlineC": {
+    "includeDir": "./include",
+    "headers": [
+      "mochiyuva.h",
+      "mochiyuva_abi.h"
+    ]
+  },
+  "targets": {
+    "windows-x86_64": {
+      "core": "./lib/mochiyuva_x86_64.dll"
+    }
+  },
+  "sources": [],
+  "exports": [
+    "load",
+    "isLoaded",
+    "libuvVersion",
+    "libuvVersionString",
+    "status",
+    "defaultLoop",
+    "run",
+    "loopClose",
+    "loopInit",
+    "loopAlive",
+    "stop",
+    "loopSize",
+    "timerInit",
+    "timerStart",
+    "timerStop",
+    "pollInit",
+    "pollInitSocket",
+    "pollStart",
+    "pollStop",
+    "asyncInit",
+    "asyncSend",
+    "close",
+    "strerror",
+    "errName",
+    "translateSysError",
+    "updateTime",
+    "now",
+    "hrtime",
+    "handleSize",
+    "reqSize",
+    "available",
+    "symbolCount",
+    "symbolName",
+    "symbolMeta",
+    "symbols",
+    "invoke",
+    "alloc",
+    "free",
+    "bufAlloc",
+    "bufData",
+    "bufLen",
+    "bufSet",
+    "bufFree",
+    "readString",
+    "writeString",
+    "readDouble",
+    "readInt",
+    "readUInt"
+  ],
+  "requires_native": [],
+  "abi_version": "MBC1"
+}

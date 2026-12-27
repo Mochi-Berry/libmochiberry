@@ -1,0 +1,35 @@
+{
+  "name": "mochinode_dynalib",
+  "version": "0.1.0",
+  "layer": "package",
+  "description": "Bridge from the embedded C99 libdynalib to JS (open/resolve/call symbols in any DLL)",
+  "status": "operational",
+  "entry": "./node_modules/src/index.js",
+  "layers": {
+    "js": "./node_modules/manifest.json",
+    "native": "./mochi_modules/manifest.json"
+  },
+  "abi_version": "MBC1",
+  "native_entry": "mbjs_init_module",
+  "runtime_exports": [
+    "abiParse",
+    "callSymbol",
+    "closeModule",
+    "freeSymbol",
+    "lastError",
+    "moduleBase",
+    "moduleExports",
+    "openModule",
+    "resolveSymbol",
+    "symbolAbi",
+    "symbolBase",
+    "symbolOffset",
+    "symbolPtr"
+  ],
+  "build": {
+    "engine_include": "$ENGINE_INC",
+    "lib_dir": "./mochi_modules/lib",
+    "output": "./mochi_modules/lib/mochinode_dynalib_x86_64.dll",
+    "link_libs": []
+  }
+}

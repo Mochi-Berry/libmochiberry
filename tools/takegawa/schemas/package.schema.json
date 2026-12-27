@@ -1,0 +1,39 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/Mochi-Berry/takegawa/main/schemas/package.schema.json",
+  "title": "package.json — the npm-facing side of a TGPM package",
+  "description": "TGPM reads a normal package.json. TGPM-only options live in the `tgpm` block so the file stays npm-compatible.",
+  "type": "object",
+  "required": ["name", "version"],
+  "properties": {
+    "name": { "type": "string" },
+    "version": { "type": "string" },
+    "type": { "enum": ["module", "commonjs"] },
+    "main": { "type": "string" },
+    "module": { "type": "string" },
+    "exports": {
+      "description": "Conditional exports; the `mbjs` condition wins on MochiBerry.",
+      "type": ["string", "object", "array"]
+    },
+    "bin": { "type": ["string", "object"] },
+    "dependencies": { "$ref": "#/definitions/depMap" },
+    "optionalDependencies": { "$ref": "#/definitions/depMap" },
+    "devDependencies": { "$ref": "#/definitions/depMap" },
+    "tgpm": {
+      "description": "TGPM-only options.",
+      "type": "object",
+      "properties": {
+        "linkMode": { "enum": ["junction", "symlink", "copy"] },
+        "registry": { "type": "string" },
+        "targets": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "mochi": { "$ref": "mochi.schema.json" }
+  },
+  "definitions": {
+    "depMap": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    }
+  }
+}

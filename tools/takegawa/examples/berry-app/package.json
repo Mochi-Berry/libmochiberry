@@ -1,0 +1,25 @@
+{
+  "dependencies": {
+    "left-pad": "file:vendor/leftpad",
+    "memcore": "file:vendor/memcore"
+  },
+  "kind": "project",
+  "main": "./app.js",
+  "mochi": {
+    "kind": "project",
+    "moduleDirs": [
+      "mochi_modules",
+      "node_modules"
+    ],
+    "runtime": {
+      "abi": "MB_ABI",
+      "engine": "mbjs"
+    }
+  },
+  "name": "berry-app",
+  "scripts": {
+    "start": "mbjs -m app.js"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}

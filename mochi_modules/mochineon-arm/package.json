@@ -1,0 +1,23 @@
+{
+  "name": "mochineon-arm",
+  "version": "0.1.0",
+  "description": "JS-only NEON-style intrinsics and a C/asm-like kernel dialect for BerryBot and QwenMochi",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./qwenmochi": "./qwenmochi.js"
+  },
+  "scripts": {
+    "test": "node test.js"
+  },
+  "keywords": [
+    "neon",
+    "arm",
+    "simd",
+    "js",
+    "berrybot",
+    "qwenmochi"
+  ],
+  "license": "MIT"
+}

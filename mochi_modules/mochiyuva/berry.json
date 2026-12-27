@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "name": "mochiyuva",
+  "include": "mochi_modules/include",
+  "lib": "mochi_modules/lib",
+  "engine_inc": "E:/bcf/mochiberry"
+}

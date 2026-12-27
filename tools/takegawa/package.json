@@ -1,0 +1,15 @@
+{
+  "dependencies": {},
+  "exports": {
+    ".": {
+      "default": "./index.js",
+      "mbjs": "./index.js"
+    }
+  },
+  "license": "MIT",
+  "main": "./index.js",
+  "name": "takegawa",
+  "scripts": {},
+  "type": "module",
+  "version": "1.0.0"
+}

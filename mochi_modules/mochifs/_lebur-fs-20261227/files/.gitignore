@@ -1,0 +1,7 @@
+*.o
+*.obj
+*.tmp
+Thumbs.db
+build/
+node_modules/lib/*
+!node_modules/lib/.gitkeep

@@ -1,0 +1,8 @@
+{
+  "kind": "native-module",
+  "abi": "MB_ABI",
+  "entrySymbol": "mbjs_init_module",
+  "targets": {
+    "windows-x86_64": { "dll": "native/windows-x86_64/memcore.dll" }
+  }
+}

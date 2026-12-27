@@ -1,0 +1,33 @@
+{
+  "layer": "native_core",
+  "name": "mochinode_dynalib",
+  "version": "0.1.0",
+  "abi_version": "MBC1",
+  "entry_point": "mbjs_init_module",
+  "status": "operational",
+  "targets": {
+    "x86_64-windows": "./lib/mochinode_dynalib_x86_64.dll"
+  },
+  "exports": [
+    "abiParse",
+    "callSymbol",
+    "closeModule",
+    "freeSymbol",
+    "lastError",
+    "moduleBase",
+    "moduleExports",
+    "openModule",
+    "resolveSymbol",
+    "symbolAbi",
+    "symbolBase",
+    "symbolOffset",
+    "symbolPtr"
+  ],
+  "sources": [
+    "src/mochinode_dynalib.c"
+  ],
+  "headers": [
+    "include/mochinode_dynalib.h",
+    "include/mochinode_dynalib_abi.h"
+  ]
+}

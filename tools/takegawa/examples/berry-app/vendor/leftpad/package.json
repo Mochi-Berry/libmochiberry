@@ -1,0 +1,8 @@
+{
+  "name": "left-pad",
+  "version": "1.3.0",
+  "type": "module",
+  "exports": {
+    ".": { "mbjs": "./mbjs.js", "default": "./index.js" }
+  }
+}

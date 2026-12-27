@@ -1,0 +1,19 @@
+name: feature request
+description: something takegawa should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: what should takegawa do
+    validations: { required: true }
+  - type: textarea
+    id: why
+    attributes:
+      label: why — the use case, not the implementation
+    validations: { required: true }
+  - type: textarea
+    id: npm
+    attributes:
+      label: does npm/pnpm/yarn have this?
+      description: if yes, link the docs so behaviour can match

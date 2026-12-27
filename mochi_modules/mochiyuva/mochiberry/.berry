@@ -1,0 +1,9 @@
+[package]
+name = "mochiyuva"
+version = "0.1.0"
+entry = "mochiyuva.dll"
+
+[berry]
+runtime = "mbjs"
+abi = "MBC1"
+mode = "adapter-only"

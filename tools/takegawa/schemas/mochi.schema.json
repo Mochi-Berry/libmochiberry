@@ -1,0 +1,69 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/Mochi-Berry/takegawa/main/schemas/mochi.schema.json",
+  "title": "mochi.json — the MochiBerry side of a TGPM package",
+  "description": "One mochi.json per package. `kind` selects which of the three shapes applies: a project root, a JS package under node_modules, or a native module under mochi_modules.",
+  "type": "object",
+  "required": ["kind"],
+  "additionalProperties": false,
+  "properties": {
+    "kind": {
+      "description": "project = a MochiBerry application; js-package = ESM package in node_modules; native-module = compiled module in mochi_modules.",
+      "enum": ["project", "js-package", "native-module"]
+    },
+    "abi": {
+      "description": "Engine ABI the native module was built against (native-module only).",
+      "type": "string"
+    },
+    "entrySymbol": {
+      "description": "Symbol the engine calls to load this module (native-module only). Convention: mb_init_module_<name>.",
+      "type": "string"
+    },
+    "nodePolyfills": {
+      "description": "Whether this JS package may load Node built-ins. Must be false for a js-package.",
+      "type": "boolean"
+    },
+    "entry": {
+      "description": "Package entry for the mbjs runtime condition.",
+      "type": "string"
+    },
+    "runtime": {
+      "description": "Runtime a project pins (project only).",
+      "type": "object",
+      "properties": {
+        "engine": { "type": "string" },
+        "abi": { "type": "string" }
+      }
+    },
+    "moduleDirs": {
+      "description": "Where packages are installed (project only).",
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "targets": {
+      "description": "Per-platform artifacts (native-module only).",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "dll": { "type": "string" },
+          "so": { "type": "string" }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "native-module" } } },
+      "then": { "required": ["abi", "entrySymbol", "targets"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "js-package" } } },
+      "then": { "required": ["nodePolyfills"] }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "project" } } },
+      "then": { "required": ["moduleDirs"] }
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+node_modules/mochimetal/build/
+*.o
+*.exe
+*.obj
+*.log
+.tmp/
+test/probe*.mjs
+test/workjs/

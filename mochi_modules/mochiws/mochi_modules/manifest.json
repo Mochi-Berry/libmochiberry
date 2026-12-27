@@ -1,0 +1,30 @@
+{
+  "layer": "native_core",
+  "name": "mochiws",
+  "version": "0.1.0",
+  "abi_version": "MBC1",
+  "entry_point": "mbjs_init_module",
+  "status": "operational",
+  "targets": {
+    "x86_64-windows": "./lib/mochiws_x86_64.dll",
+    "aarch64-linux": "./lib/mochiws_aarch64.so"
+  },
+  "exports": [
+    "close",
+    "connect",
+    "httpGet",
+    "poll",
+    "send"
+  ],
+  "sources": [
+    "src/mochiws.c",
+    "src/mochiws_portable.c"
+  ],
+  "headers": [
+    "include/mochiws.h",
+    "include/mochiws_abi.h"
+  ],
+  "notes": {
+    "portable": "src/mochiws_portable.c: RFC 6455 over BSD sockets + OpenSSL TLS for POSIX/Linux/Android ARM"
+  }
+}

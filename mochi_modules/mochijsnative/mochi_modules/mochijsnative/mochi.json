@@ -1,0 +1,40 @@
+{
+  "name": "mochijsnative",
+  "version": "0.4.0",
+  "kind": "native-module",
+  "abi": "MB_ABI",
+  "entrySymbol": "mbjs_init_module",
+  "abi_version": "MBC1",
+  "inlineC": {
+    "includeDir": "./include",
+    "headers": []
+  },
+  "targets": {
+    "windows-x86_64": {
+      "core": "./lib/mochijsnative_x86_64.dll"
+    }
+  },
+  "sources": [],
+  "exports": [
+    "version",
+    "abi",
+    "exportNames",
+    "exportSignature",
+    "hostBase",
+    "hostExport",
+    "engineVersion",
+    "bind",
+    "call",
+    "unbind",
+    "lastError",
+    "runtimeNew",
+    "runtimeFree",
+    "runtimeLimits",
+    "contextNew",
+    "contextFree",
+    "contextStd",
+    "valueNew",
+    "valueFree"
+  ],
+  "requires_native": []
+}

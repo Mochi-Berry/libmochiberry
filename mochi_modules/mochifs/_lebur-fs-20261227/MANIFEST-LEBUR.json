@@ -1,0 +1,127 @@
+{
+ "source_noncanonical": "fs",
+ "canonical": "mochifs",
+ "source_git": {
+  "head": "f60684643aa551b1d30b58612225cbfe7ee1f884",
+  "origin": "https://github.com/Mochi-Berry/fs.git"
+ },
+ "canonical_git": {
+  "head": "8dfa7be0646e07d32e9cc9af789cda77807e62d8",
+  "origin": "https://github.com/Mochi-Berry/mochifs.git"
+ },
+ "counts_incl_node_modules_excl_git": {
+  "source": 17,
+  "canonical_before": 36,
+  "identical_deduped": 2,
+  "differing_carried_verbatim": 14,
+  "only_source_carried_to_natural_path": 1,
+  "only_canonical_kept": 20
+ },
+ "identical_deduped": [
+  "LICENSE",
+  "src/index.js"
+ ],
+ "differing_carried_verbatim": [
+  ".gitignore",
+  "README.md",
+  "docs/01_architecture.md",
+  "docs/02_abi_reference.md",
+  "docs/03_sandbox_security.md",
+  "manifest.json",
+  "mochi_modules/README.md",
+  "mochi_modules/manifest.json",
+  "node_modules/README.md",
+  "node_modules/manifest.json",
+  "node_modules/package.json",
+  "node_modules/src/index.js",
+  "package.json",
+  "package.json.berry3-backup"
+ ],
+ "only_source_carried_to_natural_path": [
+  "mochiberry/svg/fs-architecture.svg"
+ ],
+ "only_canonical_kept": [
+  ".github/workflows/ci.yml",
+  "CMakeLists.txt",
+  "Makefile",
+  "mochi.json",
+  "mochi_modules/CMakeLists.txt",
+  "mochi_modules/include/mbjs_runtime.h",
+  "mochi_modules/include/mochifs.h",
+  "mochi_modules/include/mochifs_abi.h",
+  "mochi_modules/lib/mochifs_x86_64.dll",
+  "mochi_modules/mochi.json",
+  "mochi_modules/native/.gitkeep",
+  "mochi_modules/script/index.js",
+  "mochi_modules/src/mochifs.c",
+  "mochiberry/svg/mochifs-architecture.svg",
+  "node_modules/lib/.gitkeep",
+  "node_modules/mochi.json",
+  "node_modules/native/.gitkeep",
+  "package-lock.json",
+  "schemas/mochi.schema.json",
+  "schemas/package.schema.json"
+ ],
+ "source_hashes": {
+  ".gitignore": {
+   "sha256": "047bfe58ab33520ee95ad3b4244173aa3961d8ab65e3a204ee37103336c65c2b",
+   "size": 86
+  },
+  "README.md": {
+   "sha256": "739f83884a85e000fee529cca80ae5e127bd03c84a017cda54203c2dd4ce83a9",
+   "size": 1210
+  },
+  "docs/01_architecture.md": {
+   "sha256": "5ec565c5e2db242fed9b2f7b1757533e407bae51109e701fe91bb6f1f3898206",
+   "size": 967
+  },
+  "docs/02_abi_reference.md": {
+   "sha256": "4a2dd007156ca337bf9f0a0c523f23f1a66ec6736079ff5e54908ef05d74355c",
+   "size": 637
+  },
+  "docs/03_sandbox_security.md": {
+   "sha256": "9aa553077e62ab4bfddb7112733464dd00d809c5e6e10cbe44b730968ecba4aa",
+   "size": 540
+  },
+  "manifest.json": {
+   "sha256": "fada0b4d33c37c736d8e8687590d380aeaa9abc695a1ada72a0c53616dcd7736",
+   "size": 544
+  },
+  "mochi_modules/README.md": {
+   "sha256": "78768380d1f0b4ba0c5a9cca350283bd7939c08b20b277c9c7cffbda12918fca",
+   "size": 580
+  },
+  "mochi_modules/manifest.json": {
+   "sha256": "24990d272c862728c03ce36f59f327ba7f0daa5d7901b647169c3a222e93129c",
+   "size": 269
+  },
+  "node_modules/README.md": {
+   "sha256": "2bd730084b65b2e384a7755e87b94178127d9a38aee99db0f946fe3b3de9f471",
+   "size": 769
+  },
+  "node_modules/manifest.json": {
+   "sha256": "156fb9bd83b25e36b5f0eb7294cdcc2c29bc19f4fd4f5ffddbeebdfe47ef31d7",
+   "size": 204
+  },
+  "node_modules/package.json": {
+   "sha256": "ad3f75c1ced0ed75a755605a153db6e3558a09ca6a54d14920a7b396a639ac70",
+   "size": 279
+  },
+  "node_modules/src/index.js": {
+   "sha256": "e576bad81004c4c568b803788a75467fcb6ebac26cc51f8e628e5f8d65ea6fc8",
+   "size": 1681
+  },
+  "package.json": {
+   "sha256": "f5aa24f13f753b9e79312031fd780846772ae29a58e0268664eb1da9cfe995ad",
+   "size": 282
+  },
+  "package.json.berry3-backup": {
+   "sha256": "3f8116bc477622337fd1c05be205ad83a8cc8164760c81fa7be34f11683ae0a5",
+   "size": 307
+  },
+  "mochiberry/svg/fs-architecture.svg": {
+   "sha256": "cd99e57825091b94257cf3941388815bf52b21e7bebb5b9dd8fb0bc65c2fa0d7",
+   "size": 1433
+  }
+ }
+}

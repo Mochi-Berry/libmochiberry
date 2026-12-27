@@ -1,0 +1,21 @@
+{
+  "name": "libwasmyberry",
+  "version": "0.1.0",
+  "kind": "source-repo",
+  "runtime": "mochiberry",
+  "description": "wasmyberry - the WebAssembly VM (Zig) that backs the mochiwasmy engine module",
+  "license": "MIT",
+  "private": true,
+  "build": {
+    "system": "zig",
+    "command": "zig build -Doptimize=ReleaseFast",
+    "artifacts": [
+      "zig-out/lib/libwasmyberry.a (static library)",
+      "zig-out/bin/wasmyberry (CLI)",
+      "zig-out/lib/libwasmyberry.so|dylib / wasmyberry.dll (shared library)"
+    ]
+  },
+  "consumers": "mochiwasmy - the engine plugin that embeds this VM",
+  "entry": null,
+  "note": "VM source. The mochi_modules/node_modules pair keeps the org shape uniform; the built artifact is a static library consumed by mochiwasmy, not a loadable module."
+}

@@ -1,0 +1,21 @@
+{
+  "name": "takegawa",
+  "version": "0.1.0",
+  "layer": "source_repository",
+  "description": "takegawa \u2014 small C utility library with compatibility shims and examples",
+  "status": "source",
+  "entry": null,
+  "layers": {
+    "js": "./node_modules/takegawa/manifest.json",
+    "native": "./mochi_modules/takegawa/manifest.json"
+  },
+  "abi_version": "MBC1",
+  "native_entry": null,
+  "runtime_exports": [],
+  "build": {
+    "engine_include": "$ENGINE_INC",
+    "lib_dir": null,
+    "output": null,
+    "link_libs": []
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "merged": "mochijsnative",
+  "base_*2": "uploads/mochijsnative2",
+  "from_quarantine_or_original": "quarantine-uploads-ujung2-20261227/mochijsnative",
+  "files_from_base": 152,
+  "files_added_from_other": 0,
+  "deleted": 0,
+  "note": "union hardlink, diff isi semua CRLF-only versi LF *2 dipertahankan, original *2 dan karantina tidak dihapus/diubah"
+}

@@ -1,0 +1,1 @@
+const x = 40; const y = 2; console.log('js sum', x + y);

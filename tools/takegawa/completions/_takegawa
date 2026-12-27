@@ -1,0 +1,77 @@
+#compdef takegawa
+# zsh completion for takegawa (TGPM).
+# Install: put this file on your $fpath, or in
+# ~/.zsh/completions/_takegawa and add that dir to $fpath.
+
+_takegawa() {
+  local -a commands flags
+  commands=(
+    'add:resolve, install and record a dependency'
+    'ci:verify the tree matches the lockfile'
+    'doctor:check the engine, store and environment'
+    'exec:run a binary from a dependency'
+    'gc:delete unreferenced store entries'
+    'help:show help'
+    'info:print a package'"'"'s metadata'
+    'init:create package.json (and mochi.json)'
+    'install:install from the lockfile'
+    'list:print the installed tree'
+    'outdated:list dependencies with a newer version'
+    'pack:write a tarball of this package'
+    'publish:publish to a GitHub Releases registry'
+    'remove:uninstall a dependency'
+    'resolve:print the resolution tree'
+    'run:run a package script'
+    'store:print store, cache and global paths'
+    'update:re-resolve and install newest versions'
+    'verify:re-hash the store against the lockfile'
+    'why:explain why a package is installed'
+    'version:print the TGPM version'
+  )
+  flags=(
+    '--frozen-lockfile[install strictly from the lockfile]'
+    '--global[operate on the global directory]'
+    '--mochi[also write mochi.json]'
+    '--all[apply to every dependency]'
+    '--dry-run[describe the action without doing it]'
+    '--copy[materialise real copies instead of links]'
+    '--linked[link into the store]'
+    '--prod[skip devDependencies]'
+    '--registry[where packages come from]'
+    '--link-mode[how packages are linked]'
+    '--verbose[more output]'
+    '--json[machine-readable output]'
+    '--tag[dist-tag]'
+    '--yes[assume yes]'
+  )
+
+  _arguments -C \
+    '1: :->command' \
+    '*:: :->args' \
+    '--version[print the version]' \
+    '--help[show help]'
+
+  case $state in
+    command) _describe -t commands 'takegawa command' commands ;;
+    args)
+      case $words[1] in
+        remove|update|why|info)
+          local -a pkgs
+          pkgs=(./node_modules/*-/(N:t) ./mochi_modules/*-/(N:t))
+          pkgs=(${pkgs#./node_modules/} ${pkgs#./mochi_modules/})
+          _describe -t packages 'installed package' pkgs
+          ;;
+        add|install)
+          _values 'spec' \
+            'leftpad[example]' \
+            ./'local directory' \
+            *.tgz
+          ;;
+      esac
+      ;;
+  esac
+
+  _describe -t flags 'flag' flags
+}
+
+_takegawa "$@"

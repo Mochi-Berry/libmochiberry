@@ -1,0 +1,66 @@
+{
+  "schema": "mochiberry-ota/1",
+  "package": "mochiyuva",
+  "adapter_version": "0.1.0",
+  "abi_version": "MBC1",
+  "mode": "external-library-swap",
+  "patch_upstream": false,
+  "submodule": {
+    "path": "libuv",
+    "url": "https://github.com/libuv/libuv.git",
+    "ref": "v1.51.0",
+    "commit": "5152db2cbfeb5582e9c27c5ea1dba2cd9e10759b"
+  },
+  "assets": [
+    {
+      "id": "libuv-x86_64-windows",
+      "path": "uv.dll",
+      "target": "libuv/uv.dll",
+      "arch": "x86_64",
+      "os": "windows",
+      "source": "https://github.com/libuv/libuv.git",
+      "ref": "v1.51.0",
+      "sha256": null,
+      "size": null
+    },
+    {
+      "id": "libuv-x86_64-linux",
+      "path": "libuv.so.1",
+      "target": "libuv/libuv.so.1",
+      "arch": "x86_64",
+      "os": "linux",
+      "source": "https://github.com/libuv/libuv.git",
+      "ref": "v1.51.0",
+      "sha256": null,
+      "size": null
+    },
+    {
+      "id": "libuv-aarch64-linux",
+      "path": "libuv.so.1",
+      "target": "libuv/libuv.so.1",
+      "arch": "aarch64",
+      "os": "linux",
+      "source": "https://github.com/libuv/libuv.git",
+      "ref": "v1.51.0",
+      "sha256": null,
+      "size": null
+    },
+    {
+      "id": "libuv-arm64-macos",
+      "path": "libuv.dylib",
+      "target": "libuv/libuv.dylib",
+      "arch": "arm64",
+      "os": "darwin",
+      "source": "https://github.com/libuv/libuv.git",
+      "ref": "v1.51.0",
+      "sha256": null,
+      "size": null
+    }
+  ],
+  "rollout": {
+    "verify_before_swap": true,
+    "atomic_rename": true,
+    "restart_required": true,
+    "rollback": "keep previous libuv as <target>.prev"
+  }
+}

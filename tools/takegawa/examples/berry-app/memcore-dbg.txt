@@ -1,0 +1,2 @@
+memcore: resolved ok, module_name=mochi_modules/memcore/native/windows-x86_64/memcore.dll
+memcore: module created

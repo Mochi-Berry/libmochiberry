@@ -1,0 +1,49 @@
+{
+  "name": "mochimetal",
+  "version": "0.3.0",
+  "description": "JS/TS -> C99 / x86-64 assembly compile framework for MochiBerry mbjs.",
+  "layers": {
+    "js": {
+      "path": "node_modules/mochimetal",
+      "entry": "index.js",
+      "role": "Pure-JS driver: parsers, emitters, the C/asm link drivers, container writers.",
+      "runtime": "mbjs engine (E:/bcf/mochiberry/build_manual/mbjs.exe), fallback node >= 18"
+    },
+    "native": {
+      "path": "mochi_modules/mmtool",
+      "entry": "index.js",
+      "role": "Native toolchain discovery: locates the host compiler/binutils and proves they run.",
+      "manifest": "mochi_modules/mmtool/manifest.json"
+    }
+  },
+  "api": {
+    "compile": { "signature": "compile(lang, source, opts)", "optimizer": "-O2" },
+    "compilen": { "signature": "compilen(lang, source, opts)", "optimizer": "none (-O0 -fno-inline)" },
+    "asm":     { "signature": "asm(source, opts)", "optimizer": "none (nasm has no optimizer)" },
+    "asmn":    { "signature": "asmn(source, opts)", "optimizer": "none (alias of asm)" },
+    "install": { "signature": "install(opts)", "note": "mounts all four as globalThis.mbjs" }
+  },
+  "languages": ["c", "c99", "c11", "c17", "lowlevel", "freestanding", "js", "javascript",
+    "ts", "typescript", "asm", "assembly", "nasm", "rust", "zig"],
+  "formats": {
+    "exe": "host compiler, PE",
+    "mz": "host compiler, PE",
+    "pe": "host compiler, PE",
+    "dll": "host compiler, -shared",
+    "obj": "host compiler, -c",
+    "flat": "-nostdlib -nostartfiles -static + objcopy -O binary",
+    "elf": "cross compiler if present, else a bare-metal ELF64 wrapper (elfKind says which)",
+    "firmware": "MMFW container: magic, version, entry, length, CRC32",
+    "hex": "Intel HEX text"
+  },
+  "interpolation": {
+    "template": "${expr} — evaluated JS/TS against a scope object",
+    "printf": "%d %s %x %ld %llu %zu %08x %.4f, plus positional %1$d and bare %N",
+    "note": "both dialects stay live in every source string handed to compile / compilen / asm"
+  },
+  "tests": {
+    "smoke": "mbjs.exe --std -m test/smoke.mjs",
+    "formats": "mbjs.exe --std -m test/formats.mjs",
+    "status": "34/34 passing"
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "name": "mochinode_sqlite",
+  "version": "0.1.0",
+  "kind": "native-module",
+  "abi": "MB_ABI",
+  "entrySymbol": "mbjs_init_module",
+  "inlineC": {
+    "includeDir": "./include",
+    "headers": [
+      "mochinode_sqlite.h",
+      "mochinode_sqlite_abi.h"
+    ]
+  },
+  "targets": {
+    "windows-x86_64": {
+      "core": "./lib/mochinode_sqlite_x86_64.dll"
+    }
+  },
+  "sources": [
+    "src/mochinode_sqlite.c"
+  ],
+  "exports": [
+    "close",
+    "columnBlobHex",
+    "columnCount",
+    "columnDouble",
+    "columnInt",
+    "columnName",
+    "columnText",
+    "columnType",
+    "errmsg",
+    "exec",
+    "finalize",
+    "open",
+    "prepare",
+    "step",
+    "version"
+  ],
+  "requires_native": [],
+  "abi_version": "MBC1"
+}

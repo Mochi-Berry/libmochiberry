@@ -1,0 +1,46 @@
+{
+  "name": "mochimetal",
+  "version": "0.4.0",
+  "description": "JS/TS -> C99 / x86-64 assembly compile framework for the MochiBerry mbjs engine. Two-layer: this JS driver in node_modules/, native toolchain plugins in mochi_modules/.",
+  "license": "MIT",
+  "author": "Raspya Berry Chan (Nonamey's agent)",
+  "main": "index.js",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./compile": "./src/compile.js",
+    "./asm": "./src/asm.js",
+    "./formats": "./src/formats.js",
+    "./format": "./src/format.js",
+    "./ts": "./src/ts.js",
+    "./tools": "./src/tools.js",
+    "./util": "./src/util.js"
+  },
+  "files": [
+    "index.js",
+    "src/",
+    "mochi_modules/mmtool/",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "mbjs.exe --std -m test/smoke.mjs && mbjs.exe --std -m test/formats.mjs",
+    "smoke": "mbjs.exe --std -m test/smoke.mjs",
+    "formats": "mbjs.exe --std -m test/formats.mjs"
+  },
+  "engines": {
+    "mbjs": ">=0.6",
+    "node": ">=18"
+  },
+  "keywords": [
+    "mochiberry",
+    "mbjs",
+    "compiler",
+    "js-to-c",
+    "assembly",
+    "nasm",
+    "cmochicode",
+    "freestanding",
+    "firmware",
+    "elf"
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "mochisandbox",
+  "version": "0.1.0",
+  "kind": "native-module",
+  "abi": "MB_ABI",
+  "entrySymbol": "mbjs_init_module",
+  "inlineC": {
+    "includeDir": "./include",
+    "headers": [
+      "mochisandbox.h",
+      "mochisandbox_abi.h"
+    ]
+  },
+  "targets": {
+    "windows-x86_64": {
+      "core": "./lib/mochisandbox_x86_64.dll"
+    }
+  },
+  "sources": [
+    "src/mochisandbox.c"
+  ],
+  "exports": [
+    "create",
+    "setGlobal",
+    "clone",
+    "run",
+    "runAsync",
+    "free",
+    "count"
+  ],
+  "requires_native": [],
+  "abi_version": "MBC1"
+}

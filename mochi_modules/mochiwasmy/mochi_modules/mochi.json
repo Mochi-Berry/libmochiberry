@@ -1,0 +1,27 @@
+{
+  "name": "mochiwasmy",
+  "version": "0.1.0",
+  "kind": "native-module",
+  "abi": "MB_ABI",
+  "entrySymbol": "mbjs_init_module",
+  "inlineC": {
+    "includeDir": "./include",
+    "headers": [
+      "mochiwasmy.h",
+      "mochiwasmy_abi.h"
+    ]
+  },
+  "targets": {
+    "windows-x86_64": {
+      "core": "./lib/mochiwasmy_x86_64.dll"
+    }
+  },
+  "sources": [
+    "src/mochiwasmy.c"
+  ],
+  "exports": [
+    "ping"
+  ],
+  "requires_native": [],
+  "abi_version": "MBC1"
+}

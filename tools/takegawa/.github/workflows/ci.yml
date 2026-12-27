@@ -1,0 +1,84 @@
+# CI for takegawa (TGPM) — the MochiBerry package manager.
+#
+# Two jobs, both real:
+#   1. test   — runs the full JS test suite on the mbjs engine (zero Node.js).
+#   2. build  — compiles the native launcher headlessly and smoke-tests it.
+#
+# MOCHIBERRY_DIR points at a MochiBerry checkout that provides
+# build_manual/libmbjs.a (and the mbjs headers under include/).
+
+name: ci
+
+on:
+  push:
+    branches: [main, test1]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: engine tests (mbjs, zero Node.js)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: fetch the MochiBerry engine
+        run: |
+          git clone --depth 1 https://github.com/Mochi-Berry/libmochiberry.git engine
+          mkdir -p build_manual
+          cp engine/build_manual/libmbjs.a build_manual/ 2>/dev/null || true
+          ls engine/build_manual/ || true
+
+      - name: toolchain (make + gcc + ar)
+        run: |
+          choco install -y make msys2
+          echo "C:\ProgramData\chocolatey\bin" >> $env:GITHUB_PATH
+          echo "C:\tools\msys64\usr\bin" >> $env:GITHUB_PATH
+
+      - name: run the test suite
+        shell: cmd
+        run: |
+          set MOCHIBERRY_DIR=%CD%\engine
+          mbjs.exe -m tests\test_takegawa.js
+
+      - name: CLI smoke test
+        shell: cmd
+        run: |
+          mbjs.exe -m takegawa.js version
+          mbjs.exe -m takegawa.js doctor
+          mbjs.exe -m takegawa.js help
+
+  build:
+    name: native launcher
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: fetch the MochiBerry engine
+        run: git clone --depth 1 https://github.com/Mochi-Berry/libmochiberry.git engine
+
+      - name: toolchain (make + gcc + ar)
+        run: |
+          choco install -y make msys2
+          echo "C:\ProgramData\chocolatey\bin" >> $env:GITHUB_PATH
+          echo "C:\tools\msys64\usr\bin" >> $env:GITHUB_PATH
+
+      - name: compile the launcher
+        shell: cmd
+        run: |
+          set MOCHIBERRY_DIR=%CD%\engine
+          set CC=gcc
+          bash build.sh
+
+      - name: smoke test the binary
+        shell: cmd
+        run: |
+          .\takegawa.exe --version
+          .\takegawa.exe doctor
+          .\takegawa.exe store
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: takegawa-windows-x86_64
+          path: takegawa.exe

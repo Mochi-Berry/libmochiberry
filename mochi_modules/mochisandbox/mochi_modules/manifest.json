@@ -1,0 +1,27 @@
+{
+  "layer": "native_core",
+  "name": "mochisandbox",
+  "version": "0.1.0",
+  "abi_version": "MBC1",
+  "entry_point": "mbjs_init_module",
+  "status": "verified",
+  "targets": {
+    "x86_64-windows": "./lib/mochisandbox_x86_64.dll"
+  },
+  "exports": [
+    "create",
+    "setGlobal",
+    "clone",
+    "run",
+    "runAsync",
+    "free",
+    "count"
+  ],
+  "sources": [
+    "src/mochisandbox.c"
+  ],
+  "headers": [
+    "include/mochisandbox.h",
+    "include/mochisandbox_abi.h"
+  ]
+}

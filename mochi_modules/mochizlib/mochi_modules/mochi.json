@@ -1,0 +1,28 @@
+{
+  "name": "mochizlib",
+  "version": "0.1.0",
+  "kind": "native-module",
+  "abi": "MB_ABI",
+  "entrySymbol": "mbjs_init_module",
+  "inlineC": {
+    "includeDir": "./include",
+    "headers": [
+      "mochizlib.h",
+      "mochizlib_abi.h"
+    ]
+  },
+  "targets": {
+    "windows-x86_64": {
+      "core": "./lib/mochizlib_x86_64.dll"
+    }
+  },
+  "sources": [
+    "src/mochizlib.c"
+  ],
+  "exports": [
+    "deflateHex",
+    "inflateHex"
+  ],
+  "requires_native": [],
+  "abi_version": "MBC1"
+}

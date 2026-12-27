@@ -1,0 +1,22 @@
+{
+  "layer": "native_core",
+  "name": "mochizlib",
+  "version": "0.1.0",
+  "abi_version": "MBC1",
+  "entry_point": "mbjs_init_module",
+  "status": "operational",
+  "targets": {
+    "x86_64-windows": "./lib/mochizlib_x86_64.dll"
+  },
+  "exports": [
+    "deflateHex",
+    "inflateHex"
+  ],
+  "sources": [
+    "src/mochizlib.c"
+  ],
+  "headers": [
+    "include/mochizlib.h",
+    "include/mochizlib_abi.h"
+  ]
+}

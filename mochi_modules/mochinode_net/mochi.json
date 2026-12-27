@@ -1,0 +1,29 @@
+{
+  "name": "mochinode_net",
+  "version": "0.1.0",
+  "kind": "native-module",
+  "runtime": "mochiberry",
+  "description": "Blocking TCP/HTTP server primitives over Winsock2 (httpServer/httpAccept/httpRead/httpWrite/httpClose)",
+  "license": "MIT",
+  "private": false,
+  "lookup": [
+    "mochi_modules",
+    "node_modules"
+  ],
+  "modules": {
+    "mochinode_net": "./mochi_modules"
+  },
+  "nodePolyfills": false,
+  "abi": "MB_ABI",
+  "entrySymbol": "mbjs_init_module",
+  "binaries": {
+    "windows-x86_64": {
+      "core": "./mochi_modules/lib/mochinode_net_x86_64.dll"
+    }
+  },
+  "build": {
+    "engine_include": "$ENGINE_INC",
+    "lib_dir": "./mochi_modules/lib",
+    "link_libs": []
+  }
+}

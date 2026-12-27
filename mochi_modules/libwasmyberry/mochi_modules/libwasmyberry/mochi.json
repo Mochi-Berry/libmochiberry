@@ -1,0 +1,11 @@
+{
+  "name": "libwasmyberry",
+  "version": "0.1.0",
+  "kind": "source-repo",
+  "entry_point": null,
+  "status": "source",
+  "build": {
+    "command": "zig build -Doptimize=Release"
+  },
+  "note": "no native module here: this is the VM library build."
+}

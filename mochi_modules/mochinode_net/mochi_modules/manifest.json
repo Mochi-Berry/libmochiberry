@@ -1,0 +1,25 @@
+{
+  "layer": "native_core",
+  "name": "mochinode_net",
+  "version": "0.1.0",
+  "abi_version": "MBC1",
+  "entry_point": "mbjs_init_module",
+  "status": "operational",
+  "targets": {
+    "x86_64-windows": "./lib/mochinode_net_x86_64.dll"
+  },
+  "exports": [
+    "httpAccept",
+    "httpClose",
+    "httpRead",
+    "httpServer",
+    "httpWrite"
+  ],
+  "sources": [
+    "src/mochinode_net.c"
+  ],
+  "headers": [
+    "include/mochinode_net.h",
+    "include/mochinode_net_abi.h"
+  ]
+}

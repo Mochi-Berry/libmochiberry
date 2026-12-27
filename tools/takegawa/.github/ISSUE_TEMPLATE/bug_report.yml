@@ -1,0 +1,38 @@
+name: bug report
+description: something in takegawa broke
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: what happened
+      description: paste the real command and the real output — no retyping
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes:
+      label: what you expected instead
+    validations: { required: true }
+  - type: textarea
+    id: repro
+    attributes:
+      label: steps to reproduce
+      placeholder: |
+        takegawa init --mochi
+        takegawa add file:./mypkg
+        takegawa install
+    validations: { required: true }
+  - type: dropdown
+    id: engine
+    attributes:
+      label: how did you run it
+      options: [takegawa.exe (native launcher), mbjs -m takegawa.js, other]
+    validations: { required: true }
+  - type: input
+    id: store
+    attributes:
+      label: `takegawa store` output
+  - type: input
+    id: version
+    attributes:
+      label: `takegawa version` output

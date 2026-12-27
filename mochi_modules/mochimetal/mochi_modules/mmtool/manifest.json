@@ -1,0 +1,22 @@
+{
+  "name": "mmtool",
+  "version": "0.3.0",
+  "type": "mochi_module",
+  "layer": "native",
+  "description": "Native toolchain locator for mochimetal: finds gcc/ld/nasm/objdump/objcopy/ar/rustc/zig as absolute paths and proves each one runs by --version before it is trusted.",
+  "provides": ["locate", "verify", "probeAll"],
+  "engine": "mbjs (falls back to node >= 18)",
+  "abi": {
+    "note": "Not a dlopen ABI. This module wraps host EXECUTABLES, so its contract is a spawn interface, not a calling convention."
+  },
+  "search_roots": [
+    "C:/Users/Administrator/AppData/Local/Microsoft/WinGet/Packages",
+    "C:/mingw64/bin",
+    "C:/msys64/mingw64/bin",
+    "C:/Program Files/mingw64/bin",
+    "C:/Program Files/NASM"
+  ],
+  "tools": ["gcc", "gpp", "ld", "nasm", "objdump", "objcopy", "ar", "rustc", "zig"],
+  "verification": "runs `--version` and rejects a broken stub with the DEAD banner regex",
+  "tests": "src/tools.js must agree with mmtool.probeAll() on the same host"
+}

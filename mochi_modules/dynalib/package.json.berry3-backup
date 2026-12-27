@@ -1,0 +1,12 @@
+{
+  "name": "dynalib",
+  "version": "0.1.0",
+  "description": "Dynamic loader API for SEVM: dynalib(file, reg_or_offset, symbol, abi_sig, opts)",
+  "main": "./node_modules/src/index.js",
+  "exports": {
+    ".": "./node_modules/src/index.js",
+    "./manifest": "./manifest.json"
+  },
+  "license": "MIT",
+  "private": false
+}
