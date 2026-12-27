@@ -1047,8 +1047,10 @@ Object.assign(CGen.prototype, {
     const code = `(fprintf(${stream}, ${cStr(fmt + '\n').replace(/\?\?/g, '?\\?')}${fargs.length ? ', ' + fargs.join(', ') : ''}))`;
     return { code, type: 'null', pre };
   },
-  /* Capture variabel lokal bebas callback (by-value ke ctx heap).
-     Mutasi variabel asal setelah antre tidak terlihat callback. */
+  /* Capture variabel lokal bebas callback by-reference: variabel
+     yang tertangkap di-box ke sel heap bersama (lihat
+     emitPromiseCallback), binding asal dialihkan ke deref sel itu,
+     jadi mutasi setelah antre terlihat callback dan sebaliknya. */
   callbackCaptures(cbs) {
     const declared = new Set();
     const collectDeclared = (n) => {
@@ -1093,7 +1095,8 @@ Object.assign(CGen.prototype, {
       if (!v || v.params || !v.cname || !v.type) continue;
       if (typeof v.type === 'string' && (v.type.startsWith('classref:') ||
           v.type === 'promise_resolver' || v.type === 'promise_rejecter')) continue;
-      captured.push({ name: nm, cname: v.cname, type: this.asyncNormType(v.type), elemType: v.elemType });
+      captured.push({ name: nm, cname: v.cname, field: v.baseCname || v.cname,
+        cell: v.cell || null, type: this.asyncNormType(v.type), elemType: v.elemType });
     }
     return captured;
   },
@@ -1105,14 +1108,15 @@ Object.assign(CGen.prototype, {
     const name = '__cb_' + (this.tmp++);
     const captured = this.callbackCaptures([cbF, cbR]);
     const ctxName = '__cb_ctx_' + (this.tmp++);
-    const fields = captured.map(c => '    ' + this.cTypeName(c.type) + ' ' + c.cname + ';');
+    const fields = captured.map(c => '    ' + this.cTypeName(c.type) + ' *' + c.field + ';');
     fields.push('    mochi_promise *__out;');
     this.structDefs.push('struct ' + ctxName + ' {\n' + fields.join('\n') + '\n};');
     this.structDefs.push('static void ' + name + '(void *__arg, mochi_val __value, int __rejected);');
     const bodyFor = (cb) => {
       const lines = [];
       this.pushScope();
-      for (const c of captured) this.declare(c.name, { cname: c.cname, type: c.type, elemType: c.elemType });
+      for (const c of captured) this.declare(c.name, { cname: '(*__ctx->' + c.field + ')',
+        baseCname: c.field, cell: '__ctx->' + c.field, type: c.type, elemType: c.elemType });
       if (cb.type === 'Identifier') {
         const s = this.lookup(cb.name);
         if (s && s.params) {
@@ -1204,7 +1208,8 @@ Object.assign(CGen.prototype, {
       if (cb.async) {
         // Callback async: badan segment, __promise dalam diadopsi __out.
         const sym = this.analyzeFunction(cb, name + '_async');
-        const capturedIn = captured.map(c => ({ ...c }));
+        const capturedIn = captured.map(c => ({ ...c,
+          cname: '(*__ctx->' + c.field + ')', cell: '__ctx->' + c.field }));
         if (param && mode !== 'finally') {
           const nm = this.paramName(param, 0);
           capturedIn.push({ name: nm, cname: this.cName(nm), type: 'mochi_val' });
@@ -1234,9 +1239,7 @@ Object.assign(CGen.prototype, {
     };
     const lines = [];
     lines.push('    struct ' + ctxName + ' *__ctx = (struct ' + ctxName + ' *)__arg;');
-    for (const c of captured) {
-      lines.push('    ' + this.cTypeName(c.type) + ' ' + c.cname + ' = __ctx->' + c.cname + ';');
-    }
+    // capture by-reference: binding menunjuk sel bersama, tanpa salinan lokal
     if (mode === 'finally') {
       lines.push(...bodyFor(cbF));
     } else if (cbF && cbR) {
@@ -1269,7 +1272,25 @@ Object.assign(CGen.prototype, {
     pre = pre || [];
     pre.push('struct ' + thunk.ctxName + ' *' + ctxVar + ' = (struct ' + thunk.ctxName +
       ' *)mochi_alloc(sizeof(struct ' + thunk.ctxName + '));');
-    for (const c of thunk.captured) pre.push(ctxVar + '->' + c.cname + ' = ' + c.cname + ';');
+    for (const c of thunk.captured) {
+      if (c.cell) {
+        pre.push(ctxVar + '->' + c.field + ' = ' + c.cell + ';');
+      } else {
+        // Box variabel asal ke sel heap; binding asal sesudah titik
+        // ini membaca/menulis lewat sel yang sama dengan callback.
+        const cellVar = c.field + '__cell_' + (this.tmp++);
+        pre.push(this.cTypeName(c.type) + ' *' + cellVar + ' = (' +
+          this.cTypeName(c.type) + ' *)mochi_alloc(sizeof(' + this.cTypeName(c.type) + '));');
+        pre.push('*' + cellVar + ' = ' + c.cname + ';');
+        pre.push(ctxVar + '->' + c.field + ' = ' + cellVar + ';');
+        const binding = this.lookup(c.name);
+        if (binding) {
+          binding.baseCname = c.field;
+          binding.cell = cellVar;
+          binding.cname = '(*' + cellVar + ')';
+        }
+      }
+    }
     pre.push('mochi_promise *' + outVar + ' = mochi_promise_new();');
     pre.push(ctxVar + '->__out = ' + outVar + ';');
     if (sourceCode) pre.push('mochi_promise_then(' + sourceCode + ', ' + thunk.name + ', ' + ctxVar + ');');

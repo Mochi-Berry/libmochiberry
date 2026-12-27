@@ -323,7 +323,8 @@ Object.assign(CGen.prototype, {
       if (!v || v.params || !v.cname || !v.type) continue;
       if (typeof v.type === 'string' && (v.type.startsWith('classref:') ||
           v.type === 'promise_resolver' || v.type === 'promise_rejecter')) continue;
-      captured.push({ name: nm, cname: v.cname, type: this.asyncNormType(v.type), elemType: v.elemType });
+      captured.push({ name: nm, cname: v.cname, field: v.baseCname || v.cname,
+        cell: v.cell || null, type: this.asyncNormType(v.type), elemType: v.elemType });
     }
     return captured;
   },
@@ -334,7 +335,7 @@ Object.assign(CGen.prototype, {
     for (const st of stmts) {
       if (st.type === 'BlockStatement') { out.push(...this.expandAsyncStmts(st.body)); continue; }
       if (st.type === 'TryStatement') {
-        if (st.finalizer) this.warnings.push('finally di async belum continuation, badan try/catch dijalankan');
+        if (st.finalizer) { out.push(st); continue; }
         if (st.handler && (this.stmtHasAwait(st.block) ||
             this.stmtHasControl(st.block, ['ThrowStatement','ReturnStatement']))) {
           out.push(st);
@@ -404,11 +405,22 @@ Object.assign(CGen.prototype, {
     stmts = this.expandAsyncStmts(stmts);
     this.pushScope();
     const lines = [];
-    for (const c of capturedIn) this.declare(c.name, { cname: c.cname, type: c.type, elemType: c.elemType });
+    for (const c of capturedIn) {
+      if (segIdx > 0 && opts.declareFromCtx !== false && c.cell) {
+        // sel bersama diteruskan sebagai pointer, binding deref sel ctx
+        this.declare(c.name, { cname: '(*__ctx->' + (c.field || c.cname) + ')',
+          baseCname: c.field || c.cname, cell: '__ctx->' + (c.field || c.cname),
+          type: c.type, elemType: c.elemType });
+      } else {
+        this.declare(c.name, { cname: c.cname, baseCname: c.field,
+          cell: c.cell || null, type: c.type, elemType: c.elemType });
+      }
+    }
     if (segIdx > 0 && opts.declareFromCtx !== false) {
       for (const c of capturedIn) {
         if ((opts.skipCtxDeclare || []).includes(c.name)) continue;
-        lines.push('    ' + this.cTypeName(c.type) + ' ' + c.cname + ' = __ctx->' + c.cname + ';');
+        if (c.cell) continue;
+        lines.push('    ' + this.cTypeName(c.type) + ' ' + c.cname + ' = __ctx->' + (c.field || c.cname) + ';');
       }
     }
     const savedInd = this.ind;
@@ -418,15 +430,49 @@ Object.assign(CGen.prototype, {
       const st = stmts[i];
       const rest = stmts.slice(i + 1);
       if (st.type === '__ClearCatch') { segOpts.catch = null; continue; }
-      if (st.type === 'TryStatement' && st.handler) {
-        const catchBody = st.handler.body.body;
-        const param = st.handler.param && st.handler.param.type === 'Identifier'
-          ? st.handler.param.name : null;
+      if (st.type === '__ClearFinally') {
+        segOpts.finStack = (segOpts.finStack || []).slice(0, -1); continue;
+      }
+      if (st.type === 'TryStatement' && (st.handler || st.finalizer)) {
+        const fin = st.finalizer ? st.finalizer.body : null;
+        const finStack = fin ? [...(segOpts.finStack || []), fin] : segOpts.finStack;
+        let catchOpt;
+        if (st.handler) {
+          const param = st.handler.param && st.handler.param.type === 'Identifier'
+            ? st.handler.param.name : null;
+          catchOpt = { param, body: fin
+            ? [...st.handler.body.body, { type: '__ClearCatch' }, ...fin,
+               { type: '__ClearFinally' }, ...rest]
+            : [...st.handler.body.body, { type: '__ClearCatch' }, ...rest] };
+        } else {
+          const param = '__fin_e_' + (this.tmp++);
+          catchOpt = { param, body: [{ type: '__ClearCatch' },
+            { type: '__ClearFinally' }, ...fin,
+            { type: 'ThrowStatement',
+              argument: { type: 'Identifier', name: param } }] };
+        }
         lines.push(...this.emitAsyncSegment(
-          [...st.block.body, { type: '__ClearCatch' }, ...rest],
+          fin ? [...st.block.body, { type: '__ClearCatch' }, ...fin,
+                 { type: '__ClearFinally' }, ...rest]
+              : [...st.block.body, { type: '__ClearCatch' }, ...rest],
           sym, this.currentCaptured(), segIdx,
-          { ...segOpts, declareFromCtx: false,
-            catch: { body: [...catchBody, { type: '__ClearCatch' }, ...rest], param } }));
+          { ...segOpts, finStack, declareFromCtx: false, catch: catchOpt }));
+        return finish(lines);
+      }
+      if (st.type === 'ThrowStatement' && !segOpts.catch &&
+          (segOpts.finStack || []).length) {
+        const finStack = segOpts.finStack;
+        const tmp = '__fin_thr_' + (this.tmp++);
+        lines.push(...this.emitAsyncSegment([
+          { type: 'VariableDeclaration', kind: 'const', declarations: [{
+            type: 'VariableDeclarator', id: { type: 'Identifier', name: tmp },
+            init: st.argument }] },
+          ...finStack[finStack.length - 1],
+          { type: 'ThrowStatement',
+            argument: { type: 'Identifier', name: tmp } },
+        ], sym, this.currentCaptured(), segIdx,
+          { ...segOpts, finStack: finStack.slice(0, -1),
+            declareFromCtx: false }));
         return finish(lines);
       }
       if (st.type === 'ThrowStatement') {
@@ -448,7 +494,36 @@ Object.assign(CGen.prototype, {
         return finish(lines);
       }
       if (st.type === 'ReturnStatement') {
+        const finStack = segOpts.finStack || [];
+        if (finStack.length) {
+          const fin = finStack[finStack.length - 1];
+          const seq = [];
+          let ret = st;
+          if (st.argument) {
+            const tmp = '__fin_ret_' + (this.tmp++);
+            seq.push({ type: 'VariableDeclaration', kind: 'const', declarations: [{
+              type: 'VariableDeclarator', id: { type: 'Identifier', name: tmp },
+              init: st.argument }] });
+            ret = { type: 'ReturnStatement',
+              argument: { type: 'Identifier', name: tmp } };
+          }
+          lines.push(...this.emitAsyncSegment([...seq, ...fin, ret], sym,
+            this.currentCaptured(), segIdx,
+            { ...segOpts, finStack: finStack.slice(0, -1),
+              catch: null, declareFromCtx: false }));
+          return finish(lines);
+        }
         lines.push(...this.asyncReturnLines(st, segOpts));
+        return finish(lines);
+      }
+      if ((st.type === 'BreakStatement' || st.type === 'ContinueStatement') &&
+          opts.loop && (segOpts.finStack || []).length) {
+        const finStack = segOpts.finStack;
+        lines.push(...this.emitAsyncSegment(
+          [...finStack[finStack.length - 1], st], sym,
+          this.currentCaptured(), segIdx,
+          { ...segOpts, finStack: finStack.slice(0, -1),
+            catch: null, declareFromCtx: false }));
         return finish(lines);
       }
       if ((st.type === 'BreakStatement' || st.type === 'ContinueStatement') && opts.loop) {
@@ -512,14 +587,16 @@ Object.assign(CGen.prototype, {
       captured.push(awaitField);
       const ctxName = '__async_ctx_' + (this.tmp++);
       const thunkName = '__async_cont_' + (this.tmp++);
-      const fields = captured.map(c => '    ' + this.cTypeName(c.type) + ' ' + c.cname + ';').join('\n');
+      const fields = captured.map(c => '    ' + this.cTypeName(c.type) +
+        (c.cell ? ' *' : ' ') + (c.field || c.cname) + ';').join('\n');
       this.structDefs.push('struct ' + ctxName + ' {\n' + (fields || '    int __pad;') + '\n};');
       const ctxVar = '__ctx_' + (this.tmp++);
       lines.push('    struct ' + ctxName + ' *' + ctxVar + ' = (struct ' + ctxName +
         ' *)mochi_alloc(sizeof(struct ' + ctxName + '));');
       for (const c of captured) {
         if (isPromise && c === awaitField) continue;
-        lines.push('    ' + ctxVar + '->' + c.cname + ' = ' + c.cname + ';');
+        lines.push('    ' + ctxVar + '->' + (c.field || c.cname) + ' = ' +
+          (c.cell || c.cname) + ';');
       }
       const rebuilt = this.rebuildAwaitStmt(st, awaitField.cname, false);
       const contBody = this.emitAsyncSegment([rebuilt, ...rest], sym, captured, segIdx + 1,
@@ -605,20 +682,25 @@ Object.assign(CGen.prototype, {
     const captured = this.currentCaptured();
     const ctxName = '__async_loop_ctx_' + (this.tmp++);
     const loopName = '__async_loop_' + (this.tmp++);
-    const fields = captured.map(c => '    ' + this.cTypeName(c.type) + ' ' + c.cname + ';').join('\n');
+    const fields = captured.map(c => '    ' + this.cTypeName(c.type) +
+      (c.cell ? ' *' : ' ') + (c.field || c.cname) + ';').join('\n');
     this.structDefs.push('struct ' + ctxName + ' {\n' + (fields || '    int __pad;') + '\n};');
     this.structDefs.push('static void ' + loopName + '(void *__arg);');
-    const buildCall = () => {
+    const buildCall = (inLoop) => {
       const v = '__loop_ctx_' + (this.tmp++);
       const ls = ['struct ' + ctxName + ' *' + v + ' = (struct ' + ctxName +
         ' *)mochi_alloc(sizeof(struct ' + ctxName + '));'];
-      for (const c of captured) ls.push(v + '->' + c.cname + ' = ' + c.cname + ';');
+      for (const c of captured) ls.push(v + '->' + (c.field || c.cname) + ' = ' +
+        (c.cell ? (inLoop ? '__ctx->' + (c.field || c.cname) : c.cell) : c.cname) + ';');
       ls.push(loopName + '(' + v + ');');
       return ls;
     };
-    // test + update dievaluasi dalam scope captured
+    // test + update dievaluasi dalam scope captured (di dalam fn loop)
     this.pushScope();
-    for (const c of captured) this.declare(c.name, { cname: c.cname, type: c.type, elemType: c.elemType });
+    for (const c of captured) this.declare(c.name, {
+      cname: c.cell ? '(*__ctx->' + (c.field || c.cname) + ')' : c.cname,
+      baseCname: c.field, cell: c.cell ? '__ctx->' + (c.field || c.cname) : null,
+      type: c.type, elemType: c.elemType });
     let testCode = '1'; const testPre = [];
     if (st.__forofTest) testCode = st.__forofTest;
     else if (testNode) {
@@ -632,19 +714,23 @@ Object.assign(CGen.prototype, {
       updateLines.push(...(u.pre || []), u.code + ';');
     }
     this.popScope();
-    const tailLines = [...updateLines, ...buildCall(), 'return;'];
+    const tailLines = [...updateLines, ...buildCall(true), 'return;'];
     const loopOpts = { ...opts, returnMode: 'void', declareFromCtx: false,
       loop: { breakStmts: rest, continueLines: tailLines, outerLoop: opts.loop || null,
         outerTailLines: opts.tailLines } };
-    const bodyLines = this.emitAsyncSegment(bodyStmts, sym, captured, 1,
+    const loopCaptured = captured.map(c => c.cell ? { ...c,
+      cname: '(*__ctx->' + (c.field || c.cname) + ')',
+      cell: '__ctx->' + (c.field || c.cname) } : c);
+    const bodyLines = this.emitAsyncSegment(bodyStmts, sym, loopCaptured, 1,
       { ...loopOpts, tailLines });
-    const restLines = this.emitAsyncSegment(rest, sym, captured, 1,
+    const restLines = this.emitAsyncSegment(rest, sym, loopCaptured, 1,
       { ...opts, returnMode: 'void', declareFromCtx: false });
     this.fnLines = this.fnLines || [];
     const fnBody = [];
     fnBody.push('    struct ' + ctxName + ' *__ctx = (struct ' + ctxName + ' *)__arg;');
     for (const c of captured) {
-      fnBody.push('    ' + this.cTypeName(c.type) + ' ' + c.cname + ' = __ctx->' + c.cname + ';');
+      if (c.cell) continue;
+      fnBody.push('    ' + this.cTypeName(c.type) + ' ' + c.cname + ' = __ctx->' + (c.field || c.cname) + ';');
     }
     for (const l of testPre) fnBody.push('    ' + l);
     fnBody.push('    if (!(' + testCode + ')) {');
