@@ -1,0 +1,13 @@
+import * as MMT from "E:/mochimetal/mochi_modules/mmtool/index.js";
+const t0 = Date.now();
+const p = MMT.probeAll();
+const loc = MMT.locate();
+const ab = MMT.absoluteOnly();
+for (const [k, v] of Object.entries(loc)) console.log("  " + k + " -> " + v);
+console.log("TOOLS=" + p.count + " engine=" + p.engine + " in " + (Date.now() - t0) + "ms");
+console.log("ALL_ABSOLUTE=" + ab.ok + (ab.bad.length ? " bad=" + ab.bad.join(",") : ""));
+const need = ["cc", "nasm", "objcopy"];
+const missing = need.filter(k => !loc[k]);
+console.log("REQUIRED " + (missing.length ? "MISSING: " + missing.join(",") : "ALL PRESENT"));
+if (missing.length) throw new Error("mmtool: missing " + missing.join(","));
+if (!ab.ok) throw new Error("mmtool: non-absolute paths " + ab.bad.join(","));
