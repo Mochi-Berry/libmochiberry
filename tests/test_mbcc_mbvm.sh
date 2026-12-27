@@ -8,6 +8,9 @@
 set -u
 EXE=""
 [ -f mbjsc.exe ] && EXE=".exe"
+# standalone runner suffix follows the platform (mbvm MBVM_EXE_SUFFIX)
+RUNEXE=""
+case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) RUNEXE=".exe";; esac
 MBJSC=${MBJSC:-./mbjsc$EXE}
 MBVM=${MBVM:-./mbvm$EXE}
 tmp=$(mktemp -d)
@@ -149,8 +152,8 @@ if command -v gcc >/dev/null 2>&1; then
     "$MBVM" --emit-mbcc "$tmp/pipe.mbcc" --native "$tmp/sample.mbc" >"$tmp/pipe.out" 2>"$tmp/pipe.err" \
         || { fail_msg "mbvm --emit-mbcc --native failed"; tail -5 "$tmp/pipe.err"; }
     test -s "$tmp/pipe.mbcc" || fail_msg "--native pipeline produced no .mbcc"
-    test -x "$tmp/pipe.exe" || fail_msg "--native pipeline produced no runner .exe"
-    v=$("$tmp/pipe.exe" 1 1000000 2>&1)
+    test -x "$tmp/pipe$RUNEXE" || fail_msg "--native pipeline produced no runner .exe"
+    v=$("$tmp/pipe$RUNEXE" 1 1000000 2>&1)
     [ "$v" = "256782" ] || fail_msg "--native runner acc(1000000) = '$v' (want 256782)"
     ok_msg "mbvm --emit-mbcc --native builds a working standalone MochiLLI runner"
 
@@ -177,8 +180,8 @@ if command -v gcc >/dev/null 2>&1; then
     "$MBVM" --native "$tmp/auto.mbc" >/dev/null 2>"$tmp/auto.err" \
         || { fail_msg "mbvm --native default-path failed"; tail -5 "$tmp/auto.err"; }
     test -s "$tmp/auto.mbcc" || fail_msg "--native default path produced no .mbcc"
-    test -x "$tmp/auto.exe" || fail_msg "--native default path produced no runner"
-    v=$("$tmp/auto.exe" 1 1000000 2>&1)
+    test -x "$tmp/auto$RUNEXE" || fail_msg "--native default path produced no runner"
+    v=$("$tmp/auto$RUNEXE" 1 1000000 2>&1)
     [ "$v" = "256782" ] || fail_msg "auto runner acc(1000000) = '$v' (want 256782)"
     ok_msg "mbvm --native defaults to <name>.mbcc + <name>.exe"
 fi
@@ -186,7 +189,7 @@ fi
 if [ "${MBCC_TEST_ENGINE:-0}" = "1" ] && command -v gcc >/dev/null 2>&1; then
     "$MBVM" --emit-mbcc "$tmp/aot.mbcc" --engine --run "$tmp/sample.mbc" >"$tmp/aot.out" 2>"$tmp/aot.err" \
         || { fail_msg "mbvm --emit-mbcc --engine --run failed"; tail -5 "$tmp/aot.err"; }
-    test -x "$tmp/aot-engine.exe" || fail_msg "--engine produced no binary"
+    test -x "$tmp/aot-engine$RUNEXE" || fail_msg "--engine produced no binary"
     eout=$(cat "$tmp/aot.out")
     [ "$eout" = "acc=256782 fib=55 f=3.5" ] || fail_msg "engine AOT --run output '$eout' (want 'acc=256782 fib=55 f=3.5')"
     ok_msg "mbvm --emit-mbcc --engine --run builds + runs the engine AOT binary"
