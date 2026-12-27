@@ -33,6 +33,6 @@ if (args[0] === '--version' || args[0] === '-V') {
   console.log('mcc ' + VERSION + ' (MochiCC, lebur cmochicode + cmochicode-aot)');
   process.exit(0);
 }
-const entry = path.join(__dirname, '..', 'lib', mode, 'src', 'index.js');
-const r = spawnSync(process.execPath, [entry, ...args], { stdio: 'inherit' });
+const entry = path.join(__dirname, '..', 'src', 'index.js');
+const r = spawnSync(process.execPath, [entry, ...(mode === 'aot' ? ['--aot'] : []), ...args], { stdio: 'inherit' });
 process.exit(r.status === null ? 1 : r.status);

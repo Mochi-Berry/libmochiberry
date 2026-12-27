@@ -13,6 +13,8 @@ mochi mcc in.js             # lewat dispatcher @mochi/cli
 Struktur lebur:
 
 - `bin/mcc.js` — dispatcher mode default/aot.
+- `src/codegen/` + `src/index.js` — SATU codegen fisik (versi-berry20);
+  mode beda jadi flag --aot, bukan salinan. `lib/*/src` tinggal shim.
 - `lib/default/` — pohon cmochicode verbatim.
 - `lib/aot/` — pohon cmochicode-aot, file beda + khusus AOT diangkut
   verbatim (termasuk `src/mailard`, `stencils`, `bench`, `probe`).

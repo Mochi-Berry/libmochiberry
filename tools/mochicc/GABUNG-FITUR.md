@@ -8,3 +8,16 @@ Saran bansos SubQ (sb-q/subq-savant-latest, 2026-12-27; panggilan pertama
 Belum: satu codegen fisik (core/expr/stmt masih dua salinan beda),
 --target/--cc passthrough, publish. Langkah berikut: samakan codegen
 bertahap per file dengan uji regresi tiap langkah.
+
+## versi-berry20 — satu codegen fisik
+Ternyata core/expr/stmt/helpers/index kedua mode identik persis,
+beda hanya CRLF (default) vs LF (aot). Dilebur jadi satu:
+`src/codegen/*` + `src/index.js` tunggal, mode jadi flag --aot
+(diteruskan ke CGen opts.mode), salinan lama di lib/*/src jadi
+shim kompatibilitas. Beda nyata kedua alat ada di ccompiler/
+dan pohon pendukungnya, itu tetap di lib/default dan lib/aot.
+Bug lama yang ketahuan regresi dan dibetulkan di codegen tunggal:
+expr.js pakai isNumeric/isObj tanpa import, stmt.js idem,
+arrow expression-body bikin fn.body.body meledak.
+Regresi 13 contoh x 2 mode: sebelum 5 lulus, sesudah 12 lulus;
+sisa ecma2020 masih error lama (length undefined), belum dibedah.
