@@ -401,7 +401,7 @@ void emit_var_decl(Emit *em, CmcNode *n) {
                              * (same rule as a local: only a literal, only when
                              * every mention of the name is on the allow-list) */
                             if (d->rhs && d->rhs->kind == N_ARR && target->name) {
-                                fprintf(stderr, "TLHOOK %s%c", target->name, 10);
+                                int ak = cmc_arr_prove(em->ctx, &em->env, em->cur_fn, d,
                                                        target->name, d->rhs);
                                 if (ak != CMC_A_DYN) {
 

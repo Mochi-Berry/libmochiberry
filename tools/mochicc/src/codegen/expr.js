@@ -3,12 +3,24 @@ const { CGen } = require('./core');
 const { cStr, promote, isFloatLiteral, isNumeric, isObj } = require('./helpers');
 
 Object.assign(CGen.prototype, {
+  // Nama parameter: unwrap AssignmentPattern (default) / RestElement,
+  // pola destructuring dapat nama argN. Akar error ecma2020.js:
+  // (a, b = 10) -> p.name undefined -> cName(undefined).length meledak.
+  paramName(p, i) {
+    if (!p) return 'arg' + i;
+    if (p.type === 'AssignmentPattern') return this.paramName(p.left, i);
+    if (p.type === 'RestElement') return this.paramName(p.argument, i);
+    return p.name || ('arg' + i);
+  },
+  paramDefault(p) {
+    return (p && p.type === 'AssignmentPattern') ? p.right : null;
+  },
   analyzeFunction(fn, cname) {
     // infer param types + return type from body
     const paramTypes = [];
     const uses = new Map();
-    for (const p of fn.params) {
-      uses.set(p.name, { double: 0, string: 0, int: 0 });
+    for (const [i, p] of fn.params.entries()) {
+      uses.set(this.paramName(p, i), { double: 0, string: 0, int: 0 });
     }
     const scan = (node, ctx) => {
       if (!node || typeof node !== 'object') return;
@@ -52,8 +64,8 @@ Object.assign(CGen.prototype, {
     if (fn.body.type === 'BlockStatement') { for (const st of fn.body.body) scan(st, null); }
     else scan(fn.body, 'double'); // arrow expression body
 
-    for (const p of fn.params) {
-      const u = uses.get(p.name) || { double: 0, string: 0, int: 0 };
+    for (const [i, p] of fn.params.entries()) {
+      const u = uses.get(this.paramName(p, i)) || { double: 0, string: 0, int: 0 };
       let t = 'double';
       if (u.string > u.double && u.string > u.int) t = 'string';
       else if (u.double === 0 && u.int > 0) t = 'int';
@@ -78,10 +90,11 @@ Object.assign(CGen.prototype, {
       }
     };
     collectRet(fn.body);
+    if (!sawRet && fn.body.type !== 'BlockStatement') { ret = this.inferExprType(fn.body); sawRet = true; }
     if (!sawRet) ret = 'void';
     if (ret === 'unknown') ret = 'double';
 
-    return { cname, type: ret, params: fn.params.map((p, i) => ({ name: p.name, type: paramTypes[i] })), node: fn };
+    return { cname, type: ret, params: fn.params.map((p, i) => ({ name: this.paramName(p, i), type: paramTypes[i], def: this.paramDefault(p) })), node: fn };
   },
   inferExprType(node) {
     if (!node) return 'void';
@@ -148,7 +161,7 @@ Object.assign(CGen.prototype, {
         if (prop === 'push' || prop === 'pop' || prop === 'join' || prop === 'length') return 'int';
       }
       if (objType === 'string') {
-        if (['toUpperCase','toLowerCase','charAt','substring','trim','slice','replace'].includes(prop)) return 'string';
+        if (['toUpperCase','toLowerCase','charAt','substring','trim','slice','replace','concat'].includes(prop)) return 'string';
         if (['indexOf','includes','endsWith','startsWith'].includes(prop)) return 'int';
       }
       return 'unknown';
@@ -317,6 +330,10 @@ Object.assign(CGen.prototype, {
     if (node.operator === '&&') {
       return { code: `((${this.toBool(l.code, l.type)}) ? (${r.code}) : (${l.code}))`, type, pre };
     }
+    if (node.operator === '??') {
+      const notNull = l.type === 'string' ? `((${l.code}) != NULL)` : `((${l.code}) != 0)`;
+      return { code: `(${notNull} ? (${this.coerce(l.code, l.type, type)}) : (${this.coerce(r.code, r.type, type)}))`, type, pre };
+    }
     return { code: `((${this.toBool(l.code, l.type)}) ? (${l.code}) : (${r.code}))`, type, pre };
   },
   emitAssign(node) {
@@ -330,6 +347,16 @@ Object.assign(CGen.prototype, {
       if (node.operator === '=') {
         const coerced = this.coerce(r.code, r.type, type);
         return { code: `${target} = ${coerced}`, type, pre };
+      }
+      // logical assignment ||= &&= ??=
+      if (node.operator === '||=' || node.operator === '&&=' || node.operator === '??=') {
+        const lt = type === 'null' ? r.type : type;
+        const cond = node.operator === '??='
+          ? (lt === 'string' ? `((${target}) != NULL)` : `((${target}) != 0)`)
+          : this.toBool(target, lt);
+        const keep = node.operator === '&&=' ? this.coerce(r.code, r.type, lt) : target;
+        const take = node.operator === '&&=' ? target : this.coerce(r.code, r.type, lt);
+        return { code: `${target} = (${cond} ? ${keep} : ${take})`, type: lt, pre };
       }
       // compound
       const cop = node.operator.slice(0, -1);
@@ -517,7 +544,7 @@ Object.assign(CGen.prototype, {
     const sym = this.analyzeFunction(node, cname);
     this.declare(name, sym);
     // generate a static function
-    const params = node.params.map((p, i) => `${this.cTypeName(sym.params[i].type)} ${this.cName(p.name)}`).join(', ');
+    const params = sym.params.map((p) => `${this.cTypeName(p.type)} ${this.cName(p.name)}`).join(', ');
     const body = this.emitFunctionBody(node, sym);
     const fnName = cname + '_impl';
     this.fnLines = this.fnLines || [];
@@ -525,11 +552,13 @@ Object.assign(CGen.prototype, {
     // function pointer typedef
     const tname = 'fnptr_' + (this.fnPtrCounter++);
     this.fnPtrTypedefs.push(`typedef ${this.cTypeName(sym.type)} (*${tname})(${params});`);
-    return { code: `(${tname})${fnName}`, type: 'unknown', pre: [] };
+    // sym ikut dikembalikan supaya var f = (a,b=10)=>... tidak kehilangan
+    // params/default saat emitVarDecl mendeklarasikan ulang nama f.
+    return { code: `(${tname})${fnName}`, type: 'unknown', pre: [], sym: { ...sym, cname: fnName } };
   },
   emitFunctionBody(node, sym) {
     this.pushScope();
-    node.params.forEach((p, i) => this.declare(p.name, { cname: this.cName(p.name), type: sym.params[i].type }));
+    sym.params.forEach((p) => this.declare(p.name, { cname: this.cName(p.name), type: p.type }));
     const body = [];
     this.ind++;
     if (node.body.type === 'BlockStatement') {
@@ -625,7 +654,11 @@ Object.assign(CGen.prototype, {
       // user function call
       const s = this.lookup(name);
       if (s && s.cname && s.params) {
-        const cparams = s.params.map((p, i) => this.coerce(arg(i).code, arg(i).type, p.type)).join(', ');
+        const cparams = s.params.map((p, i) => {
+          if (args[i]) return this.coerce(args[i].code, args[i].type, p.type);
+          if (p.def) { const d = this.emitExpr(p.def); pre.push(...(d.pre || [])); return this.coerce(d.code, d.type, p.type); }
+          return this.coerce('0', 'null', p.type);
+        }).join(', ');
         return { code: `${s.cname}(${cparams})`, type: s.type, pre };
       }
       // unknown call
@@ -703,6 +736,22 @@ Object.assign(CGen.prototype, {
           return { code: `mochi_index_of(${s}, ${this.toStr(arg(0).code, arg(0).type)}, ${from})`, type: 'int', pre };
         }
         case 'trim': return { code: `mochi_trim(${s})`, type: 'string', pre };
+        case 'endsWith': {
+          this.headers.add('string.h');
+          const needle = this.toStr(arg(0).code, arg(0).type);
+          return { code: `mochi_ends_with(${s}, ${needle})`, type: 'int', pre };
+        }
+        case 'slice': {
+          const a = this.toInt(arg(0).code, arg(0).type);
+          const b = arg(1).type === 'null' ? '-1' : this.toInt(arg(1).code, arg(1).type);
+          return { code: `mochi_slice(${s}, ${a}, ${b})`, type: 'string', pre };
+        }
+        case 'replace': {
+          return { code: `mochi_replace(${s}, ${this.toStr(arg(0).code, arg(0).type)}, ${this.toStr(arg(1).code, arg(1).type)})`, type: 'string', pre };
+        }
+        case 'split': {
+          return { code: `mochi_split(${s}, ${this.toStr(arg(0).code, arg(0).type)})`, type: 'arr', pre };
+        }
         case 'includes': {
           this.headers.add('string.h');
           return { code: `(strstr(${s}, ${this.toStr(arg(0).code, arg(0).type)}) != NULL)`, type: 'int', pre };
@@ -755,7 +804,8 @@ Object.assign(CGen.prototype, {
     let fmt = '';
     const fargs = [];
     const lit = (s) => s.replace(/%/g, '%%');
-    for (const a of args) {
+    args.forEach((a, ai) => {
+      if (ai > 0) fmt += ' ';
       if (a.type === 'string' && a.code.startsWith('"')) {
         fmt += lit(a.code.slice(1, -1));     // literal text (escape %)
       } else if (a.type === 'string') {
@@ -792,8 +842,9 @@ Object.assign(CGen.prototype, {
         fmt += '%s';
         fargs.push(this.toStr(a.code, a.type));
       }
-    }
-    const code = `(fprintf(${stream}, ${cStr(fmt + '\\n')}${fargs.length ? ', ' + fargs.join(', ') : ''}))`;
+    });
+    // ?? di literal C adalah trigraph (??= -> #), putus dengan backslash
+    const code = `(fprintf(${stream}, ${cStr(fmt + '\\n').replace(/\?\?/g, '?\\?')}${fargs.length ? ', ' + fargs.join(', ') : ''}))`;
     return { code, type: 'null', pre };
   },
   emitMath(prop, args, pre) {

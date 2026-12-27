@@ -52,7 +52,7 @@
 /* ------------------------------------------------------------------ */
 /* Tagged value — used where JS is genuinely dynamic (array elements,  */
 /* variables whose type changes at runtime). Static code paths never   */
-/* box; they use plain C types (int/double/const char*/struct*).       */
+/* box; they use plain C types (int/double/const char-star/struct-star).       */
 /* ------------------------------------------------------------------ */
 typedef enum {
     MOCHI_NUM, MOCHI_STR, MOCHI_OBJ, MOCHI_ARR,
@@ -161,6 +161,29 @@ static inline const char *mochi_trim(const char *s) {
     return mochi_substr(s, (long)a, (long)(b-a));
 }
 
+
+static inline int mochi_ends_with(const char *s, const char *suffix) {
+    size_t n = strlen(s), m = strlen(suffix);
+    return m <= n && strcmp(s + n - m, suffix) == 0;
+}
+
+static inline const char *mochi_slice(const char *s, long start, long end) {
+    long n = (long)strlen(s);
+    if (start < 0) start = n + start > 0 ? n + start : 0;
+    if (end < 0 && end != -1) end = n + end;
+    if (end == -1 || end > n) end = n;
+    if (start > n) start = n;
+    if (end < start) end = start;
+    return mochi_substr(s, start, end - start);
+}
+
+static inline const char *mochi_replace(const char *s, const char *from, const char *to) {
+    const char *hit = strstr(s, from);
+    if (!hit || !*from) return s;
+    const char *head = mochi_substr(s, 0, (long)(hit - s));
+    return mochi_concat(mochi_concat(head, to), hit + strlen(from));
+}
+
 /* ------------------------------------------------------------------ */
 /* Arrays — heterogeneous, GC-backed.                                  */
 /* ------------------------------------------------------------------ */
@@ -232,10 +255,24 @@ static inline const char *mochi_array_join(const mochi_array *a, const char *sep
     return out;
 }
 
+static inline mochi_array *mochi_split(const char *s, const char *sep) {
+    mochi_array *a = mochi_array_new();
+    if (!*sep) { mochi_array_push(a, mochi_str(s)); return a; }
+    const char *cur = s;
+    for (;;) {
+        const char *hit = strstr(cur, sep);
+        if (!hit) { mochi_array_push(a, mochi_str(cur)); break; }
+        mochi_array_push(a, mochi_str(mochi_substr(cur, 0, (long)(hit - cur))));
+        cur = hit + strlen(sep);
+    }
+    return a;
+}
+
 /* ------------------------------------------------------------------ */
 /* Printing. Generated code prefers puts/printf directly; these help   */
 /* only when the value is a runtime mochi_val (array elements, etc).   */
 /* ------------------------------------------------------------------ */
+static inline void mochi_print_array(const mochi_array *a);
 static inline void mochi_print_val(mochi_val x) {
     switch (x.kind) {
         case MOCHI_NUM:   if (x.v.num == (long long)x.v.num) printf("%lld", (long long)x.v.num);

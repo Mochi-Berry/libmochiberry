@@ -128,6 +128,10 @@ static CompileMode mode_from_ext(const char *out) {
  * Windows path (C:/foo, E:/bar, $TMPDIR/x) that fopen/system can use.
  * MSYS path conversion is OFF for native tools here, so we do it by hand. */
 static void native_path(const char *p, char *buf, size_t n) {
+#ifndef _WIN32
+    snprintf(buf, n, "%s", p);   /* POSIX: path apa adanya */
+    return;
+#endif
     const char *base = NULL;
     if ((p[0] == '/' && p[1] == 'c' && p[2] == '/') ||
         (p[0] == '/' && p[1] == 'C' && p[2] == '/')) {

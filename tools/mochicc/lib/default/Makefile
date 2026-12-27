@@ -8,7 +8,7 @@ CC      = gcc
 CFLAGS  = -std=c99 -Wall -Wextra -O2 -I ccompiler -I runtime
 UNAME_S := $(shell uname -s 2>/dev/null)
 ifeq ($(UNAME_S),Linux)
-DL_LIBS = -ldl
+DL_LIBS = -ldl -lm
 else
 DL_LIBS =
 endif
@@ -25,10 +25,10 @@ cmochi.exe: $(CSRC) ccompiler/cmochi.h ccompiler/emit_internal.h ccompiler/aot.h
 	  mkdir -p build && \
 	  echo "  windres: mochiberryc.ico -> build/icon.o"; \
 	  windres -i cmochicode.rc -o build/icon.o && \
-	  $(CC) $(CFLAGS) -o cmochi.exe $(CSRC) build/icon.o; \
+	  $(CC) $(CFLAGS) -o cmochi.exe $(CSRC) build/icon.o $(DL_LIBS); \
 	else \
 	  echo "  (no windres: building without the embedded icon)"; \
-	  $(CC) $(CFLAGS) -o cmochi.exe $(CSRC); \
+	  $(CC) $(CFLAGS) -o cmochi.exe $(CSRC) $(DL_LIBS); \
 	fi
 
 # MochiBerry native module (TGPM layout):

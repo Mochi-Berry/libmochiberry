@@ -158,7 +158,8 @@ class CGen {
     let out = head;
     if (this.structDefs.length) out += '\n' + this.structDefs.join('\n');
     if (this.fnPtrTypedefs.length) out += '\n' + this.fnPtrTypedefs.join('\n');
-    if (fnLines.length) out += '\n' + fnLines.join('\n');
+    const allFn = [...fnLines, ...(this.fnLines || [])];
+    if (allFn.length) out += '\n' + allFn.join('\n');
     out += '\nint main(void) {\n' + mainBody.join('\n') + '\n    return 0;\n}\n';
     this.popScope();
     return { code: out, warnings: this.warnings };

@@ -59,9 +59,9 @@ Object.assign(CGen.prototype, {
   emitExprStatement(node) {
     const e = this.emitExpr(node.expression);
     if (e.pre && e.pre.length) {
-      const pre = e.pre;
       const out = [];
-      for (const p of pre) out.push('    '.repeat(this.ind) + p);
+      for (const p of e.pre) out.push('    '.repeat(this.ind) + p);
+      out.push('    '.repeat(this.ind) + '(void)(' + e.code + ');');
       return out;
     }
     if (e.type === 'void' || e.type === 'null') return ['    '.repeat(this.ind) + e.code + ';'];
@@ -189,10 +189,12 @@ Object.assign(CGen.prototype, {
       let type, init;
       if (d.init) {
         const e = this.emitExpr(d.init);
+        if (e.sym) { this.declare(name, e.sym); continue; }
         type = e.type;
-        if (type === 'void' || type === 'null') type = 'int';
+        if (type === 'void') type = 'int';
         if (type === 'unknown') type = 'double';
         init = e.code;
+        if (type === 'null') { type = 'string'; init = 'NULL'; }
       } else {
         type = 'double';
         init = '0';
