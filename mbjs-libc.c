@@ -218,6 +218,7 @@ typedef struct MBJSThreadState {
 #endif // USE_WORKER
     MBJSClassID std_file_class_id;
     MBJSClassID worker_class_id;
+    MBJSClassID shadow_realm_class_id;
 } MBJSThreadState;
 
 static uint64_t os_pending_signals;
@@ -1052,6 +1053,129 @@ static MBJSModuleDef *mbjs_module_load_cjs(MBJSContext *ctx,
 
 static int mbjs_name_is_path(const char *name);
 
+/* ---- data: URL modules ----
+   import("data:text/javascript,export const x = 1;") and the base64 form,
+   as in browsers/Node/Deno. Mediatype may carry parameters
+   (charset=...); ";base64" must be the last parameter. Payload is
+   percent-decoded otherwise ('+' stays literal, per RFC 2397).
+   application/json payloads load as JSON modules. Returns a
+   mbjs_malloc'ed buffer (caller mbjs_free's it) or NULL with an
+   exception thrown. */
+static int mbjs_hex_digit(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int mbjs_b64_digit(int c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+/* Decode a data: URL. On success *out_type is set to the import type the
+   mediatype implies (JS or JSON) when the caller passed JS with no
+   explicit type attribute; the caller decides whether to honor it. */
+static char *mbjs_decode_data_url(MBJSContext *ctx, const char *url,
+                                  size_t *out_len, int *out_is_json)
+{
+    const char *comma, *meta, *payload;
+    size_t meta_len, payload_len, i, out_len_v = 0;
+    int is_base64 = 0;
+    char *buf;
+    *out_is_json = 0;
+    comma = strchr(url, ',');
+    if (!comma) {
+        MBJS_ThrowTypeError(ctx, "invalid data: URL (missing ',')");
+        return NULL;
+    }
+    meta = url + 5; /* skip "data:" */
+    meta_len = (size_t)(comma - meta);
+    payload = comma + 1;
+    payload_len = strlen(payload);
+    if (meta_len >= 7 && memcmp(meta + meta_len - 7, ";base64", 7) == 0) {
+        is_base64 = 1;
+        meta_len -= 7;
+    }
+    /* mediatype = meta up to first ';' */
+    {
+        size_t type_len = 0;
+        while (type_len < meta_len && meta[type_len] != ';')
+            type_len++;
+        if (type_len == 16 && memcmp(meta, "application/json", 16) == 0)
+            *out_is_json = 1;
+        else if (type_len != 0 &&
+                 !(type_len == 15 && memcmp(meta, "text/javascript", 15) == 0) &&
+                 !(type_len == 22 && memcmp(meta, "application/javascript", 22) == 0) &&
+                 !(type_len == 15 && memcmp(meta, "text/ecmascript", 15) == 0) &&
+                 !(type_len == 10 && memcmp(meta, "text/plain", 10) == 0)) {
+            MBJS_ThrowTypeError(ctx, "unsupported data: URL mediatype");
+            return NULL;
+        }
+    }
+    buf = mbjs_malloc(ctx, payload_len + 1);
+    if (!buf)
+        return NULL;
+    if (is_base64) {
+        int acc = 0, acc_bits = 0, padding = 0;
+        for (i = 0; i < payload_len; i++) {
+            unsigned char c = (unsigned char)payload[i];
+            int v;
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+                continue;
+            if (c == '=') { padding++; continue; }
+            if (padding > 0) {
+                mbjs_free(ctx, buf);
+                MBJS_ThrowTypeError(ctx, "invalid data: URL base64 payload");
+                return NULL;
+            }
+            v = mbjs_b64_digit(c);
+            if (v < 0) {
+                mbjs_free(ctx, buf);
+                MBJS_ThrowTypeError(ctx, "invalid data: URL base64 payload");
+                return NULL;
+            }
+            acc = (acc << 6) | v;
+            acc_bits += 6;
+            if (acc_bits >= 8) {
+                acc_bits -= 8;
+                buf[out_len_v++] = (char)((acc >> acc_bits) & 0xff);
+            }
+        }
+        if (padding > 2) {
+            mbjs_free(ctx, buf);
+            MBJS_ThrowTypeError(ctx, "invalid data: URL base64 payload");
+            return NULL;
+        }
+    } else {
+        for (i = 0; i < payload_len; i++) {
+            if (payload[i] == '%') {
+                int hi, lo;
+                if (i + 2 >= payload_len ||
+                    (hi = mbjs_hex_digit((unsigned char)payload[i + 1])) < 0 ||
+                    (lo = mbjs_hex_digit((unsigned char)payload[i + 2])) < 0) {
+                    mbjs_free(ctx, buf);
+                    MBJS_ThrowTypeError(ctx, "invalid data: URL percent-encoding");
+                    return NULL;
+                }
+                buf[out_len_v++] = (char)(hi * 16 + lo);
+                i += 2;
+            } else {
+                buf[out_len_v++] = payload[i];
+            }
+        }
+    }
+    buf[out_len_v] = '\0';
+    *out_len = out_len_v;
+    return buf;
+}
+
 MBJSModuleDef *mbjs_module_load(MBJSContext *ctx, const char *module_name,
                             void *opaque, MBJSValueConst attributes,
                             MBJSLoadFileFunc *load_file)
@@ -1078,7 +1202,16 @@ MBJSModuleDef *mbjs_module_load(MBJSContext *ctx, const char *module_name,
         else if (mbjs__has_suffix(module_name, ".bin"))
             type = MBJS_IMPORT_TYPE_BYTES;
     }
-    buf = (char *)load_file(ctx, &buf_len, module_name);
+    if (strncmp(module_name, "data:", 5) == 0) {
+        int data_is_json = 0;
+        buf = mbjs_decode_data_url(ctx, module_name, &buf_len, &data_is_json);
+        if (!buf)
+            return NULL;
+        if (data_is_json && type == MBJS_IMPORT_TYPE_JS)
+            type = MBJS_IMPORT_TYPE_JSON;
+    } else {
+        buf = (char *)load_file(ctx, &buf_len, module_name);
+    }
     if (!buf) {
         /* Extensionless relative/absolute imports: resolve like Bun/Deno by
            trying the TypeScript and JS suffixes.  Native ESM normally
@@ -1636,8 +1769,10 @@ MBJSModuleDef *mbjs_module_loader(MBJSContext *ctx, const char *module_name,
         return m;
     if (mbjs__has_suffix(module_name, MBJS_NATIVE_MODULE_SUFFIX))
         return mbjs_module_loader_so(ctx, module_name);
-    /* Bare specifiers are not file paths; try node_modules before giving up. */
-    if (!mbjs_name_is_path(module_name)) {
+    /* Bare specifiers are not file paths; try node_modules before giving up.
+       data: URLs are handled inside mbjs_module_load, never via disk. */
+    if (!mbjs_name_is_path(module_name) &&
+        strncmp(module_name, "data:", 5) != 0) {
         char *resolved = mbjs_resolve_bare_specifier(module_name);
         if (resolved) {
             m = mbjs_module_load(ctx, resolved, opaque, attributes,
@@ -5979,12 +6114,474 @@ const char *mbjs_boot_prelude_source(size_t *len)
     return (const char *)mbjs_builtin_bootprelude_src;
 }
 
+/* ---- ShadowRealm (proposal-shadowrealm, stage 3) ----
+   Real separate realm: each ShadowRealm owns a fresh MBJSContext on the
+   same runtime (fresh intrinsics/global), created with MBJS_NewContext
+   and given the same boot patches as the outer context. Values crossing
+   the boundary follow the proposal: primitives pass through, callables
+   are wrapped, other objects throw TypeError; evaluation errors are
+   rethrown as TypeError in the caller realm. importValue resolves the
+   module inside the realm (host loader, so data: URLs work) and wraps
+   the named export the same way.
+   Limits (honest): the realm context is freed by the ShadowRealm object's
+   finalizer; wrapped callables keep the realm object alive via their
+   C-function data. The owner context must outlive the realm (true for
+   the CLI/REPL hosts that install this). */
+typedef struct MBJSShadowRealm {
+    MBJSContext *realm_ctx;
+    MBJSContext *owner_ctx;
+} MBJSShadowRealm;
+
+static int mbjs_install_shadow_realm(MBJSContext *ctx);
+int mbjs_load_patches(MBJSContext *ctx, const char *dir);
+
+static MBJSClassID mbjs_shadow_realm_class_id(MBJSContext *ctx)
+{
+    MBJSThreadState *ts = mbjs_get_thread_state(MBJS_GetRuntime(ctx));
+    return ts ? ts->shadow_realm_class_id : 0;
+}
+
+static void mbjs_shadow_realm_finalizer(MBJSRuntime *rt, MBJSValue val)
+{
+    MBJSThreadState *ts = mbjs_get_thread_state(rt);
+    MBJSShadowRealm *sr;
+    if (!ts || !ts->shadow_realm_class_id)
+        return;
+    sr = MBJS_GetOpaque(val, ts->shadow_realm_class_id);
+    if (sr) {
+        if (sr->realm_ctx)
+            MBJS_FreeContext(sr->realm_ctx);
+        mbjs_free_rt(rt, sr);
+    }
+}
+
+static MBJSClassDef mbjs_shadow_realm_class = {
+    "ShadowRealm",
+    .finalizer = mbjs_shadow_realm_finalizer,
+};
+
+/* Wrap |val| (living in the other realm) for use in |to_ctx|.
+   |realm_obj| is the ShadowRealm object, kept alive by wrapped callables.
+   |call_in_realm| selects which context a wrapped callable executes in. */
+static MBJSValue mbjs_shadow_wrap(MBJSContext *to_ctx, MBJSValueConst realm_obj,
+                                  MBJSValueConst val, int call_in_realm);
+static MBJSValue mbjs_shadow_wrapped_call(MBJSContext *ctx, MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv,
+                                          int magic, MBJSValue *func_data)
+{
+    /* func_data: [realm_obj, target_fn]; magic: 1 = call in realm ctx,
+       0 = call in owner ctx. |ctx| is the caller's context. */
+    MBJSShadowRealm *sr = MBJS_GetOpaque(func_data[0],
+                                         mbjs_shadow_realm_class_id(ctx));
+    MBJSContext *target_ctx;
+    MBJSValue *args = NULL, this_wrapped, ret;
+    int i;
+    if (!sr)
+        return MBJS_ThrowTypeError(ctx, "ShadowRealm wrapped function: realm gone");
+    target_ctx = magic ? sr->realm_ctx : sr->owner_ctx;
+    this_wrapped = mbjs_shadow_wrap(target_ctx, func_data[0], this_val, !magic);
+    if (MBJS_IsException(this_wrapped))
+        return this_wrapped;
+    if (argc > 0) {
+        args = mbjs_malloc(ctx, sizeof(MBJSValue) * argc);
+        if (!args) {
+            MBJS_FreeValue(target_ctx, this_wrapped);
+            return MBJS_ThrowOutOfMemory(ctx);
+        }
+        for (i = 0; i < argc; i++) {
+            args[i] = mbjs_shadow_wrap(target_ctx, func_data[0], argv[i], !magic);
+            if (MBJS_IsException(args[i])) {
+                while (--i >= 0)
+                    MBJS_FreeValue(target_ctx, args[i]);
+                mbjs_free(ctx, args);
+                MBJS_FreeValue(target_ctx, this_wrapped);
+                /* exception was thrown in target_ctx; surface as TypeError here */
+                {
+                    MBJSValue exc = MBJS_GetException(target_ctx);
+                    MBJS_FreeValue(target_ctx, exc);
+                }
+                return MBJS_ThrowTypeError(ctx,
+                    "ShadowRealm: argument is not a primitive or callable");
+            }
+        }
+    }
+    ret = MBJS_Call(target_ctx, func_data[1], this_wrapped, argc, args);
+    for (i = 0; i < argc; i++)
+        MBJS_FreeValue(target_ctx, args[i]);
+    mbjs_free(ctx, args);
+    MBJS_FreeValue(target_ctx, this_wrapped);
+    if (MBJS_IsException(ret)) {
+        MBJSValue exc = MBJS_GetException(target_ctx);
+        MBJS_FreeValue(target_ctx, exc);
+        return MBJS_ThrowTypeError(ctx, "ShadowRealm: wrapped function threw");
+    }
+    {
+        MBJSValue wrapped = mbjs_shadow_wrap(ctx, func_data[0], ret, magic);
+        MBJS_FreeValue(target_ctx, ret);
+        if (MBJS_IsException(wrapped)) {
+            MBJSValue exc = MBJS_GetException(ctx);
+            MBJS_FreeValue(ctx, exc);
+            return MBJS_ThrowTypeError(ctx,
+                "ShadowRealm: return value is not a primitive or callable");
+        }
+        return wrapped;
+    }
+}
+
+static MBJSValue mbjs_shadow_wrap(MBJSContext *to_ctx, MBJSValueConst realm_obj,
+                                  MBJSValueConst val, int call_in_realm)
+{
+    if (!MBJS_IsObject(val))
+        return MBJS_DupValue(to_ctx, val);
+    if (MBJS_IsFunction(to_ctx, val)) {
+        MBJSValue data[2];
+        MBJSValue fn, len_v, name_v;
+        double len_d = 0;
+        /* WrappedFunctionCreate: copy length/name from the target.
+           A throwing getter (or revoked proxy) becomes a TypeError in
+           the receiving realm. Non-number length -> 0, +Infinity stays,
+           negative/fractional are ToIntegerOrInfinity-clamped at 0;
+           non-string name -> "". */
+        {
+            /* WrappedFunctionCreate reads the own length/name
+               descriptors first: a throwing getOwnPropertyDescriptor
+               trap (or revoked proxy) becomes a TypeError here. */
+            MBJSValue g = MBJS_GetGlobalObject(to_ctx);
+            MBJSValue obj_ctor = MBJS_GetPropertyStr(to_ctx, g, "Object");
+            MBJSValue gopd = MBJS_GetPropertyStr(to_ctx, obj_ctor,
+                                                 "getOwnPropertyDescriptor");
+            const char *keys[2] = { "length", "name" };
+            int ki;
+            MBJS_FreeValue(to_ctx, g);
+            MBJS_FreeValue(to_ctx, obj_ctor);
+            for (ki = 0; ki < 2; ki++) {
+                MBJSValue args[2], desc;
+                args[0] = val;
+                args[1] = MBJS_NewString(to_ctx, keys[ki]);
+                desc = MBJS_Call(to_ctx, gopd, MBJS_UNDEFINED, 2, args);
+                MBJS_FreeValue(to_ctx, args[1]);
+                if (MBJS_IsException(desc)) {
+                    MBJSValue exc = MBJS_GetException(to_ctx);
+                    MBJS_FreeValue(to_ctx, exc);
+                    MBJS_FreeValue(to_ctx, gopd);
+                    return MBJS_ThrowTypeError(to_ctx,
+                        "ShadowRealm: wrapped function is not readable");
+                }
+                MBJS_FreeValue(to_ctx, desc);
+            }
+            MBJS_FreeValue(to_ctx, gopd);
+        }
+        len_v = MBJS_GetPropertyStr(to_ctx, val, "length");
+        if (MBJS_IsException(len_v)) {
+            MBJSValue exc = MBJS_GetException(to_ctx);
+            MBJS_FreeValue(to_ctx, exc);
+            return MBJS_ThrowTypeError(to_ctx,
+                "ShadowRealm: wrapped function length is not readable");
+        }
+        if (MBJS_IsNumber(len_v)) {
+            MBJS_ToFloat64(to_ctx, &len_d, len_v);
+            if (len_d != len_d || len_d < 0)
+                len_d = 0;
+            else if (len_d != 1.0 / 0.0)
+                len_d = (double)(long long)len_d;
+        }
+        MBJS_FreeValue(to_ctx, len_v);
+        name_v = MBJS_GetPropertyStr(to_ctx, val, "name");
+        if (MBJS_IsException(name_v)) {
+            MBJSValue exc = MBJS_GetException(to_ctx);
+            MBJS_FreeValue(to_ctx, exc);
+            return MBJS_ThrowTypeError(to_ctx,
+                "ShadowRealm: wrapped function name is not readable");
+        }
+        data[0] = MBJS_DupValue(to_ctx, realm_obj);
+        data[1] = MBJS_DupValue(to_ctx, val);
+        fn = MBJS_NewCFunctionData(to_ctx, mbjs_shadow_wrapped_call, 0,
+                                   call_in_realm, 2, data);
+        MBJS_FreeValue(to_ctx, data[0]);
+        MBJS_FreeValue(to_ctx, data[1]);
+        if (!MBJS_IsException(fn)) {
+            MBJS_DefinePropertyValueStr(to_ctx, fn, "length",
+                MBJS_NewFloat64(to_ctx, len_d), MBJS_PROP_CONFIGURABLE);
+            MBJS_DefinePropertyValueStr(to_ctx, fn, "name",
+                MBJS_IsString(name_v) ? MBJS_DupValue(to_ctx, name_v)
+                                      : MBJS_NewString(to_ctx, ""),
+                MBJS_PROP_CONFIGURABLE);
+        }
+        MBJS_FreeValue(to_ctx, name_v);
+        return fn;
+    }
+    return MBJS_ThrowTypeError(to_ctx,
+        "ShadowRealm: value is not a primitive or callable");
+}
+
+static MBJSShadowRealm *mbjs_shadow_realm_this(MBJSContext *ctx,
+                                               MBJSValueConst this_val)
+{
+    MBJSClassID id = mbjs_shadow_realm_class_id(ctx);
+    if (!id)
+        return NULL;
+    return MBJS_GetOpaque2(ctx, this_val, id);
+}
+
+static MBJSValue mbjs_shadow_realm_ctor(MBJSContext *ctx, MBJSValueConst new_target,
+                                        int argc, MBJSValueConst *argv)
+{
+    MBJSRuntime *rt = MBJS_GetRuntime(ctx);
+    MBJSThreadState *ts = mbjs_get_thread_state(rt);
+    MBJSShadowRealm *sr;
+    MBJSValue obj, proto;
+    (void)argc; (void)argv;
+    if (!ts || !ts->shadow_realm_class_id)
+        return MBJS_ThrowTypeError(ctx, "ShadowRealm is not available in this host");
+    sr = mbjs_mallocz(ctx, sizeof(*sr));
+    if (!sr)
+        return MBJS_ThrowOutOfMemory(ctx);
+    sr->owner_ctx = ctx;
+    sr->realm_ctx = MBJS_NewContext(rt);
+    if (!sr->realm_ctx) {
+        mbjs_free(ctx, sr);
+        return MBJS_ThrowOutOfMemory(ctx);
+    }
+    /* same engine surface as the outer realm (prelude + ShadowRealm) */
+    mbjs_load_patches(sr->realm_ctx, NULL);
+    proto = MBJS_GetClassProto(ctx, ts->shadow_realm_class_id);
+    obj = MBJS_NewObjectProtoClass(ctx, proto, ts->shadow_realm_class_id);
+    MBJS_FreeValue(ctx, proto);
+    if (MBJS_IsException(obj)) {
+        MBJS_FreeContext(sr->realm_ctx);
+        mbjs_free(ctx, sr);
+        return obj;
+    }
+    MBJS_SetOpaque(obj, sr);
+    (void)new_target;
+    return obj;
+}
+
+static MBJSValue mbjs_shadow_realm_evaluate(MBJSContext *ctx, MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv)
+{
+    MBJSShadowRealm *sr = mbjs_shadow_realm_this(ctx, this_val);
+    const char *src;
+    size_t len;
+    MBJSValue ret, wrapped;
+    if (!sr)
+        return MBJS_EXCEPTION;
+    if (argc < 1 || !MBJS_IsString(argv[0]))
+        return MBJS_ThrowTypeError(ctx, "ShadowRealm.prototype.evaluate: source must be a string");
+    src = MBJS_ToCStringLen(ctx, &len, argv[0]);
+    if (!src)
+        return MBJS_EXCEPTION;
+    /* Parse first: a SyntaxError in the source text itself is exposed
+       to the caller as its own SyntaxError; only runtime abrupt
+       completions are wrapped into TypeError. */
+    ret = MBJS_Eval(sr->realm_ctx, src, len, "<ShadowRealm>",
+                    MBJS_EVAL_TYPE_INDIRECT | MBJS_EVAL_FLAG_COMPILE_ONLY);
+    if (MBJS_IsException(ret)) {
+        MBJSValue exc = MBJS_GetException(sr->realm_ctx);
+        const char *msg = NULL;
+        MBJSValue msg_v = MBJS_UNDEFINED;
+        if (MBJS_IsObject(exc))
+            msg_v = MBJS_GetPropertyStr(sr->realm_ctx, exc, "message");
+        if (MBJS_IsString(msg_v))
+            msg = MBJS_ToCString(ctx, msg_v);
+        MBJS_FreeValue(sr->realm_ctx, msg_v);
+        MBJS_FreeValue(sr->realm_ctx, exc);
+        MBJS_FreeCString(ctx, src);
+        ret = MBJS_ThrowSyntaxError(ctx, "%s",
+                                    msg ? msg : "invalid ShadowRealm source");
+        if (msg)
+            MBJS_FreeCString(ctx, msg);
+        return ret;
+    }
+    MBJS_FreeValue(sr->realm_ctx, ret);
+    /* Indirect-eval semantics: each evaluate gets a fresh lexical
+       scope (const/let do not persist or collide across evaluates)
+       while var/function declarations land on the realm global. */
+    ret = MBJS_Eval(sr->realm_ctx, src, len, "<ShadowRealm>",
+                    MBJS_EVAL_TYPE_INDIRECT);
+    MBJS_FreeCString(ctx, src);
+    if (MBJS_IsException(ret)) {
+        MBJSValue exc = MBJS_GetException(sr->realm_ctx);
+        MBJS_FreeValue(sr->realm_ctx, exc);
+        MBJS_FreeValue(sr->realm_ctx, ret);
+        return MBJS_ThrowTypeError(ctx, "ShadowRealm.prototype.evaluate: evaluation threw");
+    }
+    wrapped = mbjs_shadow_wrap(ctx, this_val, ret, 1);
+    MBJS_FreeValue(sr->realm_ctx, ret);
+    return wrapped;
+}
+
+/* importValue handlers: func_data [realm_obj, resolve, reject], magic 1=fulfilled */
+static MBJSValue mbjs_shadow_import_settle(MBJSContext *ctx, MBJSValueConst this_val,
+                                           int argc, MBJSValueConst *argv,
+                                           int magic, MBJSValue *func_data)
+{
+    MBJSValue arg;
+    MBJSShadowRealm *sr;
+    (void)this_val;
+    /* The handler runs as a job of the realm promise, so |ctx| is the
+       realm context; rejection reasons must be TypeErrors of the
+       OWNER realm (prototype identity is observable). */
+    sr = MBJS_GetOpaque(func_data[0], mbjs_shadow_realm_class_id(ctx));
+    if (sr && sr->owner_ctx)
+        ctx = sr->owner_ctx;
+    if (magic) {
+        arg = mbjs_shadow_wrap(ctx, func_data[0],
+                               argc > 0 ? argv[0] : MBJS_UNDEFINED, 1);
+        if (MBJS_IsException(arg)) {
+            MBJSValue exc = MBJS_GetException(ctx);
+            MBJS_FreeValue(ctx, exc);
+            arg = MBJS_ThrowTypeError(ctx,
+                "ShadowRealm.prototype.importValue: export is not a primitive or callable");
+            /* fall through to reject with the TypeError value */
+            {
+                MBJSValue err = MBJS_GetException(ctx);
+                MBJSValue r = MBJS_Call(ctx, func_data[2], MBJS_UNDEFINED, 1, &err);
+                MBJS_FreeValue(ctx, err);
+                return r;
+            }
+        }
+        {
+            MBJSValue r = MBJS_Call(ctx, func_data[1], MBJS_UNDEFINED, 1, &arg);
+            MBJS_FreeValue(ctx, arg);
+            return r;
+        }
+    }
+    arg = MBJS_ThrowTypeError(ctx, "ShadowRealm.prototype.importValue: import failed");
+    {
+        MBJSValue err = MBJS_GetException(ctx);
+        MBJSValue r = MBJS_Call(ctx, func_data[2], MBJS_UNDEFINED, 1, &err);
+        MBJS_FreeValue(ctx, err);
+        return r;
+    }
+}
+
+static MBJSValue mbjs_shadow_realm_import_value(MBJSContext *ctx, MBJSValueConst this_val,
+                                                int argc, MBJSValueConst *argv)
+{
+    MBJSShadowRealm *sr = mbjs_shadow_realm_this(ctx, this_val);
+    MBJSValue realm_global, promise, then_fn, resolving[2], outer_promise;
+    MBJSValue handlers[2], data[3];
+    if (!sr)
+        return MBJS_EXCEPTION;
+    {
+        /* spec: specifier/exportName go through ToString; an abrupt
+           completion propagates synchronously to the caller. */
+        MBJSValue spec_v = MBJS_ToString(ctx,
+            argc > 0 ? argv[0] : MBJS_UNDEFINED);
+        MBJSValue name_v;
+        if (MBJS_IsException(spec_v))
+            return spec_v;
+        if (argc < 2 || !MBJS_IsString(argv[1])) {
+            MBJS_FreeValue(ctx, spec_v);
+            return MBJS_ThrowTypeError(ctx,
+                "ShadowRealm.prototype.importValue: export name must be a string");
+        }
+        name_v = MBJS_DupValue(ctx, argv[1]);
+        realm_global = MBJS_GetGlobalObject(sr->realm_ctx);
+        MBJS_SetPropertyStr(sr->realm_ctx, realm_global, "__mbjs_sr_spec",
+                            spec_v);
+        MBJS_SetPropertyStr(sr->realm_ctx, realm_global, "__mbjs_sr_name",
+                            name_v);
+    }
+    MBJS_FreeValue(sr->realm_ctx, realm_global);
+    {
+        const char *code = "import(globalThis.__mbjs_sr_spec).then("
+                           "function(m){ if(!(globalThis.__mbjs_sr_name in m))"
+                           " throw new TypeError('export not found');"
+                           " return m[globalThis.__mbjs_sr_name]; })";
+        promise = MBJS_Eval(sr->realm_ctx, code, strlen(code), "<ShadowRealm>",
+                            MBJS_EVAL_TYPE_GLOBAL);
+    }
+    outer_promise = MBJS_NewPromiseCapability(ctx, resolving);
+    if (MBJS_IsException(outer_promise)) {
+        MBJS_FreeValue(sr->realm_ctx, promise);
+        return outer_promise;
+    }
+    if (MBJS_IsException(promise)) {
+        MBJSValue exc = MBJS_GetException(sr->realm_ctx);
+        MBJSValue err;
+        MBJS_FreeValue(sr->realm_ctx, exc);
+        MBJS_FreeValue(sr->realm_ctx, promise);
+        err = MBJS_ThrowTypeError(ctx, "ShadowRealm.prototype.importValue: import failed");
+        err = MBJS_GetException(ctx);
+        MBJS_FreeValue(ctx, MBJS_Call(ctx, resolving[1], MBJS_UNDEFINED, 1, &err));
+        MBJS_FreeValue(ctx, err);
+        MBJS_FreeValue(ctx, resolving[0]);
+        MBJS_FreeValue(ctx, resolving[1]);
+        return outer_promise;
+    }
+    data[0] = MBJS_DupValue(ctx, this_val);
+    data[1] = MBJS_DupValue(ctx, resolving[0]);
+    data[2] = MBJS_DupValue(ctx, resolving[1]);
+    handlers[0] = MBJS_NewCFunctionData(ctx, mbjs_shadow_import_settle, 1, 1, 3, data);
+    handlers[1] = MBJS_NewCFunctionData(ctx, mbjs_shadow_import_settle, 1, 0, 3, data);
+    MBJS_FreeValue(ctx, data[0]);
+    MBJS_FreeValue(ctx, data[1]);
+    MBJS_FreeValue(ctx, data[2]);
+    then_fn = MBJS_GetPropertyStr(ctx, promise, "then");
+    MBJS_FreeValue(ctx, MBJS_Call(ctx, then_fn, promise, 2, handlers));
+    MBJS_FreeValue(ctx, then_fn);
+    MBJS_FreeValue(ctx, handlers[0]);
+    MBJS_FreeValue(ctx, handlers[1]);
+    MBJS_FreeValue(sr->realm_ctx, promise);
+    MBJS_FreeValue(ctx, resolving[0]);
+    MBJS_FreeValue(ctx, resolving[1]);
+    return outer_promise;
+}
+
+static const MBJSCFunctionListEntry mbjs_shadow_realm_proto_funcs[] = {
+    MBJS_CFUNC_DEF("evaluate", 1, mbjs_shadow_realm_evaluate),
+    MBJS_CFUNC_DEF("importValue", 2, mbjs_shadow_realm_import_value),
+    MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "ShadowRealm",
+                         MBJS_PROP_CONFIGURABLE),
+};
+
+static int mbjs_install_shadow_realm(MBJSContext *ctx)
+{
+    MBJSRuntime *rt = MBJS_GetRuntime(ctx);
+    MBJSThreadState *ts = mbjs_get_thread_state(rt);
+    MBJSValue global_obj, existing, proto, ctor;
+    if (!ts)
+        return -1;
+    global_obj = MBJS_GetGlobalObject(ctx);
+    existing = MBJS_GetPropertyStr(ctx, global_obj, "ShadowRealm");
+    if (!MBJS_IsUndefined(existing) && !MBJS_IsException(existing)) {
+        MBJS_FreeValue(ctx, existing);
+        MBJS_FreeValue(ctx, global_obj);
+        return 0;
+    }
+    MBJS_FreeValue(ctx, existing);
+    if (!ts->shadow_realm_class_id) {
+        MBJS_NewClassID(rt, &ts->shadow_realm_class_id);
+        if (MBJS_NewClass(rt, ts->shadow_realm_class_id,
+                          &mbjs_shadow_realm_class) < 0) {
+            MBJS_FreeValue(ctx, global_obj);
+            return -1;
+        }
+    }
+    proto = MBJS_NewObject(ctx);
+    MBJS_SetPropertyFunctionList(ctx, proto, mbjs_shadow_realm_proto_funcs,
+                                 countof(mbjs_shadow_realm_proto_funcs));
+    ctor = MBJS_NewCFunction2(ctx, mbjs_shadow_realm_ctor, "ShadowRealm", 0,
+                              MBJS_CFUNC_constructor, 0);
+    MBJS_SetConstructor(ctx, ctor, proto);
+    MBJS_SetClassProto(ctx, ts->shadow_realm_class_id, proto);
+    MBJS_DefinePropertyValueStr(ctx, global_obj, "ShadowRealm", ctor,
+                                MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE);
+    MBJS_FreeValue(ctx, global_obj);
+    return 0;
+}
+
 int mbjs_load_patches(MBJSContext *ctx, const char *dir)
 {
     MBJSValue val;
     (void)dir;
     if (!ctx)
         return -1;
+    /* ShadowRealm is native (separate MBJSContext per realm); install
+       before the JS prelude so patches can feature-detect it. */
+    mbjs_install_shadow_realm(ctx);
     /* Boot-time feature patches (Intl shim, ES2025/2026, await-dict,
        structuredClone). Precompiled bytecode (scripts/gen_boot_prelude_bc.sh)
        embedded in the binary, self-skipping and gated by the engine's

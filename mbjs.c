@@ -19417,6 +19417,16 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
     MBJSValue *local_buf, *stack_buf, *var_buf, *arg_buf, *sp, ret_val, *pval;
     MBJSVarRef **var_refs;
     size_t alloca_size;
+    /* proper tail calls: frame is reused in-place (trampoline) instead of
+       recursing in C. tco_owned = [callee, this, args...] dups that keep
+       the new frame's function/this alive; heap_buf replaces the alloca
+       frame when a tail-called function needs a bigger frame. */
+    MBJSValue *tco_owned = NULL;
+    MBJSValue tc_this = MBJS_UNDEFINED;
+    int tco_owned_count = 0;
+    MBJSValue *heap_buf = NULL;
+    size_t frame_cap = 0;
+    int frame_ref_cap = 0;
 
 #ifdef ENABLE_DUMPS // MBJS_DUMP_BYTECODE_STEP
 #define DUMP_BYTECODE_OR_DONT(pc) \
@@ -19596,6 +19606,8 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
         var_buf[i] = MBJS_UNDEFINED;
 
     stack_buf = var_buf + b->var_count;
+    frame_cap = (size_t)(arg_allocated_size + b->var_count + b->stack_size);
+    frame_ref_cap = b->var_ref_count;
     sf->var_refs = (MBJSVarRef **)(stack_buf + b->stack_size);
     sf->var_ref_count = b->var_ref_count;
     for(i = 0; i < b->var_ref_count; i++)
@@ -19996,6 +20008,10 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
             has_call_argc:
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
+                if (opcode == OP_tail_call) {
+                    tc_this = MBJS_UNDEFINED;
+                    goto tail_call_common;
+                }
                 ret_val = MBJS_CallInternal(ctx, call_argv[-1], MBJS_UNDEFINED,
                                           MBJS_UNDEFINED, call_argc,
                                           vc(call_argv), 0);
@@ -20033,6 +20049,10 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                 pc += 2;
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
+                if (opcode == OP_tail_call_method) {
+                    tc_this = call_argv[-2];
+                    goto tail_call_common;
+                }
                 ret_val = MBJS_CallInternal(ctx, call_argv[-1], call_argv[-2],
                                           MBJS_UNDEFINED, call_argc,
                                           vc(call_argv), 0);
@@ -20046,6 +20066,142 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                 *sp++ = ret_val;
             }
             BREAK;
+        tail_call_common:
+            {
+                /* Proper tail call (ES2015 TCO): if the callee is a normal
+                   bytecode function and this frame is an ordinary C-stack
+                   frame, tear this frame down and restart the interpreter
+                   loop with the callee in the SAME C frame. Stack depth
+                   stays constant, so 100k-deep tail recursion neither
+                   segfaults nor raises RangeError. Anything else (C
+                   function, bound/proxy, generator/async, constructor
+                   frame) falls back to a plain recursive call. */
+                MBJSValue tc_func = call_argv[-1];
+                MBJSObject *tc_p = NULL;
+                MBJSFunctionBytecode *tc_b = NULL;
+                if (sf == &sf_s && !sf->is_constructor &&
+                    b->func_kind == MBJS_FUNC_NORMAL &&
+                    MBJS_VALUE_GET_TAG(tc_func) == MBJS_TAG_OBJECT) {
+                    /* a pending catch/finally handler on the operand
+                       stack means this is not a true tail position:
+                       tearing the frame down would skip the handler */
+                    MBJSValue *scan;
+                    for (scan = stack_buf; scan < sp; scan++) {
+                        if (MBJS_VALUE_GET_TAG(*scan) ==
+                            MBJS_TAG_CATCH_OFFSET)
+                            break;
+                    }
+                    if (scan < sp)
+                        goto tail_call_fallback;
+                }
+                if (sf == &sf_s && !sf->is_constructor &&
+                    b->func_kind == MBJS_FUNC_NORMAL &&
+                    MBJS_VALUE_GET_TAG(tc_func) == MBJS_TAG_OBJECT) {
+                    tc_p = MBJS_VALUE_GET_OBJ(tc_func);
+                    if (tc_p->class_id == MBJS_CLASS_BYTECODE_FUNCTION) {
+                        tc_b = tc_p->u.func.function_bytecode;
+                        if (tc_b->func_kind != MBJS_FUNC_NORMAL)
+                            tc_b = NULL;
+                    }
+                }
+                if (!tc_b) {
+                tail_call_fallback:
+                    ret_val = MBJS_CallInternal(ctx, tc_func, tc_this,
+                                              MBJS_UNDEFINED, call_argc,
+                                              vc(call_argv), 0);
+                    if (unlikely(MBJS_IsException(ret_val)))
+                        goto exception;
+                    goto done;
+                }
+                if (mbjs_poll_interrupts(ctx))
+                    goto exception;
+                {
+                    MBJSValue *owned;
+                    MBJSValue *new_buf = NULL;
+                    size_t need;
+                    int k, arg_slots;
+                    owned = mbjs_malloc(ctx, sizeof(MBJSValue) *
+                                        (call_argc + 2));
+                    if (!owned) {
+                        MBJS_ThrowOutOfMemory(ctx);
+                        goto exception;
+                    }
+                    owned[0] = mbjs_dup(tc_func);
+                    owned[1] = mbjs_dup(tc_this);
+                    for (k = 0; k < call_argc; k++)
+                        owned[2 + k] = mbjs_dup(call_argv[k]);
+                    /* close + free the outgoing frame (args/callee/this
+                       survive via the dups above) */
+                    if (unlikely(sf->var_ref_count != 0))
+                        close_var_refs(rt, sf);
+                    for (pval = local_buf; pval < sp; pval++)
+                        MBJS_FreeValue(ctx, *pval);
+                    if (tco_owned) {
+                        for (k = 0; k < tco_owned_count; k++)
+                            MBJS_FreeValue(ctx, tco_owned[k]);
+                        mbjs_free(ctx, tco_owned);
+                    }
+                    tco_owned = owned;
+                    tco_owned_count = call_argc + 2;
+                    arg_slots = call_argc > tc_b->arg_count
+                        ? call_argc : tc_b->arg_count;
+                    need = (size_t)(arg_slots + tc_b->var_count +
+                                    tc_b->stack_size);
+                    if (need > frame_cap ||
+                        tc_b->var_ref_count > frame_ref_cap) {
+                        new_buf = mbjs_malloc(ctx,
+                            need * sizeof(MBJSValue) +
+                            (size_t)tc_b->var_ref_count *
+                                sizeof(MBJSVarRef *));
+                        if (!new_buf) {
+                            /* frame already torn down: cannot resume */
+                            sp = local_buf;
+                            MBJS_ThrowOutOfMemory(ctx);
+                            goto done;
+                        }
+                        if (heap_buf)
+                            mbjs_free(ctx, heap_buf);
+                        heap_buf = new_buf;
+                        local_buf = new_buf;
+                        frame_cap = need;
+                        frame_ref_cap = tc_b->var_ref_count;
+                    }
+                    b = tc_b;
+                    p = tc_p;
+                    ctx = b->realm;
+                    var_refs = p->u.func.var_refs;
+                    arg_buf = local_buf;
+                    for (k = 0; k < call_argc; k++) {
+                        arg_buf[k] = tco_owned[2 + k];
+                        tco_owned[2 + k] = MBJS_UNDEFINED;
+                    }
+                    for (; k < arg_slots; k++)
+                        arg_buf[k] = MBJS_UNDEFINED;
+                    var_buf = local_buf + arg_slots;
+                    for (k = 0; k < b->var_count; k++)
+                        var_buf[k] = MBJS_UNDEFINED;
+                    stack_buf = var_buf + b->var_count;
+                    sf->var_refs = (MBJSVarRef **)(stack_buf + b->stack_size);
+                    sf->var_ref_count = b->var_ref_count;
+                    for (k = 0; k < b->var_ref_count; k++)
+                        sf->var_refs[k] = NULL;
+                    sf->is_strict_mode = b->is_strict_mode;
+                    sf->is_constructor = 0;
+                    sf->arg_count = call_argc;
+                    sf->arg_buf = arg_buf;
+                    sf->var_buf = var_buf;
+                    sf->cur_func = tco_owned[0];
+                    sf->cur_pc = NULL;
+                    sf->cur_sp = NULL;
+                    this_obj = tco_owned[1];
+                    argc = call_argc;
+                    argv = arg_buf;
+                    sp = stack_buf;
+                    pc = b->byte_code_buf;
+                    goto restart;
+                }
+            }
+
         CASE(OP_array_from):
             {
                 call_argc = get_u16(pc);
@@ -20194,6 +20350,12 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                     ret_val = MBJS_EvalObject(ctx, MBJS_UNDEFINED, obj,
                                             MBJS_EVAL_TYPE_DIRECT, scope_idx);
                 } else {
+                    /* shadowed `eval` in tail position: same trampoline
+                       as OP_tail_call when return follows */
+                    if (*pc == OP_return) {
+                        tc_this = MBJS_UNDEFINED;
+                        goto tail_call_common;
+                    }
                     ret_val = MBJS_CallInternal(ctx, call_argv[-1], MBJS_UNDEFINED,
                                               MBJS_UNDEFINED, call_argc,
                                               vc(call_argv), 0);
@@ -22620,6 +22782,17 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
         /* free the local variables and stack */
         for(pval = local_buf; pval < sp; pval++) {
             MBJS_FreeValue(ctx, *pval);
+        }
+        if (tco_owned) {
+            int k;
+            for (k = 0; k < tco_owned_count; k++)
+                MBJS_FreeValue(ctx, tco_owned[k]);
+            mbjs_free(ctx, tco_owned);
+            tco_owned = NULL;
+        }
+        if (heap_buf) {
+            mbjs_free(ctx, heap_buf);
+            heap_buf = NULL;
         }
     }
     rt->current_stack_frame = sf->prev_frame;
@@ -39661,17 +39834,35 @@ static __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
         case OP_call:
         case OP_call_method:
             {
-                /* detect and transform tail calls */
                 int argc;
                 argc = get_u16(bc_buf + pos + 1);
-                if (code_match(&cc, pos_next, OP_return, -1)) {
-                    if (cc.line_num >= 0) line_num = cc.line_num;
-                    if (cc.col_num >= 0) col_num = cc.col_num;
-                    add_pc2line_info(s, bc_out.size, line_num, col_num);
-                    put_short_code(&bc_out, op + 1, argc);
-                    pos_next = skip_dead_code(s, bc_buf, bc_len, cc.pos,
-                                              &line_num, &col_num);
-                    break;
+                /* detect and transform tail calls: call directly
+                   followed by return, or by label(s)+return, or by a
+                   goto to a return (conditional / logical / coalesce /
+                   catch-block tail positions). The following label /
+                   goto / return bytes are left in place (unreachable
+                   after a tail call, but other branches may jump to
+                   the label). A pending catch handler is detected at
+                   runtime and falls back to a plain call there. */
+                {
+                    int scan = pos_next, op2 = -1;
+                    while (scan < bc_len) {
+                        int sop = bc_buf[scan];
+                        if (sop == OP_label || sop == OP_source_loc) {
+                            scan += opcode_info[sop].size;
+                            continue;
+                        }
+                        op2 = sop;
+                        break;
+                    }
+                    if (op2 == OP_return ||
+                        (op2 == OP_goto &&
+                         (find_jump_target(s, get_u32(bc_buf + scan + 1),
+                                           &op2), op2 == OP_return))) {
+                        add_pc2line_info(s, bc_out.size, line_num, col_num);
+                        put_short_code(&bc_out, op + 1, argc);
+                        break;
+                    }
                 }
                 add_pc2line_info(s, bc_out.size, line_num, col_num);
                 put_short_code(&bc_out, op, argc);
@@ -73444,12 +73635,67 @@ static void intl_dtf_fields(double msec, int *py, int *pmo, int *pd, int *pwd,
     *pms = (int)(r % 1000);
 }
 
+
+/* Temporal brand via @@toStringTag ("Temporal.PlainDate" etc).
+   Returns kind: 0 none, 1 PlainDate, 2 PlainTime, 3 PlainDateTime,
+   4 PlainYearMonth, 5 PlainMonthDay, 6 Instant, 7 ZonedDateTime,
+   8 Duration. */
+static int intl_temporal_kind(MBJSContext *ctx, MBJSValueConst value)
+{
+    MBJSValue tag;
+    const char *ts;
+    int kind = 0;
+    if (!MBJS_IsObject(value))
+        return 0;
+    tag = MBJS_GetProperty(ctx, value, MBJS_ATOM_Symbol_toStringTag);
+    if (MBJS_IsException(tag) || !MBJS_IsString(tag)) {
+        MBJS_FreeValue(ctx, tag);
+        return 0;
+    }
+    ts = MBJS_ToCString(ctx, tag);
+    MBJS_FreeValue(ctx, tag);
+    if (!ts)
+        return 0;
+    if (!strcmp(ts, "Temporal.PlainDate")) kind = 1;
+    else if (!strcmp(ts, "Temporal.PlainTime")) kind = 2;
+    else if (!strcmp(ts, "Temporal.PlainDateTime")) kind = 3;
+    else if (!strcmp(ts, "Temporal.PlainYearMonth")) kind = 4;
+    else if (!strcmp(ts, "Temporal.PlainMonthDay")) kind = 5;
+    else if (!strcmp(ts, "Temporal.Instant")) kind = 6;
+    else if (!strcmp(ts, "Temporal.ZonedDateTime")) kind = 7;
+    else if (!strcmp(ts, "Temporal.Duration")) kind = 8;
+    MBJS_FreeCString(ctx, ts);
+    return kind;
+}
+
+static int intl_temporal_field(MBJSContext *ctx, MBJSValueConst obj,
+                               const char *name, int def)
+{
+    MBJSValue v = MBJS_GetPropertyStr(ctx, obj, name);
+    int32_t x = def;
+    if (MBJS_IsException(v))
+        return def;
+    if (!MBJS_IsUndefined(v))
+        MBJS_ToInt32(ctx, &x, v);
+    MBJS_FreeValue(ctx, v);
+    return x;
+}
+
 /* time value of a DateTimeFormat argument in milliseconds */
 static int intl_dtf_time_ms(MBJSContext *ctx, MBJSValueConst value,
                             double *out)
 {
     if (MBJS_IsUndefined(value)) {
         *out = (double)time(NULL) * 1000.0;
+        return 0;
+    }
+    if (intl_temporal_kind(ctx, value)) {
+        if (intl_temporal_kind(ctx, value) == 8) {
+            MBJS_ThrowTypeError(ctx,
+                "Intl.DateTimeFormat: Temporal.Duration cannot be formatted");
+            return -1;
+        }
+        *out = 0; /* real fields are read in intl_dtf_build_parts */
         return 0;
     }
     if (MBJS_IsObject(value) && MBJS_GetClassID(value) == MBJS_CLASS_DATE) {
@@ -73538,8 +73784,105 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
     cycle = hc ? (!strcmp(hc, "h11") ? 0 : !strcmp(hc, "h12") ? 1 :
                   !strcmp(hc, "h23") ? 2 : 3) : 1;
 
-    if (intl_dtf_time_ms(ctx, value, &t))
-        goto done;
+    {
+        int tkind = intl_temporal_kind(ctx, value);
+        if (tkind == 8) {
+            MBJS_ThrowTypeError(ctx,
+                "Intl.DateTimeFormat: Temporal.Duration cannot be formatted");
+            goto done;
+        }
+        if (tkind) {
+            /* FormatDateTime for Temporal values: plain types are
+               formatted as-is (formatter timeZone ignored, fields read
+               directly, rendered in UTC); Instant uses the formatter
+               zone; ZonedDateTime uses its own zone (a conflicting
+               formatter timeZone is a TypeError). Field defaults and
+               conflicts follow the required/optional kind rules. */
+            int explicit = intl_dtf_bool_prop(ctx, this_val, "_explicit", 1);
+            int has_date = ys || ms || ds || wds || dstyle;
+            int has_time = hs || mins || secs || tstyle || frac >= 0;
+            int fy = 1970, fmo = 1, fd = 1, fh = 0, fmi = 0, fs = 0, fms = 0;
+            if (!explicit) {
+                if (ys) { MBJS_FreeCString(ctx, ys); ys = NULL; }
+                if (ms) { MBJS_FreeCString(ctx, ms); ms = NULL; }
+                if (ds) { MBJS_FreeCString(ctx, ds); ds = NULL; }
+                if (tkind == 2) {
+                    hs = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
+                    mins = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
+                    secs = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
+                } else if (tkind == 4) {
+                    ys = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
+                    ms = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
+                } else if (tkind == 5) {
+                    ms = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
+                    ds = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
+                } else {
+                    ys = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
+                    ms = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
+                    ds = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
+                }
+            } else if ((tkind == 1 || tkind == 4 || tkind == 5) && has_time) {
+                MBJS_ThrowTypeError(ctx,
+                    "Intl.DateTimeFormat: time fields cannot format a date-only Temporal value");
+                goto done;
+            } else if (tkind == 2 && has_date) {
+                MBJS_ThrowTypeError(ctx,
+                    "Intl.DateTimeFormat: date fields cannot format Temporal.PlainTime");
+                goto done;
+            } else if (tkind == 4 && (ds || wds)) {
+                MBJS_ThrowTypeError(ctx,
+                    "Intl.DateTimeFormat: day/weekday cannot format Temporal.PlainYearMonth");
+                goto done;
+            } else if (tkind == 5 && (ys || wds)) {
+                MBJS_ThrowTypeError(ctx,
+                    "Intl.DateTimeFormat: year/weekday cannot format Temporal.PlainMonthDay");
+                goto done;
+            }
+            if (tkind == 6) {
+                MBJSValue ev = MBJS_GetPropertyStr(ctx, value,
+                                                   "epochMilliseconds");
+                t = 0;
+                if (!MBJS_IsException(ev))
+                    MBJS_ToFloat64(ctx, &t, ev);
+                MBJS_FreeValue(ctx, ev);
+            } else {
+                if (tkind != 2 && tkind != 5)
+                    fy = intl_temporal_field(ctx, value, "year", 1970);
+                if (tkind == 5)
+                    fy = 2000; /* leap year so Feb 29 renders */
+                fmo = intl_temporal_field(ctx, value, "month", 1);
+                if (tkind != 4 && tkind != 2)
+                    fd = intl_temporal_field(ctx, value, "day", 1);
+                if (tkind == 2 || tkind == 3 || tkind == 7) {
+                    fh = intl_temporal_field(ctx, value, "hour", 0);
+                    fmi = intl_temporal_field(ctx, value, "minute", 0);
+                    fs = intl_temporal_field(ctx, value, "second", 0);
+                    fms = intl_temporal_field(ctx, value, "millisecond", 0);
+                }
+                t = (double)intl_dtf_utc_from(fy, fmo, fd, fh, fmi, fs)
+                    * 1000.0 + fms;
+                if (tkind == 7 &&
+                    intl_dtf_bool_prop(ctx, this_val, "_tzExplicit", 0)) {
+                    char *dtz = intl_dtf_opt_str(ctx, this_val, "_tz");
+                    char *ztz = intl_dtf_opt_str(ctx, value, "timeZoneId");
+                    int conflict = dtz && ztz && strcmp(dtz, ztz) != 0;
+                    if (dtz) MBJS_FreeCString(ctx, dtz);
+                    if (ztz) MBJS_FreeCString(ctx, ztz);
+                    if (conflict) {
+                        MBJS_ThrowTypeError(ctx,
+                            "Intl.DateTimeFormat: timeZone conflicts with Temporal.ZonedDateTime");
+                        goto done;
+                    }
+                }
+                /* plain/ZDT fields are already wall-clock: render in UTC */
+                zone_idx = -1;
+                fixed = 0;
+                local = 0;
+            }
+        } else if (intl_dtf_time_ms(ctx, value, &t)) {
+            goto done;
+        }
+    }
     if (t != t) {
         arr = MBJS_NewArray(ctx);
         if (MBJS_IsException(arr))
@@ -74093,6 +74436,10 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
         ys = "numeric";
         ms = "numeric";
         ds = "numeric";
+    } else {
+        /* remember the user picked fields/styles: Temporal formatting
+           must distinguish these from the y/m/d defaults above */
+        dstyle = dstyle; /* marker via _explicit below */
     }
 
     hc = hcycle;
@@ -74157,7 +74504,16 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
         intl_dtf_set_opt(ctx, obj, "_hour", hs) < 0 ||
         intl_dtf_set_opt(ctx, obj, "_minute", mins) < 0 ||
         intl_dtf_set_opt(ctx, obj, "_second", secs) < 0 ||
-        intl_dtf_set_opt(ctx, obj, "_dayPeriod", dayp) < 0) {
+        intl_dtf_set_opt(ctx, obj, "_dayPeriod", dayp) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_explicit",
+            MBJS_NewBool(ctx, !(ys && ms && ds && !strcmp(ys, "numeric") &&
+                !strcmp(ms, "numeric") && !strcmp(ds, "numeric") &&
+                !dstyle && !tstyle && !wds && !hs && !mins && !secs &&
+                frac < 0)),
+            MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_tzExplicit",
+            MBJS_NewBool(ctx, !use_local),
+            MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
         MBJS_FreeValue(ctx, obj);
         goto fail;
     }
@@ -76675,8 +77031,12 @@ static int intl_install(MBJSContext *ctx)
         MBJSValue g = MBJS_GetGlobalObject(ctx);
         if (MBJS_IsException(g))
             return -1;
+        /* configurable+writable: ShadowRealm globals must have no
+           non-configurable properties besides undefined/Infinity/NaN */
         if (MBJS_DefinePropertyValueStr(ctx, g, "__mbjs_nativeDateTimeFormat",
-                                       MBJS_DupValue(ctx, ctor), 0) < 0) {
+                                       MBJS_DupValue(ctx, ctor),
+                                       MBJS_PROP_WRITABLE |
+                                       MBJS_PROP_CONFIGURABLE) < 0) {
             MBJS_FreeValue(ctx, g);
             return -1;
         }

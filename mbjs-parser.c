@@ -13423,17 +13423,35 @@ __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
         case OP_call:
         case OP_call_method:
             {
-                /* detect and transform tail calls */
                 int argc;
                 argc = get_u16(bc_buf + pos + 1);
-                if (code_match(&cc, pos_next, OP_return, -1)) {
-                    if (cc.line_num >= 0) line_num = cc.line_num;
-                    if (cc.col_num >= 0) col_num = cc.col_num;
-                    add_pc2line_info(s, bc_out.size, line_num, col_num);
-                    put_short_code(&bc_out, op + 1, argc);
-                    pos_next = skip_dead_code(s, bc_buf, bc_len, cc.pos,
-                                              &line_num, &col_num);
-                    break;
+                /* detect and transform tail calls: call directly
+                   followed by return, or by label(s)+return, or by a
+                   goto to a return (conditional / logical / coalesce /
+                   catch-block tail positions). The following label /
+                   goto / return bytes are left in place (unreachable
+                   after a tail call, but other branches may jump to
+                   the label). A pending catch handler is detected at
+                   runtime and falls back to a plain call there. */
+                {
+                    int scan = pos_next, op2 = -1;
+                    while (scan < bc_len) {
+                        int sop = bc_buf[scan];
+                        if (sop == OP_label || sop == OP_source_loc) {
+                            scan += opcode_info[sop].size;
+                            continue;
+                        }
+                        op2 = sop;
+                        break;
+                    }
+                    if (op2 == OP_return ||
+                        (op2 == OP_goto &&
+                         (find_jump_target(s, get_u32(bc_buf + scan + 1),
+                                           &op2), op2 == OP_return))) {
+                        add_pc2line_info(s, bc_out.size, line_num, col_num);
+                        put_short_code(&bc_out, op + 1, argc);
+                        break;
+                    }
                 }
                 add_pc2line_info(s, bc_out.size, line_num, col_num);
                 put_short_code(&bc_out, op, argc);

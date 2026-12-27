@@ -3928,6 +3928,16 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
     MBJSValue *local_buf, *stack_buf, *var_buf, *arg_buf, *sp, ret_val, *pval;
     MBJSVarRef **var_refs;
     size_t alloca_size;
+    /* proper tail calls: frame is reused in-place (trampoline) instead of
+       recursing in C. tco_owned = [callee, this, args...] dups that keep
+       the new frame's function/this alive; heap_buf replaces the alloca
+       frame when a tail-called function needs a bigger frame. */
+    MBJSValue *tco_owned = NULL;
+    MBJSValue tc_this = MBJS_UNDEFINED;
+    int tco_owned_count = 0;
+    MBJSValue *heap_buf = NULL;
+    size_t frame_cap = 0;
+    int frame_ref_cap = 0;
 
 #ifdef ENABLE_DUMPS // MBJS_DUMP_BYTECODE_STEP
 #define DUMP_BYTECODE_OR_DONT(pc) \
@@ -4032,6 +4042,8 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
         var_buf[i] = MBJS_UNDEFINED;
 
     stack_buf = var_buf + b->var_count;
+    frame_cap = (size_t)(arg_allocated_size + b->var_count + b->stack_size);
+    frame_ref_cap = b->var_ref_count;
     sf->var_refs = (MBJSVarRef **)(stack_buf + b->stack_size);
     sf->var_ref_count = b->var_ref_count;
     for(i = 0; i < b->var_ref_count; i++)
@@ -4414,6 +4426,10 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
             has_call_argc:
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
+                if (opcode == OP_tail_call) {
+                    tc_this = MBJS_UNDEFINED;
+                    goto tail_call_common;
+                }
                 ret_val = MBJS_CallInternal(ctx, call_argv[-1], MBJS_UNDEFINED,
                                           MBJS_UNDEFINED, call_argc,
                                           vc(call_argv), 0);
@@ -4451,6 +4467,10 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                 pc += 2;
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
+                if (opcode == OP_tail_call_method) {
+                    tc_this = call_argv[-2];
+                    goto tail_call_common;
+                }
                 ret_val = MBJS_CallInternal(ctx, call_argv[-1], call_argv[-2],
                                           MBJS_UNDEFINED, call_argc,
                                           vc(call_argv), 0);
@@ -4464,6 +4484,142 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                 *sp++ = ret_val;
             }
             BREAK;
+        tail_call_common:
+            {
+                /* Proper tail call (ES2015 TCO): if the callee is a normal
+                   bytecode function and this frame is an ordinary C-stack
+                   frame, tear this frame down and restart the interpreter
+                   loop with the callee in the SAME C frame. Stack depth
+                   stays constant, so 100k-deep tail recursion neither
+                   segfaults nor raises RangeError. Anything else (C
+                   function, bound/proxy, generator/async, constructor
+                   frame) falls back to a plain recursive call. */
+                MBJSValue tc_func = call_argv[-1];
+                MBJSObject *tc_p = NULL;
+                MBJSFunctionBytecode *tc_b = NULL;
+                if (sf == &sf_s && !sf->is_constructor &&
+                    b->func_kind == MBJS_FUNC_NORMAL &&
+                    MBJS_VALUE_GET_TAG(tc_func) == MBJS_TAG_OBJECT) {
+                    /* a pending catch/finally handler on the operand
+                       stack means this is not a true tail position:
+                       tearing the frame down would skip the handler */
+                    MBJSValue *scan;
+                    for (scan = stack_buf; scan < sp; scan++) {
+                        if (MBJS_VALUE_GET_TAG(*scan) ==
+                            MBJS_TAG_CATCH_OFFSET)
+                            break;
+                    }
+                    if (scan < sp)
+                        goto tail_call_fallback;
+                }
+                if (sf == &sf_s && !sf->is_constructor &&
+                    b->func_kind == MBJS_FUNC_NORMAL &&
+                    MBJS_VALUE_GET_TAG(tc_func) == MBJS_TAG_OBJECT) {
+                    tc_p = MBJS_VALUE_GET_OBJ(tc_func);
+                    if (tc_p->class_id == MBJS_CLASS_BYTECODE_FUNCTION) {
+                        tc_b = tc_p->u.func.function_bytecode;
+                        if (tc_b->func_kind != MBJS_FUNC_NORMAL)
+                            tc_b = NULL;
+                    }
+                }
+                if (!tc_b) {
+                tail_call_fallback:
+                    ret_val = MBJS_CallInternal(ctx, tc_func, tc_this,
+                                              MBJS_UNDEFINED, call_argc,
+                                              vc(call_argv), 0);
+                    if (unlikely(MBJS_IsException(ret_val)))
+                        goto exception;
+                    goto done;
+                }
+                if (mbjs_poll_interrupts(ctx))
+                    goto exception;
+                {
+                    MBJSValue *owned;
+                    MBJSValue *new_buf = NULL;
+                    size_t need;
+                    int k, arg_slots;
+                    owned = mbjs_malloc(ctx, sizeof(MBJSValue) *
+                                        (call_argc + 2));
+                    if (!owned) {
+                        MBJS_ThrowOutOfMemory(ctx);
+                        goto exception;
+                    }
+                    owned[0] = mbjs_dup(tc_func);
+                    owned[1] = mbjs_dup(tc_this);
+                    for (k = 0; k < call_argc; k++)
+                        owned[2 + k] = mbjs_dup(call_argv[k]);
+                    /* close + free the outgoing frame (args/callee/this
+                       survive via the dups above) */
+                    if (unlikely(sf->var_ref_count != 0))
+                        close_var_refs(rt, sf);
+                    for (pval = local_buf; pval < sp; pval++)
+                        MBJS_FreeValue(ctx, *pval);
+                    if (tco_owned) {
+                        for (k = 0; k < tco_owned_count; k++)
+                            MBJS_FreeValue(ctx, tco_owned[k]);
+                        mbjs_free(ctx, tco_owned);
+                    }
+                    tco_owned = owned;
+                    tco_owned_count = call_argc + 2;
+                    arg_slots = call_argc > tc_b->arg_count
+                        ? call_argc : tc_b->arg_count;
+                    need = (size_t)(arg_slots + tc_b->var_count +
+                                    tc_b->stack_size);
+                    if (need > frame_cap ||
+                        tc_b->var_ref_count > frame_ref_cap) {
+                        new_buf = mbjs_malloc(ctx,
+                            need * sizeof(MBJSValue) +
+                            (size_t)tc_b->var_ref_count *
+                                sizeof(MBJSVarRef *));
+                        if (!new_buf) {
+                            /* frame already torn down: cannot resume */
+                            sp = local_buf;
+                            MBJS_ThrowOutOfMemory(ctx);
+                            goto done;
+                        }
+                        if (heap_buf)
+                            mbjs_free(ctx, heap_buf);
+                        heap_buf = new_buf;
+                        local_buf = new_buf;
+                        frame_cap = need;
+                        frame_ref_cap = tc_b->var_ref_count;
+                    }
+                    b = tc_b;
+                    p = tc_p;
+                    ctx = b->realm;
+                    var_refs = p->u.func.var_refs;
+                    arg_buf = local_buf;
+                    for (k = 0; k < call_argc; k++) {
+                        arg_buf[k] = tco_owned[2 + k];
+                        tco_owned[2 + k] = MBJS_UNDEFINED;
+                    }
+                    for (; k < arg_slots; k++)
+                        arg_buf[k] = MBJS_UNDEFINED;
+                    var_buf = local_buf + arg_slots;
+                    for (k = 0; k < b->var_count; k++)
+                        var_buf[k] = MBJS_UNDEFINED;
+                    stack_buf = var_buf + b->var_count;
+                    sf->var_refs = (MBJSVarRef **)(stack_buf + b->stack_size);
+                    sf->var_ref_count = b->var_ref_count;
+                    for (k = 0; k < b->var_ref_count; k++)
+                        sf->var_refs[k] = NULL;
+                    sf->is_strict_mode = b->is_strict_mode;
+                    sf->is_constructor = 0;
+                    sf->arg_count = call_argc;
+                    sf->arg_buf = arg_buf;
+                    sf->var_buf = var_buf;
+                    sf->cur_func = tco_owned[0];
+                    sf->cur_pc = NULL;
+                    sf->cur_sp = NULL;
+                    this_obj = tco_owned[1];
+                    argc = call_argc;
+                    argv = arg_buf;
+                    sp = stack_buf;
+                    pc = b->byte_code_buf;
+                    goto restart;
+                }
+            }
+
         CASE(OP_array_from):
             {
                 call_argc = get_u16(pc);
@@ -4608,6 +4764,12 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                     ret_val = MBJS_EvalObject(ctx, MBJS_UNDEFINED, obj,
                                             MBJS_EVAL_TYPE_DIRECT, scope_idx);
                 } else {
+                    /* shadowed `eval` in tail position: same trampoline
+                       as OP_tail_call when return follows */
+                    if (*pc == OP_return) {
+                        tc_this = MBJS_UNDEFINED;
+                        goto tail_call_common;
+                    }
                     ret_val = MBJS_CallInternal(ctx, call_argv[-1], MBJS_UNDEFINED,
                                               MBJS_UNDEFINED, call_argc,
                                               vc(call_argv), 0);
@@ -6854,6 +7016,17 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
         /* free the local variables and stack */
         for(pval = local_buf; pval < sp; pval++) {
             MBJS_FreeValue(ctx, *pval);
+        }
+        if (tco_owned) {
+            int k;
+            for (k = 0; k < tco_owned_count; k++)
+                MBJS_FreeValue(ctx, tco_owned[k]);
+            mbjs_free(ctx, tco_owned);
+            tco_owned = NULL;
+        }
+        if (heap_buf) {
+            mbjs_free(ctx, heap_buf);
+            heap_buf = NULL;
         }
     }
     rt->current_stack_frame = sf->prev_frame;

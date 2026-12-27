@@ -31,6 +31,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <time.h>
+#if !defined(_WIN32) && !defined(__wasi__) && !defined(EMSCRIPTEN)
+#include <sys/resource.h>
+#endif
 #if !defined(_WIN32) && !defined(EMSCRIPTEN) && !defined(__wasi__)
 #include <sys/resource.h>
 #endif
