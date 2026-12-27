@@ -1,6 +1,37 @@
 {
-  "ide":        { "label": "MochiIDE",       "dir": "mochiide",   "entry": "ide/src/server.js", "pin": "versi-berry2", "version": "0.0.6" },
-  "takegawa":   { "label": "package manager","dir": "takegawa",   "entry": "index.js",          "pin": "main",         "version": "1.0.0" },
-  "cmochicode": { "label": "compiler AOT",   "dir": "cmochicode", "entry": "src/index.js",      "pin": "versi-berry0", "version": "0.1.0" },
-  "kori":       { "label": "dialek TS/JS",   "dir": "kori",       "entry": "bin/kori.js",       "pin": "main",         "version": "0.3.0" }
+  "ide": {
+    "label": "MochiIDE",
+    "dir": "mochiide",
+    "entry": "ide/src/server.js",
+    "pin": "versi-berry2",
+    "version": "0.0.6"
+  },
+  "takegawa": {
+    "label": "package manager",
+    "dir": "takegawa",
+    "entry": "index.js",
+    "pin": "main",
+    "version": "1.0.0"
+  },
+  "cmochicode": {
+    "label": "compiler AOT",
+    "dir": "cmochicode",
+    "entry": "src/index.js",
+    "pin": "versi-berry0",
+    "version": "0.1.0"
+  },
+  "kori": {
+    "label": "dialek TS/JS",
+    "dir": "kori",
+    "entry": "bin/kori.js",
+    "pin": "main",
+    "version": "0.3.0"
+  },
+  "mcc": {
+    "label": "MochiCC compiler JS->C (default+aot)",
+    "dir": "tools/mochicc",
+    "entry": "bin/mcc.js",
+    "pin": "versi-berry18",
+    "version": "0.1.0"
+  }
 }

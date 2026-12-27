@@ -1,0 +1,1 @@
+{"bin":{"mcc":"bin/mcc.js","mochicc":"bin/mcc.js"},"dependencies":{"acorn":"^8.11.0"},"description":"MochiCC (mcc): JS -> C99 compiler MochiBerry, lebur cmochicode (mode default) dan cmochicode-aot (mode aot).","engines":{"node":">=18"},"license":"MIT","name":"mochicc","scripts":{"test":"node bin/mcc.js --help && node bin/mcc.js --version"},"version":"0.1.0"}

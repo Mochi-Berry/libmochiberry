@@ -1,3 +1,5 @@
+> **Deprecated (2026-12-27):** alat ini sudah migrasi + lebur ke **MochiCC/MCC** di `tools/mochicc` (`mcc` mode default, `mcc aot` mode AOT). Folder ini dipertahankan sebagai arsip, jangan kembangkan di sini.
+
 # cmochicode
 
 **JavaScript → C99 source codegen for MochiBerry.** Transpile JS to readable,
