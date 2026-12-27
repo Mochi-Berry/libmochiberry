@@ -1,6 +1,6 @@
 # Build the mochitls native plugin.
 # ENGINE_INC must hold mbjs.h + mbjs_runtime.h (no absolute host paths).
-ENGINE_INC ?= ../libmochiberry
+ENGINE_INC ?= ../..
 TARGET ?= mochi_modules/lib/mochitls_x86_64.dll
 LIBS ?= -lsecur32 -lcrypt32 -lws2_32
 

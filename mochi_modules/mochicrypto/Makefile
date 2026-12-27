@@ -1,5 +1,5 @@
 # Build mochicrypto native plugin. ENGINE_INC must hold mbjs.h + mbjs_runtime.h.
-ENGINE_INC ?= ../libmochiberry
+ENGINE_INC ?= ../..
 TARGET ?= mochi_modules/lib/mochicrypto_x86_64.dll
 
 .PHONY: build clean

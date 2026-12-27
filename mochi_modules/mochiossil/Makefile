@@ -4,7 +4,7 @@
 #               The plugin links libcrypto STATICALLY, so the built DLL carries
 #               no libcrypto dependency; ws2_32 and crypt32 are still required
 #               (libcrypto's bss_*/winstore_* objects reference them).
-ENGINE_INC ?= ../libmochiberry
+ENGINE_INC ?= ../..
 OPENSSL_DIR ?= /usr
 OPENSSL_INC ?= $(OPENSSL_DIR)/include
 OPENSSL_LIB ?= $(OPENSSL_DIR)/lib

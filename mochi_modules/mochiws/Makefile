@@ -2,7 +2,7 @@
 #   Windows: builds src/mochiws.c (WinHTTP). ENGINE_INC must hold mbjs.h + mbjs_runtime.h.
 #   POSIX (Linux/Android ARM): builds src/mochiws_portable.c (RFC 6455 over BSD
 #     sockets + OpenSSL TLS; needs OpenSSL headers + -lssl -lcrypto).
-ENGINE_INC ?= ../libmochiberry
+ENGINE_INC ?= ../..
 OPENSSL_INC ?= /usr/include
 TARGET ?= mochi_modules/lib/mochiws_x86_64.dll
 
