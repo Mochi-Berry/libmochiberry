@@ -14,9 +14,10 @@ Object.assign(CGen.prototype, {
         if (node.argument) {
           const e = this.emitExpr(node.argument);
           const pre = (e.pre || []).map(p => '    '.repeat(this.ind) + p);
-          return [...pre, '    '.repeat(this.ind) + 'return ' + e.code + ';'];
+          const code = this.returnBox ? this.box(e.code, e.type) : e.code;
+          return [...pre, '    '.repeat(this.ind) + 'return ' + code + ';'];
         }
-        return ['    '.repeat(this.ind) + 'return;'];
+        return ['    '.repeat(this.ind) + (this.returnBox ? 'return mochi_undef();' : 'return;')];
       }
       case 'IfStatement': return this.emitIf(node);
       case 'WhileStatement': return this.emitWhile(node, false);
@@ -227,36 +228,57 @@ Object.assign(CGen.prototype, {
     out.push(ind + '}');
     return out;
   },
-  emitSwitch(node) {
-    const disc = this.emitExpr(node.discriminant);
-    const out = [];
-    let first = true;
-    for (const c of node.cases) {
-      let cond;
-      if (c.test) {
-        const t = this.emitExpr(c.test);
-        if (disc.type === 'string' || t.type === 'string') {
-          cond = `(strcmp(${disc.code}, ${t.code}) == 0)`;
-        } else {
-          cond = `(${this.toNum(disc.code, disc.type)} == ${this.toNum(t.code, t.type)})`;
-        }
-      } else {
-        cond = null; // default
+  /* Switch di-lower ke if-chain + flag state: discriminant & case
+     test dievaluasi sekali berurutan (===), default di posisi mana
+     pun, fallthrough jalan, break = state 999. Bentuk ini bisa
+     di-await di dalam case karena segment async menangani If. */
+  lowerSwitch(node) {
+    const disc = '__sw_disc_' + (this.tmp++);
+    const state = '__sw_state_' + (this.tmp++);
+    const id = (name) => ({ type: 'Identifier', name });
+    const lit = (v) => ({ type: 'Literal', value: v });
+    const decl = (name, init) => ({ type: 'VariableDeclaration', kind: 'let',
+      declarations: [{ type: 'VariableDeclarator', id: id(name), init }] });
+    const assign = (name, v) => ({ type: 'ExpressionStatement', expression: {
+      type: 'AssignmentExpression', operator: '=', left: id(name), right: lit(v) } });
+    const breakToFlag = (stmts) => stmts.map(st => {
+      if (!st || typeof st !== 'object') return st;
+      if (st.type === 'BreakStatement' && !st.label) return assign(state, 999);
+      if (['ForStatement','WhileStatement','DoWhileStatement','ForOfStatement',
+           'SwitchStatement','FunctionDeclaration','FunctionExpression',
+           'ArrowFunctionExpression'].includes(st.type)) return st;
+      const clone = { ...st };
+      for (const k of Object.keys(clone)) {
+        if (Array.isArray(clone[k])) clone[k] = breakToFlag(clone[k]);
+        else if (clone[k] && typeof clone[k] === 'object' && clone[k].type)
+          clone[k] = breakToFlag([clone[k]])[0];
       }
-      if (cond) {
-        out.push('    '.repeat(this.ind) + (first ? 'if (' : 'else if (') + cond + ') {');
-      } else {
-        out.push('    '.repeat(this.ind) + (first ? '' : '} else ') + '{');
-      }
-      first = false;
-      this.ind++;
-      for (const st of c.consequent) {
-        if (st.type === 'BreakStatement') continue;
-        out.push(...this.emitStmt(st));
-      }
-      this.ind--;
+      return clone;
+    });
+    let defaultIdx = 999;
+    node.cases.forEach((c, i) => { if (!c.test) defaultIdx = i; });
+    const out = [decl(disc, node.discriminant), decl(state, lit(defaultIdx))];
+    let chain = null;
+    for (let i = node.cases.length - 1; i >= 0; i--) {
+      const c = node.cases[i];
+      if (!c.test) continue;
+      chain = { type: 'IfStatement',
+        test: { type: 'BinaryExpression', operator: '===', left: id(disc), right: c.test },
+        consequent: { type: 'BlockStatement', body: [assign(state, i)] },
+        alternate: chain ? { type: 'BlockStatement', body: [chain] } : null };
     }
-    if (out.length) out.push('    '.repeat(this.ind) + '}');
+    if (chain) out.push(chain);
+    node.cases.forEach((c, i) => {
+      out.push({ type: 'IfStatement',
+        test: { type: 'BinaryExpression', operator: '<=', left: id(state), right: lit(i) },
+        consequent: { type: 'BlockStatement', body: breakToFlag(c.consequent) },
+        alternate: null });
+    });
+    return out;
+  },
+  emitSwitch(node) {
+    const out = [];
+    for (const st of this.lowerSwitch(node)) out.push(...this.emitStmt(st));
     return out;
   },
   emitTry(node) {
@@ -433,6 +455,7 @@ Object.assign(CGen.prototype, {
     const out = [];
     for (const st of stmts) {
       if (st.type === 'BlockStatement') { out.push(...this.expandAsyncStmts(st.body)); continue; }
+      if (st.type === 'SwitchStatement') { out.push(...this.expandAsyncStmts(this.lowerSwitch(st))); continue; }
       if (st.type === 'TryStatement') {
         if (st.finalizer) { out.push(st); continue; }
         if (st.handler && (this.stmtHasAwait(st.block) || this.stmtHasAwait(st.handler.body) ||
@@ -1065,9 +1088,11 @@ Object.assign(CGen.prototype, {
       cell: null, field: '__promise' });
     const stmts = fn.body.type === 'BlockStatement' ? fn.body.body
       : [{ type: 'ReturnStatement', argument: fn.body }];
+    this.fnNameStack.push(sym.cname || '<anonymous>');
+    const seg = this.emitAsyncSegment(stmts, sym, capturedIn, 0, { returnMode: 'fn' });
+    this.fnNameStack.pop();
     return ['    mochi_promise *__promise = mochi_promise_new();',
-      ...allocLines,
-      ...this.emitAsyncSegment(stmts, sym, capturedIn, 0, { returnMode: 'fn' })];
+      ...allocLines, ...seg];
   },
   emitFunctionDecl(fn) {
     const name = fn.id.name;
@@ -1075,6 +1100,40 @@ Object.assign(CGen.prototype, {
     const cname = sym.cname;
     this.declare(name, sym);
     const params = sym.params.map((p, i) => `${this.cTypeName(p.type)} ${this.cName(p.name)}`).join(', ');
+    if (fn.generator) {
+      /* Generator sederhana: yield berurutan dikumpulkan ke array
+         saat dipanggil (konsumen allSettled/for-of mengiterasi
+         segera). .next() lazy belum didukung. */
+      this.pushScope(); this.fnDepth++; this.fnNameStack.push(name);
+      const body = ['    mochi_array *__gen = mochi_array_new();'];
+      sym.params.forEach((prm) => {
+        if (this.isCellName(prm.name)) {
+          const decl = this.declareVarLines(prm.name, prm.type, null, this.cName(prm.name), prm.type);
+          for (const l of decl.lines) body.push('    ' + l);
+        } else this.declare(prm.name, { cname: this.cName(prm.name), type: prm.type });
+      });
+      this.ind++;
+      const emitGen = (stmts) => {
+        for (const st of stmts) {
+          if (st.type === 'ExpressionStatement' && st.expression.type === 'YieldExpression') {
+            const e = st.expression.argument ? this.emitExpr(st.expression.argument)
+              : { code: '0', type: 'undefined', pre: [] };
+            for (const l of (e.pre || [])) body.push('    ' + l);
+            body.push('    mochi_array_push(__gen, ' + this.box(e.code, e.type) + ');');
+          } else if (st.type === 'ReturnStatement') {
+            body.push('    return __gen;');
+          } else if (st.type === 'BlockStatement') emitGen(st.body);
+          else body.push(...this.emitStmt(st));
+        }
+      };
+      emitGen(fn.body.body);
+      this.ind--; this.fnDepth--; this.fnNameStack.pop(); this.popScope();
+      body.push('    return __gen;');
+      this.ind = 0;
+      const out = [`mochi_array *${cname}(${params || 'void'}) {`, ...body, '}'];
+      this.ind = 1;
+      return out;
+    }
     const body = fn.async ? this.emitAsyncFunctionBody(fn, sym) : this.emitFunctionBody(fn, sym);
     this.ind = 0;
     const out = [`${this.cTypeName(sym.type)} ${cname}(${params || 'void'}) {`];

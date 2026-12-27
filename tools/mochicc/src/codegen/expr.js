@@ -97,6 +97,7 @@ Object.assign(CGen.prototype, {
     if (ret === 'unknown') ret = 'double';
     const valueType = ret;
     if (fn.async) ret = 'promise';
+    if (fn.generator) ret = 'arr';
 
     return { cname, type: ret, valueType, async: !!fn.async, params: fn.params.map((p, i) => ({ name: this.paramName(p, i), type: paramTypes[i], def: this.paramDefault(p) })), node: fn };
   },
@@ -143,8 +144,13 @@ Object.assign(CGen.prototype, {
       case 'SequenceExpression': return this.inferExprType(node.expressions[node.expressions.length - 1]);
       case 'TemplateLiteral': return 'string';
       case 'NewExpression':
-        return node.callee.type === 'Identifier' && node.callee.name === 'Promise' ? 'promise' : 'unknown';
+        if (node.callee.type !== 'Identifier') return 'unknown';
+        if (node.callee.name === 'Promise') return 'promise';
+        if (node.callee.name === 'Set') return 'set';
+        if (['Error','TypeError','RangeError','ReferenceError','SyntaxError'].includes(node.callee.name)) return 'error';
+        return 'unknown';
       case 'AwaitExpression': return 'mochi_val';
+      case 'FunctionExpression': case 'ArrowFunctionExpression': return 'closure';
       case 'ThisExpression': return this.currentThis ? this.currentThis.type : 'unknown';
       default: return 'unknown';
     }
@@ -462,6 +468,8 @@ Object.assign(CGen.prototype, {
     if (obj.type === 'arr' && prop === 'length') return { code: `((int)((${o})->len))`, type: 'int', pre };
     if (obj.type === 'string' && prop === 'length') { this.headers.add('string.h'); return { code: `((int)strlen(${o}))`, type: 'int', pre }; }
     if (obj.type === 'mochi_val' && prop === 'length') return { code: `((int)mochi_val_length(${o}))`, type: 'int', pre };
+    if (obj.type === 'error' || obj.type === 'set' || obj.type === 'closure')
+      return { code: `mochi_val_get(${o}, ${cStr(prop)})`, type: 'mochi_val', pre };
     if (obj.type === 'mochi_val') return { code: `mochi_val_get(${o}, ${cStr(prop)})`, type: 'mochi_val', pre };
     if (typeof obj.type === 'string' && obj.type.startsWith('class:')) {
       const clsName = obj.type.slice(6);
@@ -594,6 +602,10 @@ Object.assign(CGen.prototype, {
     return { code, type: 'string', pre: [] };
   },
   emitFunctionExpr(node) {
+    if (!node.async && (this.fnDepth > 0 || !this.pendingFnName || this.callbackCaptures([node]).some(c => {
+      const v = this.lookup(c.name);
+      return v && !v.globalCell && !v.params;
+    }))) return this.emitClosureExpr(node);
     const name = node.id ? node.id.name : (this.pendingFnName || ('fn_' + (this.fnCounter++)));
     const cname = this.cName(name);
     const existing = this.lookup(name);
@@ -613,8 +625,80 @@ Object.assign(CGen.prototype, {
     // params/default saat emitVarDecl mendeklarasikan ulang nama f.
     return { code: `(${tname})${fnName}`, type: 'unknown', pre: [], sym: { ...sym, cname: fnName } };
   },
+  /* Closure umum bersarang: nilai MOCHI_FN {impl, env}; env ctx heap
+     berisi pointer cell binding tertangkap sehingga tiap pemanggilan
+     make_counter punya env sendiri dan mutasi terlihat by-reference.
+     Impl seragam mochi_val impl(env, args array), return dibox. */
+  emitClosureExpr(node) {
+    const name = node.id ? node.id.name : (this.pendingFnName || ('fn_' + (this.fnCounter++)));
+    const implName = this.cName(name) + '_closure_' + (this.fnCounter++);
+    const sym = this.analyzeFunction(node, implName);
+    const captured = this.callbackCaptures([node])
+      .filter(c => !(this.lookup(c.name) && this.lookup(c.name).params));
+    const ctxName = '__closure_ctx_' + (this.tmp++);
+    const fields = captured.map(c => this.capturedFieldDecl(c));
+    this.structDefs.push('struct ' + ctxName + ' {\n' +
+      (fields.length ? fields.join('\n') : '    int __pad;') + '\n};');
+    this.structDefs.push('static mochi_val ' + implName + '(void *__env, mochi_array *__args);');
+    const body = [];
+    this.pushScope();
+    for (const c of captured) this.declareCaptured(c);
+    body.push('    struct ' + ctxName + ' *__ctx = (struct ' + ctxName + ' *)__env;');
+    body.push(...this.capturedDeclLines(captured));
+    sym.params.forEach((prm, i) => {
+      const argVal = 'mochi_array_get(__args, ' + i + ')';
+      if (this.isCellName(prm.name)) {
+        const decl = this.declareVarLines(prm.name, prm.type, null,
+          this.coerce(argVal, 'mochi_val', prm.type), prm.type);
+        for (const l of decl.lines) body.push('    ' + l);
+      } else {
+        this.declare(prm.name, { cname: this.cName(prm.name), type: prm.type });
+        body.push('    ' + this.cTypeName(prm.type) + ' ' + this.cName(prm.name) +
+          ' = ' + this.coerce(argVal, 'mochi_val', prm.type) + ';');
+      }
+    });
+    const savedBox = this.returnBox; this.returnBox = true;
+    this.fnDepth++; this.fnNameStack.push(name);
+    this.ind++;
+    if (node.body.type === 'BlockStatement') {
+      for (const st of node.body.body) body.push(...this.emitStmt(st));
+    } else {
+      body.push(...this.emitStmt({ type: 'ReturnStatement', argument: node.body }));
+    }
+    this.ind--; this.fnDepth--; this.fnNameStack.pop();
+    this.returnBox = savedBox;
+    body.push('    return mochi_undef();');
+    this.popScope();
+    this.fnLines = this.fnLines || [];
+    this.fnLines.push('static mochi_val ' + implName + '(void *__env, mochi_array *__args) {\n' +
+      body.join('\n') + '\n}');
+    const ctxVar = '__closure_env_' + (this.tmp++);
+    const pre = ['struct ' + ctxName + ' *' + ctxVar + ' = (struct ' + ctxName +
+      ' *)mochi_alloc(sizeof(struct ' + ctxName + '));'];
+    for (const c of captured) pre.push(this.capturedCopyLine(c, ctxVar));
+    return { code: 'mochi_closure_box(' + implName + ', ' + ctxVar + ', ' +
+      JSON.stringify(name) + ')', type: 'closure', pre };
+  },
+  emitErrorNew(name, node, args, pre) {
+    const msg = args[0] ? this.toStr(args[0].code, args[0].type) : '""';
+    const fnName = this.fnNameStack[this.fnNameStack.length - 1] || '<anonymous>';
+    const loc = node.loc && node.loc.start
+      ? (this.opts.filename || 'input.js') + ':' + node.loc.start.line + ':' + (node.loc.start.column + 1)
+      : 'input.js:1:1';
+    const stackHead = name + ': ';
+    // stack: "Error: <msg>\n    at fn (file:line:col)" — msg runtime,
+    // jadi concat; tanpa argumen stack cukup kepala + frame.
+    const stack = args[0]
+      ? 'mochi_concat(mochi_concat(' + JSON.stringify(stackHead) + ', ' + msg + '), ' +
+        JSON.stringify('\n    at ' + fnName + ' (' + loc + ')') + ')'
+      : JSON.stringify(name + '\n    at ' + fnName + ' (' + loc + ')');
+    return { code: 'mochi_error_new(' + JSON.stringify(name) + ', ' + msg + ', ' + stack + ')',
+      type: 'error', pre };
+  },
   emitFunctionBody(node, sym) {
     this.pushScope();
+    this.fnDepth++;
+    this.fnNameStack.push(sym.cname || '<anonymous>');
     const body = [];
     sym.params.forEach((p) => {
       if (this.isCellName(p.name)) {
@@ -636,6 +720,8 @@ Object.assign(CGen.prototype, {
       for (const l of r) body.push(l);
     }
     this.ind--;
+    this.fnDepth--;
+    this.fnNameStack.pop();
     this.popScope();
     return body;
   },
@@ -692,6 +778,21 @@ Object.assign(CGen.prototype, {
         this.warnings.push('new Promise executor bukan fungsi inline');
       }
       return { code: promVar, type: 'promise', pre };
+    }
+    if (node.callee.type === 'Identifier' &&
+        ['Error','TypeError','RangeError','ReferenceError','SyntaxError'].includes(node.callee.name)) {
+      const args = node.arguments.map(a => this.emitExpr(a));
+      const pre = args.reduce((acc, a) => acc.concat(a.pre || []), []);
+      return this.emitErrorNew(node.callee.name, node, args, pre);
+    }
+    if (node.callee.type === 'Identifier' && node.callee.name === 'Set') {
+      const a0 = node.arguments[0] ? this.emitExpr(node.arguments[0]) : null;
+      const pre = a0 ? [...(a0.pre || [])] : [];
+      if (!a0) return { code: 'mochi_set_new(NULL)', type: 'set', pre };
+      if (a0.type === 'arr') return { code: 'mochi_set_new(' + a0.code + ')', type: 'set', pre };
+      const t = this.temp('setarr');
+      pre.push('mochi_array *' + t + ' = mochi_iterable_to_array(' + this.box(a0.code, a0.type) + ');');
+      return { code: 'mochi_set_new(' + t + ')', type: 'set', pre };
     }
     if (node.callee.type === 'Identifier' && (node.callee.name === 'Array' || node.callee.name === 'Object')) {
       if (node.callee.name === 'Array') {
@@ -797,6 +898,9 @@ Object.assign(CGen.prototype, {
           const a = arg(0);
           return { code: `(fprintf(stderr, "%s\\n", ${this.toStr(a.code, a.type)}))`, type: 'null', pre };
         }
+        case 'Error': case 'TypeError': case 'RangeError':
+        case 'ReferenceError': case 'SyntaxError':
+          return this.emitErrorNew(name, node, args, pre);
         default: break;
       }
       // user function call
@@ -809,6 +913,12 @@ Object.assign(CGen.prototype, {
         }).join(', ');
         return { code: `${s.cname}(${cparams})`, type: s.type, pre };
       }
+      if (s && s.type === 'closure') {
+        const arrVar = this.temp('cargs');
+        pre.push('mochi_array *' + arrVar + ' = mochi_array_new();');
+        for (const a of args) pre.push('mochi_array_push(' + arrVar + ', ' + this.box(a.code, a.type) + ');');
+        return { code: 'mochi_closure_call(' + s.cname + ', ' + arrVar + ')', type: 'mochi_val', pre };
+      }
       // unknown call
       this.warnings.push('unknown call: ' + name);
       return { code: `${this.cName(name)}(${args.map(a => this.toNum(a.code, a.type)).join(', ')})`, type: 'unknown', pre };
@@ -820,8 +930,15 @@ Object.assign(CGen.prototype, {
 
     const c = this.emitExpr(callee);
     const args = node.arguments.map(a => this.emitExpr(a));
-    const pre = args.reduce((acc, a) => acc.concat(a.pre || []), []);
-    return { code: `${c.code}(${args.map(a => this.toNum(a.code, a.type)).join(', ')})`, type: 'unknown', pre: [...(c.pre || []), ...pre] };
+    const pre = [...(c.pre || []), ...args.reduce((acc, a) => acc.concat(a.pre || []), [])];
+    if (c.type === 'closure' || c.type === 'mochi_val') {
+      const arrVar = this.temp('cargs');
+      pre.push('mochi_array *' + arrVar + ' = mochi_array_new();');
+      for (const a of args) pre.push('mochi_array_push(' + arrVar + ', ' + this.box(a.code, a.type) + ');');
+      return { code: 'mochi_closure_call(' + this.box(c.code, c.type) + ', ' + arrVar + ')',
+        type: 'mochi_val', pre };
+    }
+    return { code: `${c.code}(${args.map(a => this.toNum(a.code, a.type)).join(', ')})`, type: 'unknown', pre };
   },
   emitMemberCall(node) {
     const m = node.callee;
@@ -841,16 +958,15 @@ Object.assign(CGen.prototype, {
       if (prop === 'reject') {
         return { code: 'mochi_promise_rejected(' + this.box(a0.code, a0.type) + ')', type: 'promise', pre };
       }
-      let arrCode = a0.code;
-      if (a0.type === 'mochi_val') {
-        const t = this.temp('promarr');
-        pre.push('mochi_array *' + t + ' = ' + a0.code + '.kind == MOCHI_ARR ? ' + a0.code + '.v.arr : mochi_array_new();');
-        arrCode = t;
-      } else if (a0.type !== 'arr') {
-        this.warnings.push('Promise.' + prop + ' atas non-array');
-        arrCode = 'mochi_array_new()';
+      if (a0.type === 'arr') {
+        return { code: (prop === 'allSettled' ? 'mochi_promise_all_settled' : 'mochi_promise_' + prop) +
+          '(' + a0.code + ')', type: 'promise', pre };
       }
-      return { code: (prop === 'allSettled' ? 'mochi_promise_all_settled' : 'mochi_promise_' + prop) + '(' + arrCode + ')', type: 'promise', pre };
+      /* Iterable non-array (Set/string/generator-as-array/mochi_val):
+         runtime mengiterasi; non-iterable reject TypeError. */
+      const fn = prop === 'allSettled' ? 'mochi_promise_all_settled_val'
+        : 'mochi_promise_' + prop + '_val';
+      return { code: fn + '(' + this.box(a0.code, a0.type) + ')', type: 'promise', pre };
     }
     const obj = this.emitExpr(m.object);
     const pre = [...(obj.pre || [])];
@@ -865,6 +981,21 @@ Object.assign(CGen.prototype, {
       if (m.property.name === 'catch') return this.emitPromiseCallback(src, null, cb0, 'then', pre);
       return this.emitPromiseCallback(src, cb0, null, 'finally', pre);
     }
+    if (obj.type === 'set' && !m.computed && ['add','has','delete'].includes(m.property.name)) {
+      const a = node.arguments[0] ? this.emitExpr(node.arguments[0]) : { code:'0', type:'undefined', pre:[] };
+      pre.push(...(a.pre || []));
+      const setPtr = '((mochi_set *)(' + obj.code + ').v.obj)';
+      if (m.property.name === 'has')
+        return { code: 'mochi_set_has(' + setPtr + ', ' + this.box(a.code, a.type) + ')', type: 'int', pre };
+      if (m.property.name === 'add') {
+        const t = this.temp('setv');
+        pre.push('mochi_val ' + t + ' = ' + this.box(a.code, a.type) + ';');
+        pre.push('if (!mochi_set_has(' + setPtr + ', ' + t + ')) mochi_array_push(' + setPtr + '->items, ' + t + ');');
+        return { code: obj.code, type: 'set', pre };
+      }
+      this.warnings.push('Set.delete belum didukung');
+      return { code: '0', type: 'int', pre };
+    }
     // array methods dengan callback: inline, jangan emit arrow jadi fn dulu
     if (obj.type === 'arr' && !m.computed &&
         ['map','filter','reduce','find','forEach','some','every'].includes(m.property.name) &&
@@ -877,10 +1008,14 @@ Object.assign(CGen.prototype, {
     const o = obj.code;
 
     if (m.computed) {
-      const idx = this.emitExpr(m.property);
-      pre.push(...(idx.pre || []));
-      this.warnings.push('computed method call');
-      return { code: '0', type: 'unknown', pre };
+      /* arr[i](...) / obj[k](...): nilai closure di elemen dipanggil. */
+      const elem = this.emitExpr(m);
+      const epre = [...(elem.pre || []), ...args.reduce((acc, x) => acc.concat(x.pre || []), [])];
+      const arrVar = this.temp('cargs');
+      epre.push('mochi_array *' + arrVar + ' = mochi_array_new();');
+      for (const x of args) epre.push('mochi_array_push(' + arrVar + ', ' + this.box(x.code, x.type) + ');');
+      return { code: 'mochi_closure_call(' + this.box(elem.code, elem.type) + ', ' + arrVar + ')',
+        type: 'mochi_val', pre: epre };
     }
 
     const prop = m.property.name;
@@ -1021,8 +1156,9 @@ Object.assign(CGen.prototype, {
     // Urutan evaluasi argumen printf di C tidak ditentukan: argumen dengan
     // panggilan fungsi (efek samping) dievaluasi ke temp dulu, kiri-ke-kanan.
     args = args.map(a => {
-      if (/[A-Za-z_]\w*\(/.test(a.code) && !/^mochi_|^strlen|^strcmp/.test(a.code) &&
-          ['int','double','string','bool'].includes(a.type)) {
+      if (/[A-Za-z_]\w*\(/.test(a.code) &&
+          !/^mochi_(val_str|val_num|num_to_str|concat)|^strlen|^strcmp/.test(a.code) &&
+          ['int','double','string','bool','mochi_val','closure','error','set'].includes(a.type)) {
         const t = this.temp('arg');
         pre.push(this.cTypeName(a.type) + ' ' + t + ' = ' + a.code + ';');
         return { ...a, code: t };

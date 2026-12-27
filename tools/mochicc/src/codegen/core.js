@@ -23,6 +23,9 @@ class CGen {
     this.cellNames = new Set();   // nama binding yang ditangkap closure/callback
     this.globalCells = [];        // cell top-level: alokasi sekali di awal main
     this.continueLabels = [];     // label update loop sinkron (continue -> goto)
+    this.fnDepth = 0;             // >0 di dalam badan fungsi (closure bersarang)
+    this.fnNameStack = [];        // nama fungsi untuk stack Error
+    this.returnBox = false;       // return dibox ke mochi_val (impl closure)
   }
 
   /* ---------- heap cell capture (by-reference) ---------- */
@@ -217,7 +220,7 @@ class CGen {
   /* ---------- type coercion ---------- */
   toNum(code, type) {
     if (type === 'int' || type === 'double') return code;
-    if (type === 'mochi_val') return `mochi_val_num(${code})`;
+    if (type === 'mochi_val' || type === 'closure' || type === 'set' || type === 'error') return `mochi_val_num(${code})`;
     if (type === 'null') return '0';
     return `((double)(${code}))`;
   }
@@ -233,6 +236,7 @@ class CGen {
     if (type === 'bool') return `((${code}) ? "true" : "false")`;
     if (type === 'mochi_val') return `mochi_val_str(${code})`;
     if (type === 'promise') return `mochi_promise_str(${code})`;
+    if (type === 'closure' || type === 'set' || type === 'error') return `mochi_val_str(${code})`;
     if (type === 'null') return '"null"';
     return code;
   }
@@ -241,7 +245,7 @@ class CGen {
     if (type === 'string') return `((${code})[0] != 0)`;
     if (type === 'mochi_val') return `mochi_val_bool(${code})`;
     if (type === 'arr') return `((${code})->len > 0)`;
-    if (type === 'promise') return '1';
+    if (type === 'promise' || type === 'closure' || type === 'set' || type === 'error') return '1';
     return `((${code}) != 0)`;
   }
 
@@ -255,6 +259,7 @@ class CGen {
     if (target === 'bool') return this.toBool(code, type);
     if (target === 'mochi_val') return this.box(code, type);
     if (target === 'promise') return type === 'promise' ? code : `mochi_promise_resolved(${this.box(code, type)})`;
+    if (target === 'closure' || target === 'set' || target === 'error') return this.box(code, type);
     return code;
   }
   box(code, type) {
@@ -265,6 +270,7 @@ class CGen {
     if (type === 'null') return 'mochi_null()';
     if (type === 'arr') return `mochi_arr_box(${code})`;
     if (type === 'promise') return `mochi_promise_box(${code})`;
+    if (type === 'closure' || type === 'set' || type === 'error') return code;
     if (isObj(type)) return `mochi_obj_box(${code})`;
     if (type === 'undefined') return 'mochi_undef()';
     return `mochi_num(${this.toNum(code, type)})`;
@@ -279,6 +285,7 @@ class CGen {
       case 'arr': return 'mochi_array *';
       case 'mochi_val': return 'mochi_val';
       case 'promise': return 'mochi_promise *';
+      case 'closure': case 'set': case 'error': return 'mochi_val';
       case 'void': return 'void';
       default:
         if (isObj(type)) return 'struct ' + type.slice(4) + ' *';

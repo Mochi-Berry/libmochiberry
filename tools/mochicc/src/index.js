@@ -49,7 +49,7 @@ function main(argv) {
     return 2;
   }
 
-  const gen = new CGen({ lib, mode });
+  const gen = new CGen({ lib, mode, filename: input });
   let result;
   try {
     result = gen.generate(ast);

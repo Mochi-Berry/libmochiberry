@@ -56,7 +56,8 @@
 /* ------------------------------------------------------------------ */
 typedef enum {
     MOCHI_NUM, MOCHI_STR, MOCHI_OBJ, MOCHI_ARR,
-    MOCHI_BOOL, MOCHI_NULL, MOCHI_UNDEF, MOCHI_PROMISE, MOCHI_SETTLED
+    MOCHI_BOOL, MOCHI_NULL, MOCHI_UNDEF, MOCHI_PROMISE, MOCHI_SETTLED,
+    MOCHI_FN, MOCHI_ERROR, MOCHI_SET
 } mochi_kind;
 
 typedef struct mochi_array mochi_array;
@@ -80,6 +81,31 @@ static inline mochi_val mochi_str(const char *s) { mochi_val x; x.kind=MOCHI_STR
 static inline mochi_val mochi_bool(int b)    { mochi_val x; x.kind=MOCHI_BOOL; x.v.b=b;    return x; }
 static inline mochi_val mochi_null(void)     { mochi_val x; x.kind=MOCHI_NULL; x.v.obj=0;  return x; }
 static inline mochi_val mochi_undef(void)    { mochi_val x; x.kind=MOCHI_UNDEF; x.v.obj=0; return x; }
+
+/* Closure umum: impl(env, args) -> mochi_val; env ctx heap berisi
+   pointer cell binding tertangkap (by-reference). */
+typedef mochi_val (*mochi_closure_fn)(void *env, mochi_array *args);
+typedef struct mochi_closure { mochi_closure_fn fn; void *env; const char *name; } mochi_closure;
+static inline mochi_val mochi_closure_box(mochi_closure_fn fn, void *env, const char *name) {
+    mochi_closure *c = (mochi_closure *)mochi_alloc(sizeof(mochi_closure));
+    if (c) { c->fn = fn; c->env = env; c->name = name; }
+    mochi_val x; x.kind = MOCHI_FN; x.v.obj = c; return x;
+}
+static inline mochi_val mochi_closure_call(mochi_val v, mochi_array *args) {
+    if (v.kind != MOCHI_FN || !v.v.obj) return mochi_undef();
+    mochi_closure *c = (mochi_closure *)v.v.obj;
+    return c->fn(c->env, args);
+}
+/* Error: stack dicapture saat konstruksi (codegen menyisipkan
+   file:line:col + nama fungsi), identitas objek diteruskan. */
+typedef struct mochi_error { const char *name; const char *message; const char *stack; } mochi_error;
+static inline mochi_val mochi_error_new(const char *name, const char *message, const char *stack) {
+    mochi_error *e = (mochi_error *)mochi_alloc(sizeof(mochi_error));
+    if (e) { e->name = name; e->message = message ? message : ""; e->stack = stack; }
+    mochi_val x; x.kind = MOCHI_ERROR; x.v.obj = e; return x;
+}
+/* Set: array unik SameValueZero, urutan insertion. */
+typedef struct mochi_set { mochi_array *items; } mochi_set;
 
 /* ------------------------------------------------------------------ */
 /* Strings — all heap results come from the allocator, never malloc.   */
@@ -295,6 +321,9 @@ static inline void mochi_print_val(mochi_val x) {
         case MOCHI_OBJ:   printf("[object %p]", x.v.obj); break;
         case MOCHI_ARR:   mochi_print_array(x.v.arr); break;
         case MOCHI_PROMISE: printf("Promise { <pending> }"); break;
+        case MOCHI_FN: printf("[Function: %s]", ((mochi_closure *)x.v.obj)->name ? ((mochi_closure *)x.v.obj)->name : "anonymous"); break;
+        case MOCHI_ERROR: printf("%s", mochi_val_str(x)); break;
+        case MOCHI_SET: printf("Set(%zu) ", ((mochi_set *)x.v.obj)->items->len); mochi_print_array(((mochi_set *)x.v.obj)->items); break;
         case MOCHI_SETTLED: printf("%s", mochi_val_str(x)); break;
     }
 }
@@ -327,6 +356,9 @@ static inline const char *mochi_val_str(mochi_val x) {
         case MOCHI_UNDEF:return "undefined";
         case MOCHI_ARR:  return mochi_array_join(x.v.arr, ",");
         case MOCHI_PROMISE: return "Promise { <pending> }";
+        case MOCHI_FN: return mochi_concat("[Function: ", mochi_concat(((mochi_closure *)x.v.obj)->name ? ((mochi_closure *)x.v.obj)->name : "anonymous", "]"));
+        case MOCHI_ERROR: { mochi_error *e=(mochi_error *)x.v.obj; return e->message && e->message[0] ? mochi_concat(mochi_concat(e->name, ": "), e->message) : e->name; }
+        case MOCHI_SET: return "[object Set]";
         case MOCHI_SETTLED: {
             mochi_settled *st = (mochi_settled *)x.v.obj;
             if (!st) return "[object]";
@@ -346,6 +378,7 @@ static inline int mochi_val_bool(mochi_val x) {
         case MOCHI_ARR:  return x.v.arr && x.v.arr->len > 0;
         case MOCHI_PROMISE: return 1;
         case MOCHI_SETTLED: return 1;
+        case MOCHI_FN: case MOCHI_ERROR: case MOCHI_SET: return 1;
         default:         return 0;
     }
 }
@@ -374,6 +407,7 @@ static inline int mochi_val_eq(mochi_val a, mochi_val b) {
         case MOCHI_OBJ:  return a.v.obj == b.v.obj;
         case MOCHI_ARR:  return a.v.arr == b.v.arr;
         case MOCHI_SETTLED: return a.v.obj == b.v.obj;
+        case MOCHI_FN: case MOCHI_ERROR: case MOCHI_SET: return a.v.obj == b.v.obj;
         default:         return 1;
     }
 }
@@ -403,6 +437,16 @@ static inline mochi_val mochi_val_get(mochi_val x, const char *key) {
         if (strcmp(key, "reason") == 0)
             return st->rejected ? st->value : mochi_undef();
     }
+    if (x.kind == MOCHI_ERROR && x.v.obj) {
+        mochi_error *e = (mochi_error *)x.v.obj;
+        if (strcmp(key, "name") == 0) return mochi_str(e->name);
+        if (strcmp(key, "message") == 0) return mochi_str(e->message);
+        if (strcmp(key, "stack") == 0) return mochi_str(e->stack ? e->stack : e->name);
+    }
+    if (x.kind == MOCHI_SET && x.v.obj && strcmp(key, "size") == 0)
+        return mochi_num((double)((mochi_set *)x.v.obj)->items->len);
+    if (x.kind == MOCHI_FN && x.v.obj && strcmp(key, "name") == 0)
+        return mochi_str(((mochi_closure *)x.v.obj)->name ? ((mochi_closure *)x.v.obj)->name : "");
     if (strcmp(key, "length") == 0) return mochi_num((double)mochi_val_length(x));
     return mochi_undef();
 }
@@ -437,6 +481,39 @@ static inline void mochi_run_microtasks(void) {
 
 
 /* ------------------------------------------------------------------ */
+/* Set + iterable -> array (allSettled/all/race/any non-array).
+   String diiterasi per code point UTF-8; Set urutan insertion;
+   non-iterable -> NULL (pemanggil reject TypeError, bukan throw). */
+static inline int mochi_set_has(mochi_set *set, mochi_val v) {
+    for (size_t i = 0; i < set->items->len; i++)
+        if (mochi_val_eq(set->items->items[i], v)) return 1;
+    return 0;
+}
+static inline mochi_val mochi_set_new(mochi_array *inputs) {
+    mochi_set *set = (mochi_set *)mochi_alloc(sizeof(mochi_set));
+    set->items = mochi_array_new();
+    if (inputs) for (size_t i = 0; i < inputs->len; i++)
+        if (!mochi_set_has(set, inputs->items[i])) mochi_array_push(set->items, inputs->items[i]);
+    mochi_val x; x.kind = MOCHI_SET; x.v.obj = set; return x;
+}
+static inline mochi_array *mochi_iterable_to_array(mochi_val v) {
+    if (v.kind == MOCHI_ARR) return v.v.arr;
+    if (v.kind == MOCHI_SET) return ((mochi_set *)v.v.obj)->items;
+    if (v.kind == MOCHI_STR && v.v.str) {
+        mochi_array *out = mochi_array_new();
+        const unsigned char *p = (const unsigned char *)v.v.str;
+        while (*p) {
+            size_t n = (*p < 0x80) ? 1 : (*p < 0xE0) ? 2 : (*p < 0xF0) ? 3 : 4;
+            char *cp = (char *)mochi_alloc(n + 1);
+            memcpy(cp, p, n); cp[n] = 0;
+            mochi_array_push(out, mochi_str(cp));
+            p += n;
+        }
+        return out;
+    }
+    return NULL;
+}
+
 /* Promise — state pending/fulfilled/rejected, reaksi diantrekan       */
 /* sebagai microtask FIFO (urutan JS). Resolve dengan promise lain     */
 /* mengadopsi state-nya (flattening return async / resolve(p)).        */
@@ -681,6 +758,29 @@ static inline mochi_promise *mochi_promise_all_settled(mochi_array *inputs) {
     return out;
 }
 
+/* Varian iterable: non-iterable reject TypeError (spec GetIterator),
+   bukan throw sinkron dan bukan array kosong diam-diam. */
+static inline mochi_promise *mochi_not_iterable(void) {
+    return mochi_promise_rejected(mochi_error_new("TypeError",
+        "input is not iterable", "TypeError: input is not iterable"));
+}
+static inline mochi_promise *mochi_promise_all_val(mochi_val v) {
+    mochi_array *a = mochi_iterable_to_array(v);
+    return a ? mochi_promise_all(a) : mochi_not_iterable();
+}
+static inline mochi_promise *mochi_promise_race_val(mochi_val v) {
+    mochi_array *a = mochi_iterable_to_array(v);
+    return a ? mochi_promise_race(a) : mochi_not_iterable();
+}
+static inline mochi_promise *mochi_promise_any_val(mochi_val v) {
+    mochi_array *a = mochi_iterable_to_array(v);
+    return a ? mochi_promise_any(a) : mochi_not_iterable();
+}
+static inline mochi_promise *mochi_promise_all_settled_val(mochi_val v) {
+    mochi_array *a = mochi_iterable_to_array(v);
+    return a ? mochi_promise_all_settled(a) : mochi_not_iterable();
+}
+
 /* Unhandled rejection: setelah microtask drain, promise rejected tanpa
    reaksi dilaporkan ke stderr; return 1 bila ada (exit code main). */
 static inline int mochi_unhandled_rejections(void) {
@@ -689,7 +789,13 @@ static inline int mochi_unhandled_rejections(void) {
         if (p->state == 2 && !p->handled && !p->reported) {
             p->reported = 1;
             found = 1;
-            fprintf(stderr, "UnhandledPromiseRejection: %s\n", mochi_val_str(p->value));
+            if (p->value.kind == MOCHI_ERROR && p->value.v.obj &&
+                ((mochi_error *)p->value.v.obj)->stack) {
+                fprintf(stderr, "UnhandledPromiseRejection: %s\n",
+                    ((mochi_error *)p->value.v.obj)->stack);
+            } else {
+                fprintf(stderr, "UnhandledPromiseRejection: %s\n", mochi_val_str(p->value));
+            }
         }
     }
     return found ? 1 : 0;
