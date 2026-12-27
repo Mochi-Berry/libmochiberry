@@ -868,7 +868,7 @@ int mbjs_module_check_attributes(MBJSContext *ctx, void *opaque,
             break;
         }
         if (!(cstr_len == 4 && !memcmp(cstr, "type", cstr_len))) {
-            MBJS_ThrowTypeError(ctx, "import attribute '%s' is not supported", cstr);
+            MBJS_ThrowSyntaxError(ctx, "import attribute '%s' is not supported", cstr);
             ret = -1;
         }
         MBJS_FreeCString(ctx, cstr);
@@ -915,7 +915,7 @@ static int mbjs_module_import_type(MBJSContext *ctx, MBJSValueConst attributes)
         res = MBJS_IMPORT_TYPE_BYTES;
     } else {
         /* unknown type - throw error */
-        MBJS_ThrowTypeError(ctx, "unsupported module type: '%s'", cstr);
+        MBJS_ThrowSyntaxError(ctx, "unsupported module type: '%s'", cstr);
         res = -1;
     }
     MBJS_FreeCString(ctx, cstr);
@@ -6906,8 +6906,26 @@ int mbjs_std_loop(MBJSContext *ctx)
 
         mbjs_std_promise_rejection_check(ctx);
 
-        if (!ts || !ts->can_js_os_poll || mbjs_os_poll(ctx))
+        if (!ts)
             break;
+        if (!ts->can_js_os_poll &&
+            !MBJS_IsAtomicsWaitAsyncPending(rt))
+            break;
+        if (!ts->can_js_os_poll || mbjs_os_poll(ctx)) {
+            /* no OS events left, but an Atomics.waitAsync waiter
+               completes via notify/deadline, not via the OS poll:
+               stay alive and let the job drain resolve it */
+            if (!MBJS_IsAtomicsWaitAsyncPending(rt))
+                break;
+#if defined(_WIN32)
+            Sleep(1);
+#else
+            {
+                struct timespec ts_sleep = { 0, 1000000 };
+                nanosleep(&ts_sleep, NULL);
+            }
+#endif
+        }
     }
 done:
     return MBJS_HasException(ctx);
@@ -6942,6 +6960,9 @@ int mbjs_std_loop_once(MBJSContext *ctx)
 
     if (min_delay > 0)
         return min_delay; /* next timer delay in ms */
+
+    if (MBJS_IsAtomicsWaitAsyncPending(rt))
+        return 1; /* poll again for waitAsync completion */
 
     return -1; /* idle, no pending work */
 }
@@ -6979,7 +7000,17 @@ MBJSValue mbjs_std_await(MBJSContext *ctx, MBJSValue obj)
                    every job sleeps until the next timer (up to the
                    longest registered interval) and starves microtasks
                    scheduled by async code. */
-                if (ts->can_js_os_poll)
+                if (MBJS_IsAtomicsWaitAsyncPending(rt)) {
+                    /* waitAsync completes via notify/deadline; an OS
+                       poll could sleep past the deadline (or return
+                       at once with no events and spin) */
+#if defined(_WIN32)
+                    Sleep(1);
+#else
+                    struct timespec ts_sleep = { 0, 1000000 };
+                    nanosleep(&ts_sleep, NULL);
+#endif
+                } else if (ts->can_js_os_poll)
                     mbjs_os_poll(ctx);
             }
         } else {

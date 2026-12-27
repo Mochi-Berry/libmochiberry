@@ -1467,6 +1467,10 @@ MBJS_EXTERN int MBJS_EnqueueJob(MBJSContext *ctx, MBJSJobFunc *job_func,
                             int argc, MBJSValueConst *argv);
 
 MBJS_EXTERN bool MBJS_IsJobPending(MBJSRuntime *rt);
+/* True while the runtime owns an undrained Atomics.waitAsync waiter;
+   hosts keep their event loop alive while this holds. Completions
+   are resolved by MBJS_ExecutePendingJob on the owner thread. */
+MBJS_EXTERN bool MBJS_IsAtomicsWaitAsyncPending(MBJSRuntime *rt);
 MBJS_EXTERN MBJSContext *MBJS_GetPendingJobContext(MBJSRuntime *rt);
 MBJS_EXTERN int MBJS_ExecutePendingJob(MBJSRuntime *rt, MBJSContext **pctx);
 

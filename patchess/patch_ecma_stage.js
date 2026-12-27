@@ -882,63 +882,109 @@
                 if (!new.target)
                     throw new TypeError("Constructor requires 'new'");
                 var target = new.target;
-                var m = Reflect.construct(NativeCtor, [], target);
                 var coerceKey = options && typeof options.coerceKey === "function" ? options.coerceKey : null;
                 var coerceValue = options && typeof options.coerceValue === "function" ? options.coerceValue : null;
+                /* Tanpa coerce: delegasi utuh ke ctor native. Wrapper lama
+                   selalu memasang closure own enumerable set/get/has/delete
+                   (add/has/delete) di instance dan mengiterasi manual:
+                   itu mematahkan internal-slot check, not-a-constructor,
+                   descriptor instance, adder lookup, dan iterator-close
+                   spec (Map 175/207, Set 341/384 di test262 BC30). */
+                if (!coerceKey && !coerceValue)
+                    return Reflect.construct(NativeCtor, [iterable], target);
+                var m = Reflect.construct(NativeCtor, [], target);
+                function defOwn(name, fn) {
+                    Object.defineProperty(m, name, {
+                        value: fn, writable: true,
+                        enumerable: false, configurable: true
+                    });
+                }
                 if (isMap) {
-                    var origSet = m.set, origGet = m.get, origHas = m.has, origDelete = m.delete;
+                    var proto = NativeCtor.prototype;
+                    var origSet = proto.set, origGet = proto.get;
+                    var origHas = proto.has, origDelete = proto.delete;
                     var normKey = function (k) { return coerceKey ? coerceKey.call(m, k) : k; };
                     var normVal = function (v) { return coerceValue ? coerceValue.call(m, v) : v; };
-                    var setFn = function (k, v) {
-                        var nk = normKey(k);
-                        return origSet.call(m, nk, normVal(v));
-                    };
-                    m.set = setFn;
-                    m.get = function (k) { return origGet.call(m, normKey(k)); };
-                    m.has = function (k) { return origHas.call(m, normKey(k)); };
-                    m.delete = function (k) { return origDelete.call(m, normKey(k)); };
-                    if (coerceKey || coerceValue) {
-                        if (iterable != null) {
-                            if (typeof iterable[Symbol.iterator] === "function") {
-                                var it = iterable[Symbol.iterator](), step;
-                                while (!(step = it.next()).done) {
-                                    var pair = step.value;
-                                    setFn(pair[0], pair[1]);
-                                }
-                            }
+                    /* Method shorthand: name/length benar, tidak constructible.
+                       this !== m diteruskan ke method native supaya
+                       internal-slot check tetap berlaku. */
+                    var fns = {
+                        set(k, v) {
+                            if (this !== m) return origSet.call(this, k, v);
+                            return origSet.call(m, normKey(k), normVal(v));
+                        },
+                        get(k) {
+                            if (this !== m) return origGet.call(this, k);
+                            return origGet.call(m, normKey(k));
+                        },
+                        has(k) {
+                            if (this !== m) return origHas.call(this, k);
+                            return origHas.call(m, normKey(k));
+                        },
+                        delete(k) {
+                            if (this !== m) return origDelete.call(this, k);
+                            return origDelete.call(m, normKey(k));
                         }
-                    } else if (iterable != null) {
-                        var it2 = iterable[Symbol.iterator]();
-                        var st2;
-                        while (!(st2 = it2.next()).done) {
-                            var p2 = st2.value;
-                            origSet.call(m, p2[0], p2[1]);
+                    };
+                    defOwn("set", fns.set);
+                    defOwn("get", fns.get);
+                    defOwn("has", fns.has);
+                    defOwn("delete", fns.delete);
+                    if (iterable != null) {
+                        /* for-of menutup iterator saat abrupt, seperti spec. */
+                        for (var pair of iterable) {
+                            if (pair === null ||
+                                (typeof pair !== "object" && typeof pair !== "function"))
+                                throw new TypeError("Iterator value is not an object");
+                            fns.set.call(m, pair[0], pair[1]);
                         }
                     }
                 } else {
-                    var origAdd = m.add, origHas2 = m.has, origDel2 = m.delete;
+                    var proto2 = NativeCtor.prototype;
+                    var origAdd = proto2.add, origHas2 = proto2.has, origDel2 = proto2.delete;
                     var normVal2 = function (v) {
                         if (coerceValue) return coerceValue.call(m, v);
                         if (coerceKey) return coerceKey.call(m, v);
                         return v;
                     };
-                    m.add = function (v) { return origAdd.call(m, normVal2(v)); };
-                    m.has = function (v) { return origHas2.call(m, normVal2(v)); };
-                    m.delete = function (v) { return origDel2.call(m, normVal2(v)); };
-                    if (iterable != null) {
-                        var it3 = iterable[Symbol.iterator](), st3;
-                        while (!(st3 = it3.next()).done) {
-                            if (coerceValue || coerceKey) m.add(st3.value);
-                            else origAdd.call(m, st3.value);
+                    var fns2 = {
+                        add(v) {
+                            if (this !== m) return origAdd.call(this, v);
+                            return origAdd.call(m, normVal2(v));
+                        },
+                        has(v) {
+                            if (this !== m) return origHas2.call(this, v);
+                            return origHas2.call(m, normVal2(v));
+                        },
+                        delete(v) {
+                            if (this !== m) return origDel2.call(this, v);
+                            return origDel2.call(m, normVal2(v));
                         }
+                    };
+                    defOwn("add", fns2.add);
+                    defOwn("has", fns2.has);
+                    defOwn("delete", fns2.delete);
+                    if (iterable != null) {
+                        for (var item of iterable)
+                            fns2.add.call(m, item);
                     }
                 }
                 return m;
             };
-            Wrapped.prototype = NativeCtor.prototype;
+            /* prototype harus {writable:false, enumerable:false,
+               configurable:false} seperti ctor native; assignment biasa
+               membuatnya writable. */
+            Object.defineProperty(Wrapped, "prototype", {
+                value: NativeCtor.prototype, writable: false,
+                enumerable: false, configurable: false
+            });
             try { Object.defineProperty(Wrapped, "length", { value: NativeCtor.length, configurable: true }); } catch (e) {}
             try { Object.defineProperty(Wrapped, "name", { value: NativeCtor.name, configurable: true }); } catch (e) {}
-            var statics = Object.getOwnPropertyNames(NativeCtor);
+            /* Salin static string DAN symbol: yang lama hanya
+               getOwnPropertyNames, sehingga @@species hilang
+               (Map[Symbol.species] === undefined). */
+            var statics = Object.getOwnPropertyNames(NativeCtor)
+                .concat(Object.getOwnPropertySymbols(NativeCtor));
             for (var i = 0; i < statics.length; i++) {
                 var sn = statics[i];
                 if (sn === "prototype" || sn === "length" || sn === "name") continue;

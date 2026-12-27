@@ -622,6 +622,9 @@ static void agent_start(void *arg)
     MBJS_SetCanBlock(rt, true);
 
     add_helpers(ctx);
+    /* agents get the same shipped surface (native ShadowRealm +
+       boot prelude) as the main context, not bare intrinsics */
+    mbjs_load_patches(ctx, NULL);
     ret_val = MBJS_Eval(ctx, agent->script, strlen(agent->script),
                       "<evalScript>", MBJS_EVAL_TYPE_GLOBAL);
     free(agent->script);
@@ -636,6 +639,17 @@ static void agent_start(void *arg)
         if (ret < 0) {
             mbjs_std_dump_error(ctx);
             break;
+        } else if (ret == 0 &&
+                   MBJS_IsAtomicsWaitAsyncPending(MBJS_GetRuntime(ctx)) &&
+                   !agent->broadcast_pending) {
+            /* waitAsync in the agent completes via notify/deadline,
+               not via a job: poll instead of exiting the agent */
+#ifdef _WIN32
+            Sleep(1);
+#else
+            usleep(1000);
+#endif
+            continue;
         } else if (ret == 0) {
             if (MBJS_IsUndefined(agent->broadcast_func)) {
                 break;
@@ -900,6 +914,10 @@ static MBJSValue mbjs_createRealm(MBJSContext *ctx, MBJSValueConst this_val,
     if (!ctx1)
         return MBJS_ThrowOutOfMemory(ctx);
     ret = add_helpers1(ctx1);
+    /* a created realm is a full realm of the shipped engine:
+       without this, other.ShadowRealm and the prelude features
+       (await-dictionary, ...) are missing cross-realm */
+    mbjs_load_patches(ctx1, NULL);
     /* ctx1 has a refcount so it stays alive */
     MBJS_FreeContext(ctx1);
     return ret;
@@ -1362,6 +1380,19 @@ static int eval_buf(MBJSContext *ctx, const char *buf, size_t buf_len,
             if (ret < 0) {
                 res_val = MBJS_EXCEPTION;
                 break;
+            } else if (ret == 0 && is_async && tls->async_done != 1 &&
+                       MBJS_IsAtomicsWaitAsyncPending(MBJS_GetRuntime(ctx)) &&
+                       get_clock_ms() - start < 30000) {
+                /* Atomics.waitAsync completion arrives via notify
+                   from an agent or via its deadline, neither of which
+                   enqueues a job by itself: poll (ExecutePendingJob
+                   drains completions) instead of failing $DONE. */
+#ifdef _WIN32
+                Sleep(1);
+#else
+                usleep(1000);
+#endif
+                continue;
             } else if (ret == 0) {
                 if (is_async) {
                     /* test if the test called $DONE() once */
@@ -1879,26 +1910,27 @@ int run_test_buf(ThreadLocalStorage *tls, const char *filename, char *harness,
 
     add_helpers(ctx);
 
-    /* Load the OTA patch prelude (Intl + ECMA2025/2026 + Temporal shims) into
-     * a fresh context before the harness, so feature-patched tests run with
-     * the same surface the engine ships with. Each patch is IIFE-wrapped in
-     * the prelude file (see test262_prelude.js) to avoid top-level clashes.
-     * The prelude is compiled once and reused as cached bytecode (see
-     * prelude_prepare) so a full 50k-test run does not re-parse it 50k times. */
-    if (prelude_file || prelude_bin) {
-        if (prelude_bin) {
-            MBJSValue pobj = MBJS_ReadObject(ctx, prelude_bin, prelude_bin_len,
-                                             MBJS_READ_OBJ_BYTECODE);
-            if (MBJS_IsException(pobj)) {
-                warning("error loading prelude bytecode");
-            } else {
-                MBJSValue pres = MBJS_EvalFunction(ctx, pobj);
-                if (MBJS_IsException(pres))
-                    warning("error evaluating prelude %s",
-                            prelude_file ? prelude_file : "<boot-prelude>");
-                MBJS_FreeValue(ctx, pres);
-            }
+    /* Load the shipped engine surface into a fresh context before
+     * the harness, so tests run against what the CLI ships: native
+     * ShadowRealm plus the boot prelude (Intl + ECMA2025/2026 +
+     * Temporal shims), via the same mbjs_load_patches the CLI calls.
+     * Evaluating only the prelude JS here left ShadowRealm as the
+     * same-realm JS shim (22/64) instead of the native realm (61/64).
+     * A custom -P prelude keeps the old compile-once bytecode path. */
+    if (!prelude_file) {
+        mbjs_load_patches(ctx, NULL);
+    } else if (prelude_bin) {
+        MBJSValue pobj = MBJS_ReadObject(ctx, prelude_bin, prelude_bin_len,
+                                         MBJS_READ_OBJ_BYTECODE);
+        if (MBJS_IsException(pobj)) {
+            warning("error loading prelude bytecode");
         } else {
+            MBJSValue pres = MBJS_EvalFunction(ctx, pobj);
+            if (MBJS_IsException(pres))
+                warning("error evaluating prelude %s", prelude_file);
+            MBJS_FreeValue(ctx, pres);
+        }
+    } else {
             char *pc;
             size_t pl;
             int psec = 0;
@@ -1912,7 +1944,6 @@ int run_test_buf(ThreadLocalStorage *tls, const char *filename, char *harness,
             } else {
                 fatal(1, "cannot load prelude %s", prelude_file);
             }
-        }
     }
 
     for (i = 0; i < ip->count; i++) {
@@ -2174,6 +2205,7 @@ int run_test262_harness_test(ThreadLocalStorage *tls, const char *filename,
     MBJS_SetModuleLoaderFunc2(rt, NULL, mbjs_module_loader_test, NULL, (void *) filename);
 
     add_helpers(ctx);
+    mbjs_load_patches(ctx, NULL);
 
     buf = load_file(filename, &buf_len);
 

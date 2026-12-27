@@ -1728,6 +1728,8 @@ static MBJSValue mbjs_call_c_function_data(MBJSContext *ctx, MBJSValueConst func
                                        MBJSValueConst this_val,
                                        int argc, MBJSValueConst *argv, int flags);
 static void mbjs_c_closure_finalizer(MBJSRuntime *rt, MBJSValueConst val);
+static void mbjs_c_closure_mark(MBJSRuntime *rt, MBJSValueConst val,
+                                MBJS_MarkFunc *mark_func);
 static MBJSValue mbjs_call_c_closure(MBJSContext *ctx, MBJSValueConst func_obj,
                                  MBJSValueConst this_val,
                                  int argc, MBJSValueConst *argv, int flags);
@@ -2564,7 +2566,7 @@ static MBJSClassShortDef const mbjs_std_class_def[] = {
     { MBJS_ATOM_Function, mbjs_bytecode_function_finalizer, mbjs_bytecode_function_mark }, /* MBJS_CLASS_BYTECODE_FUNCTION */
     { MBJS_ATOM_Function, mbjs_bound_function_finalizer, mbjs_bound_function_mark }, /* MBJS_CLASS_BOUND_FUNCTION */
     { MBJS_ATOM_Function, mbjs_c_function_data_finalizer, mbjs_c_function_data_mark }, /* MBJS_CLASS_C_FUNCTION_DATA */
-    { MBJS_ATOM_Function, mbjs_c_closure_finalizer, NULL},                           /* MBJS_CLASS_C_CLOSURE */
+    { MBJS_ATOM_Function, mbjs_c_closure_finalizer, mbjs_c_closure_mark },                           /* MBJS_CLASS_C_CLOSURE */
     { MBJS_ATOM_GeneratorFunction, mbjs_bytecode_function_finalizer, mbjs_bytecode_function_mark },  /* MBJS_CLASS_GENERATOR_FUNCTION */
     { MBJS_ATOM_ForInIterator, mbjs_for_in_iterator_finalizer, mbjs_for_in_iterator_mark },      /* MBJS_CLASS_FOR_IN_ITERATOR */
     { MBJS_ATOM_RegExp, MBJS_FIN_REGEXP, MBJS_MARK_REGEXP },                     /* MBJS_CLASS_REGEXP */
@@ -3457,8 +3459,13 @@ int MBJS_EnqueueJob(MBJSContext *ctx, MBJSJobFunc *job_func,
     return 0;
 }
 
+/* defined with the Atomics implementation below */
+static void mbjs_atomics_drain_async_waiters(MBJSRuntime *rt);
+
 bool MBJS_IsJobPending(MBJSRuntime *rt)
 {
+    /* waitAsync waiters are not jobs: hosts check
+       MBJS_IsAtomicsWaitAsyncPending separately to stay alive */
     return !list_empty(&rt->job_list);
 }
 
@@ -3478,6 +3485,10 @@ int MBJS_ExecutePendingJob(MBJSRuntime *rt, MBJSContext **pctx)
     MBJSJobEntry *e;
     MBJSValue res;
     int i, ret;
+
+    /* Atomics.waitAsync completions resolve here, on the owner
+       thread, before the next job runs. */
+    mbjs_atomics_drain_async_waiters(rt);
 
     if (list_empty(&rt->job_list)) {
         *pctx = NULL;
@@ -7653,6 +7664,7 @@ MBJSValue MBJS_NewCFunction2(MBJSContext *ctx, MBJSCFunction *func,
 
 typedef struct MBJSCFunctionDataRecord {
     MBJSCFunctionData *func;
+    MBJSContext *realm; /* creation realm, dup'd like cfunc.realm */
     uint8_t length;
     uint8_t data_len;
     uint16_t magic;
@@ -7668,6 +7680,8 @@ static void mbjs_c_function_data_finalizer(MBJSRuntime *rt, MBJSValueConst val)
         for(i = 0; i < s->data_len; i++) {
             MBJS_FreeValueRT(rt, s->data[i]);
         }
+        if (s->realm)
+            MBJS_FreeContext(s->realm);
         mbjs_free_rt(rt, s);
     }
 }
@@ -7682,6 +7696,8 @@ static void mbjs_c_function_data_mark(MBJSRuntime *rt, MBJSValueConst val,
         for(i = 0; i < s->data_len; i++) {
             MBJS_MarkValue(rt, s->data[i], mark_func);
         }
+        if (s->realm)
+            mark_func(rt, &s->realm->header);
     }
 }
 
@@ -7716,7 +7732,11 @@ static MBJSValue mbjs_call_c_function_data(MBJSContext *ctx, MBJSValueConst func
     prev_sf = rt->current_stack_frame;
     sf->prev_frame = prev_sf;
     rt->current_stack_frame = sf;
-    // TODO(bnoordhuis) switch realms like mbjs_call_c_function does
+    /* switch to the creation realm, like mbjs_call_c_function:
+       builtin errors/intrinsics must come from the function's realm
+       (observable cross-realm, e.g. ShadowRealm wrapped functions) */
+    if (s->realm)
+        ctx = s->realm;
     sf->is_strict_mode = false;
     sf->is_constructor = (flags & MBJS_CALL_FLAG_CONSTRUCTOR) != 0;
     sf->cur_func = unsafe_unconst(func_obj);
@@ -7746,6 +7766,7 @@ MBJSValue MBJS_NewCFunctionData2(MBJSContext *ctx, MBJSCFunctionData *func,
         return MBJS_EXCEPTION;
     }
     s->func = func;
+    s->realm = MBJS_DupContext(ctx);
     s->length = length;
     s->data_len = data_len;
     s->magic = magic;
@@ -7795,6 +7816,7 @@ static void mbjs_autoinit_mark(MBJSRuntime *rt, MBJSProperty *pr,
 
 typedef struct MBJSCClosureRecord {
     MBJSCClosure *func;
+    MBJSContext *realm; /* creation realm, dup'd like cfunc.realm */
     uint16_t length;
     uint16_t magic;
     void *opaque;
@@ -7808,9 +7830,19 @@ static void mbjs_c_closure_finalizer(MBJSRuntime *rt, MBJSValueConst val)
     if (s) {
         if (s->opaque_finalize)
            s->opaque_finalize(s->opaque);
-
+        if (s->realm)
+            MBJS_FreeContext(s->realm);
         mbjs_free_rt(rt, s);
     }
+}
+
+static void mbjs_c_closure_mark(MBJSRuntime *rt, MBJSValueConst val,
+                                MBJS_MarkFunc *mark_func)
+{
+    MBJSCClosureRecord *s = MBJS_GetOpaque(val, MBJS_CLASS_C_CLOSURE);
+
+    if (s && s->realm)
+        mark_func(rt, &s->realm->header);
 }
 
 static MBJSValue mbjs_call_c_closure(MBJSContext *ctx, MBJSValueConst func_obj,
@@ -7842,7 +7874,8 @@ static MBJSValue mbjs_call_c_closure(MBJSContext *ctx, MBJSValueConst func_obj,
     prev_sf = rt->current_stack_frame;
     sf->prev_frame = prev_sf;
     rt->current_stack_frame = sf;
-    // TODO(bnoordhuis) switch realms like mbjs_call_c_function does
+    if (s->realm)
+        ctx = s->realm; /* creation realm, like mbjs_call_c_function */
     sf->is_strict_mode = false;
     sf->is_constructor = (flags & MBJS_CALL_FLAG_CONSTRUCTOR) != 0;
     sf->cur_func = unsafe_unconst(func_obj);
@@ -7871,6 +7904,7 @@ MBJSValue MBJS_NewCClosure(MBJSContext *ctx, MBJSCClosure *func, const char *nam
         return MBJS_EXCEPTION;
     }
     s->func = func;
+    s->realm = MBJS_DupContext(ctx);
     s->length = length;
     s->magic = magic;
     s->opaque = opaque;
@@ -46031,9 +46065,9 @@ static MBJSValue mbjs_object_groupBy(MBJSContext *ctx, MBJSValueConst this_val,
 
         args[0] = v;
         args[1] = mbjs_int64(idx);
-        k = MBJS_Call(ctx, cb, ctx->global_obj, 2, args);
+        k = MBJS_Call(ctx, cb, MBJS_UNDEFINED, 2, args);
         if (MBJS_IsException(k))
-            goto exception;
+            goto exception_close;
 
         k = mbjs_dup(k);
         prop = MBJS_GetPropertyValue(ctx, groups, k);
@@ -46069,6 +46103,10 @@ static MBJSValue mbjs_object_groupBy(MBJSContext *ctx, MBJSValueConst this_val,
     MBJS_FreeValue(ctx, next);
     return groups;
 
+exception_close:
+    /* IfAbruptCloseIterator: callback abrupt menutup iterator,
+       exception asal tetap yang menang. */
+    MBJS_IteratorClose(ctx, iter, true);
 exception:
     MBJS_FreeValue(ctx, prop);
     MBJS_FreeValue(ctx, k);
@@ -58854,9 +58892,9 @@ static MBJSValue mbjs_map_groupBy(MBJSContext *ctx, MBJSValueConst this_val,
 
         args[0] = v;
         args[1] = mbjs_int64(idx);
-        k = MBJS_Call(ctx, cb, ctx->global_obj, 2, args);
+        k = MBJS_Call(ctx, cb, MBJS_UNDEFINED, 2, args);
         if (MBJS_IsException(k))
-            goto exception;
+            goto exception_close;
 
         prop = mbjs_map_get(ctx, groups, 1, vc(&k), 0);
         if (MBJS_IsException(prop))
@@ -58891,6 +58929,10 @@ static MBJSValue mbjs_map_groupBy(MBJSContext *ctx, MBJSValueConst this_val,
     MBJS_FreeValue(ctx, next);
     return groups;
 
+exception_close:
+    /* IfAbruptCloseIterator: callback abrupt menutup iterator,
+       exception asal tetap yang menang. */
+    MBJS_IteratorClose(ctx, iter, true);
 exception:
     MBJS_FreeValue(ctx, prop);
     MBJS_FreeValue(ctx, k);
@@ -91414,15 +91456,35 @@ typedef enum AtomicsOpEnum {
     ATOMICS_OP_LOAD,
 } AtomicsOpEnum;
 
+/* RevalidateAtomicAccess: after argument coercions that may have
+   resized/detached the buffer. Out-of-bounds (detached, or a
+   fixed-length view past the end of a shrunk RAB) is a TypeError;
+   a length-tracking view that merely shrank past |idx| is a
+   RangeError. Returns 0 when the access is still in bounds. */
+static int mbjs_atomics_revalidate(MBJSContext *ctx, MBJSObject *p,
+                                   uint64_t idx)
+{
+    if (typed_array_is_oob(p)) {
+        MBJS_ThrowTypeErrorArrayBufferOOB(ctx);
+        return -1;
+    }
+    if (idx >= p->u.array.count) {
+        MBJS_ThrowRangeError(ctx, "out-of-bound access");
+        return -1;
+    }
+    return 0;
+}
+
 static MBJSObject *mbjs_atomics_get_buf(MBJSContext *ctx,
                                     MBJSValueConst obj, MBJSValueConst idx_val,
                                     MBJSArrayBuffer **pabuf,
-                                    uint64_t *pindex, int is_waitable)
+                                    uint64_t *pindex, int is_waitable,
+                                    int access_write)
 {
     MBJSObject *p;
     MBJSTypedArray *ta;
     MBJSArrayBuffer *abuf;
-    uint64_t idx;
+    uint64_t idx, length;
     bool err;
 
     if (MBJS_VALUE_GET_TAG(obj) != MBJS_TAG_OBJECT)
@@ -91441,6 +91503,12 @@ static MBJSObject *mbjs_atomics_get_buf(MBJSContext *ctx,
     }
     ta = p->u.typed_array;
     abuf = ta->buffer->u.array_buffer;
+    /* ValidateIntegerTypedArray: a write access to an immutable
+       buffer throws before the index is coerced. */
+    if (access_write && abuf->immutable) {
+        MBJS_ThrowTypeError(ctx, "immutable ArrayBuffer");
+        return NULL;
+    }
     if (!abuf->shared) {
         if (is_waitable == 2) {
             MBJS_ThrowTypeError(ctx, "not a SharedArrayBuffer TypedArray");
@@ -91451,11 +91519,15 @@ static MBJSObject *mbjs_atomics_get_buf(MBJSContext *ctx,
             return NULL;
         }
     }
+    /* ValidateAtomicAccess: the length is retrieved before the index
+       is coerced, so growing the buffer from index.valueOf does not
+       make an out-of-range index valid. Callers revalidate against
+       the current length after their remaining coercions. */
+    length = typed_array_is_oob(p) ? 0 : p->u.array.count;
     if (MBJS_ToIndex(ctx, &idx, idx_val)) {
         return NULL;
     }
-    /* if the array buffer is detached, p->u.array.count = 0 */
-    if (idx >= p->u.array.count) {
+    if (idx >= length) {
         MBJS_ThrowRangeError(ctx, "out-of-bound access");
         return NULL;
     }
@@ -91475,7 +91547,8 @@ static MBJSValue mbjs_atomics_op(MBJSContext *ctx,
     MBJSObject *p;
     MBJSValue ret;
 
-    p = mbjs_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 0);
+    p = mbjs_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 0,
+                             op != ATOMICS_OP_LOAD);
     if (!p)
         return MBJS_EXCEPTION;
     size_log2 = typed_array_size_log2(p->class_id);
@@ -91506,9 +91579,8 @@ static MBJSValue mbjs_atomics_op(MBJSContext *ctx,
         }
    }
 
-    /* check if an evil .valueOf has resized or detached the array */
-    if (idx >= p->u.array.count)
-        return MBJS_ThrowRangeError(ctx, "out-of-bound access");
+    if (mbjs_atomics_revalidate(ctx, p, idx))
+        return MBJS_EXCEPTION;
 
     ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
 
@@ -91621,7 +91693,7 @@ static MBJSValue mbjs_atomics_store(MBJSContext *ctx,
     MBJSObject *p;
     MBJSValue ret;
 
-    p = mbjs_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 0);
+    p = mbjs_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 0, 1);
     if (!p)
         return MBJS_EXCEPTION;
     size_log2 = typed_array_size_log2(p->class_id);
@@ -91634,10 +91706,9 @@ static MBJSValue mbjs_atomics_store(MBJSContext *ctx,
             MBJS_FreeValue(ctx, ret);
             return MBJS_EXCEPTION;
         }
-        /* check if an evil .valueOf has resized or detached the array */
-        if (idx >= p->u.array.count) {
+        if (mbjs_atomics_revalidate(ctx, p, idx)) {
             MBJS_FreeValue(ctx, ret);
-            return MBJS_ThrowRangeError(ctx, "out-of-bound access");
+            return MBJS_EXCEPTION;
         }
         ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
         atomic_store((_Atomic uint64_t *)ptr, v64);
@@ -91651,10 +91722,9 @@ static MBJSValue mbjs_atomics_store(MBJSContext *ctx,
             MBJS_FreeValue(ctx, ret);
             return MBJS_EXCEPTION;
         }
-        /* check if an evil .valueOf has resized or detached the array */
-        if (idx >= p->u.array.count) {
+        if (mbjs_atomics_revalidate(ctx, p, idx)) {
             MBJS_FreeValue(ctx, ret);
-            return MBJS_ThrowRangeError(ctx, "out-of-bound access");
+            return MBJS_EXCEPTION;
         }
         ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
         switch(size_log2) {
@@ -91682,6 +91752,11 @@ static MBJSValue mbjs_atomics_isLockFree(MBJSContext *ctx,
     int ret;
     if (MBJS_ToFloat64(ctx, &d, argv[0]))
         return MBJS_EXCEPTION;
+    /* ToIntegerOrInfinity: NaN becomes 0, fractions truncate */
+    if (isnan(d))
+        d = 0;
+    else if (isfinite(d))
+        d = trunc(d);
     ret = (d == 1 || d == 2 || d == 4 || d == 8);
     return mbjs_bool(ret);
 }
@@ -91691,12 +91766,103 @@ typedef struct MBJSAtomicsWaiter {
     bool linked;
     mbjs_cond_t cond;
     int32_t *ptr;
+    /* Atomics.waitAsync waiters share the waiter list with sync
+       Atomics.wait waiters (one FIFO list per location, as in the
+       spec) but have no blocked thread: notify marks them done and
+       the owner runtime resolves their promise from
+       MBJS_ExecutePendingJob (see mbjs_atomics_drain_async_waiters),
+       so no JS ever runs on the notifying thread. The waiter stays
+       linked until drained; |pending| is what notify selects on. */
+    bool is_async;
+    bool pending;
+    bool done;
+    const char *result; /* "ok" or "timed-out" once done */
+    MBJSContext *ctx; /* owner context, dup'd; async only */
+    MBJSValue resolve; /* promise resolve function, dup'd; async only */
+    double deadline_ms; /* monotonic deadline, -1 = infinite; async only */
 } MBJSAtomicsWaiter;
 
 static mbjs_once_t mbjs_atomics_once = MBJS_ONCE_INIT;
 static mbjs_mutex_t mbjs_atomics_mutex;
+static int mbjs_atomics_mutex_ready;
 static struct list_head mbjs_atomics_waiter_list =
     LIST_HEAD_INIT(mbjs_atomics_waiter_list);
+
+static double mbjs_atomics_now_ms(void)
+{
+    return (double)(mbjs__hrtime_ns() / 1000000);
+}
+
+/* Resolve every finished (notified or expired) waitAsync promise
+   owned by |rt|. Runs on the owner thread; called from
+   MBJS_ExecutePendingJob so hosts that only drain jobs (the test262
+   runner) still observe waitAsync completion. */
+static void mbjs_atomics_drain_async_waiters(MBJSRuntime *rt)
+{
+    struct list_head done_list;
+    struct list_head *el, *el1;
+    MBJSAtomicsWaiter *waiter;
+    double now;
+
+    if (!mbjs_atomics_mutex_ready)
+        return;
+    init_list_head(&done_list);
+    now = mbjs_atomics_now_ms();
+    mbjs_mutex_lock(&mbjs_atomics_mutex);
+    list_for_each_safe(el, el1, &mbjs_atomics_waiter_list) {
+        waiter = list_entry(el, MBJSAtomicsWaiter, link);
+        if (!waiter->is_async || waiter->ctx->rt != rt)
+            continue;
+        if (!waiter->done && waiter->deadline_ms >= 0 &&
+            now >= waiter->deadline_ms) {
+            waiter->pending = false;
+            waiter->done = true;
+            waiter->result = "timed-out";
+        }
+        if (waiter->done) {
+            list_del(&waiter->link);
+            waiter->linked = false;
+            list_add_tail(&waiter->link, &done_list);
+        }
+    }
+    mbjs_mutex_unlock(&mbjs_atomics_mutex);
+    list_for_each_safe(el, el1, &done_list) {
+        MBJSValue arg, ret;
+        waiter = list_entry(el, MBJSAtomicsWaiter, link);
+        arg = MBJS_NewString(waiter->ctx, waiter->result);
+        ret = MBJS_Call(waiter->ctx, waiter->resolve, MBJS_UNDEFINED,
+                        1, (MBJSValueConst *)&arg);
+        MBJS_FreeValue(waiter->ctx, arg);
+        MBJS_FreeValue(waiter->ctx, ret);
+        MBJS_FreeValue(waiter->ctx, waiter->resolve);
+        mbjs_cond_destroy(&waiter->cond);
+        MBJS_FreeContext(waiter->ctx);
+        mbjs_free_rt(rt, waiter);
+    }
+}
+
+/* True while |rt| owns an undrained waitAsync waiter. Hosts use
+   this to keep their event loop alive (and the test262 runner to
+   poll) instead of concluding that no work remains. */
+bool MBJS_IsAtomicsWaitAsyncPending(MBJSRuntime *rt)
+{
+    struct list_head *el;
+    MBJSAtomicsWaiter *waiter;
+    bool found = false;
+
+    if (!mbjs_atomics_mutex_ready)
+        return false;
+    mbjs_mutex_lock(&mbjs_atomics_mutex);
+    list_for_each(el, &mbjs_atomics_waiter_list) {
+        waiter = list_entry(el, MBJSAtomicsWaiter, link);
+        if (waiter->is_async && waiter->ctx->rt == rt) {
+            found = true;
+            break;
+        }
+    }
+    mbjs_mutex_unlock(&mbjs_atomics_mutex);
+    return found;
+}
 
 // no-op: Atomics.pause() is not allowed to block or yield to another
 // thread, only to hint the CPU that it should back off for a bit;
@@ -91738,7 +91904,7 @@ static MBJSValue mbjs_atomics_wait(MBJSContext *ctx,
     int ret, size_log2, res;
     double d;
 
-    p = mbjs_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 2);
+    p = mbjs_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 2, 0);
     if (!p)
         return MBJS_EXCEPTION;
     size_log2 = typed_array_size_log2(p->class_id);
@@ -91761,9 +91927,8 @@ static MBJSValue mbjs_atomics_wait(MBJSContext *ctx,
     if (!ctx->rt->can_block)
         return MBJS_ThrowTypeError(ctx, "cannot block in this thread");
 
-    /* check if an evil .valueOf has resized or detached the array */
-    if (idx >= p->u.array.count)
-        return MBJS_ThrowRangeError(ctx, "out-of-bound access");
+    if (mbjs_atomics_revalidate(ctx, p, idx))
+        return MBJS_EXCEPTION;
 
     ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
 
@@ -91781,7 +91946,9 @@ static MBJSValue mbjs_atomics_wait(MBJSContext *ctx,
     }
 
     waiter = &waiter_s;
+    memset(waiter, 0, sizeof(*waiter));
     waiter->ptr = ptr;
+    waiter->pending = true;
     mbjs_cond_init(&waiter->cond);
     waiter->linked = true;
     list_add_tail(&waiter->link, &mbjs_atomics_waiter_list);
@@ -91820,7 +91987,7 @@ static MBJSValue mbjs_atomics_notify(MBJSContext *ctx,
     MBJSArrayBuffer *abuf;
     MBJSAtomicsWaiter *waiter;
 
-    p = mbjs_atomics_get_buf(ctx, argv[0], argv[1], &abuf, &idx, 1);
+    p = mbjs_atomics_get_buf(ctx, argv[0], argv[1], &abuf, &idx, 1, 0);
     if (!p)
         return MBJS_EXCEPTION;
     size_log2 = typed_array_size_log2(p->class_id);
@@ -91832,9 +91999,8 @@ static MBJSValue mbjs_atomics_notify(MBJSContext *ctx,
             return MBJS_EXCEPTION;
     }
 
-    /* check if an evil .valueOf has resized or detached the array */
-    if (idx >= p->u.array.count)
-        return MBJS_ThrowRangeError(ctx, "out-of-bound access");
+    if (abuf->shared && mbjs_atomics_revalidate(ctx, p, idx))
+        return MBJS_EXCEPTION;
 
     n = 0;
     if (abuf->shared && count > 0) {
@@ -91844,10 +92010,19 @@ static MBJSValue mbjs_atomics_notify(MBJSContext *ctx,
         init_list_head(&waiter_list);
         list_for_each_safe(el, el1, &mbjs_atomics_waiter_list) {
             waiter = list_entry(el, MBJSAtomicsWaiter, link);
-            if (waiter->ptr == ptr) {
-                list_del(&waiter->link);
-                waiter->linked = false;
-                list_add_tail(&waiter->link, &waiter_list);
+            if (waiter->ptr == ptr && waiter->pending) {
+                waiter->pending = false;
+                if (waiter->is_async) {
+                    /* no blocked thread: mark done, the owner
+                       runtime resolves the promise when it next
+                       drains jobs; stays linked until then */
+                    waiter->done = true;
+                    waiter->result = "ok";
+                } else {
+                    list_del(&waiter->link);
+                    waiter->linked = false;
+                    list_add_tail(&waiter->link, &waiter_list);
+                }
                 n++;
                 if (n >= count)
                     break;
@@ -91884,23 +92059,85 @@ static MBJSValue mbjs_atomics_waitasync_result(MBJSContext *ctx,
     return obj;
 }
 
-/* timer callback for Atomics.waitAsync: resolves the promise with
-   "timed-out"; func_data[0] is the promise resolve function */
+/* Host-timer wakeup for Atomics.waitAsync. The waiter registry is
+   the source of truth (notify marks waiters done, deadlines expire
+   them); this timer only guarantees the owner event loop wakes up
+   to drain completions when the host provides setTimeout, including
+   for an infinite timeout notified from another agent. It re-arms
+   in short chunks while any waiter of this runtime is undrained.
+   func_data[0] is the captured setTimeout function. Hosts without
+   setTimeout (the test262 runner) poll MBJS_ExecutePendingJob /
+   MBJS_IsAtomicsWaitAsyncPending instead. */
 static MBJSValue mbjs_atomics_waitasync_timer(MBJSContext *ctx,
                                               MBJSValueConst this_val,
                                               int argc, MBJSValueConst *argv,
                                               int magic, MBJSValueConst *func_data)
 {
-    MBJSValueConst args[1];
-    MBJSValue arg, ret;
+    MBJSValue tfn, ms, ret;
+    MBJSValueConst args[2];
 
-    arg = MBJS_NewString(ctx, "timed-out");
-    if (MBJS_IsException(arg))
-        return arg;
-    args[0] = arg;
-    ret = MBJS_Call(ctx, MBJS_UNDEFINED, func_data[0], 1, args);
-    MBJS_FreeValue(ctx, arg);
-    return ret;
+    mbjs_atomics_drain_async_waiters(ctx->rt);
+    if (!MBJS_IsAtomicsWaitAsyncPending(ctx->rt))
+        return MBJS_UNDEFINED;
+    tfn = MBJS_NewCFunctionData(ctx, mbjs_atomics_waitasync_timer,
+                                0, 0, 1, func_data);
+    if (MBJS_IsException(tfn))
+        return tfn;
+    ms = MBJS_NewInt32(ctx, 10);
+    args[0] = tfn;
+    args[1] = ms;
+    ret = MBJS_Call(ctx, func_data[0], MBJS_UNDEFINED, 2, args);
+    MBJS_FreeValue(ctx, ms);
+    MBJS_FreeValue(ctx, tfn);
+    if (MBJS_IsException(ret)) {
+        /* a hostile/broken host timer must not break the waiter */
+        MBJSValue exc = MBJS_GetException(ctx);
+        MBJS_FreeValue(ctx, exc);
+        MBJS_FreeValue(ctx, ret);
+        return MBJS_UNDEFINED;
+    }
+    MBJS_FreeValue(ctx, ret);
+    return MBJS_UNDEFINED;
+}
+
+static void mbjs_atomics_waitasync_arm_timer(MBJSContext *ctx,
+                                             int64_t timeout)
+{
+    MBJSValue set_timeout, tfn, ms, ret;
+    MBJSValueConst data[1], args[2];
+    int32_t delay;
+
+    set_timeout = MBJS_GetPropertyStr(ctx, ctx->global_obj, "setTimeout");
+    if (MBJS_IsException(set_timeout) || !MBJS_IsFunction(ctx, set_timeout)) {
+        if (MBJS_IsException(set_timeout)) {
+            MBJSValue exc = MBJS_GetException(ctx);
+            MBJS_FreeValue(ctx, exc);
+        }
+        MBJS_FreeValue(ctx, set_timeout);
+        return;
+    }
+    delay = timeout == INT64_MAX || timeout > 10 ? 10 : (int32_t)timeout;
+    data[0] = set_timeout;
+    tfn = MBJS_NewCFunctionData(ctx, mbjs_atomics_waitasync_timer,
+                                0, 0, 1, data);
+    if (!MBJS_IsException(tfn)) {
+        ms = MBJS_NewInt32(ctx, delay);
+        args[0] = tfn;
+        args[1] = ms;
+        ret = MBJS_Call(ctx, set_timeout, MBJS_UNDEFINED, 2, args);
+        MBJS_FreeValue(ctx, ms);
+        if (MBJS_IsException(ret)) {
+            MBJSValue exc = MBJS_GetException(ctx);
+            MBJS_FreeValue(ctx, exc);
+        }
+        MBJS_FreeValue(ctx, ret);
+        MBJS_FreeValue(ctx, tfn);
+    } else {
+        MBJSValue exc = MBJS_GetException(ctx);
+        MBJS_FreeValue(ctx, exc);
+        MBJS_FreeValue(ctx, tfn);
+    }
+    MBJS_FreeValue(ctx, set_timeout);
 }
 
 static MBJSValue mbjs_atomics_waitAsync(MBJSContext *ctx,
@@ -91914,11 +92151,10 @@ static MBJSValue mbjs_atomics_waitAsync(MBJSContext *ctx,
     MBJSObject *p;
     int size_log2, res;
     double d;
-    MBJSValue resolving_funcs[2], promise, obj, tfn = MBJS_UNDEFINED, ms;
-    MBJSValueConst data[1], args[2];
-    MBJSValue set_timeout = MBJS_UNDEFINED;
+    MBJSValue resolving_funcs[2], promise;
+    MBJSAtomicsWaiter *waiter;
 
-    p = mbjs_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 2);
+    p = mbjs_atomics_get_buf(ctx, argv[0], argv[1], NULL, &idx, 2, 0);
     if (!p)
         return MBJS_EXCEPTION;
     size_log2 = typed_array_size_log2(p->class_id);
@@ -91939,60 +92175,59 @@ static MBJSValue mbjs_atomics_waitAsync(MBJSContext *ctx,
     else
         timeout = (int64_t)d;
 
-    /* check if an evil .valueOf has resized or detached the array */
-    if (idx >= p->u.array.count)
-        return MBJS_ThrowRangeError(ctx, "out-of-bound access");
+    if (mbjs_atomics_revalidate(ctx, p, idx))
+        return MBJS_EXCEPTION;
 
     ptr = p->u.array.u.uint8_ptr + ((uintptr_t)idx << size_log2);
-    if (size_log2 == 3)
-        res = atomic_load((_Atomic int64_t *)ptr) != v;
-    else
-        res = atomic_load((_Atomic int32_t *)ptr) != v;
-    if (res)
-        return mbjs_atomics_waitasync_result(ctx, 0,
-                                             MBJS_NewString(ctx, "not-equal"));
-    if (timeout == 0)
-        return mbjs_atomics_waitasync_result(ctx, 0,
-                                             MBJS_NewString(ctx, "timed-out"));
 
     promise = MBJS_NewPromiseCapability(ctx, resolving_funcs);
     if (MBJS_IsException(promise))
         return promise;
-    if (timeout != INT64_MAX) {
-        set_timeout = MBJS_GetPropertyStr(ctx, ctx->global_obj, "setTimeout");
-        if (!MBJS_IsException(set_timeout) &&
-            MBJS_IsFunction(ctx, set_timeout)) {
-            data[0] = resolving_funcs[0];
-            tfn = MBJS_NewCFunctionData(ctx, mbjs_atomics_waitasync_timer,
-                                        0, 0, 1, data);
-            if (MBJS_IsException(tfn))
-                goto fail;
-            ms = MBJS_NewInt32(ctx, timeout > 0x7fffffff ? 0x7fffffff
-                                                        : (int32_t)timeout);
-            if (MBJS_IsException(ms))
-                goto fail;
-            args[0] = tfn;
-            args[1] = ms;
-            obj = MBJS_Call(ctx, MBJS_UNDEFINED, set_timeout, 2, args);
-            MBJS_FreeValue(ctx, ms);
-            if (MBJS_IsException(obj))
-                goto fail;
-            MBJS_FreeValue(ctx, obj);
-            MBJS_FreeValue(ctx, tfn);
-            tfn = MBJS_UNDEFINED;
-        }
+    waiter = mbjs_mallocz(ctx, sizeof(*waiter));
+    if (!waiter) {
+        MBJS_FreeValue(ctx, resolving_funcs[0]);
+        MBJS_FreeValue(ctx, resolving_funcs[1]);
+        MBJS_FreeValue(ctx, promise);
+        return MBJS_ThrowOutOfMemory(ctx);
     }
-    MBJS_FreeValue(ctx, set_timeout);
+    waiter->ptr = ptr;
+    waiter->is_async = true;
+    waiter->pending = true;
+    waiter->ctx = MBJS_DupContext(ctx);
+    waiter->resolve = MBJS_DupValue(ctx, resolving_funcs[0]);
+    waiter->deadline_ms = timeout == INT64_MAX ? -1
+                          : mbjs_atomics_now_ms() + (double)timeout;
+    mbjs_cond_init(&waiter->cond);
+
+    /* Value check and waiter registration are one critical section,
+       as in DoWait: a notify racing this call either happens before
+       (value already changed / not-equal) or finds the waiter. */
+    mbjs_mutex_lock(&mbjs_atomics_mutex);
+    if (size_log2 == 3)
+        res = atomic_load((_Atomic int64_t *)ptr) != v;
+    else
+        res = atomic_load((_Atomic int32_t *)ptr) != v;
+    if (!res && timeout != 0) {
+        waiter->linked = true;
+        list_add_tail(&waiter->link, &mbjs_atomics_waiter_list);
+        waiter = NULL; /* owned by the registry until drained */
+    }
+    mbjs_mutex_unlock(&mbjs_atomics_mutex);
+
     MBJS_FreeValue(ctx, resolving_funcs[0]);
     MBJS_FreeValue(ctx, resolving_funcs[1]);
+    if (waiter) {
+        /* synchronous completion: not-equal or zero timeout */
+        MBJS_FreeValue(ctx, waiter->resolve);
+        mbjs_cond_destroy(&waiter->cond);
+        MBJS_FreeContext(waiter->ctx);
+        mbjs_free(ctx, waiter);
+        MBJS_FreeValue(ctx, promise);
+        return mbjs_atomics_waitasync_result(ctx, 0,
+            MBJS_NewString(ctx, res ? "not-equal" : "timed-out"));
+    }
+    mbjs_atomics_waitasync_arm_timer(ctx, timeout);
     return mbjs_atomics_waitasync_result(ctx, 1, promise);
-fail:
-    MBJS_FreeValue(ctx, tfn);
-    MBJS_FreeValue(ctx, set_timeout);
-    MBJS_FreeValue(ctx, resolving_funcs[0]);
-    MBJS_FreeValue(ctx, resolving_funcs[1]);
-    MBJS_FreeValue(ctx, promise);
-    return MBJS_EXCEPTION;
 }
 
 static const MBJSCFunctionListEntry mbjs_atomics_funcs[] = {
@@ -92019,6 +92254,7 @@ static const MBJSCFunctionListEntry mbjs_atomics_obj[] = {
 
 static void mbjs__atomics_init(void) {
     mbjs_mutex_init(&mbjs_atomics_mutex);
+    mbjs_atomics_mutex_ready = 1;
 }
 
 /* TODO(saghul) make this public and not dependent on typed arrays? */

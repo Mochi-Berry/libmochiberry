@@ -684,9 +684,9 @@ MBJSValue mbjs_object_groupBy(MBJSContext *ctx, MBJSValueConst this_val,
 
         args[0] = v;
         args[1] = mbjs_int64(idx);
-        k = MBJS_Call(ctx, cb, ctx->global_obj, 2, args);
+        k = MBJS_Call(ctx, cb, MBJS_UNDEFINED, 2, args);
         if (MBJS_IsException(k))
-            goto exception;
+            goto exception_close;
 
         k = mbjs_dup(k);
         prop = MBJS_GetPropertyValue(ctx, groups, k);
@@ -722,6 +722,10 @@ MBJSValue mbjs_object_groupBy(MBJSContext *ctx, MBJSValueConst this_val,
     MBJS_FreeValue(ctx, next);
     return groups;
 
+exception_close:
+    /* IfAbruptCloseIterator: callback abrupt menutup iterator,
+       exception asal tetap yang menang. */
+    MBJS_IteratorClose(ctx, iter, true);
 exception:
     MBJS_FreeValue(ctx, prop);
     MBJS_FreeValue(ctx, k);
