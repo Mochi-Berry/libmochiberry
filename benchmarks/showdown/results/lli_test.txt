@@ -1,0 +1,26 @@
+PASS assembler produced a program
+PASS threaded: halted at return
+PASS threaded: no interpreter error
+PASS threaded: result is an integer
+PASS switch: halted at return
+PASS switch: no interpreter error
+threaded=256782 switch=256782 expected=256782 (node)
+PASS threaded matches node oracle (256782)
+PASS switch matches node oracle (256782)
+PASS threaded and switch agree
+copy-and-patch=256782 expected=256782
+PASS cp: halted at return
+PASS cp: result is an integer
+PASS cp matches node oracle (256782)
+PASS cp agrees with threaded
+  cp       : 9.463 ms  (9.46 ns/iter)
+PASS instruction budget is enforced
+PASS invalid opcode is reported
+
+1M iterations of (s*31+i)%1000003
+  threaded : 22.724 ms  (22.72 ns/iter)
+  switch   : 33.243 ms  (33.24 ns/iter)
+  ratio    : 1.46x (threaded faster)
+  musttail : active
+
+ALL MOCHILLI TESTS PASSED

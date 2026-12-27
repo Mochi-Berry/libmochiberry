@@ -1,0 +1,14 @@
+{
+  "layer": "module",
+  "name": "mochimcp",
+  "version": "0.1.0",
+  "description": "MCP-style (JSON-RPC 2.0) remote control for the MochiBerry engine: eval, stateful REPL, .load, globals, parallel jobs over stdio or in-memory streams",
+  "entry_point": "./script/index.js",
+  "status": "experimental",
+  "exports": ["createServer", "mcpFrame", "parseFrames", "stdioIn", "stdioOut", "VERSION", "PROTOCOL_VERSION"],
+  "build": {
+    "command": "none - pure JavaScript module, no native build step",
+    "engine": "E:/bcf/mochiberry/build_lead/mbjs.exe",
+    "selftest": "mbjs.exe mochi_modules/mochimcp/selftest.js"
+  }
+}

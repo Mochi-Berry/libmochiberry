@@ -1,0 +1,26 @@
+{
+  "name": "libmochiberry",
+  "version": "0.0.5-beta",
+  "description": "MochiBerry engine \u2014 embeddable C runtime with the JS engine, module loader and builtin library",
+  "license": "MIT",
+  "private": false,
+  "bin": {
+    "mbjs": "bin/mb.js"
+  },
+  "scripts": {
+    "prepare": "husky",
+    "check": "make ctest && make cxxtest && sh scripts/syntax-check.sh",
+    "format": "sh scripts/syntax-check.sh",
+    "purify": "sh scripts/purify.sh --check",
+    "postinstall": "node bin/mb.js --install-only || true"
+  },
+  "sourceRepository": true,
+  "repository": "https://github.com/Mochi-Berry/libmochiberry",
+  "layers": {
+    "js": "./node_modules/libmochiberry/manifest.json",
+    "native": "./mochi_modules/libmochiberry/manifest.json"
+  },
+  "devDependencies": {
+    "husky": "^9.1.7"
+  }
+}
