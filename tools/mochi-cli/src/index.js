@@ -1,3 +1,6 @@
-// Library surface: modul @mochi tetap di repo masing-masing,
-// alias resolver @mochi:/@mochi//node: yang menyatukannya.
-export const ALAT = ["ide", "takegawa", "cmochicode", "kori"];
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+const here = dirname(fileURLToPath(import.meta.url));
+export const TOOLS = JSON.parse(readFileSync(join(here, "..", "tools.json"), "utf8"));
+export const ALAT = Object.keys(TOOLS);
