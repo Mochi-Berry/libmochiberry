@@ -13,7 +13,8 @@ for s in lib/default/examples/hello.js lib/default/examples/math.js \
   lib/default/examples/ecma2020.js \
   tests/examples/class_extends.js tests/examples/async_await.js \
   tests/examples/destructuring.js tests/examples/template.js \
-  tests/examples/array_methods.js; do
+  tests/examples/array_methods.js tests/examples/array_methods_typed.js \
+  tests/examples/async_microtask.js; do
   for mode in "" "--aot"; do
     if node bin/mcc.js $mode "$s" --emit-c >/dev/null 2>&1; then
       pass=$((pass+1)); echo "ok   $s $mode"
@@ -23,4 +24,22 @@ for s in lib/default/examples/hello.js lib/default/examples/math.js \
   done
 done
 echo "pass=$pass fail=$fail"
+# gcc+run lawan Node untuk contoh perilaku (array bertipe + microtask)
+if command -v gcc >/dev/null && command -v node >/dev/null; then
+  tmp=$(mktemp -d)
+  for s in tests/examples/array_methods.js tests/examples/array_methods_typed.js \
+    tests/examples/async_await.js tests/examples/async_microtask.js; do
+    for mode in "" "--aot"; do
+      if node bin/mcc.js $mode "$s" --emit-c > "$tmp/out.c" 2>/dev/null &&
+         gcc -I lib/default/runtime "$tmp/out.c" -o "$tmp/out" -lm 2>/dev/null &&
+         [ "$(node "$s")" = "$("$tmp/out")" ]; then
+        pass=$((pass+1)); echo "run-ok   $s $mode"
+      else
+        fail=$((fail+1)); echo "RUN-FAIL $s $mode"
+      fi
+    done
+  done
+  rm -rf "$tmp"
+  echo "total pass=$pass fail=$fail"
+fi
 [ "$fail" -eq 0 ]

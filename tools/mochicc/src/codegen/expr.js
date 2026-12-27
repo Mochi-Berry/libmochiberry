@@ -33,11 +33,13 @@ Object.assign(CGen.prototype, {
         else if (ctx === 'int') u.int++;
       }
       if (node.type === 'BinaryExpression') {
-        const leftCtx = node.operator === '+' && (node.left.type === 'Literal' && typeof node.left.value === 'string')
-          ? 'string'
+        // "teks" + param -> param string (konteks menyilang ke sisi lain)
+        const strConcat = node.operator === '+' &&
+          ((node.left.type === 'Literal' && typeof node.left.value === 'string') ||
+           (node.right.type === 'Literal' && typeof node.right.value === 'string'));
+        const leftCtx = strConcat ? 'string'
           : (node.operator === '/' ? 'double' : (isFloatLiteral(node.right) ? 'double' : 'int'));
-        const rightCtx = node.operator === '+' && (node.right.type === 'Literal' && typeof node.right.value === 'string')
-          ? 'string'
+        const rightCtx = strConcat ? 'string'
           : (node.operator === '/' ? 'double' : (isFloatLiteral(node.left) ? 'double' : 'int'));
         scan(node.left, leftCtx);
         scan(node.right, rightCtx);
@@ -245,7 +247,7 @@ Object.assign(CGen.prototype, {
   },
   emitIdentifier(node) {
     const s = this.lookup(node.name);
-    if (s) return { code: s.cname, type: s.type, pre: [] };
+    if (s) return { code: s.cname, type: s.type, elemType: s.elemType, pre: [] };
     // builtin globals used as values
     if (node.name === 'Math' || node.name === 'console' || node.name === 'JSON' || node.name === 'undefined') {
       return { code: '0', type: node.name === 'undefined' ? 'null' : 'unknown', pre: [] };
@@ -282,6 +284,9 @@ Object.assign(CGen.prototype, {
     const r = this.emitExpr(node.right);
     const pre = [...(l.pre || []), ...(r.pre || [])];
     const op = node.operator;
+    if (op === '+' && l.type === 'mochi_val' && r.type === 'mochi_val') {
+      return { code: `mochi_val_add(${l.code}, ${r.code})`, type: 'mochi_val', pre };
+    }
     // string concat
     if (op === '+' && (l.type === 'string' || r.type === 'string')) {
       this.headers.add('string.h');
@@ -310,6 +315,10 @@ Object.assign(CGen.prototype, {
         return { code: `(${this.toNum(l.code, l.type)} ${op} ${this.toNum(r.code, r.type)})`, type: 'int', pre };
       }
       case '==': case '===': case '!=': case '!==': {
+        if (l.type === 'mochi_val' || r.type === 'mochi_val') {
+          const cmp = `mochi_val_eq(${this.box(l.code, l.type)}, ${this.box(r.code, r.type)})`;
+          return { code: op.startsWith('!') ? `(!${cmp})` : cmp, type: 'int', pre };
+        }
         if (bothStr) {
           this.headers.add('string.h');
           const cmp = `(strcmp(${l.code}, ${r.code}) == 0)`;
@@ -420,7 +429,12 @@ Object.assign(CGen.prototype, {
       pre.push(...(idx.pre || []));
       const o = obj.code;
       if (obj.type === 'arr') {
-        return { code: `mochi_array_get(${o}, ${this.toInt(idx.code, idx.type)})`, type: 'mochi_val', pre };
+        const get = `mochi_array_get(${o}, ${this.toInt(idx.code, idx.type)})`;
+        if (obj.elemType === 'string') return { code: `mochi_val_str(${get})`, type: 'string', pre };
+        if (isObj(obj.elemType)) return { code: `((struct ${obj.elemType.slice(4)} *)(${get}).v.obj)`, type: obj.elemType, pre };
+        if (obj.elemType === 'arr') return { code: `(${get}).v.arr`, type: 'arr', pre };
+        if (obj.elemType === 'int' || obj.elemType === 'double') return { code: `mochi_val_num(${get})`, type: 'double', pre };
+        return { code: get, type: 'mochi_val', pre };
       }
       if (obj.type === 'string') {
         this.headers.add('string.h');
@@ -434,6 +448,7 @@ Object.assign(CGen.prototype, {
     const o = obj.code;
     if (obj.type === 'arr' && prop === 'length') return { code: `((int)((${o})->len))`, type: 'int', pre };
     if (obj.type === 'string' && prop === 'length') { this.headers.add('string.h'); return { code: `((int)strlen(${o}))`, type: 'int', pre }; }
+    if (obj.type === 'mochi_val' && prop === 'length') return { code: `((int)mochi_val_length(${o}))`, type: 'int', pre };
     if (typeof obj.type === 'string' && obj.type.startsWith('class:')) {
       const clsName = obj.type.slice(6);
       const fields = this.classes[clsName] ? this.classes[clsName].fields : {};
@@ -489,14 +504,17 @@ Object.assign(CGen.prototype, {
   emitArray(node) {
     const arr = this.temp('arr');
     const pre = [`mochi_array *${arr} = mochi_array_new();`];
+    let elemType = null;
     for (const el of node.elements) {
       if (!el) continue;
       const e = this.emitExpr(el);
       pre.push(...(e.pre || []));
       const val = this.box(e.code, e.type);
       pre.push(`mochi_array_push(${arr}, ${val});`);
+      if (elemType === null) elemType = e.type;
+      else if (elemType !== e.type) elemType = 'mochi_val';
     }
-    return { code: arr, type: 'arr', pre };
+    return { code: arr, type: 'arr', elemType: elemType || 'mochi_val', pre };
   },
   emitObject(node) {
     // determine struct name (dedupe by shape signature)
@@ -636,6 +654,10 @@ Object.assign(CGen.prototype, {
     // direct builtins
     if (callee.type === 'Identifier') {
       const name = callee.name;
+      if (name === 'queueMicrotask' && node.arguments[0] &&
+          (node.arguments[0].type === 'ArrowFunctionExpression' || node.arguments[0].type === 'FunctionExpression')) {
+        return this.emitMicrotaskCallback(node.arguments[0], null);
+      }
       const args = node.arguments.map(a => this.emitExpr(a));
       const pre = args.reduce((acc, a) => acc.concat(a.pre || []), []);
       const arg = (i) => args[i] ? args[i] : { code: '0', type: 'null', pre: [] };
@@ -716,6 +738,25 @@ Object.assign(CGen.prototype, {
   },
   emitMemberCall(node) {
     const m = node.callee;
+    // Promise.resolve(v).then(cb) -> microtask FIFO, cb menerima v
+    if (!m.computed && m.property.name === 'then' &&
+        m.object.type === 'CallExpression' &&
+        m.object.callee.type === 'MemberExpression' && !m.object.callee.computed &&
+        m.object.callee.object.type === 'Identifier' && m.object.callee.object.name === 'Promise' &&
+        m.object.callee.property.name === 'resolve' &&
+        node.arguments[0] &&
+        (node.arguments[0].type === 'ArrowFunctionExpression' || node.arguments[0].type === 'FunctionExpression')) {
+      const value = m.object.arguments[0] ? this.emitExpr(m.object.arguments[0])
+        : { code: '0', type: 'undefined', pre: [] };
+      return this.emitMicrotaskCallback(node.arguments[0], value);
+    }
+    // Promise.resolve(v) sendiri -> nilai terbungkus
+    if (!m.computed && m.property.name === 'resolve' &&
+        m.object.type === 'Identifier' && m.object.name === 'Promise') {
+      const v = node.arguments[0] ? this.emitExpr(node.arguments[0])
+        : { code: '0', type: 'undefined', pre: [] };
+      return { code: this.box(v.code, v.type), type: 'mochi_val', pre: v.pre || [] };
+    }
     const obj = this.emitExpr(m.object);
     const pre = [...(obj.pre || [])];
     // array methods dengan callback: inline, jangan emit arrow jadi fn dulu
@@ -765,8 +806,9 @@ Object.assign(CGen.prototype, {
       }
     }
 
-    if (obj.type === 'string') {
-      const s = o;
+    if (obj.type === 'string' || (obj.type === 'mochi_val' &&
+        ['toUpperCase','toLowerCase','charAt','substring','substr','indexOf','trim','endsWith','slice','replace','split','includes','startsWith'].includes(prop))) {
+      const s = obj.type === 'mochi_val' ? `mochi_val_str(${o})` : o;
       switch (prop) {
         case 'toUpperCase': return { code: `mochi_toupper(${s})`, type: 'string', pre };
         case 'toLowerCase': return { code: `mochi_tolower(${s})`, type: 'string', pre };
@@ -888,7 +930,9 @@ Object.assign(CGen.prototype, {
         fmt += lit(a.code.slice(1, -1));     // literal text (escape %)
       } else if (a.type === 'string') {
         fmt += '%s'; fargs.push(a.code);
-      } else if (a.type === 'int' || a.type === 'bool') {
+      } else if (a.type === 'bool') {
+        fmt += '%s'; fargs.push(`((${a.code}) ? "true" : "false")`);
+      } else if (a.type === 'int') {
         fmt += '%d'; fargs.push(a.code);
       } else if (a.type === 'double') {
         fmt += '%g'; fargs.push(a.code);
@@ -925,13 +969,60 @@ Object.assign(CGen.prototype, {
     const code = `(fprintf(${stream}, ${cStr(fmt + '\n').replace(/\?\?/g, '?\\?')}${fargs.length ? ', ' + fargs.join(', ') : ''}))`;
     return { code, type: 'null', pre };
   },
+  /* Callback -> thunk microtask. Tanpa capture lokal (fungsi/global saja);
+     param pertama menerima nilai Promise.resolve bila ada. */
+  emitMicrotaskCallback(cb, value) {
+    const name = '__mt_' + (this.tmp++);
+    const pre = [];
+    let argCode = 'NULL';
+    if (value) {
+      const box = this.temp('mtval');
+      pre.push(...(value.pre || []));
+      pre.push('mochi_val *' + box + ' = (mochi_val *)mochi_alloc(sizeof(mochi_val));');
+      pre.push('*' + box + ' = ' + this.box(value.code, value.type) + ';');
+      argCode = box;
+    }
+    const lines = [];
+    this.pushScope();
+    const param = cb.params && cb.params[0];
+    if (param) {
+      const nm = this.paramName(param, 0);
+      this.declare(nm, { cname: this.cName(nm), type: 'mochi_val' });
+      lines.push('    mochi_val ' + this.cName(nm) + ' = __arg ? *(mochi_val *)__arg : mochi_undef();');
+    }
+    const savedInd = this.ind;
+    this.ind = 1;
+    const emitBodyStmt = (st) => {
+      if (st.type === 'ReturnStatement') {
+        if (st.argument) lines.push(...this.emitStmt({ type: 'ExpressionStatement', expression: st.argument }));
+        lines.push('    return;');
+      } else lines.push(...this.emitStmt(st));
+    };
+    if (cb.body.type === 'BlockStatement') cb.body.body.forEach(emitBodyStmt);
+    else lines.push(...this.emitStmt({ type: 'ExpressionStatement', expression: cb.body }));
+    this.ind = savedInd;
+    this.popScope();
+    this.fnLines = this.fnLines || [];
+    this.fnLines.push('static void ' + name + '(void *__arg) {\n' +
+      (lines.length ? lines.join('\n') + '\n' : '    (void)__arg;\n') + '}');
+    return { code: '(mochi_queue_microtask(' + name + ', ' + argCode + '), 0)', type: 'null', pre };
+  },
   emitArrayMethod(node, obj, pre) {
     const prop = node.callee.property.name;
     const cb = node.arguments[0];
     const o = obj.code;
     const idx = this.temp('i');
     const elem = this.temp('el');
-    // bind param callback ke variabel loop, pulihkan sesudahnya
+    const elemType = obj.elemType || 'mochi_val';
+    // deklarasi elemen loop sesuai tipe elemen array, bukan selalu double
+    const elemDecl = () => {
+      const get = 'mochi_array_get(' + o + ', (int)' + idx + ')';
+      if (elemType === 'string') return 'const char *' + elem + ' = mochi_val_str(' + get + ');';
+      if (isObj(elemType)) return 'struct ' + elemType.slice(4) + ' *' + elem + ' = (struct ' + elemType.slice(4) + ' *)(' + get + ').v.obj;';
+      if (elemType === 'arr') return 'mochi_array *' + elem + ' = (' + get + ').v.arr;';
+      if (elemType === 'int' || elemType === 'double') return 'double ' + elem + ' = mochi_val_num(' + get + ');';
+      return 'mochi_val ' + elem + ' = ' + get + ';';
+    };
     const top = this.scopes[this.scopes.length - 1];
     const saved = [];
     const bind = (paramNode, cname, type) => {
@@ -941,63 +1032,76 @@ Object.assign(CGen.prototype, {
       top.set(nm, { cname, type });
     };
     const unbind = () => { for (const [nm, v] of saved) { if (v === undefined) top.delete(nm); else top.set(nm, v); } };
-    const cbExpr = () => {
-      if (cb.body.type === 'BlockStatement') {
-        const ret = cb.body.body.find(s => s.type === 'ReturnStatement');
-        return ret && ret.argument ? this.emitExpr(ret.argument) : { code: '0', type: 'int', pre: [] };
+    // Badan callback dievaluasi di dalam loop: pre-lines + statement block
+    // ikut masuk loop, bukan sekali sebelum loop.
+    const cbBody = () => {
+      if (cb.body.type !== 'BlockStatement') {
+        const e = this.emitExpr(cb.body);
+        return { lines: e.pre || [], expr: e };
       }
-      return this.emitExpr(cb.body);
+      const lines = [];
+      let expr = { code: '0', type: 'int', pre: [] };
+      const savedInd = this.ind;
+      this.ind = 0;
+      for (const st of cb.body.body) {
+        if (st.type === 'ReturnStatement') {
+          if (st.argument) { expr = this.emitExpr(st.argument); lines.push(...(expr.pre || [])); }
+        } else {
+          for (const l of this.emitStmt(st)) lines.push(l.replace(/^    /, ''));
+        }
+      }
+      this.ind = savedInd;
+      return { lines, expr };
+    };
+    const loop = (bodyLines) => {
+      pre.push('for (size_t ' + idx + ' = 0; ' + idx + ' < (' + o + ')->len; ' + idx + '++) {');
+      pre.push('    ' + elemDecl());
+      for (const l of bodyLines) pre.push('    ' + l);
+      pre.push('}');
     };
     if (prop === 'reduce') {
       const acc = this.temp('acc');
       const init = node.arguments[1] ? this.emitExpr(node.arguments[1]) : { code: '0', type: 'int', pre: [] };
       pre.push(...(init.pre || []));
-      pre.push('double ' + acc + ' = ' + this.toNum(init.code, init.type) + ';');
-      bind(cb.params[0], acc, 'double');
-      bind(cb.params[1], elem, 'double');
-      const e = cbExpr();
+      // tipe akumulator mengikuti nilai awal: string tetap string, dst.
+      let accType = init.type;
+      if (accType === 'int' || accType === 'unknown') accType = 'double';
+      if (accType === 'null') accType = 'string';
+      pre.push(this.cTypeName(accType) + ' ' + acc + ' = ' + this.coerce(init.code, init.type, accType) + ';');
+      bind(cb.params[0], acc, accType);
+      bind(cb.params[1], elem, elemType === 'int' ? 'double' : elemType);
+      if (cb.params[2]) bind(cb.params[2], idx, 'int');
+      const b = cbBody();
       unbind();
-      pre.push(...(e.pre || []));
-      pre.push('for (size_t ' + idx + ' = 0; ' + idx + ' < (' + o + ')->len; ' + idx + '++) {');
-      pre.push('    double ' + elem + ' = mochi_val_num(mochi_array_get(' + o + ', (int)' + idx + '));');
-      pre.push('    ' + acc + ' = ' + this.toNum(e.code, e.type) + ';');
-      pre.push('}');
-      return { code: acc, type: 'double', pre };
+      loop([...b.lines, acc + ' = ' + this.coerce(b.expr.code, b.expr.type, accType) + ';']);
+      return { code: acc, type: accType, pre };
     }
-    bind(cb.params[0], elem, 'double');
+    bind(cb.params[0], elem, elemType === 'int' ? 'double' : elemType);
     if (cb.params[1]) bind(cb.params[1], idx, 'int');
-    const e = cbExpr();
+    const b = cbBody();
     unbind();
-    pre.push(...(e.pre || []));
+    const e = b.expr;
     if (prop === 'map' || prop === 'filter') {
       const res = this.temp('res');
       pre.push('mochi_array *' + res + ' = mochi_array_new();');
-      pre.push('for (size_t ' + idx + ' = 0; ' + idx + ' < (' + o + ')->len; ' + idx + '++) {');
-      pre.push('    double ' + elem + ' = mochi_val_num(mochi_array_get(' + o + ', (int)' + idx + '));');
-      if (prop === 'map') pre.push('    mochi_array_push(' + res + ', ' + this.box(e.code, e.type) + ');');
-      else pre.push('    if (' + this.toBool(e.code, e.type) + ') mochi_array_push(' + res + ', mochi_num(' + elem + '));');
-      pre.push('}');
-      return { code: res, type: 'arr', pre };
+      if (prop === 'map') loop([...b.lines, 'mochi_array_push(' + res + ', ' + this.box(e.code, e.type) + ');']);
+      else loop([...b.lines, 'if (' + this.toBool(e.code, e.type) + ') mochi_array_push(' + res + ', ' + this.box(elem, elemType) + ');']);
+      return { code: res, type: 'arr', elemType: prop === 'map' ? e.type : elemType, pre };
     }
     if (prop === 'find') {
       const res = this.temp('found');
-      pre.push('double ' + res + ' = 0;');
-      pre.push('for (size_t ' + idx + ' = 0; ' + idx + ' < (' + o + ')->len; ' + idx + '++) {');
-      pre.push('    double ' + elem + ' = mochi_val_num(mochi_array_get(' + o + ', (int)' + idx + '));');
-      pre.push('    if (' + this.toBool(e.code, e.type) + ') { ' + res + ' = ' + elem + '; break; }');
-      pre.push('}');
-      return { code: res, type: 'double', pre };
+      const foundType = (elemType === 'int') ? 'double' : elemType;
+      const initCode = foundType === 'string' ? 'NULL' : foundType === 'mochi_val' ? 'mochi_undef()' : '0';
+      pre.push(this.cTypeName(foundType) + ' ' + res + ' = ' + initCode + ';');
+      loop([...b.lines, 'if (' + this.toBool(e.code, e.type) + ') { ' + res + ' = ' + this.coerce(elem, elemType, foundType) + '; break; }']);
+      return { code: res, type: foundType, pre };
     }
-    // forEach / some / every: jalankan callback, hasil some/every int
     const flag = this.temp('flag');
     if (prop !== 'forEach') pre.push('int ' + flag + ' = ' + (prop === 'every' ? '1' : '0') + ';');
-    pre.push('for (size_t ' + idx + ' = 0; ' + idx + ' < (' + o + ')->len; ' + idx + '++) {');
-    pre.push('    double ' + elem + ' = mochi_val_num(mochi_array_get(' + o + ', (int)' + idx + '));');
-    if (prop === 'forEach') pre.push('    (void)(' + e.code + ');');
-    else if (prop === 'some') pre.push('    if (' + this.toBool(e.code, e.type) + ') { ' + flag + ' = 1; break; }');
-    else pre.push('    if (!(' + this.toBool(e.code, e.type) + ')) { ' + flag + ' = 0; break; }');
-    pre.push('}');
-    return { code: prop === 'forEach' ? '0' : flag, type: prop === 'forEach' ? 'null' : 'int', pre };
+    if (prop === 'forEach') loop([...b.lines, '(void)(' + e.code + ');']);
+    else if (prop === 'some') loop([...b.lines, 'if (' + this.toBool(e.code, e.type) + ') { ' + flag + ' = 1; break; }']);
+    else loop([...b.lines, 'if (!(' + this.toBool(e.code, e.type) + ')) { ' + flag + ' = 0; break; }']);
+    return { code: prop === 'forEach' ? '0' : flag, type: prop === 'forEach' ? 'null' : 'bool', pre };
   },
   emitMath(prop, args, pre) {
     this.needMath = true;

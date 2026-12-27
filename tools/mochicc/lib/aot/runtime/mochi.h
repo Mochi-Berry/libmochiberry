@@ -326,6 +326,68 @@ static inline int mochi_val_bool(mochi_val x) {
     }
 }
 
+/* Boxing heap values (object struct / array) into a tagged value. */
+static inline mochi_val mochi_obj_box(void *o) { mochi_val x; x.kind=MOCHI_OBJ; x.v.obj=o; return x; }
+static inline mochi_val mochi_arr_box(mochi_array *a) { mochi_val x; x.kind=MOCHI_ARR; x.v.arr=a; return x; }
+
+static inline long mochi_val_length(mochi_val x) {
+    if (x.kind == MOCHI_STR) return x.v.str ? (long)strlen(x.v.str) : 0;
+    if (x.kind == MOCHI_ARR) return x.v.arr ? (long)x.v.arr->len : 0;
+    return 0;
+}
+
+/* JS === for tagged values (no coercion, NaN handled by !=). */
+static inline int mochi_val_eq(mochi_val a, mochi_val b) {
+    if (a.kind != b.kind) {
+        if ((a.kind == MOCHI_NULL && b.kind == MOCHI_UNDEF) ||
+            (a.kind == MOCHI_UNDEF && b.kind == MOCHI_NULL)) return 0;
+        return 0;
+    }
+    switch (a.kind) {
+        case MOCHI_NUM:  return a.v.num == b.v.num;
+        case MOCHI_STR:  return strcmp(a.v.str ? a.v.str : "", b.v.str ? b.v.str : "") == 0;
+        case MOCHI_BOOL: return a.v.b == b.v.b;
+        case MOCHI_OBJ:  return a.v.obj == b.v.obj;
+        case MOCHI_ARR:  return a.v.arr == b.v.arr;
+        default:         return 1;
+    }
+}
+
+/* JS + for tagged values: string concat if either side is a string. */
+static inline mochi_val mochi_val_add(mochi_val a, mochi_val b) {
+    if (a.kind == MOCHI_STR || b.kind == MOCHI_STR)
+        return mochi_str(mochi_concat(mochi_val_str(a), mochi_val_str(b)));
+    return mochi_num(mochi_val_num(a) + mochi_val_num(b));
+}
+
+/* ------------------------------------------------------------------ */
+/* Microtask queue — FIFO, drained at end of main(). Jobs queued      */
+/* while draining run in the same drain (JS microtask checkpoint).   */
+/* ------------------------------------------------------------------ */
+typedef void (*mochi_microtask_fn)(void *arg);
+typedef struct mochi_microtask {
+    mochi_microtask_fn fn;
+    void *arg;
+    struct mochi_microtask *next;
+} mochi_microtask;
+static mochi_microtask *mochi_mt_head = NULL;
+static mochi_microtask *mochi_mt_tail = NULL;
+static inline void mochi_queue_microtask(mochi_microtask_fn fn, void *arg) {
+    mochi_microtask *job = (mochi_microtask *)mochi_alloc(sizeof(mochi_microtask));
+    if (!job) return;
+    job->fn = fn; job->arg = arg; job->next = NULL;
+    if (mochi_mt_tail) mochi_mt_tail->next = job; else mochi_mt_head = job;
+    mochi_mt_tail = job;
+}
+static inline void mochi_run_microtasks(void) {
+    while (mochi_mt_head) {
+        mochi_microtask *job = mochi_mt_head;
+        mochi_mt_head = job->next;
+        if (!mochi_mt_head) mochi_mt_tail = NULL;
+        job->fn(job->arg);
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Misc.                                                               */
 /* ------------------------------------------------------------------ */

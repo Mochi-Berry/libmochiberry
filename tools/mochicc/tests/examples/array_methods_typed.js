@@ -1,0 +1,14 @@
+const kata = ["berry", "mochi", "chan"];
+console.log(kata.map(s => s.toUpperCase()).join(","));
+console.log(kata.filter(s => s.length > 4).join("-"));
+console.log(kata.reduce((a, s) => a + s.length, 0));
+console.log(kata.reduce((a, s) => a + s, ""));
+console.log(kata.find(s => s === "mochi"));
+console.log(kata.some(s => s === "chan"));
+console.log(kata.every(s => s.length >= 4));
+const orang = [{nama: "Berry", umur: 3}, {nama: "Mochi", umur: 5}];
+console.log(orang.map(o => o.nama).join("+"));
+console.log(orang.filter(o => o.umur > 4)[0].nama);
+console.log(orang.reduce((a, o) => a + o.umur, 0));
+console.log(orang.map(o => ({label: o.nama + "!" }))[1].label);
+orang.forEach(o => { console.log(o.nama + ":" + o.umur); });

@@ -188,12 +188,13 @@ Object.assign(CGen.prototype, {
       }
       const name = d.id.name;
       const cname = this.cName(name);
-      let type, init;
+      let type, init, elemType;
       if (d.init) {
         const e = this.emitExpr(d.init);
         if (e.pre) for (const p of e.pre) out.push('    '.repeat(this.ind) + p);
         if (e.sym) { this.declare(name, e.sym); continue; }
         type = e.type;
+        elemType = e.elemType;
         if (type === 'void') type = 'int';
         if (type === 'unknown') type = 'double';
         init = e.code;
@@ -202,7 +203,7 @@ Object.assign(CGen.prototype, {
         type = 'double';
         init = '0';
       }
-      this.declare(name, { cname, type });
+      this.declare(name, { cname, type, elemType });
       const t = this.cTypeName(type);
       out.push('    '.repeat(this.ind) + `${t} ${cname} = ${this.coerce(init, type, type)};`);
     }
@@ -244,13 +245,133 @@ Object.assign(CGen.prototype, {
     }
     return out;
   },
+  /* Await di statement teratas badan async fn: badan dipotong di titik
+     await, sisanya diantrekan sebagai microtask (urutan FIFO benar).
+     Variabel lokal + param ditangkap by-value ke struct ctx. Await
+     bersarang di blok/ekspresi rumit tetap sinkron + warning. */
+  stmtAwaitInfo(st) {
+    // Satu await di ekspresi teratas statement: var/assign/expr.
+    // await 40 + 2 == (await 40) + 2: sisa ekspresi dibangun ulang di
+    // continuation dengan nilai await sebagai identifier tangkapan.
+    let holder = null, kind = null, name = null;
+    if (st.type === 'ExpressionStatement' && st.expression.type === 'AssignmentExpression' &&
+        st.expression.operator === '=' && st.expression.left.type === 'Identifier') {
+      holder = st.expression.right; kind = 'assign'; name = st.expression.left.name;
+    } else if (st.type === 'ExpressionStatement') {
+      holder = st.expression; kind = 'expr';
+    } else if (st.type === 'VariableDeclaration' && st.declarations.length === 1 &&
+        st.declarations[0].init && st.declarations[0].id.type === 'Identifier') {
+      holder = st.declarations[0].init; kind = 'var'; name = st.declarations[0].id.name;
+    } else return null;
+    const awaits = [];
+    const collect = (n) => {
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(collect); return; }
+      if (n.type === 'AwaitExpression') { awaits.push(n); return; }
+      if (n.type === 'ArrowFunctionExpression' || n.type === 'FunctionExpression') return;
+      Object.keys(n).forEach(k => { if (k !== 'loc') collect(n[k]); });
+    };
+    collect(holder);
+    if (awaits.length !== 1) return null;
+    return { kind, name, arg: awaits[0].argument, holder };
+  },
+  rebuildAwaitStmt(st, info, fieldName) {
+    const clone = JSON.parse(JSON.stringify(st, (k, v) => k === 'loc' ? undefined : v));
+    const replace = (n) => {
+      if (!n || typeof n !== 'object') return n;
+      if (Array.isArray(n)) return n.map(replace);
+      if (n.type === 'AwaitExpression') return { type: 'Identifier', name: fieldName };
+      for (const k of Object.keys(n)) n[k] = replace(n[k]);
+      return n;
+    };
+    return replace(clone);
+  },
+  stmtHasAwait(node) {
+    if (!node || typeof node !== 'object') return false;
+    if (Array.isArray(node)) return node.some(n => this.stmtHasAwait(n));
+    if (node.type === 'AwaitExpression') return true;
+    if (node.type === 'ArrowFunctionExpression' || node.type === 'FunctionExpression' ||
+        node.type === 'FunctionDeclaration') return false;
+    return Object.keys(node).some(k => k !== 'loc' && this.stmtHasAwait(node[k]));
+  },
+  emitAsyncSegment(stmts, sym, capturedIn, segIdx) {
+    const norm = (t) => t === 'unknown' || !t ? 'double' : t === 'void' ? 'int' : t === 'null' ? 'string' : t;
+    this.pushScope();
+    const lines = [];
+    for (const c of capturedIn) this.declare(c.name, { cname: c.cname, type: c.type, elemType: c.elemType });
+    if (segIdx > 0) {
+      for (const c of capturedIn) {
+        lines.push('    ' + this.cTypeName(c.type) + ' ' + c.cname + ' = __ctx->' + c.cname + ';');
+      }
+    }
+    const savedInd = this.ind;
+    this.ind = 1;
+    for (let i = 0; i < stmts.length; i++) {
+      const st = stmts[i];
+      const info = this.stmtAwaitInfo(st);
+      if (!info) {
+        if (this.stmtHasAwait(st)) this.warnings.push('await bersarang: dievaluasi sinkron (belum continuation)');
+        if (segIdx > 0 && st.type === 'ReturnStatement') {
+          if (st.argument) lines.push(...this.emitStmt({ type: 'ExpressionStatement', expression: st.argument }));
+          lines.push('    return;');
+        } else lines.push(...this.emitStmt(st));
+        continue;
+      }
+      // titik suspend: evaluasi argumen await sekarang (sinkron), antrekan sisa
+      const e = this.emitExpr(info.arg);
+      for (const l of (e.pre || [])) lines.push('    ' + l);
+      const awaitField = { name: '__await_' + (this.tmp++), cname: null, type: norm(e.type), elemType: e.elemType };
+      awaitField.cname = awaitField.name;
+      lines.push('    ' + this.cTypeName(awaitField.type) + ' ' + awaitField.cname + ' = ' +
+        this.coerce(e.code, e.type, awaitField.type) + ';');
+      const top = this.scopes[this.scopes.length - 1];
+      const captured = [];
+      for (const [nm, v] of top.entries()) {
+        if (!v || v.params || !v.cname || !v.type) continue;
+        if (typeof v.type === 'string' && v.type.startsWith('classref:')) continue;
+        captured.push({ name: nm, cname: v.cname, type: norm(v.type), elemType: v.elemType });
+      }
+      if (awaitField) captured.push(awaitField);
+      const ctxName = '__async_ctx_' + (this.tmp++);
+      const thunkName = '__async_cont_' + (this.tmp++);
+      const fields = captured.map(c => '    ' + this.cTypeName(c.type) + ' ' + c.cname + ';').join('\n');
+      this.structDefs.push('struct ' + ctxName + ' {\n' + (fields || '    int __pad;') + '\n};');
+      this.structDefs.push('static void ' + thunkName + '(void *__arg);');
+      const ctxVar = '__ctx_' + (this.tmp++);
+      lines.push('    struct ' + ctxName + ' *' + ctxVar + ' = (struct ' + ctxName +
+        ' *)mochi_alloc(sizeof(struct ' + ctxName + '));');
+      for (const c of captured) lines.push('    ' + ctxVar + '->' + c.cname + ' = ' + c.cname + ';');
+      lines.push('    mochi_queue_microtask(' + thunkName + ', ' + ctxVar + ');');
+      lines.push(sym.type === 'void' ? '    return;' :
+        '    return ' + this.coerce('0', 'null', sym.type) + ';');
+      this.ind = savedInd;
+      this.popScope();
+      const rebuilt = this.rebuildAwaitStmt(st, info, awaitField.cname);
+      const contBody = this.emitAsyncSegment([rebuilt, ...stmts.slice(i + 1)], sym, captured, segIdx + 1);
+      this.fnLines = this.fnLines || [];
+      this.fnLines.push('static void ' + thunkName + '(void *__arg) {\n' +
+        '    struct ' + ctxName + ' *__ctx = (struct ' + ctxName + ' *)__arg;\n' +
+        (contBody.length ? contBody.join('\n') + '\n' : '    (void)__ctx;\n') + '}');
+      return lines;
+    }
+    this.ind = savedInd;
+    this.popScope();
+    return lines;
+  },
   emitFunctionDecl(fn) {
     const name = fn.id.name;
     const sym = this.analyzeFunction(fn, this.cName(name));
     const cname = sym.cname;
     this.declare(name, sym);
     const params = sym.params.map((p, i) => `${this.cTypeName(p.type)} ${this.cName(p.name)}`).join(', ');
-    const body = this.emitFunctionBody(fn, sym);
+    let body;
+    if (fn.async && fn.body.type === 'BlockStatement' &&
+        fn.body.body.some(st => this.stmtAwaitInfo(st))) {
+      const capturedIn = sym.params.map(p => ({ name: p.name, cname: this.cName(p.name), type: p.type }));
+      body = this.emitAsyncSegment(fn.body.body, sym, capturedIn, 0);
+    } else {
+      body = this.emitFunctionBody(fn, sym);
+    }
     this.ind = 0;
     const out = [`${this.cTypeName(sym.type)} ${cname}(${params}) {`];
     this.ind = 1;

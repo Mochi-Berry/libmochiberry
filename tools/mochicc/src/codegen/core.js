@@ -107,7 +107,8 @@ class CGen {
     if (type === 'null') return 'mochi_null()';
     if (type === 'arr') return `mochi_arr_box(${code})`;
     if (isObj(type)) return `mochi_obj_box(${code})`;
-    return code;
+    if (type === 'undefined') return 'mochi_undef()';
+    return `mochi_num(${this.toNum(code, type)})`;
   }
 
   /* ---------- entry ---------- */
@@ -194,7 +195,7 @@ class CGen {
     if (this.fnPtrTypedefs.length) out += '\n' + this.fnPtrTypedefs.join('\n');
     const allFn = [...classLines, ...fnLines, ...(this.fnLines || [])];
     if (allFn.length) out += '\n' + allFn.join('\n');
-    out += '\nint main(void) {\n' + mainBody.join('\n') + '\n    return 0;\n}\n';
+    out += '\nint main(void) {\n' + mainBody.join('\n') + '\n    mochi_run_microtasks();\n    return 0;\n}\n';
     this.popScope();
     return { code: out, warnings: this.warnings };
   }
