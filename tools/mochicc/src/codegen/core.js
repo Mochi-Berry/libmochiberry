@@ -18,6 +18,8 @@ class CGen {
     this.ind = 1;
     this.lines = [];
     this.warnings = [];
+    this.classes = {};            // name -> {fields, methods, parent}
+    this.currentThis = null;
   }
 
   /* ---------- scope / symbols ---------- */
@@ -45,6 +47,7 @@ class CGen {
       out += ok ? c : '_';
     }
     if (C_KEYWORDS.has(out)) out = 'm_' + out;
+    if (out === 'main') out = 'mochi_user_main'; // user fn main() vs C main
     return out;
   }
 
@@ -118,6 +121,7 @@ class CGen {
       case 'void': return 'void';
       default:
         if (isObj(type)) return 'struct ' + type.slice(4) + ' *';
+        if (typeof type === 'string' && type.startsWith('class:')) return 'struct ' + type.slice(6) + ' *';
         return 'double';
     }
   }
@@ -133,6 +137,36 @@ class CGen {
       }
     }
     this.pushScope();
+    // classes first: register + emit struct/methods/ctor
+    this.classArgTypes = {};
+    const classParents = {};
+    for (const st of prog.body) {
+      if (st.type === 'ClassDeclaration' && st.superClass && st.superClass.type === 'Identifier') {
+        classParents[st.id.name] = st.superClass.name;
+      }
+    }
+    const scanNew = (n) => {
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(scanNew); return; }
+      if (n.type === 'NewExpression' && n.callee.type === 'Identifier') {
+        // tipe argumen naik ke ctor leluhur (ctor warisan)
+        let cn = n.callee.name;
+        while (cn) {
+          const arr = this.classArgTypes[cn] = this.classArgTypes[cn] || [];
+          n.arguments.forEach((a, i) => {
+            const t = a.type === 'Literal' ? (typeof a.value === 'string' ? 'string' : 'int') : null;
+            if (t && !arr[i]) arr[i] = t;
+          });
+          cn = classParents[cn];
+        }
+      }
+      for (const k in n) { if (k !== 'loc' && k !== 'start' && k !== 'end') scanNew(n[k]); }
+    };
+    scanNew(prog.body);
+    const classLines = [];
+    for (const st of prog.body) {
+      if (st.type === 'ClassDeclaration') classLines.push(...this.emitClassDecl(st));
+    }
     for (const [name, fn] of hoisted) {
       const cname = this.cName(name);
       const sym = this.analyzeFunction(fn, cname);
@@ -148,7 +182,7 @@ class CGen {
     // top-level body -> main()
     const mainBody = [];
     for (const st of prog.body) {
-      if (st.type !== 'FunctionDeclaration') {
+      if (st.type !== 'FunctionDeclaration' && st.type !== 'ClassDeclaration') {
         mainBody.push(...this.emitStmt(st));
       }
     }
@@ -158,7 +192,7 @@ class CGen {
     let out = head;
     if (this.structDefs.length) out += '\n' + this.structDefs.join('\n');
     if (this.fnPtrTypedefs.length) out += '\n' + this.fnPtrTypedefs.join('\n');
-    const allFn = [...fnLines, ...(this.fnLines || [])];
+    const allFn = [...classLines, ...fnLines, ...(this.fnLines || [])];
     if (allFn.length) out += '\n' + allFn.join('\n');
     out += '\nint main(void) {\n' + mainBody.join('\n') + '\n    return 0;\n}\n';
     this.popScope();

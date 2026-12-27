@@ -139,7 +139,7 @@ Object.assign(CGen.prototype, {
       case 'SequenceExpression': return this.inferExprType(node.expressions[node.expressions.length - 1]);
       case 'TemplateLiteral': return 'string';
       case 'NewExpression': return 'unknown';
-      case 'ThisExpression': return 'unknown';
+      case 'ThisExpression': return this.currentThis ? this.currentThis.type : 'unknown';
       default: return 'unknown';
     }
   },
@@ -170,6 +170,11 @@ Object.assign(CGen.prototype, {
   },
   inferMemberType(node) {
     const objType = this.inferExprType(node.object);
+    if (typeof objType === 'string' && objType.startsWith('class:') && !node.computed) {
+      const cls = this.classes[objType.slice(6)];
+      const f = cls && cls.fields[node.property.name];
+      return f ? f.type : 'unknown';
+    }
     if (node.computed) {
       if (objType === 'arr') return 'mochi_val';
       return 'unknown';
@@ -211,7 +216,8 @@ Object.assign(CGen.prototype, {
       case 'FunctionExpression': return this.emitFunctionExpr(node);
       case 'ArrowFunctionExpression': return this.emitFunctionExpr(node);
       case 'ThisExpression': {
-        this.warnings.push('`this` not supported; emitted 0');
+        if (this.currentThis) return { code: this.currentThis.code, type: this.currentThis.type, pre: [] };
+        this.warnings.push('`this` outside class; emitted 0');
         return { code: '0', type: 'int', pre: [] };
       }
       case 'NewExpression': return this.emitNew(node);
@@ -286,7 +292,7 @@ Object.assign(CGen.prototype, {
     // numeric / comparison
     const bothStr = l.type === 'string' && r.type === 'string';
     switch (op) {
-      case '+': return { code: `(${this.toNum(l.code, l.type)} + ${this.toNum(r.code, r.type)})`, type: promote(l.type, r.type) === 'string' ? 'double' : promote(l.type, r.type), pre };
+      case '+': return { code: `(${this.toNum(l.code, l.type)} + ${this.toNum(r.code, r.type)})`, type: (l.type === 'mochi_val' || r.type === 'mochi_val' || promote(l.type, r.type) === 'string') ? 'double' : promote(l.type, r.type), pre };
       case '-': return { code: `(${this.toNum(l.code, l.type)} - ${this.toNum(r.code, r.type)})`, type: 'double', pre };
       case '*': return { code: `(${this.toNum(l.code, l.type)} * ${this.toNum(r.code, r.type)})`, type: 'double', pre };
       case '/': this.needMath = true; return { code: `(${this.toNum(l.code, l.type)} / ${this.toNum(r.code, r.type)})`, type: 'double', pre };
@@ -428,6 +434,17 @@ Object.assign(CGen.prototype, {
     const o = obj.code;
     if (obj.type === 'arr' && prop === 'length') return { code: `((int)((${o})->len))`, type: 'int', pre };
     if (obj.type === 'string' && prop === 'length') { this.headers.add('string.h'); return { code: `((int)strlen(${o}))`, type: 'int', pre }; }
+    if (typeof obj.type === 'string' && obj.type.startsWith('class:')) {
+      const clsName = obj.type.slice(6);
+      const fields = this.classes[clsName] ? this.classes[clsName].fields : {};
+      if (fields[prop]) return { code: `${o}->${prop}`, type: fields[prop].type, pre };
+      const found = this.lookupClassMethod(clsName, prop);
+      if (found && found.m.kind === 'get') {
+        return { code: found.cls.name + '_' + prop + '((struct ' + found.cls.name + ' *)' + o + ')', type: found.m.sym ? found.m.sym.type : 'double', pre };
+      }
+      this.warnings.push('unknown field: ' + prop + ' on ' + obj.type);
+      return { code: `${o}->${prop}`, type: 'unknown', pre };
+    }
     if (isObj(obj.type)) {
       const fields = this.structFields[obj.type];
       if (fields && fields[prop]) return { code: `${o}->${prop}`, type: fields[prop].type, pre };
@@ -452,6 +469,11 @@ Object.assign(CGen.prototype, {
       return { code: set, type: 'mochi_val', pre };
     }
     const prop = node.left.property.name;
+    if (typeof obj.type === 'string' && obj.type.startsWith('class:')) {
+      const fields = this.classes[obj.type.slice(6)] ? this.classes[obj.type.slice(6)].fields : {};
+      const ftype = fields[prop] ? fields[prop].type : rhs.type;
+      return { code: `${o}->${prop} = ${this.coerce(rhs.code, rhs.type, ftype)}`, type: ftype, pre };
+    }
     if (isObj(obj.type)) {
       const fields = this.structFields[obj.type];
       const ftype = fields && fields[prop] ? fields[prop].type : rhs.type;
@@ -501,6 +523,7 @@ Object.assign(CGen.prototype, {
       this.structFields = this.structFields || {};
       this.structFields[structName] = {};
       for (const f of fields) this.structFields[structName][f.key] = { type: f.type };
+      this.structFields['obj:' + structName] = this.structFields[structName]; // lookup pakai obj.type
     }
     const tmp = this.temp('obj');
     const pre = [`struct ${structName} *${tmp} = (struct ${structName} *)mochi_alloc(sizeof(struct ${structName}));`];
@@ -588,12 +611,28 @@ Object.assign(CGen.prototype, {
       }
       return { code: '0', type: 'null', pre: [] };
     }
+    if (node.callee.type === 'Identifier' && this.classes[node.callee.name]) {
+      const cls = this.classes[node.callee.name];
+      const args = node.arguments.map(a => this.emitExpr(a));
+      const pre = args.reduce((acc, a) => acc.concat(a.pre || []), []);
+      const cparams = cls.ctorSym.params.map((p, i) =>
+        args[i] ? this.coerce(args[i].code, args[i].type, p.type) : this.coerce('0', 'null', p.type)).join(', ');
+      return { code: cls.name + '_new(' + cparams + ')', type: 'class:' + cls.name, pre };
+    }
     this.warnings.push('`new` on non-Array/Object not supported');
     const callee = this.emitExpr(node.callee);
     return { code: callee.code, type: callee.type, pre: callee.pre || [] };
   },
   emitCall(node) {
     const callee = node.callee;
+    if (callee.type === 'Super' && this.currentClass && this.currentClass.parent) {
+      const parent = this.classes[this.currentClass.parent];
+      const args = node.arguments.map(a => this.emitExpr(a));
+      const pre = args.reduce((acc, a) => acc.concat(a.pre || []), []);
+      const cparams = parent.ctorSym.params.map((p, i) =>
+        args[i] ? this.coerce(args[i].code, args[i].type, p.type) : this.coerce('0', 'null', p.type)).join(', ');
+      return { code: parent.name + '_init((struct ' + parent.name + ' *)self' + (cparams ? ', ' + cparams : '') + ')', type: 'void', pre };
+    }
     // direct builtins
     if (callee.type === 'Identifier') {
       const name = callee.name;
@@ -679,6 +718,12 @@ Object.assign(CGen.prototype, {
     const m = node.callee;
     const obj = this.emitExpr(m.object);
     const pre = [...(obj.pre || [])];
+    // array methods dengan callback: inline, jangan emit arrow jadi fn dulu
+    if (obj.type === 'arr' && !m.computed &&
+        ['map','filter','reduce','find','forEach','some','every'].includes(m.property.name) &&
+        node.arguments[0] && (node.arguments[0].type === 'ArrowFunctionExpression' || node.arguments[0].type === 'FunctionExpression')) {
+      return this.emitArrayMethod(node, obj, pre);
+    }
     const args = node.arguments.map(a => this.emitExpr(a));
     for (const a of args) if (a.pre) pre.push(...a.pre);
     const arg = (i) => args[i] ? args[i] : { code: '0', type: 'null', pre: [] };
@@ -766,6 +811,28 @@ Object.assign(CGen.prototype, {
       }
     }
 
+    if (typeof obj.type === 'string' && obj.type.startsWith('classref:')) {
+      const clsName = obj.type.slice(9);
+      const found = this.lookupClassMethod(clsName, prop);
+      if (found && found.m.static) {
+        const cparams = found.m.sym.params.map((p, i) =>
+          args[i] ? this.coerce(args[i].code, args[i].type, p.type) : this.coerce('0', 'null', p.type)).join(', ');
+        return { code: found.cls.name + '_' + prop + '(' + cparams + ')', type: found.m.sym.type, pre };
+      }
+      this.warnings.push('static method tidak ketemu: ' + clsName + '.' + prop);
+      return { code: '0', type: 'unknown', pre };
+    }
+    if (typeof obj.type === 'string' && obj.type.startsWith('class:')) {
+      const clsName = obj.type.slice(6);
+      const found = this.lookupClassMethod(clsName, prop);
+      if (found && !found.m.static) {
+        const cparams = found.m.sym.params.map((p, i) =>
+          args[i] ? this.coerce(args[i].code, args[i].type, p.type) : this.coerce('0', 'null', p.type)).join(', ');
+        return { code: found.cls.name + '_' + prop + '((struct ' + found.cls.name + ' *)' + o + (cparams ? ', ' + cparams : '') + ')', type: found.m.sym.type, pre };
+      }
+      this.warnings.push('method tidak ketemu: ' + clsName + '.' + prop);
+      return { code: '0', type: 'unknown', pre };
+    }
     if (isObj(obj.type)) {
       const fields = this.structFields[obj.type];
       const f = fields && fields[prop];
@@ -800,6 +867,17 @@ Object.assign(CGen.prototype, {
       return { code: '(puts(""))', type: 'null', pre };
     }
 
+    // Urutan evaluasi argumen printf di C tidak ditentukan: argumen dengan
+    // panggilan fungsi (efek samping) dievaluasi ke temp dulu, kiri-ke-kanan.
+    args = args.map(a => {
+      if (/[A-Za-z_]\w*\(/.test(a.code) && !/^mochi_|^strlen|^strcmp/.test(a.code) &&
+          ['int','double','string','bool'].includes(a.type)) {
+        const t = this.temp('arg');
+        pre.push(this.cTypeName(a.type) + ' ' + t + ' = ' + a.code + ';');
+        return { ...a, code: t };
+      }
+      return a;
+    });
     // Build a printf format string; escape '%' inside literal chunks only.
     let fmt = '';
     const fargs = [];
@@ -844,8 +922,82 @@ Object.assign(CGen.prototype, {
       }
     });
     // ?? di literal C adalah trigraph (??= -> #), putus dengan backslash
-    const code = `(fprintf(${stream}, ${cStr(fmt + '\\n').replace(/\?\?/g, '?\\?')}${fargs.length ? ', ' + fargs.join(', ') : ''}))`;
+    const code = `(fprintf(${stream}, ${cStr(fmt + '\n').replace(/\?\?/g, '?\\?')}${fargs.length ? ', ' + fargs.join(', ') : ''}))`;
     return { code, type: 'null', pre };
+  },
+  emitArrayMethod(node, obj, pre) {
+    const prop = node.callee.property.name;
+    const cb = node.arguments[0];
+    const o = obj.code;
+    const idx = this.temp('i');
+    const elem = this.temp('el');
+    // bind param callback ke variabel loop, pulihkan sesudahnya
+    const top = this.scopes[this.scopes.length - 1];
+    const saved = [];
+    const bind = (paramNode, cname, type) => {
+      if (!paramNode) return;
+      const nm = this.paramName(paramNode, 0);
+      saved.push([nm, top.has(nm) ? top.get(nm) : undefined]);
+      top.set(nm, { cname, type });
+    };
+    const unbind = () => { for (const [nm, v] of saved) { if (v === undefined) top.delete(nm); else top.set(nm, v); } };
+    const cbExpr = () => {
+      if (cb.body.type === 'BlockStatement') {
+        const ret = cb.body.body.find(s => s.type === 'ReturnStatement');
+        return ret && ret.argument ? this.emitExpr(ret.argument) : { code: '0', type: 'int', pre: [] };
+      }
+      return this.emitExpr(cb.body);
+    };
+    if (prop === 'reduce') {
+      const acc = this.temp('acc');
+      const init = node.arguments[1] ? this.emitExpr(node.arguments[1]) : { code: '0', type: 'int', pre: [] };
+      pre.push(...(init.pre || []));
+      pre.push('double ' + acc + ' = ' + this.toNum(init.code, init.type) + ';');
+      bind(cb.params[0], acc, 'double');
+      bind(cb.params[1], elem, 'double');
+      const e = cbExpr();
+      unbind();
+      pre.push(...(e.pre || []));
+      pre.push('for (size_t ' + idx + ' = 0; ' + idx + ' < (' + o + ')->len; ' + idx + '++) {');
+      pre.push('    double ' + elem + ' = mochi_val_num(mochi_array_get(' + o + ', (int)' + idx + '));');
+      pre.push('    ' + acc + ' = ' + this.toNum(e.code, e.type) + ';');
+      pre.push('}');
+      return { code: acc, type: 'double', pre };
+    }
+    bind(cb.params[0], elem, 'double');
+    if (cb.params[1]) bind(cb.params[1], idx, 'int');
+    const e = cbExpr();
+    unbind();
+    pre.push(...(e.pre || []));
+    if (prop === 'map' || prop === 'filter') {
+      const res = this.temp('res');
+      pre.push('mochi_array *' + res + ' = mochi_array_new();');
+      pre.push('for (size_t ' + idx + ' = 0; ' + idx + ' < (' + o + ')->len; ' + idx + '++) {');
+      pre.push('    double ' + elem + ' = mochi_val_num(mochi_array_get(' + o + ', (int)' + idx + '));');
+      if (prop === 'map') pre.push('    mochi_array_push(' + res + ', ' + this.box(e.code, e.type) + ');');
+      else pre.push('    if (' + this.toBool(e.code, e.type) + ') mochi_array_push(' + res + ', mochi_num(' + elem + '));');
+      pre.push('}');
+      return { code: res, type: 'arr', pre };
+    }
+    if (prop === 'find') {
+      const res = this.temp('found');
+      pre.push('double ' + res + ' = 0;');
+      pre.push('for (size_t ' + idx + ' = 0; ' + idx + ' < (' + o + ')->len; ' + idx + '++) {');
+      pre.push('    double ' + elem + ' = mochi_val_num(mochi_array_get(' + o + ', (int)' + idx + '));');
+      pre.push('    if (' + this.toBool(e.code, e.type) + ') { ' + res + ' = ' + elem + '; break; }');
+      pre.push('}');
+      return { code: res, type: 'double', pre };
+    }
+    // forEach / some / every: jalankan callback, hasil some/every int
+    const flag = this.temp('flag');
+    if (prop !== 'forEach') pre.push('int ' + flag + ' = ' + (prop === 'every' ? '1' : '0') + ';');
+    pre.push('for (size_t ' + idx + ' = 0; ' + idx + ' < (' + o + ')->len; ' + idx + '++) {');
+    pre.push('    double ' + elem + ' = mochi_val_num(mochi_array_get(' + o + ', (int)' + idx + '));');
+    if (prop === 'forEach') pre.push('    (void)(' + e.code + ');');
+    else if (prop === 'some') pre.push('    if (' + this.toBool(e.code, e.type) + ') { ' + flag + ' = 1; break; }');
+    else pre.push('    if (!(' + this.toBool(e.code, e.type) + ')) { ' + flag + ' = 0; break; }');
+    pre.push('}');
+    return { code: prop === 'forEach' ? '0' : flag, type: prop === 'forEach' ? 'null' : 'int', pre };
   },
   emitMath(prop, args, pre) {
     this.needMath = true;

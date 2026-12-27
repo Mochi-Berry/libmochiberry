@@ -9,10 +9,12 @@ Object.assign(CGen.prototype, {
       case 'ExpressionStatement': return this.emitExprStatement(node);
       case 'VariableDeclaration': return this.emitVarDecl(node);
       case 'FunctionDeclaration': return [];
+      case 'ClassDeclaration': return [];
       case 'ReturnStatement': {
         if (node.argument) {
           const e = this.emitExpr(node.argument);
-          return ['    '.repeat(this.ind) + 'return ' + e.code + ';'];
+          const pre = (e.pre || []).map(p => '    '.repeat(this.ind) + p);
+          return [...pre, '    '.repeat(this.ind) + 'return ' + e.code + ';'];
         }
         return ['    '.repeat(this.ind) + 'return;'];
       }
@@ -189,6 +191,7 @@ Object.assign(CGen.prototype, {
       let type, init;
       if (d.init) {
         const e = this.emitExpr(d.init);
+        if (e.pre) for (const p of e.pre) out.push('    '.repeat(this.ind) + p);
         if (e.sym) { this.declare(name, e.sym); continue; }
         type = e.type;
         if (type === 'void') type = 'int';
@@ -210,6 +213,7 @@ Object.assign(CGen.prototype, {
     if (d.id.type === 'ObjectPattern') {
       if (!d.init) return out;
       const e = this.emitExpr(d.init);
+      if (e.pre) for (const p of e.pre) out.push('    '.repeat(this.ind) + p);
       if (isObj(e.type)) {
         for (const prop of d.id.properties) {
           if (prop.type !== 'Property') continue;
@@ -227,6 +231,7 @@ Object.assign(CGen.prototype, {
     } else if (d.id.type === 'ArrayPattern') {
       if (!d.init) return out;
       const e = this.emitExpr(d.init);
+      if (e.pre) for (const p of e.pre) out.push('    '.repeat(this.ind) + p);
       const arr = this.temp('arr');
       out.push('    '.repeat(this.ind) + `mochi_array *${arr} = ${e.code};`);
       d.id.elements.forEach((el, i) => {
