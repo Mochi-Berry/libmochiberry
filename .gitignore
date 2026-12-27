@@ -40,6 +40,10 @@ beasm/beasm
 # Node dependencies (keep tracked libmochiberry source layer)
 node_modules/*
 !node_modules/libmochiberry/
+!node_modules/mochicrypto/
+!node_modules/@mochi/
+!node_modules/@mochi/crypto/
+!node_modules/@mochi/mochicrypto/
 
 # Scratch one-off helpers & generated preludes (regenerable)
 scripts/_*.py

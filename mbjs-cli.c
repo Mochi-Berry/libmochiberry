@@ -50,6 +50,9 @@
 #if defined(MBJS_BUILD_MOCHINODE) && __has_include("mochinode_fused.h")
 #include "mochinode_fused.h"
 #endif
+#if defined(MBJS_BUILD_MOCHIOSSL)
+#include "mochiossil.h"
+#endif
 
 #ifdef MBJS_USE_MIMALLOC
 #include <mimalloc.h>
@@ -366,6 +369,12 @@ MBJSContext *MBJS_NewCustomContext(MBJSRuntime *rt)
     mbjs_init_module_sqlite(ctx, "mbjs:mochinode_sqlite");
     /* MBABI1 addon bridge (dinac-built .dll/.so) + global dynalib() backend. */
     mbjs_init_module_mochiaddon(ctx, "mbjs:mochinode_mochiaddon");
+#endif
+#if defined(MBJS_BUILD_MOCHIOSSL)
+    /* OpenSSL EVP crypto backend; mochicrypto is the same module (the
+       BCrypt original's name) so both shim names connect. */
+    mbjs_init_module_mochiossil(ctx, "mbjs:mochiossil");
+    mbjs_init_module_mochiossil(ctx, "mbjs:mochicrypto");
 #endif
 
     MBJSValue global = MBJS_GetGlobalObject(ctx);

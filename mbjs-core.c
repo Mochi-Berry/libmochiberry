@@ -854,6 +854,32 @@ void *mbjs_arena_malloc(MBJSRuntime *rt, size_t size)
     }
 }
 
+
+#if defined(__GLIBC__)
+/* Empty small-block arenas and large blocks are freed back to the
+   backing allocator, but glibc keeps those pages in its malloc arena
+   as free bins: heapSize drops, RSS does not ("arena tidak balik").
+   Automatic GC cannot fix this -- it may not even run, since the GC
+   threshold tracks the peak heap. So count what we hand back and,
+   every 8 MiB, ask glibc to trim its heap top back to the OS. The
+   threshold amortizes the trim cost over many arena frees; steady
+   churn reuses the bins and rarely accumulates 8 MiB of returns
+   without reallocating them first. Default allocator only: custom
+   MBJSMallocFunctions manage their own memory policy. */
+static void mbjs_arena_maybe_trim(MBJSRuntime *rt, size_t bytes)
+{
+    MBJSArenaState *s = &rt->arena_state;
+    s->bytes_returned_since_trim += bytes;
+    if (s->bytes_returned_since_trim >= 8 * 1024 * 1024 &&
+        rt->mf.mbjs_free == mbjs_def_free) {
+        s->bytes_returned_since_trim = 0;
+        malloc_trim(0);
+    }
+}
+#else
+#define mbjs_arena_maybe_trim(rt, bytes) ((void)0)
+#endif
+
 void mbjs_arena_free(MBJSRuntime *rt, void *ptr)
 {
     MBJSMallocBlockHeader *b;
@@ -866,7 +892,9 @@ void mbjs_arena_free(MBJSRuntime *rt, void *ptr)
         if (b == arena_zero_block(rt)) {
             /* nothing to do */
         } else {
+            size_t usable = rt->mf.mbjs_malloc_usable_size(b);
             rt->mf.mbjs_free(rt->malloc_state.opaque, b);
+            mbjs_arena_maybe_trim(rt, usable);
         }
     } else {
         unsigned int block_idx = b->u.block_idx;
@@ -885,6 +913,7 @@ void mbjs_arena_free(MBJSRuntime *rt, void *ptr)
             list_del(&ar->link);
             list_del(&ar->free_link);
             rt->mf.mbjs_free(rt->malloc_state.opaque, ar);
+            mbjs_arena_maybe_trim(rt, MBJS_ARENA_SIZE);
         }
     }
 }
@@ -1559,6 +1588,39 @@ const MBJSMallocFunctions def_malloc_funcs = {
     mbjs__malloc_usable_size
 };
 
+/* glibc malloc arena tuning for the default allocator.
+   Root cause of "RSS tidak balik": glibc dynamically raises the mmap
+   threshold (up to 32 MiB) and the trim threshold as mmap'd chunks are
+   freed. After the first large allocation cycle, big blocks (typed
+   arrays, strings, arena refills) stop being mmap'd and are carved
+   from the brk heap instead; freeing them only creates free bins
+   inside the arena, fragmented around live small blocks, so the pages
+   are never returned and RSS stays at the high-water mark even though
+   the engine heap is empty. Pinning both thresholds at the glibc
+   defaults via mallopt() disables the dynamic adjustment: blocks
+   >= 128 KiB stay mmap-backed and are munmap'd on free, and a free
+   heap top >= 128 KiB is trimmed back to the OS.
+   Only the default allocator is tuned (custom MBJSMallocFunctions via
+   MBJS_NewRuntime2 are untouched), explicit MALLOC_*_THRESHOLD_ env
+   settings win, and MBJS_MALLOC_ARENA_TUNE=0 opts out entirely. */
+static void mbjs_def_malloc_tune_once(void)
+{
+#if defined(__GLIBC__) && !defined(MBJS_SUNAT_GC)
+    static int done;
+    const char *opt_out;
+    if (done)
+        return;
+    done = 1;
+    opt_out = getenv("MBJS_MALLOC_ARENA_TUNE");
+    if (opt_out && opt_out[0] == '0' && opt_out[1] == '\0')
+        return;
+    if (!getenv("MALLOC_MMAP_THRESHOLD_"))
+        mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    if (!getenv("MALLOC_TRIM_THRESHOLD_"))
+        mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+#endif
+}
+
 MBJSRuntime *MBJS_NewRuntime(void)
 {
 #ifdef MBJS_SUNAT_GC
@@ -1582,6 +1644,7 @@ MBJSRuntime *MBJS_NewRuntime(void)
         return rt;
     }
 #else
+    mbjs_def_malloc_tune_once();
     return MBJS_NewRuntime2(&def_malloc_funcs, NULL);
 #endif
 }

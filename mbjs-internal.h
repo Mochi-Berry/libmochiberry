@@ -270,6 +270,9 @@ typedef struct MBJSArena {
 typedef struct MBJSArenaState {
     struct list_head arena_list[MBJS_ARENA_BLOCK_SIZE_COUNT];
     struct list_head free_arena_list[MBJS_ARENA_BLOCK_SIZE_COUNT];
+    /* bytes handed back to the backing allocator since the last
+       malloc_trim (see mbjs_arena_maybe_trim) */
+    size_t bytes_returned_since_trim;
     _Alignas(MBJS_ARENA_ALIGN) uint8_t zero_size_block[sizeof(MBJSMallocBlockHeader)];
 } MBJSArenaState;
 

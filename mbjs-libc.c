@@ -149,6 +149,10 @@ typedef struct {
     struct list_head link;
     int64_t timer_id;
     uint8_t repeats:1;
+    /* Node Timeout ref/unref: a refed timer keeps the event loop alive,
+       an unrefed one still fires while the loop is alive for other
+       reasons but never keeps the process alive on its own. */
+    uint8_t refed:1;
     int64_t timeout;
     int64_t delay;
     MBJSValue func;
@@ -217,6 +221,7 @@ typedef struct MBJSThreadState {
     void *recv_pipe;
 #endif // USE_WORKER
     MBJSClassID std_file_class_id;
+    MBJSClassID timer_class_id;
     MBJSClassID worker_class_id;
     MBJSClassID shadow_realm_class_id;
 } MBJSThreadState;
@@ -1906,10 +1911,25 @@ static MBJSValue mbjs_std_getenviron(MBJSContext *ctx, MBJSValueConst this_val,
     return MBJS_EXCEPTION;
 }
 
+/* Explicit GC (std.gc/os.gc): after collecting, hand the freed top of
+   the glibc heap back to the OS. Without this the small-block arenas
+   and large blocks freed by the GC stay in the malloc arena as free
+   bins and RSS never drops, even though heapSize does. malloc_trim is
+   glibc-only; other allocators/platforms keep their own policy. Only
+   explicit GC trims: automatic GC runs on the allocation hot path and
+   trimming there would just fault the pages back in on regrowth. */
+static void mbjs_gc_and_trim(MBJSContext *ctx)
+{
+    MBJS_RunGC(MBJS_GetRuntime(ctx));
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
 static MBJSValue mbjs_std_gc(MBJSContext *ctx, MBJSValueConst this_val,
                          int argc, MBJSValueConst *argv)
 {
-    MBJS_RunGC(MBJS_GetRuntime(ctx));
+    mbjs_gc_and_trim(ctx);
     return MBJS_UNDEFINED;
 }
 
@@ -3364,12 +3384,30 @@ static MBJSValue mbjs_os_memoryInfo(MBJSContext *ctx, MBJSValueConst this_val,
         struct rusage ru;
         if (getrusage(RUSAGE_SELF, &ru) == 0) {
 #if defined(__APPLE__)
-            int64_t rss = (int64_t)ru.ru_maxrss;
+            int64_t peak = (int64_t)ru.ru_maxrss;
 #else
-            int64_t rss = (int64_t)ru.ru_maxrss * 1024;
+            int64_t peak = (int64_t)ru.ru_maxrss * 1024;
+#endif
+            int64_t rss = peak;
+#if defined(__linux__)
+            /* ru_maxrss is the peak, not current RSS: reporting it as
+               "rss" made freed memory look like it never came back.
+               Read the live resident set from /proc/self/statm. */
+            {
+                FILE *f = fopen("/proc/self/statm", "r");
+                if (f) {
+                    long total_pages = 0, resident_pages = 0;
+                    if (fscanf(f, "%ld %ld", &total_pages,
+                               &resident_pages) == 2 &&
+                        resident_pages > 0)
+                        rss = (int64_t)resident_pages *
+                              (int64_t)sysconf(_SC_PAGESIZE);
+                    fclose(f);
+                }
+            }
 #endif
             MBJS_DefinePropertyValueStr(ctx, obj, "rss", MBJS_NewInt64(ctx, rss), MBJS_PROP_C_W_E);
-            MBJS_DefinePropertyValueStr(ctx, obj, "peakRss", MBJS_NewInt64(ctx, rss), MBJS_PROP_C_W_E);
+            MBJS_DefinePropertyValueStr(ctx, obj, "peakRss", MBJS_NewInt64(ctx, peak), MBJS_PROP_C_W_E);
         }
     }
 #endif
@@ -3387,7 +3425,7 @@ static MBJSValue mbjs_os_memoryInfo(MBJSContext *ctx, MBJSValueConst this_val,
 static MBJSValue mbjs_os_gc(MBJSContext *ctx, MBJSValueConst this_val,
                             int argc, MBJSValueConst *argv)
 {
-    MBJS_RunGC(MBJS_GetRuntime(ctx));
+    mbjs_gc_and_trim(ctx);
     return MBJS_UNDEFINED;
 }
 
@@ -3405,6 +3443,108 @@ static MBJSValue mbjs_os_setGCThreshold(MBJSContext *ctx, MBJSValueConst this_va
 static uint64_t mbjs__hrtime_ms(void)
 {
     return mbjs__hrtime_ns() / (1000 * 1000);
+}
+
+/* Node-style Timeout handle returned by os.setTimeout/os.setInterval.
+   The opaque carries the timer id plus the refed flag as last set from
+   JS, so hasRef() keeps reporting it after the timer fired or was
+   cleared (Node semantics); the live MBJSOSTimer carries its own copy
+   for event-loop liveness. The two are only mutated together, here. */
+typedef struct {
+    int64_t timer_id;
+    uint8_t refed;
+} MBJSOSTimerHandle;
+
+static MBJSOSTimer *find_timer_by_id(MBJSThreadState *ts, int64_t timer_id);
+
+static void mbjs_timer_finalizer(MBJSRuntime *rt, MBJSValueConst val)
+{
+    MBJSThreadState *ts = mbjs_get_thread_state(rt);
+    MBJSOSTimerHandle *h = ts ? MBJS_GetOpaque(val, ts->timer_class_id) : NULL;
+    if (h)
+        mbjs_free_rt(rt, h);
+}
+
+static MBJSClassDef mbjs_timer_class = {
+    "Timeout",
+    .finalizer = mbjs_timer_finalizer,
+};
+
+/* magic: 0=ref 1=unref 2=hasRef 3=refresh 4=valueOf/[Symbol.toPrimitive]
+   5=toString */
+static MBJSValue mbjs_timer_method(MBJSContext *ctx, MBJSValueConst this_val,
+                                   int argc, MBJSValueConst *argv, int magic)
+{
+    MBJSRuntime *rt = MBJS_GetRuntime(ctx);
+    MBJSThreadState *ts = mbjs_get_thread_state(rt);
+    MBJSOSTimerHandle *h = ts ? MBJS_GetOpaque(this_val, ts->timer_class_id)
+                              : NULL;
+    MBJSOSTimer *th;
+    if (!h)
+        return MBJS_ThrowTypeError(ctx, "not a Timeout");
+    th = find_timer_by_id(ts, h->timer_id);
+    switch (magic) {
+    case 0: /* ref */
+    case 1: /* unref */
+        h->refed = (magic == 0);
+        if (th)
+            th->refed = h->refed;
+        return MBJS_DupValue(ctx, this_val);
+    case 2: /* hasRef */
+        return MBJS_NewBool(ctx, h->refed);
+    case 3: /* refresh: reschedule from now; no-op once fired/cleared */
+        if (th)
+            th->timeout = mbjs__hrtime_ms() + th->delay;
+        return MBJS_DupValue(ctx, this_val);
+    case 5: { /* toString */
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%" PRId64, h->timer_id);
+        return MBJS_NewString(ctx, buf);
+    }
+    default: /* valueOf / [Symbol.toPrimitive]: numeric timer id, so
+                +timer, String(timer) and clearTimeout(timer) keep
+                working like the old numeric handle */
+        return MBJS_NewInt64(ctx, h->timer_id);
+    }
+}
+
+static const MBJSCFunctionListEntry mbjs_timer_proto_funcs[] = {
+    MBJS_CFUNC_MAGIC_DEF("ref", 0, mbjs_timer_method, 0),
+    MBJS_CFUNC_MAGIC_DEF("unref", 0, mbjs_timer_method, 1),
+    MBJS_CFUNC_MAGIC_DEF("hasRef", 0, mbjs_timer_method, 2),
+    MBJS_CFUNC_MAGIC_DEF("refresh", 0, mbjs_timer_method, 3),
+    MBJS_CFUNC_MAGIC_DEF("valueOf", 0, mbjs_timer_method, 4),
+    MBJS_CFUNC_MAGIC_DEF("toString", 0, mbjs_timer_method, 5),
+};
+
+static MBJSValue mbjs_new_timer_handle(MBJSContext *ctx, int64_t timer_id)
+{
+    MBJSThreadState *ts = mbjs_get_thread_state(MBJS_GetRuntime(ctx));
+    MBJSOSTimerHandle *h;
+    MBJSValue obj = MBJS_NewObjectClass(ctx, ts->timer_class_id);
+    if (MBJS_IsException(obj))
+        return obj;
+    h = mbjs_mallocz(ctx, sizeof(*h));
+    if (!h) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
+    h->timer_id = timer_id;
+    h->refed = 1;
+    MBJS_SetOpaque(obj, h);
+    return obj;
+}
+
+/* true while at least one pending timer is refed (keeps loop alive) */
+static bool mbjs_os_has_refed_timers(MBJSThreadState *ts)
+{
+    struct list_head *el;
+    list_for_each(el, &ts->os_timers) {
+        MBJSOSTimer *th = list_entry(el, MBJSOSTimer, link);
+        if (th->refed)
+            return true;
+    }
+    return false;
 }
 
 static void free_timer(MBJSRuntime *rt, MBJSOSTimer *th)
@@ -3440,6 +3580,9 @@ static MBJSValue mbjs_os_setTimeout(MBJSContext *ctx, MBJSValueConst this_val,
     th = mbjs_mallocz(ctx, sizeof(*th));
     if (!th)
         return MBJS_EXCEPTION;
+    init_list_head(&th->link); /* free_timer() list_del()s even on the
+                                  OOM path below, before list_add_tail */
+    th->refed = 1;
     th->timer_id = ts->next_timer_id++;
     if (ts->next_timer_id > MAX_SAFE_INTEGER)
         ts->next_timer_id = 1;
@@ -3460,10 +3603,15 @@ static MBJSValue mbjs_os_setTimeout(MBJSContext *ctx, MBJSValueConst this_val,
             th->args[i] = MBJS_DupValue(ctx, argv[i + 2]);
     }
     list_add_tail(&th->link, &ts->os_timers);
-    return MBJS_NewInt64(ctx, th->timer_id);
+    {
+        MBJSValue handle = mbjs_new_timer_handle(ctx, th->timer_id);
+        if (MBJS_IsException(handle))
+            free_timer(rt, th);
+        return handle;
+    }
 }
 
-static MBJSOSTimer *find_timer_by_id(MBJSThreadState *ts, int timer_id)
+static MBJSOSTimer *find_timer_by_id(MBJSThreadState *ts, int64_t timer_id)
 {
     struct list_head *el;
     if (timer_id <= 0)
@@ -3482,10 +3630,19 @@ static MBJSValue mbjs_os_clearTimeout(MBJSContext *ctx, MBJSValueConst this_val,
     MBJSRuntime *rt = MBJS_GetRuntime(ctx);
     MBJSThreadState *ts = mbjs_get_thread_state(rt);
     MBJSOSTimer *th;
+    MBJSOSTimerHandle *h;
     int64_t timer_id;
 
-    if (MBJS_ToInt64(ctx, &timer_id, argv[0]))
-        return MBJS_EXCEPTION;
+    if (argc < 1 || MBJS_IsUndefined(argv[0]) || MBJS_IsNull(argv[0]))
+        return MBJS_UNDEFINED;
+    h = MBJS_GetOpaque(argv[0], ts->timer_class_id);
+    if (h) {
+        timer_id = h->timer_id;
+    } else if (MBJS_ToInt64(ctx, &timer_id, argv[0])) {
+        /* non-numeric handle: Node clearTimeout ignores it */
+        MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+        return MBJS_UNDEFINED;
+    }
     th = find_timer_by_id(ts, timer_id);
     if (!th)
         return MBJS_UNDEFINED;
@@ -3516,6 +3673,8 @@ static MBJSValue mbjs_os_sleepAsync(MBJSContext *ctx, MBJSValueConst this_val,
         MBJS_FreeValue(ctx, resolving_funcs[1]);
         return MBJS_EXCEPTION;
     }
+    init_list_head(&th->link);
+    th->refed = 1;
     th->timer_id = -1;
     th->timeout = mbjs__hrtime_ms() + delay;
     th->func = MBJS_DupValue(ctx, resolving_funcs[0]);
@@ -3757,9 +3916,14 @@ static int mbjs_os_poll_internal(MBJSContext *ctx, int timeout_ms, int flags)
             return -1;
         if (min_delay == 0)
             return 0; // expired timer
-        if (min_delay < 0)
-            if (list_empty(&ts->os_rw_handlers) && list_empty(&ts->port_list))
-                return -1; /* no more events */
+        /* Only refed timers keep the loop alive (Node unref semantics):
+           pending unrefed timers alone mean no more events, even though
+           min_delay > 0. While other handles keep the loop alive the
+           poll below still wakes at min_delay, so unrefed timers fire
+           on time. */
+        if (!mbjs_os_has_refed_timers(ts) &&
+            list_empty(&ts->os_rw_handlers) && list_empty(&ts->port_list))
+            return -1; /* no more events */
     }
 
     count = 0;
@@ -3864,9 +4028,14 @@ static int mbjs_os_poll_internal(MBJSContext *ctx, int timeout_ms, int flags)
             return -1;
         if (min_delay == 0)
             return 0; // expired timer
-        if (min_delay < 0)
-            if (list_empty(&ts->os_rw_handlers) && list_empty(&ts->port_list))
-                return -1; /* no more events */
+        /* Only refed timers keep the loop alive (Node unref semantics):
+           pending unrefed timers alone mean no more events, even though
+           min_delay > 0. While other handles keep the loop alive the
+           poll below still wakes at min_delay, so unrefed timers fire
+           on time. */
+        if (!mbjs_os_has_refed_timers(ts) &&
+            list_empty(&ts->os_rw_handlers) && list_empty(&ts->port_list))
+            return -1; /* no more events */
     }
 
     nfds = 0;
@@ -5671,6 +5840,38 @@ static int mbjs_os_init(MBJSContext *ctx, MBJSModuleDef *m)
 
     ts->can_js_os_poll = true;
 
+    /* Timeout handle class (os.setTimeout/os.setInterval return value) */
+    MBJS_NewClassID(rt, &ts->timer_class_id);
+    MBJS_NewClass(rt, ts->timer_class_id, &mbjs_timer_class);
+    {
+        MBJSValue proto = MBJS_NewObject(ctx);
+        MBJSValue global_obj, symbol_ctor, to_prim;
+        MBJS_SetPropertyFunctionList(ctx, proto, mbjs_timer_proto_funcs,
+                                     countof(mbjs_timer_proto_funcs));
+        /* [Symbol.toPrimitive] -> numeric id (Node Timeout behaviour);
+           the atom is not public, resolve it through the global Symbol */
+        global_obj = MBJS_GetGlobalObject(ctx);
+        symbol_ctor = MBJS_GetPropertyStr(ctx, global_obj, "Symbol");
+        to_prim = MBJS_GetPropertyStr(ctx, symbol_ctor, "toPrimitive");
+        if (!MBJS_IsException(to_prim)) {
+            MBJSAtom atom = MBJS_ValueToAtom(ctx, to_prim);
+            if (atom != MBJS_ATOM_NULL) {
+                MBJS_DefinePropertyValue(ctx, proto, atom,
+                    MBJS_NewCFunctionMagic(ctx, mbjs_timer_method,
+                                           "[Symbol.toPrimitive]", 1,
+                                           MBJS_CFUNC_generic_magic, 4),
+                    MBJS_PROP_CONFIGURABLE | MBJS_PROP_WRITABLE);
+                MBJS_FreeAtom(ctx, atom);
+            }
+        } else {
+            MBJS_FreeValue(ctx, MBJS_GetException(ctx));
+        }
+        MBJS_FreeValue(ctx, to_prim);
+        MBJS_FreeValue(ctx, symbol_ctor);
+        MBJS_FreeValue(ctx, global_obj);
+        MBJS_SetClassProto(ctx, ts->timer_class_id, proto);
+    }
+
 #ifdef USE_WORKER
     {
         MBJSValue proto, obj;
@@ -6958,8 +7159,9 @@ int mbjs_std_loop_once(MBJSContext *ctx)
     if (min_delay == 0)
         return 0; /* timer ready to fire immediately */
 
-    if (min_delay > 0)
-        return min_delay; /* next timer delay in ms */
+    if (min_delay > 0 && mbjs_os_has_refed_timers(ts))
+        return min_delay; /* next refed timer delay in ms; unrefed-only
+                             timers do not keep the embedder loop alive */
 
     if (MBJS_IsAtomicsWaitAsyncPending(rt))
         return 1; /* poll again for waitAsync completion */
@@ -7010,8 +7212,19 @@ MBJSValue mbjs_std_await(MBJSContext *ctx, MBJSValue obj)
                     struct timespec ts_sleep = { 0, 1000000 };
                     nanosleep(&ts_sleep, NULL);
 #endif
-                } else if (ts->can_js_os_poll)
-                    mbjs_os_poll(ctx);
+                } else if (ts->can_js_os_poll) {
+                    if (mbjs_os_poll(ctx) < 0) {
+                        /* no refed events left (e.g. the promise only
+                           waits on an unrefed timer): poll returns at
+                           once, so sleep instead of busy-spinning */
+#if defined(_WIN32)
+                        Sleep(1);
+#else
+                        struct timespec ts_sleep = { 0, 1000000 };
+                        nanosleep(&ts_sleep, NULL);
+#endif
+                    }
+                }
             }
         } else {
             /* not a promise */

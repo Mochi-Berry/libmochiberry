@@ -399,6 +399,26 @@ elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/libmochiberry/mochinode
     message(STATUS "mochiberry: fused libmochiberry bridges not present; "
                    "the engine builds without them")
 endif()
+# mochiossil: OpenSSL EVP crypto fused into the engine (mbjs:mochiossil /
+# mbjs:mochicrypto), only when OpenSSL is found; otherwise the engine builds
+# exactly as before and the JS shim reports native unavailable.
+option(MBJS_WITH_MOCHIOSSL "Fuse mochiossil OpenSSL crypto into the engine" ON)
+if(MBJS_WITH_MOCHIOSSL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/mochiossil/mochi_modules/src/mochiossil.c")
+    find_package(OpenSSL QUIET)
+    if(OPENSSL_FOUND)
+        list(APPEND mbjs_sources mochi_modules/mochiossil/mochi_modules/src/mochiossil.c)
+        list(APPEND mbjs_defines MBJS_BUILD_MOCHIOSSL)
+        list(APPEND mbjs_libs OpenSSL::Crypto)
+        include_directories(mochi_modules/mochiossil/mochi_modules/include)
+        set_source_files_properties(
+            mochi_modules/mochiossil/mochi_modules/src/mochiossil.c
+            PROPERTIES COMPILE_DEFINITIONS "MBJS_RUNTIME_EMBEDDED"
+                       INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/libmochiberry/mochinode;${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/mochiossil/mochi_modules/include")
+        message(STATUS "mochiberry: fusing mochiossil OpenSSL crypto (${OPENSSL_VERSION})")
+    else()
+        message(STATUS "mochiberry: OpenSSL not found; building without mochiossil crypto")
+    endif()
+endif()
 list(APPEND mbjs_defines _GNU_SOURCE)
 if(WIN32)
     # NB: Windows 7 is EOL and we are only supporting in so far as it doesn't interfere with progress.

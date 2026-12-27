@@ -199,6 +199,14 @@ MOCHINODE_LIBS = $(if $(filter Windows_NT,$(OS)),-lws2_32)
 MBJS_ENGINE_SRC += $(MOCHINODE_SRC)
 endif
 
+# mochiossil OpenSSL crypto, fused only when libcrypto is discoverable.
+MOCHIOSSL_SRC = mochi_modules/mochiossil/mochi_modules/src/mochiossil.c
+ifeq ($(shell pkg-config --exists libcrypto 2>/dev/null && echo yes),yes)
+MOCHINODE_DEFS += -DMBJS_BUILD_MOCHIOSSL -DMBJS_RUNTIME_EMBEDDED -Imochi_modules/libmochiberry/mochinode -Imochi_modules/mochiossil/mochi_modules/include $(shell pkg-config --cflags libcrypto)
+MOCHINODE_LIBS += $(shell pkg-config --libs libcrypto)
+MBJS_ENGINE_SRC += $(MOCHIOSSL_SRC)
+endif
+
 # Native modules (mochinode_dynalib.dll and other plugins) resolve MBJS_*
 # symbols from the host image; PE needs -Wl,--export-all-symbols to mirror
 # CMake's WINDOWS_EXPORT_ALL_SYMBOLS on mbjs_exe.

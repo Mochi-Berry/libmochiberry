@@ -369,6 +369,9 @@ typedef struct MBJSArena {
 typedef struct MBJSArenaState {
     struct list_head arena_list[MBJS_ARENA_BLOCK_SIZE_COUNT];
     struct list_head free_arena_list[MBJS_ARENA_BLOCK_SIZE_COUNT];
+    /* bytes handed back to the backing allocator since the last
+       malloc_trim (see mbjs_arena_maybe_trim) */
+    size_t bytes_returned_since_trim;
     _Alignas(MBJS_ARENA_ALIGN) uint8_t zero_size_block[sizeof(MBJSMallocBlockHeader)];
 } MBJSArenaState;
 
@@ -2056,7 +2059,34 @@ static void *mbjs_arena_malloc(MBJSRuntime *rt, size_t size)
     }
 }
 
-static void mbjs_arena_free(MBJSRuntime *rt, void *ptr)
+static void mbjs_def_free(void *opaque, void *ptr);
+
+#if defined(__GLIBC__)
+/* Empty small-block arenas and large blocks are freed back to the
+   backing allocator, but glibc keeps those pages in its malloc arena
+   as free bins: heapSize drops, RSS does not ("arena tidak balik").
+   Automatic GC cannot fix this -- it may not even run, since the GC
+   threshold tracks the peak heap. So count what we hand back and,
+   every 8 MiB, ask glibc to trim its heap top back to the OS. The
+   threshold amortizes the trim cost over many arena frees; steady
+   churn reuses the bins and rarely accumulates 8 MiB of returns
+   without reallocating them first. Default allocator only: custom
+   MBJSMallocFunctions manage their own memory policy. */
+static void mbjs_arena_maybe_trim(MBJSRuntime *rt, size_t bytes)
+{
+    MBJSArenaState *s = &rt->arena_state;
+    s->bytes_returned_since_trim += bytes;
+    if (s->bytes_returned_since_trim >= 8 * 1024 * 1024 &&
+        rt->mf.mbjs_free == mbjs_def_free) {
+        s->bytes_returned_since_trim = 0;
+        malloc_trim(0);
+    }
+}
+#else
+#define mbjs_arena_maybe_trim(rt, bytes) ((void)0)
+#endif
+
+void mbjs_arena_free(MBJSRuntime *rt, void *ptr)
 {
     MBJSMallocBlockHeader *b;
 
@@ -2068,7 +2098,9 @@ static void mbjs_arena_free(MBJSRuntime *rt, void *ptr)
         if (b == arena_zero_block(rt)) {
             /* nothing to do */
         } else {
+            size_t usable = rt->mf.mbjs_malloc_usable_size(b);
             rt->mf.mbjs_free(rt->malloc_state.opaque, b);
+            mbjs_arena_maybe_trim(rt, usable);
         }
     } else {
         unsigned int block_idx = b->u.block_idx;
@@ -2087,6 +2119,7 @@ static void mbjs_arena_free(MBJSRuntime *rt, void *ptr)
             list_del(&ar->link);
             list_del(&ar->free_link);
             rt->mf.mbjs_free(rt->malloc_state.opaque, ar);
+            mbjs_arena_maybe_trim(rt, MBJS_ARENA_SIZE);
         }
     }
 }
@@ -2871,6 +2904,39 @@ static const MBJSMallocFunctions def_malloc_funcs = {
     mbjs__malloc_usable_size
 };
 
+/* glibc malloc arena tuning for the default allocator.
+   Root cause of "RSS tidak balik": glibc dynamically raises the mmap
+   threshold (up to 32 MiB) and the trim threshold as mmap'd chunks are
+   freed. After the first large allocation cycle, big blocks (typed
+   arrays, strings, arena refills) stop being mmap'd and are carved
+   from the brk heap instead; freeing them only creates free bins
+   inside the arena, fragmented around live small blocks, so the pages
+   are never returned and RSS stays at the high-water mark even though
+   the engine heap is empty. Pinning both thresholds at the glibc
+   defaults via mallopt() disables the dynamic adjustment: blocks
+   >= 128 KiB stay mmap-backed and are munmap'd on free, and a free
+   heap top >= 128 KiB is trimmed back to the OS.
+   Only the default allocator is tuned (custom MBJSMallocFunctions via
+   MBJS_NewRuntime2 are untouched), explicit MALLOC_*_THRESHOLD_ env
+   settings win, and MBJS_MALLOC_ARENA_TUNE=0 opts out entirely. */
+static void mbjs_def_malloc_tune_once(void)
+{
+#if defined(__GLIBC__) && !defined(MBJS_SUNAT_GC)
+    static int done;
+    const char *opt_out;
+    if (done)
+        return;
+    done = 1;
+    opt_out = getenv("MBJS_MALLOC_ARENA_TUNE");
+    if (opt_out && opt_out[0] == '0' && opt_out[1] == '\0')
+        return;
+    if (!getenv("MALLOC_MMAP_THRESHOLD_"))
+        mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    if (!getenv("MALLOC_TRIM_THRESHOLD_"))
+        mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+#endif
+}
+
 MBJSRuntime *MBJS_NewRuntime(void)
 {
 #ifdef MBJS_SUNAT_GC
@@ -2894,6 +2960,7 @@ MBJSRuntime *MBJS_NewRuntime(void)
         return rt;
     }
 #else
+    mbjs_def_malloc_tune_once();
     return MBJS_NewRuntime2(&def_malloc_funcs, NULL);
 #endif
 }
@@ -19228,11 +19295,11 @@ static MBJSValue mbjs_call_c_function(MBJSContext *ctx, MBJSValueConst func_obj,
             not_a_constructor:
                 ret_val = MBJS_ThrowTypeError(ctx, "must be called with new");
                 break;
-            } else {
+            } else if (p->u.cfunc.magic != 77) {
                 this_obj = MBJS_UNDEFINED;
             }
         }
-        /* here this_obj is new_target */
+        /* here this_obj is new_target (or legacy this for magic 77) */
         /* fall thru */
     case MBJS_CFUNC_generic:
         ret_val = func.generic(ctx, this_obj, argc, arg_buf);
@@ -48490,7 +48557,27 @@ static MBJSValue mbjs_array_join(MBJSContext *ctx, MBJSValueConst this_val,
             goto fail;
         if (!MBJS_IsNull(el) && !MBJS_IsUndefined(el)) {
             if (toLocaleString) {
-                el = MBJS_ToLocaleStringFree(ctx, el);
+                MBJSValue method = MBJS_GetPropertyStr(ctx, el,
+                                                      "toLocaleString");
+                if (MBJS_IsException(method)) {
+                    MBJS_FreeValue(ctx, el);
+                    goto fail;
+                }
+                if (!MBJS_IsFunction(ctx, method)) {
+                    MBJS_FreeValue(ctx, method);
+                    MBJS_FreeValue(ctx, el);
+                    MBJS_ThrowTypeError(ctx,
+                        "toLocaleString is not a function");
+                    goto fail;
+                }
+                {
+                    MBJSValue args[2];
+                    args[0] = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+                    args[1] = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+                    el = MBJS_CallFree(ctx, method, el, 2, args);
+                }
+                if (MBJS_IsException(el))
+                    goto fail;
             }
             if (string_buffer_concat_value_free(b, el))
                 goto fail;
@@ -51279,12 +51366,58 @@ static MBJSValue mbjs_number_toPrecision(MBJSContext *ctx, MBJSValueConst this_v
     return mbjs_dtoa2(ctx, d, 10, p, MBJS_DTOA_FORMAT_FIXED);
 }
 
+
+static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
+                                        MBJSValueConst new_target,
+                                        int argc, MBJSValueConst *argv);
+static MBJSValue intl_collator_ctor(MBJSContext *ctx,
+                                    MBJSValueConst new_target,
+                                    int argc, MBJSValueConst *argv);
+
+/* Number/BigInt toLocaleString: delegate to the intrinsic
+   Intl.NumberFormat constructor directly (taint-proof). */
+static MBJSValue mbjs_intl_number_format_value(MBJSContext *ctx,
+                                               MBJSValueConst value,
+                                               int argc,
+                                               MBJSValueConst *argv)
+{
+    MBJSValue inst, fmt, ret;
+    MBJSValue args[2];
+    args[0] = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    args[1] = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    inst = intl_numberformat_ctor(ctx, MBJS_UNDEFINED, 2, args);
+    if (MBJS_IsException(inst))
+        return inst;
+    fmt = MBJS_GetPropertyStr(ctx, inst, "format");
+    if (MBJS_IsException(fmt)) {
+        MBJS_FreeValue(ctx, inst);
+        return fmt;
+    }
+    ret = MBJS_Call(ctx, fmt, inst, 1, &value);
+    MBJS_FreeValue(ctx, fmt);
+    MBJS_FreeValue(ctx, inst);
+    return ret;
+}
+
+static MBJSValue mbjs_number_toLocaleString(MBJSContext *ctx,
+                                            MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv)
+{
+    MBJSValue val = mbjs_thisNumberValue(ctx, this_val);
+    MBJSValue ret;
+    if (MBJS_IsException(val))
+        return val;
+    ret = mbjs_intl_number_format_value(ctx, val, argc, argv);
+    MBJS_FreeValue(ctx, val);
+    return ret;
+}
+
 static const MBJSCFunctionListEntry mbjs_number_proto_funcs[] = {
     MBJS_CFUNC_DEF("toExponential", 1, mbjs_number_toExponential ),
     MBJS_CFUNC_DEF("toFixed", 1, mbjs_number_toFixed ),
     MBJS_CFUNC_DEF("toPrecision", 1, mbjs_number_toPrecision ),
     MBJS_CFUNC_MAGIC_DEF("toString", 1, mbjs_number_toString, 0 ),
-    MBJS_CFUNC_MAGIC_DEF("toLocaleString", 0, mbjs_number_toString, 1 ),
+    MBJS_CFUNC_DEF("toLocaleString", 0, mbjs_number_toLocaleString ),
     MBJS_CFUNC_DEF("valueOf", 0, mbjs_number_valueOf ),
 };
 
@@ -52782,84 +52915,136 @@ static int to_utf32_buf(MBJSContext *ctx, MBJSString *p, uint32_t **pbuf)
 static MBJSValue mbjs_string_localeCompare(MBJSContext *ctx, MBJSValueConst this_val,
                                        int argc, MBJSValueConst *argv)
 {
-    int i, n, an, bn, cmp;
-    uint32_t *as, *bs, *ts;
-    MBJSValue a, b, ret;
-
-    ret = MBJS_EXCEPTION;
-    as = NULL;
-    bs = NULL;
+    MBJSValue a, b, inst, cmpfn, ret;
+    MBJSValue args[2], cargs[2];
 
     a = MBJS_ToStringCheckObject(ctx, this_val);
     if (MBJS_IsException(a))
         return MBJS_EXCEPTION;
-
-    b = MBJS_ToString(ctx, argv[0]);
-    if (MBJS_IsException(b))
-        goto exception;
-
-    an = to_utf32_buf(ctx, MBJS_VALUE_GET_STRING(a), &as);
-    if (an == -1)
-        goto exception;
-
-    bn = to_utf32_buf(ctx, MBJS_VALUE_GET_STRING(b), &bs);
-    if (bn == -1)
-        goto exception;
-
-    // TODO(bnoordhuis) skip normalization when input is latin1
-    an = unicode_normalize(&ts, as, an, UNICODE_NFC, ctx,
-                           (DynBufReallocFunc *)mbjs_realloc);
-    if (an == -1)
-        goto exception;
-    mbjs_free(ctx, as);
-    as = ts;
-
-    // TODO(bnoordhuis) skip normalization when input is latin1
-    bn = unicode_normalize(&ts, bs, bn, UNICODE_NFC, ctx,
-                           (DynBufReallocFunc *)mbjs_realloc);
-    if (bn == -1)
-        goto exception;
-    mbjs_free(ctx, bs);
-    bs = ts;
-
-    n = min_int(an, bn);
-    for (i = 0; i < n; i++)
-        if (as[i] != bs[i])
-            break;
-    if (i < n)
-        cmp = compare_u32(as[i], bs[i]);
-    else
-        cmp = compare_u32(an, bn);
-    ret = mbjs_int32(cmp);
-
-exception:
+    b = MBJS_ToString(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (MBJS_IsException(b)) {
+        MBJS_FreeValue(ctx, a);
+        return MBJS_EXCEPTION;
+    }
+    args[0] = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+    args[1] = argc > 2 ? argv[2] : MBJS_UNDEFINED;
+    inst = intl_collator_ctor(ctx, MBJS_UNDEFINED, 2, args);
+    if (MBJS_IsException(inst)) {
+        MBJS_FreeValue(ctx, a);
+        MBJS_FreeValue(ctx, b);
+        return inst;
+    }
+    cmpfn = MBJS_GetPropertyStr(ctx, inst, "compare");
+    if (MBJS_IsException(cmpfn)) {
+        MBJS_FreeValue(ctx, inst);
+        MBJS_FreeValue(ctx, a);
+        MBJS_FreeValue(ctx, b);
+        return cmpfn;
+    }
+    cargs[0] = a;
+    cargs[1] = b;
+    ret = MBJS_Call(ctx, cmpfn, inst, 2, cargs);
+    MBJS_FreeValue(ctx, cmpfn);
+    MBJS_FreeValue(ctx, inst);
     MBJS_FreeValue(ctx, a);
     MBJS_FreeValue(ctx, b);
-    mbjs_free(ctx, as);
-    mbjs_free(ctx, bs);
     return ret;
 }
 
 static MBJSValue mbjs_string_toLowerCase(MBJSContext *ctx, MBJSValueConst this_val,
-                                     int argc, MBJSValueConst *argv, int to_lower)
+                                     int argc, MBJSValueConst *argv, int magic)
 {
     MBJSValue val;
     StringBuffer b_s, *b = &b_s;
     MBJSString *p;
     int i, c, j, l;
+    int to_lower = magic & 1;
+    int is_locale = magic & 2;
+    int lang = 0; /* 1 tr/az, 2 lt */
     uint32_t res[LRE_CC_RES_LEN_MAX];
 
     val = MBJS_ToStringCheckObject(ctx, this_val);
     if (MBJS_IsException(val))
         return val;
+    if (is_locale && argc > 0 && !MBJS_IsUndefined(argv[0])) {
+        /* validate all locale identifiers via Intl.getCanonicalLocales */
+        MBJSValue global = MBJS_GetGlobalObject(ctx);
+        MBJSValue intl = MBJS_GetPropertyStr(ctx, global, "Intl");
+        MBJSValue fn, list, first;
+        MBJS_FreeValue(ctx, global);
+        if (MBJS_IsException(intl)) {
+            MBJS_FreeValue(ctx, val);
+            return intl;
+        }
+        fn = MBJS_GetPropertyStr(ctx, intl, "getCanonicalLocales");
+        if (MBJS_IsException(fn)) {
+            MBJS_FreeValue(ctx, intl);
+            MBJS_FreeValue(ctx, val);
+            return fn;
+        }
+        list = MBJS_Call(ctx, fn, intl, 1, argv);
+        MBJS_FreeValue(ctx, fn);
+        MBJS_FreeValue(ctx, intl);
+        if (MBJS_IsException(list)) {
+            MBJS_FreeValue(ctx, val);
+            return list;
+        }
+        first = MBJS_GetPropertyUint32(ctx, list, 0);
+        MBJS_FreeValue(ctx, list);
+        if (!MBJS_IsException(first) && MBJS_IsString(first)) {
+            const char *ls = MBJS_ToCString(ctx, first);
+            if (ls) {
+                if ((!strncmp(ls, "tr", 2) || !strncmp(ls, "az", 2)) &&
+                    (ls[2] == '\0' || ls[2] == '-'))
+                    lang = 1;
+                else if (!strncmp(ls, "lt", 2) &&
+                         (ls[2] == '\0' || ls[2] == '-'))
+                    lang = 2;
+                MBJS_FreeCString(ctx, ls);
+            }
+        }
+        MBJS_FreeValue(ctx, first);
+    }
     p = MBJS_VALUE_GET_STRING(val);
     if (p->len == 0)
         return val;
     if (string_buffer_init(ctx, b, p->len))
         goto fail;
     for(i = 0; i < p->len;) {
+        int peek_i = i, peek = 0, peek2_i, peek2 = 0;
         c = string_getc(p, &i);
-        if (c == 0x3a3 && to_lower && test_final_sigma(p, i - 1)) {
+        peek_i = i;
+        if (peek_i < p->len)
+            peek = string_getc(p, &peek_i);
+        peek2_i = peek_i;
+        if (peek2_i < p->len)
+            peek2 = string_getc(p, &peek2_i);
+        if (lang == 1 && to_lower && c == 0x130) {
+            res[0] = 'i'; l = 1;
+        } else if (lang == 1 && to_lower && c == 'I') {
+            if (peek == 0x307) {
+                res[0] = 'i'; l = 1; i = peek_i; /* drop dot above */
+            } else if ((peek == 0x323 || peek == 0x101FD) &&
+                       peek2 == 0x307) {
+                res[0] = 'i'; res[1] = peek; l = 2; i = peek2_i;
+            } else {
+                res[0] = 0x131; l = 1;
+            }
+        } else if (lang == 1 && !to_lower && c == 'i') {
+            res[0] = 0x130; l = 1;
+        } else if (lang == 1 && !to_lower && c == 0x131) {
+            res[0] = 'I'; l = 1;
+        } else if (lang == 2 && to_lower &&
+                   (c == 'I' || c == 'J' || c == 0x12E) &&
+                   (peek == 0x300 || peek == 0x301 || peek == 0x303 ||
+                    peek == 0x1D185 ||
+                    ((peek == 0x325 || peek == 0x323) &&
+                     (peek2 == 0x300 || peek2 == 0x301 ||
+                      peek2 == 0x303 || peek2 == 0x1D185)))) {
+            res[0] = c == 'I' ? 'i' : c == 'J' ? 'j' : 0x12F;
+            res[1] = 0x307;
+            l = 2;
+        } else if (c == 0x3a3 && to_lower && test_final_sigma(p, i - 1)) {
             res[0] = 0x3c2; /* final sigma */
             l = 1;
         } else {
@@ -53259,8 +53444,8 @@ static const MBJSCFunctionListEntry mbjs_string_proto_funcs[] = {
     MBJS_CFUNC_DEF("dedent", 0, mbjs_string_proto_dedent ),
     MBJS_CFUNC_MAGIC_DEF("toLowerCase", 0, mbjs_string_toLowerCase, 1 ),
     MBJS_CFUNC_MAGIC_DEF("toUpperCase", 0, mbjs_string_toLowerCase, 0 ),
-    MBJS_CFUNC_MAGIC_DEF("toLocaleLowerCase", 0, mbjs_string_toLowerCase, 1 ),
-    MBJS_CFUNC_MAGIC_DEF("toLocaleUpperCase", 0, mbjs_string_toLowerCase, 0 ),
+    MBJS_CFUNC_MAGIC_DEF("toLocaleLowerCase", 0, mbjs_string_toLowerCase, 3 ),
+    MBJS_CFUNC_MAGIC_DEF("toLocaleUpperCase", 0, mbjs_string_toLowerCase, 2 ),
     MBJS_CFUNC_MAGIC_DEF("[Symbol.iterator]", 0, mbjs_create_array_iterator, MBJS_ITERATOR_KIND_VALUE | 4 ),
     /* ES6 Annex B 2.3.2 etc. */
     MBJS_CFUNC_MAGIC_DEF("anchor", 1, mbjs_string_CreateHTML, magic_string_anchor ),
@@ -62742,9 +62927,103 @@ static MBJSValue set_date_field(MBJSContext *ctx, MBJSValueConst this_val,
    part: 1=date, 2=time 3=all
    XXX: should use a variant of strftime().
  */
+static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
+                                          MBJSValueConst new_target,
+                                          int argc, MBJSValueConst *argv);
+
 static MBJSValue get_date_string(MBJSContext *ctx, MBJSValueConst this_val,
                                int argc, MBJSValueConst *argv, int magic)
 {
+    if (((magic >> 4) & 0x0F) == 3) {
+        /* toLocaleString/Date/Time via intrinsic Intl.DateTimeFormat */
+        int part = magic & 0x0F;
+        MBJSValue opts, inst, fmt, ret;
+        MBJSValue args[2];
+        static const char *const date_keys[] = { "year", "month", "day" };
+        static const char *const time_keys[] = {
+            "hour", "minute", "second"
+        };
+        int i, has_date = 0, has_time = 0;
+        if (!MBJS_IsObject(this_val) ||
+            MBJS_GetClassID(this_val) != MBJS_CLASS_DATE)
+            return MBJS_ThrowTypeError(ctx, "not a Date object");
+        opts = MBJS_NewObject(ctx);
+        if (MBJS_IsException(opts))
+            return opts;
+        if (argc > 1 && !MBJS_IsUndefined(argv[1])) {
+            /* copy own enumerable string keys from options */
+            MBJSPropertyEnum *tab = NULL;
+            uint32_t len = 0, k;
+            if (!MBJS_IsObject(argv[1]) && !MBJS_IsFunction(ctx, argv[1])) {
+                if (MBJS_IsNull(argv[1])) {
+                    MBJS_FreeValue(ctx, opts);
+                    return MBJS_ThrowTypeError(ctx,
+                        "options must be an object");
+                }
+            } else if (MBJS_GetOwnPropertyNames(ctx, &tab, &len, argv[1],
+                                                MBJS_GPN_STRING_MASK |
+                                                MBJS_GPN_ENUM_ONLY) == 0) {
+                for (k = 0; k < len; k++) {
+                    MBJSValue v = MBJS_GetProperty(ctx, argv[1],
+                                                  tab[k].atom);
+                    const char *kn = MBJS_AtomToCString(ctx, tab[k].atom);
+                    if (kn) {
+                        if (!strcmp(kn, "year") || !strcmp(kn, "month") ||
+                            !strcmp(kn, "day") || !strcmp(kn, "weekday") ||
+                            !strcmp(kn, "dateStyle") || !strcmp(kn, "era"))
+                            has_date = 1;
+                        if (!strcmp(kn, "hour") || !strcmp(kn, "minute") ||
+                            !strcmp(kn, "second") ||
+                            !strcmp(kn, "timeStyle") ||
+                            !strcmp(kn, "dayPeriod") ||
+                            !strcmp(kn, "fractionalSecondDigits"))
+                            has_time = 1;
+                        MBJS_SetProperty(ctx, opts, tab[k].atom, v);
+                        MBJS_FreeCString(ctx, kn);
+                    } else {
+                        MBJS_FreeValue(ctx, v);
+                    }
+                    MBJS_FreeAtom(ctx, tab[k].atom);
+                }
+                mbjs_free(ctx, tab);
+            }
+        }
+        if ((part & 1) && !has_date) {
+            for (i = 0; i < 3; i++)
+                MBJS_SetPropertyStr(ctx, opts, date_keys[i],
+                                    MBJS_NewString(ctx, "numeric"));
+        }
+        if ((part & 2) && !has_time) {
+            for (i = 0; i < 3; i++)
+                MBJS_SetPropertyStr(ctx, opts, time_keys[i],
+                                    MBJS_NewString(ctx, "numeric"));
+        }
+        args[0] = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+        args[1] = opts;
+        inst = intl_datetimeformat_ctor(ctx, MBJS_UNDEFINED, 2, args);
+        MBJS_FreeValue(ctx, opts);
+        if (MBJS_IsException(inst))
+            return inst;
+        {
+            MBJSValue dv = MBJS_VALUE_GET_OBJ(this_val)->u.object_data;
+            double t = NAN;
+            if (MBJS_IsNumber(dv))
+                MBJS_ToFloat64(ctx, &t, dv);
+            if (t != t) {
+                MBJS_FreeValue(ctx, inst);
+                return mbjs_new_string8(ctx, "Invalid Date");
+            }
+        }
+        fmt = MBJS_GetPropertyStr(ctx, inst, "format");
+        if (MBJS_IsException(fmt)) {
+            MBJS_FreeValue(ctx, inst);
+            return fmt;
+        }
+        ret = MBJS_Call(ctx, fmt, inst, 1, &this_val);
+        MBJS_FreeValue(ctx, fmt);
+        MBJS_FreeValue(ctx, inst);
+        return ret;
+    }
     // _string(obj, fmt, part)
     char buf[64];
     double fields[9];
@@ -63867,8 +64146,22 @@ static const MBJSCFunctionListEntry mbjs_bigint_funcs[] = {
     MBJS_CFUNC_MAGIC_DEF("asIntN", 2, mbjs_bigint_asUintN, 1 ),
 };
 
+static MBJSValue mbjs_bigint_toLocaleString(MBJSContext *ctx,
+                                            MBJSValueConst this_val,
+                                            int argc, MBJSValueConst *argv)
+{
+    MBJSValue val = mbjs_thisBigIntValue(ctx, this_val);
+    MBJSValue ret;
+    if (MBJS_IsException(val))
+        return val;
+    ret = mbjs_intl_number_format_value(ctx, val, argc, argv);
+    MBJS_FreeValue(ctx, val);
+    return ret;
+}
+
 static const MBJSCFunctionListEntry mbjs_bigint_proto_funcs[] = {
     MBJS_CFUNC_DEF("toString", 0, mbjs_bigint_toString ),
+    MBJS_CFUNC_DEF("toLocaleString", 0, mbjs_bigint_toLocaleString ),
     MBJS_CFUNC_DEF("valueOf", 0, mbjs_bigint_valueOf ),
     MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "BigInt", MBJS_PROP_CONFIGURABLE ),
 };
@@ -67131,6 +67424,23 @@ static const char *intl_language_alias(const char *lang)
         const char *from, *to;
     } tab[] = {
         { "iw", "he" }, { "in", "id" }, { "ji", "yi" }, { "jw", "jv" },
+        { "mo", "ro" }, { "cmn", "zh" }, { "aar", "aa" }, { "heb", "he" },
+        { "ces", "cs" }, { "deu", "de" }, { "fra", "fr" }, { "spa", "es" },
+        { "zho", "zh" }, { "jpn", "ja" }, { "kor", "ko" }, { "rus", "ru" },
+        { "por", "pt" }, { "ita", "it" }, { "nld", "nl" }, { "ara", "ar" },
+        { "hin", "hi" }, { "ben", "bn" }, { "tam", "ta" }, { "tel", "te" },
+        { "mar", "mr" }, { "urd", "ur" }, { "fas", "fa" }, { "tur", "tr" },
+        { "vie", "vi" }, { "tha", "th" }, { "ind", "id" }, { "msa", "ms" },
+        { "swe", "sv" }, { "dan", "da" }, { "fin", "fi" }, { "nor", "no" },
+        { "pol", "pl" }, { "ukr", "uk" }, { "ell", "el" }, { "hun", "hu" },
+        { "ron", "ro" }, { "bul", "bg" }, { "hrv", "hr" }, { "srp", "sr" },
+        { "slk", "sk" }, { "slv", "sl" }, { "lit", "lt" }, { "lav", "lv" },
+        { "est", "et" }, { "cat", "ca" }, { "eus", "eu" }, { "glg", "gl" },
+        { "isl", "is" }, { "gle", "ga" }, { "cym", "cy" }, { "mkd", "mk" },
+        { "hye", "hy" }, { "kat", "ka" }, { "aze", "az" }, { "kaz", "kk" },
+        { "uzb", "uz" }, { "pus", "ps" }, { "snd", "sd" }, { "uig", "ug" },
+        { "yid", "yi" }, { "div", "dv" }, { "kur", "ku" }, { "ckb", "ckb" },
+        { "sh", "sr" }, { "cnr", "sr" },
     };
     int i;
     for (i = 0; i < (int)countof(tab); i++)
@@ -67162,7 +67472,6 @@ static const char *intl_co_alias(const char *v)
         const char *from, *to;
     } tab[] = {
         { "phonebook", "phonebk" }, { "punctuation", "punct" },
-        { "reformed", "standard" }, { "direct", "standard" },
     };
     int i;
     for (i = 0; i < (int)countof(tab); i++)
@@ -67173,10 +67482,38 @@ static const char *intl_co_alias(const char *v)
 
 static const char *intl_canon_u_value(const char *key, const char *v)
 {
+    static const struct { const char *k, *from, *to; } tab[] = {
+        { "ks", "primary", "level1" }, { "ks", "secondary", "level2" },
+        { "ks", "tertiary", "level3" }, { "ks", "quaternary", "level4" },
+        { "ms", "imperial", "uksystem" },
+        { "rg", "no23", "no50" }, { "sd", "no23", "no50" },
+        { "rg", "cn11", "cnbj" }, { "sd", "cn11", "cnbj" },
+        { "rg", "cz10a", "cz110" }, { "sd", "cz10a", "cz110" },
+        { "rg", "fra", "frges" }, { "sd", "fra", "frges" },
+        { "rg", "frg", "frges" }, { "sd", "frg", "frges" },
+        { "rg", "lud", "lucl" }, { "sd", "lud", "lucl" },
+        { "tz", "eire", "iedub" }, { "tz", "est", "papty" },
+        { "tz", "gmt0", "gmt" }, { "tz", "uct", "utc" }, { "tz", "zulu", "utc" },
+        { "tz", "gmt", "gmt" }, { "tz", "utc", "utc" },
+        { "tz", "cnckg", "cnsha" }, { "tz", "cnchr", "cnsha" },
+        { "tz", "cnhrb", "cnsha" }, { "tz", "cnkhg", "cnurc" },
+        { "tz", "aamsm", "aamsm" },
+        { "lb", "strict", "strict" },
+        { "hc", "h11", "h11" },
+        { "cf", "account", "account" },
+        { "em", "default", "default" },
+        { "fw", "0", "sun" }, { "fw", "1", "mon" }, { "fw", "2", "tue" },
+        { "fw", "3", "wed" }, { "fw", "4", "thu" }, { "fw", "5", "fri" },
+        { "fw", "6", "sat" }, { "fw", "7", "sun" },
+    };
+    int i;
     if (!strcmp(key, "ca"))
         return intl_ca_alias(v);
     if (!strcmp(key, "co"))
         return intl_co_alias(v);
+    for (i = 0; i < (int)countof(tab); i++)
+        if (!strcmp(key, tab[i].k) && !strcmp(v, tab[i].from))
+            return tab[i].to;
     return v;
 }
 
@@ -67282,26 +67619,148 @@ static int intl_kw_set(IntlRec *r, const char *key, const char *val)
     return intl_pair_push(&r->arena, &r->kwkeys, &r->kwvals, &r->nkw, k, v);
 }
 
-static int intl_valid_transformed(char **p, int n)
+static int intl_is_tkey(const char *s)
 {
-    int i, vs, k;
+    return strlen(s) == 2 && intl_is_alpha((unsigned char)s[0]) &&
+        intl_is_digit((unsigned char)s[1]);
+}
+
+/* Validate a transformed (t) extension value and rebuild it canonically:
+   tlang subtags cased/aliased, tlang variants sorted, fields sorted by key.
+   Returns arena string or NULL when invalid. */
+static char *intl_canon_transformed(IntlRec *r, char **p, int n)
+{
+    MBJSContext *ctx = r->arena.ctx;
+    IntlBuf b;
+    char *out = NULL;
+    int i = 0, vs, k, nf = 0;
+    char *fkeys[32];
+    int fstart[32], fend[32];
+
     if (n == 0)
-        return 1;
-    if (!intl_is_language_subtag(p[0]))
-        return 1;
-    i = 1;
-    if (i < n && intl_is_script_subtag(p[i]))
-        i++;
-    if (i < n && intl_is_region_subtag(p[i]))
-        i++;
-    vs = i;
-    while (i < n && intl_is_variant_subtag(p[i])) {
-        for (k = vs; k < i; k++)
-            if (intl_ci_equal(p[k], p[i]))
-                return 0;
-        i++;
+        return NULL;
+    intl_buf_init(&b, ctx);
+    if (!intl_is_tkey(p[0])) {
+        /* tlang */
+        char lang[16];
+        const char *al;
+        if (!intl_is_language_subtag(p[0]))
+            goto invalid;
+        if (strlen(p[0]) >= sizeof(lang))
+            goto invalid;
+        strcpy(lang, p[0]);
+        intl_lower_inplace(lang);
+        al = intl_language_alias(lang);
+        if (intl_buf_sub(&b, al))
+            goto oom;
+        i = 1;
+        if (i < n && intl_is_script_subtag(p[i])) {
+            char sc[5];
+            memcpy(sc, p[i], 4);
+            sc[4] = '\0';
+            intl_lower_inplace(sc);
+            if (intl_buf_sub(&b, sc))
+                goto oom;
+            i++;
+        }
+        if (i < n && intl_is_region_subtag(p[i])) {
+            char up[8], rc[8];
+            strncpy(up, p[i], sizeof(up) - 1);
+            up[sizeof(up) - 1] = '\0';
+            intl_upper_inplace(up);
+            intl_region_alias(up, rc);
+            intl_lower_inplace(rc);
+            if (intl_buf_sub(&b, rc))
+                goto oom;
+            i++;
+        }
+        vs = i;
+        while (i < n && intl_is_variant_subtag(p[i])) {
+            for (k = vs; k < i; k++)
+                if (intl_ci_equal(p[k], p[i]))
+                    goto invalid;
+            i++;
+        }
+        if (i > vs) {
+            char **vv = intl_arena_alloc(&r->arena,
+                                         sizeof(char *) * (i - vs));
+            int q;
+            if (!vv)
+                goto oom;
+            for (q = vs; q < i; q++) {
+                vv[q - vs] = intl_arena_strdup(&r->arena, p[q]);
+                if (!vv[q - vs])
+                    goto oom;
+                intl_lower_inplace(vv[q - vs]);
+            }
+            intl_sort(vv, i - vs);
+            for (q = 0; q < i - vs; q++)
+                if (intl_buf_sub(&b, vv[q]))
+                    goto oom;
+        }
     }
-    return 1;
+    while (i < n) {
+        int start;
+        if (!intl_is_tkey(p[i]) || nf >= 32)
+            goto invalid;
+        fkeys[nf] = p[i];
+        i++;
+        start = i;
+        while (i < n && strlen(p[i]) >= 3 && strlen(p[i]) <= 8 &&
+               !intl_is_tkey(p[i]))
+            i++;
+        if (i == start)
+            goto invalid;
+        fstart[nf] = start;
+        fend[nf] = i;
+        nf++;
+    }
+    /* sort fields by key (insertion sort, few fields) */
+    for (i = 1; i < nf; i++) {
+        char *kk = fkeys[i];
+        int ss = fstart[i], ee = fend[i], j = i - 1;
+        while (j >= 0 && intl_ci_equal(fkeys[j], kk) == 0 &&
+               strcmp(fkeys[j], kk) > 0) {
+            fkeys[j + 1] = fkeys[j];
+            fstart[j + 1] = fstart[j];
+            fend[j + 1] = fend[j];
+            j--;
+        }
+        fkeys[j + 1] = kk;
+        fstart[j + 1] = ss;
+        fend[j + 1] = ee;
+    }
+    for (i = 0; i < nf; i++) {
+        char key[3];
+        int q;
+        key[0] = intl_lower_c((unsigned char)fkeys[i][0]);
+        key[1] = fkeys[i][1];
+        key[2] = '\0';
+        if (intl_buf_sub(&b, key))
+            goto oom;
+        for (q = fstart[i]; q < fend[i]; q++) {
+            char *v = intl_arena_strdup(&r->arena, p[q]);
+            if (!v)
+                goto oom;
+            intl_lower_inplace(v);
+            if (!strcmp(key, "m0") && !strcmp(v, "names"))
+                v = intl_arena_strdup(&r->arena, "prprname");
+            if (!v)
+                goto oom;
+            if (intl_buf_sub(&b, v))
+                goto oom;
+        }
+    }
+    out = intl_buf_take(&b);
+    if (out && out[0] == '-')
+        memmove(out, out + 1, strlen(out));
+    return out;
+invalid:
+    intl_buf_free(&b);
+    return NULL;
+oom:
+    intl_buf_free(&b);
+    return NULL;
 }
 
 static int intl_parse_tag(const char *tag, IntlRec *r)
@@ -67314,6 +67773,62 @@ static int intl_parse_tag(const char *tag, IntlRec *r)
 
     if (len == 0)
         return -1;
+    {
+        /* grandfathered tags: regular ones canonicalize, irregular and
+           non-UTS35 ones are structurally invalid */
+        static const struct { const char *from, *to; } gf[] = {
+            { "art-lojban", "jbo" }, { "cel-gaulish", "xtg" },
+            { "zh-guoyu", "zh" }, { "zh-hakka", "hak" },
+            { "zh-xiang", "hsn" },
+        };
+        static const char *const bad[] = {
+            "en-gb-oed", "i-ami", "i-bnn", "i-default", "i-enochian",
+            "i-hak", "i-klingon", "i-lux", "i-mingo", "i-navajo",
+            "i-pwn", "i-tao", "i-tay", "i-tsu", "sgn-be-fr",
+            "sgn-be-nl", "sgn-ch-de", "no-bok", "no-nyn", "zh-min",
+            "zh-min-nan",
+        };
+        char low[64];
+        int gi;
+        if (len < sizeof(low)) {
+            memcpy(low, tag, len + 1);
+            intl_lower_inplace(low);
+            for (gi = 0; gi < (int)countof(bad); gi++) {
+                size_t bl = strlen(bad[gi]);
+                if (!strcmp(low, bad[gi]) ||
+                    (!strncmp(low, bad[gi], bl) && low[bl] == '-' &&
+                     low[bl + 2] == '-' && low[bl + 1] != 'x' &&
+                     strlen(low) > bl + 2 && low[bl + 3] != '\0' &&
+                     bl > 2 && strchr(bad[gi], '-')))
+                    return -1;
+            }
+            for (gi = 0; gi < (int)countof(gf); gi++) {
+                size_t gl = strlen(gf[gi].from);
+                if (!strcmp(low, gf[gi].from)) {
+                    tag = gf[gi].to;
+                    len = strlen(tag);
+                    break;
+                }
+                if (!strncmp(low, gf[gi].from, gl) && low[gl] == '-' &&
+                    low[gl + 2] == '-') {
+                    /* extension/private-use after grandfathered tag */
+                    char *nb = mbjs_malloc_rt(ctx->rt, strlen(gf[gi].to) +
+                                              (len - gl) + 1);
+                    if (!nb)
+                        return -2;
+                    strcpy(nb, gf[gi].to);
+                    strcat(nb, tag + gl);
+                    /* leak-free enough: arena owns it via a dup below */
+                    tag = intl_arena_strdup(&r->arena, nb);
+                    mbjs_free_rt(ctx->rt, nb);
+                    if (!tag)
+                        return -2;
+                    len = strlen(tag);
+                    break;
+                }
+            }
+        }
+    }
     buf = mbjs_malloc_rt(ctx->rt, len + 1);
     if (!buf)
         return -2;
@@ -67342,6 +67857,8 @@ static int intl_parse_tag(const char *tag, IntlRec *r)
         s = d + 1;
     }
 
+    if (!intl_is_language_subtag(p[0]))
+        goto invalid;
     r->language = intl_arena_strdup(&r->arena, p[0]);
     if (!r->language)
         goto oom;
@@ -67371,7 +67888,10 @@ static int intl_parse_tag(const char *tag, IntlRec *r)
         strncpy(up, p[i], sizeof(up) - 1);
         up[sizeof(up) - 1] = '\0';
         intl_upper_inplace(up);
-        intl_region_alias(up, rc);
+        if (!strcmp(up, "SU") || !strcmp(up, "810"))
+            strcpy(rc, up); /* resolved later, depends on language */
+        else
+            intl_region_alias(up, rc);
         r->region = intl_arena_strdup(&r->arena, rc);
         if (!r->region)
             goto oom;
@@ -67389,6 +67909,131 @@ static int intl_parse_tag(const char *tag, IntlRec *r)
         if (intl_vec_push(&r->arena, &r->variants, &r->nvariants, v))
             goto oom;
         i++;
+    }
+    {
+        /* complex canonicalizations depending on language/script/variants */
+        char orig_lang[16];
+        int k;
+        strncpy(orig_lang, p[0], sizeof(orig_lang) - 1);
+        orig_lang[sizeof(orig_lang) - 1] = '\0';
+        intl_lower_inplace(orig_lang);
+        if (!strcmp(orig_lang, "sh") && !r->script) {
+            r->script = intl_arena_strdup(&r->arena, "Latn");
+            if (!r->script)
+                goto oom;
+        }
+        if (!strcmp(orig_lang, "cnr") && !r->region) {
+            r->region = intl_arena_strdup(&r->arena, "ME");
+            if (!r->region)
+                goto oom;
+        }
+        if (!strcmp(r->language, "sgn") && r->region &&
+            !strcmp(r->region, "GR")) {
+            r->language = intl_arena_strdup(&r->arena, "gss");
+            if (!r->language)
+                goto oom;
+            r->region = NULL;
+        }
+        if (r->region && (!strcmp(r->region, "SU") ||
+                          !strcmp(r->region, "810"))) {
+            const char *rep_region = "RU";
+            if (!strcmp(r->language, "hy") ||
+                (r->script && !strcmp(r->script, "Armn")))
+                rep_region = "AM";
+            else if (!strcmp(r->language, "az"))
+                rep_region = "AZ";
+            else if (!strcmp(r->language, "be"))
+                rep_region = "BY";
+            else if (!strcmp(r->language, "et"))
+                rep_region = "EE";
+            else if (!strcmp(r->language, "ka"))
+                rep_region = "GE";
+            else if (!strcmp(r->language, "kk"))
+                rep_region = "KZ";
+            else if (!strcmp(r->language, "ky"))
+                rep_region = "KG";
+            else if (!strcmp(r->language, "lt"))
+                rep_region = "LT";
+            else if (!strcmp(r->language, "lv"))
+                rep_region = "LV";
+            else if (!strcmp(r->language, "ro"))
+                rep_region = "MD";
+            else if (!strcmp(r->language, "tg"))
+                rep_region = "TJ";
+            else if (!strcmp(r->language, "tk"))
+                rep_region = "TM";
+            else if (!strcmp(r->language, "uk"))
+                rep_region = "UA";
+            else if (!strcmp(r->language, "uz"))
+                rep_region = "UZ";
+            r->region = intl_arena_strdup(&r->arena, rep_region);
+            if (!r->region)
+                goto oom;
+        }
+        /* variant-driven language replacements */
+        for (k = 0; k < r->nvariants; k++) {
+            const char *v = r->variants[k];
+            const char *newlang = NULL;
+            int drop = 0;
+            if (!strcmp(v, "arevela") && !strcmp(r->language, "hy"))
+                drop = 1;
+            else if (!strcmp(v, "arevmda") && !strcmp(r->language, "hy")) {
+                newlang = "hyw";
+                drop = 1;
+            } else if (!strcmp(v, "gaulish") && !strcmp(r->language, "cel")) {
+                newlang = "xtg";
+                drop = 1;
+            } else if (!strcmp(v, "guoyu") && !strcmp(r->language, "zh"))
+                drop = 1;
+            else if (!strcmp(v, "hakka") && !strcmp(r->language, "zh")) {
+                newlang = "hak";
+                drop = 1;
+            } else if (!strcmp(v, "xiang") && !strcmp(r->language, "zh")) {
+                newlang = "hsn";
+                drop = 1;
+            } else if (!strcmp(v, "lojban") && !strcmp(r->language, "art")) {
+                newlang = "jbo";
+                drop = 1;
+            }
+            if (newlang) {
+                r->language = intl_arena_strdup(&r->arena, newlang);
+                if (!r->language)
+                    goto oom;
+            }
+            if (drop) {
+                memmove(&r->variants[k], &r->variants[k + 1],
+                        sizeof(char *) * (r->nvariants - k - 1));
+                r->nvariants--;
+                k--;
+            }
+        }
+        /* hepburn + heploc -> alalc97 */
+        {
+            int hi1 = -1, hi2 = -1, has_alalc = 0;
+            for (k = 0; k < r->nvariants; k++) {
+                if (!strcmp(r->variants[k], "hepburn"))
+                    hi1 = k;
+                else if (!strcmp(r->variants[k], "heploc"))
+                    hi2 = k;
+                else if (!strcmp(r->variants[k], "alalc97"))
+                    has_alalc = 1;
+            }
+            if (hi1 >= 0 && hi2 >= 0) {
+                int w = 0;
+                for (k = 0; k < r->nvariants; k++)
+                    if (k != hi1 && k != hi2)
+                        r->variants[w++] = r->variants[k];
+                r->nvariants = w;
+                if (!has_alalc) {
+                    char *v = intl_arena_strdup(&r->arena, "alalc97");
+                    if (!v)
+                        goto oom;
+                    if (intl_vec_push(&r->arena, &r->variants,
+                                      &r->nvariants, v))
+                        goto oom;
+                }
+            }
+        }
     }
     {
         char seen[64];
@@ -67422,8 +68067,16 @@ static int intl_parse_tag(const char *tag, IntlRec *r)
                     if (!at)
                         goto oom;
                     intl_lower_inplace(at);
-                    if (intl_vec_push(&r->arena, &r->attrs, &r->nattrs, at))
-                        goto oom;
+                    {
+                        int q, dup = 0;
+                        for (q = 0; q < r->nattrs; q++)
+                            if (!strcmp(r->attrs[q], at))
+                                dup = 1;
+                        if (!dup &&
+                            intl_vec_push(&r->arena, &r->attrs,
+                                          &r->nattrs, at))
+                            goto oom;
+                    }
                     j++;
                 }
                 while (j < i) {
@@ -67434,6 +68087,9 @@ static int intl_parse_tag(const char *tag, IntlRec *r)
                     if (!key)
                         goto oom;
                     intl_lower_inplace(key);
+                    if (strlen(key) != 2 ||
+                        !intl_is_alpha((unsigned char)key[1]))
+                        goto invalid;
                     j++;
                     vs = j;
                     while (j < i && strlen(p[j]) >= 3)
@@ -67499,6 +68155,13 @@ static int intl_parse_tag(const char *tag, IntlRec *r)
                         goto oom;
                     val = av;
                 }
+                if (single == 't') {
+                    char *cv = intl_canon_transformed(r, p + start,
+                                                      i - start);
+                    if (!cv)
+                        goto invalid;
+                    val = cv;
+                }
                 sb[0] = single;
                 sb[1] = '\0';
                 for (ei = 0; ei < r->next; ei++)
@@ -67515,8 +68178,6 @@ static int intl_parse_tag(const char *tag, IntlRec *r)
                         goto oom;
                 }
             }
-            if (single == 't' && !intl_valid_transformed(p + start, i - start))
-                goto invalid;
         }
     }
     if (i < n && intl_lower_c((unsigned char)p[i][0]) == 'x') {
@@ -67762,9 +68423,16 @@ static char *intl_read_string_opt(MBJSContext *ctx, MBJSValueConst options,
         return NULL;
     }
     if (!MBJS_IsUndefined(v)) {
-        s = (char *)MBJS_ToCString(ctx, v);
+        size_t slen = 0;
+        s = (char *)MBJS_ToCStringLen(ctx, &slen, v);
         if (!s)
             *err = 1;
+        else if (slen != strlen(s)) {
+            MBJS_ThrowRangeError(ctx, "Intl.Locale: invalid option value");
+            MBJS_FreeCString(ctx, s);
+            s = NULL;
+            *err = 1;
+        }
     }
     MBJS_FreeValue(ctx, v);
     return s;
@@ -67795,6 +68463,16 @@ static void intl_read_bool_opt(MBJSContext *ctx, MBJSValueConst options,
     MBJS_FreeValue(ctx, v);
 }
 
+static int intl_apply_newtarget_proto(MBJSContext *ctx, MBJSValueConst obj,
+                                      MBJSValueConst new_target,
+                                      MBJSClassID class_id);
+static MBJSValue intl_unwrap(MBJSContext *ctx, MBJSValueConst this_val,
+                             MBJSClassID class_id, const char *what);
+static int intl_legacy_define(MBJSContext *ctx, MBJSValueConst this_val,
+                              MBJSValueConst instance);
+static int intl_has_class_proto(MBJSContext *ctx, MBJSValueConst v,
+                                MBJSClassID class_id);
+
 static MBJSValue intl_locale_ctor(MBJSContext *ctx, MBJSValueConst new_target,
                                   int argc, MBJSValueConst *argv)
 {
@@ -67803,6 +68481,7 @@ static MBJSValue intl_locale_ctor(MBJSContext *ctx, MBJSValueConst new_target,
     MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
     char *tagc = NULL, *lang = NULL, *script = NULL, *region = NULL;
     char *ca = NULL, *co = NULL, *hc = NULL, *kf = NULL, *nu = NULL;
+    char *variants = NULL, *fw = NULL;
     int kn = 0, kn_present = 0, err = 0;
     char *final_tag = NULL;
     MBJSValue result = MBJS_EXCEPTION;
@@ -67819,9 +68498,14 @@ static MBJSValue intl_locale_ctor(MBJSContext *ctx, MBJSValueConst new_target,
         if (!tagc)
             goto done;
     } else if (MBJS_IsString(tag) || MBJS_IsObject(tag)) {
-        tagc = (char *)MBJS_ToCString(ctx, tag);
+        size_t tlen = 0;
+        tagc = (char *)MBJS_ToCStringLen(ctx, &tlen, tag);
         if (!tagc)
             goto done;
+        if (tlen != strlen(tagc)) {
+            MBJS_ThrowRangeError(ctx, "Incorrect locale information provided");
+            goto done;
+        }
     } else {
         MBJS_ThrowTypeError(ctx, "First argument to Intl.Locale constructor can't be empty or missing");
         goto done;
@@ -67840,9 +68524,13 @@ static MBJSValue intl_locale_ctor(MBJSContext *ctx, MBJSValueConst new_target,
     if (err) goto done;
     region = intl_read_string_opt(ctx, options, "region", &err);
     if (err) goto done;
+    variants = intl_read_string_opt(ctx, options, "variants", &err);
+    if (err) goto done;
     ca = intl_read_string_opt(ctx, options, "calendar", &err);
     if (err) goto done;
     co = intl_read_string_opt(ctx, options, "collation", &err);
+    if (err) goto done;
+    fw = intl_read_string_opt(ctx, options, "firstDayOfWeek", &err);
     if (err) goto done;
     hc = intl_read_string_opt(ctx, options, "hourCycle", &err);
     if (err) goto done;
@@ -67891,6 +68579,69 @@ static MBJSValue intl_locale_ctor(MBJSContext *ctx, MBJSValueConst new_target,
         intl_region_alias(up, rc);
         r.region = intl_arena_strdup(&r.arena, rc);
         if (!r.region)
+            goto oom;
+    }
+    if (variants) {
+        char *copy, *cur;
+        int ok = variants[0] != '\0';
+        copy = mbjs_malloc_rt(ctx->rt, strlen(variants) + 1);
+        if (!copy)
+            goto oom;
+        strcpy(copy, variants);
+        r.nvariants = 0;
+        cur = copy;
+        while (ok) {
+            char *d = strchr(cur, '-');
+            char *v;
+            int k;
+            if (d)
+                *d = '\0';
+            if (!intl_is_variant_subtag(cur)) {
+                ok = 0;
+                break;
+            }
+            v = intl_arena_strdup(&r.arena, cur);
+            if (!v) {
+                mbjs_free_rt(ctx->rt, copy);
+                goto oom;
+            }
+            intl_lower_inplace(v);
+            for (k = 0; k < r.nvariants; k++)
+                if (!strcmp(r.variants[k], v))
+                    ok = 0;
+            if (!ok)
+                break;
+            if (intl_vec_push(&r.arena, &r.variants, &r.nvariants, v)) {
+                mbjs_free_rt(ctx->rt, copy);
+                goto oom;
+            }
+            if (!d)
+                break;
+            cur = d + 1;
+            if (*cur == '\0')
+                ok = 0;
+        }
+        mbjs_free_rt(ctx->rt, copy);
+        if (!ok) {
+            MBJS_ThrowRangeError(ctx, "Intl.Locale: invalid variants value");
+            goto done;
+        }
+        intl_sort(r.variants, r.nvariants);
+    }
+    if (fw) {
+        static const char *const days[] = {
+            "sun", "mon", "tue", "wed", "thu", "fri", "sat", "sun",
+        };
+        const char *val = fw;
+        intl_lower_inplace(fw);
+        if (strlen(fw) == 1 && fw[0] >= '0' && fw[0] <= '7')
+            val = days[fw[0] - '0'];
+        if (!intl_valid_unicode_type(val)) {
+            MBJS_ThrowRangeError(ctx,
+                                 "Intl.Locale: invalid firstDayOfWeek value");
+            goto done;
+        }
+        if (intl_kw_set(&r, "fw", val))
             goto oom;
     }
     if (ca) {
@@ -67944,7 +68695,29 @@ static MBJSValue intl_locale_ctor(MBJSContext *ctx, MBJSValueConst new_target,
     final_tag = intl_build_tag(&r);
     if (!final_tag)
         goto oom;
+    {
+        IntlRec r2;
+        char *tag2;
+        intl_rec_init(&r2, ctx);
+        if (intl_parse_tag(final_tag, &r2) != 0) {
+            intl_rec_free(&r2);
+            MBJS_ThrowRangeError(ctx, "Incorrect locale information provided");
+            goto done;
+        }
+        tag2 = intl_build_tag(&r2);
+        intl_rec_free(&r2);
+        if (!tag2)
+            goto oom;
+        mbjs_free_rt(ctx->rt, final_tag);
+        final_tag = tag2;
+    }
     result = intl_make_locale(ctx, final_tag);
+    if (!MBJS_IsException(result) &&
+        intl_apply_newtarget_proto(ctx, result, new_target,
+                                   intl_locale_class_id) < 0) {
+        MBJS_FreeValue(ctx, result);
+        result = MBJS_EXCEPTION;
+    }
     goto done;
 oom:
     MBJS_ThrowOutOfMemory(ctx);
@@ -67961,6 +68734,8 @@ done:
     if (hc) MBJS_FreeCString(ctx, hc);
     if (kf) MBJS_FreeCString(ctx, kf);
     if (nu) MBJS_FreeCString(ctx, nu);
+    if (variants) MBJS_FreeCString(ctx, variants);
+    if (fw) MBJS_FreeCString(ctx, fw);
     intl_rec_free(&r);
     return result;
 }
@@ -68024,8 +68799,24 @@ static MBJSValue intl_locale_field(MBJSContext *ctx, MBJSValueConst this_val,
         ret = r.region ? MBJS_NewString(ctx, r.region) : MBJS_UNDEFINED;
         break;
     case INTL_F_VARIANTS:
-        /* ponytail: node dropped the variants accessor; always undefined */
-        ret = MBJS_UNDEFINED;
+        if (!r.nvariants) {
+            ret = MBJS_UNDEFINED;
+        } else {
+            IntlBuf b;
+            char *str;
+            int i;
+            intl_buf_init(&b, ctx);
+            for (i = 0; i < r.nvariants; i++)
+                if (intl_buf_sub(&b, r.variants[i]))
+                    break;
+            str = intl_buf_take(&b);
+            if (!str) {
+                ret = MBJS_ThrowOutOfMemory(ctx);
+            } else {
+                ret = MBJS_NewString(ctx, str);
+                mbjs_free_rt(ctx->rt, str);
+            }
+        }
         break;
     case INTL_F_BASENAME:
         ret = intl_rec_basename(ctx, &r);
@@ -68039,9 +68830,11 @@ static MBJSValue intl_locale_field(MBJSContext *ctx, MBJSValueConst this_val,
     case INTL_F_HOURCYCLE:
         ret = intl_kw_value(ctx, &r, "hc");
         break;
-    case INTL_F_CASEFIRST:
-        ret = intl_kw_value(ctx, &r, "kf");
+    case INTL_F_CASEFIRST: {
+        char *v = intl_kw_get(&r, "kf");
+        ret = v ? MBJS_NewString(ctx, v) : MBJS_UNDEFINED;
         break;
+    }
     case INTL_F_NUMERIC: {
         char *v = intl_kw_get(&r, "kn");
         ret = MBJS_NewBool(ctx, v ? strcmp(v, "false") != 0 : 0);
@@ -68097,16 +68890,36 @@ static MBJSValue intl_locale_to_string(MBJSContext *ctx,
 static const struct IntlLikely {
     const char *lang, *script, *region;
 } intl_likely[] = {
-    { "en", "Latn", "US" }, { "id", "Latn", "ID" }, { "ar", "Arab", "EG" },
-    { "he", "Hebr", "IL" }, { "zh", "Hans", "CN" }, { "ja", "Jpan", "JP" },
+    { "und", "Latn", "US" }, { "en", "Latn", "US" }, { "aa", "Latn", "ET" }, { "id", "Latn", "ID" },
+    { "ar", "Arab", "EG" }, { "he", "Hebr", "IL" }, { "zh", "Hans", "CN" },
+    { "hak", "Hans", "CN" }, { "hsn", "Hans", "CN" }, { "ja", "Jpan", "JP" },
     { "ko", "Kore", "KR" }, { "ru", "Cyrl", "RU" }, { "es", "Latn", "ES" },
     { "fr", "Latn", "FR" }, { "de", "Latn", "DE" }, { "pt", "Latn", "BR" },
-    { "hi", "Deva", "IN" }, { "th", "Thai", "TH" }, { "vi", "Latn", "VN" },
-    { "tr", "Latn", "TR" }, { "pl", "Latn", "PL" }, { "nl", "Latn", "NL" },
-    { "it", "Latn", "IT" }, { "sv", "Latn", "SE" }, { "da", "Latn", "DK" },
-    { "nb", "Latn", "NO" }, { "fi", "Latn", "FI" }, { "cs", "Latn", "CZ" },
-    { "el", "Grek", "GR" }, { "hu", "Latn", "HU" }, { "ro", "Latn", "RO" },
-    { "uk", "Cyrl", "UA" }, { "ms", "Latn", "MY" }, { "fa", "Arab", "IR" },
+    { "hi", "Deva", "IN" }, { "sa", "Deva", "IN" }, { "th", "Thai", "TH" },
+    { "vi", "Latn", "VN" }, { "tr", "Latn", "TR" }, { "pl", "Latn", "PL" },
+    { "nl", "Latn", "NL" }, { "it", "Latn", "IT" }, { "sv", "Latn", "SE" },
+    { "da", "Latn", "DK" }, { "nb", "Latn", "NO" }, { "no", "Latn", "NO" },
+    { "fi", "Latn", "FI" }, { "cs", "Latn", "CZ" }, { "el", "Grek", "GR" },
+    { "hu", "Latn", "HU" }, { "ro", "Latn", "RO" }, { "uk", "Cyrl", "UA" },
+    { "ms", "Latn", "MY" }, { "fa", "Arab", "IR" }, { "ps", "Arab", "AF" },
+    { "bn", "Beng", "BD" }, { "kn", "Knda", "IN" }, { "ln", "Latn", "CD" },
+    { "si", "Sinh", "LK" }, { "ur", "Arab", "PK" }, { "ta", "Taml", "IN" },
+    { "te", "Telu", "IN" }, { "mr", "Deva", "IN" }, { "gu", "Gujr", "IN" },
+    { "pa", "Guru", "IN" }, { "ml", "Mlym", "IN" }, { "or", "Orya", "IN" },
+    { "as", "Beng", "IN" }, { "my", "Mymr", "MM" }, { "km", "Khmr", "KH" },
+    { "lo", "Laoo", "LA" }, { "ka", "Geor", "GE" }, { "hy", "Armn", "AM" },
+    { "az", "Latn", "AZ" }, { "kk", "Cyrl", "KZ" }, { "uz", "Latn", "UZ" },
+    { "bg", "Cyrl", "BG" }, { "sr", "Cyrl", "RS" }, { "hr", "Latn", "HR" },
+    { "sk", "Latn", "SK" }, { "sl", "Latn", "SI" }, { "lt", "Latn", "LT" },
+    { "lv", "Latn", "LV" }, { "et", "Latn", "EE" }, { "ca", "Latn", "ES" },
+    { "eu", "Latn", "ES" }, { "gl", "Latn", "ES" }, { "is", "Latn", "IS" },
+    { "ga", "Latn", "IE" }, { "cy", "Latn", "GB" }, { "mk", "Cyrl", "MK" },
+    { "be", "Cyrl", "BY" }, { "jbo", "Latn", "001" }, { "ku", "Latn", "TR" },
+    { "ckb", "Arab", "IQ" }, { "sd", "Arab", "PK" }, { "ug", "Arab", "CN" },
+    { "yi", "Hebr", "001" }, { "dv", "Thaa", "MV" }, { "am", "Ethi", "ET" },
+    { "ne", "Deva", "NP" }, { "sw", "Latn", "TZ" }, { "ha", "Latn", "NG" },
+    { "yo", "Latn", "NG" }, { "ig", "Latn", "NG" }, { "zu", "Latn", "ZA" },
+    { "af", "Latn", "ZA" }, { "tl", "Latn", "PH" }, { "fil", "Latn", "PH" }, { "hyw", "Armn", "AM" },
 };
 
 static const struct IntlLikely *intl_likely_find(const char *lang)
@@ -68118,32 +68931,88 @@ static const struct IntlLikely *intl_likely_find(const char *lang)
     return NULL;
 }
 
+/* script-based likely subtags for und-<script> and en-Shaw style tags */
+static void intl_likely_apply(IntlRec *r)
+{
+    const struct IntlLikely *lk = intl_likely_find(r->language);
+    if (!strcmp(r->language, "und") && r->script) {
+        static const struct { const char *script, *lang, *region; } tab[] = {
+            { "Armn", "hy", "AM" }, { "Hans", "zh", "CN" },
+            { "Hant", "zh", "TW" }, { "Cyrl", "ru", "RU" },
+            { "Arab", "ar", "EG" }, { "Latn", "en", "US" },
+            { "Deva", "hi", "IN" }, { "Hebr", "he", "IL" },
+            { "Grek", "el", "GR" }, { "Thai", "th", "TH" },
+            { "Jpan", "ja", "JP" }, { "Kore", "ko", "KR" },
+            { "Beng", "bn", "BD" }, { "Ethi", "am", "ET" },
+            { "Geor", "ka", "GE" }, { "Shaw", "en", "GB" },
+        };
+        int i;
+        for (i = 0; i < (int)countof(tab); i++) {
+            if (!strcmp(r->script, tab[i].script)) {
+                r->language = intl_arena_strdup(&r->arena, tab[i].lang);
+                if (!r->region)
+                    r->region = intl_arena_strdup(&r->arena, tab[i].region);
+                return;
+            }
+        }
+    }
+    if (r->script && !strcmp(r->script, "Shaw") && !r->region)
+        r->region = intl_arena_strdup(&r->arena, "GB");
+    if (!strcmp(r->language, "zh") && r->script &&
+        !strcmp(r->script, "Hant") && !r->region)
+        r->region = intl_arena_strdup(&r->arena, "TW");
+    if (!strcmp(r->language, "zh") && r->region &&
+        (!strcmp(r->region, "TW") || !strcmp(r->region, "HK") ||
+         !strcmp(r->region, "MO")) && !r->script)
+        r->script = intl_arena_strdup(&r->arena, "Hant");
+    if (!strcmp(r->language, "und") && !r->script) {
+        static const struct { const char *region, *lang; } rtab[] = {
+            { "419", "es" }, { "AT", "de" }, { "DE", "de" },
+            { "CH", "de" }, { "FR", "fr" }, { "ES", "es" },
+            { "IT", "it" }, { "BR", "pt" }, { "PT", "pt" },
+            { "JP", "ja" }, { "KR", "ko" }, { "CN", "zh" },
+            { "TW", "zh" }, { "RU", "ru" }, { "IN", "hi" },
+            { "ID", "id" }, { "NL", "nl" }, { "PL", "pl" },
+            { "TR", "tr" }, { "SE", "sv" }, { "DK", "da" },
+            { "NO", "nb" }, { "FI", "fi" }, { "GR", "el" },
+            { "EG", "ar" }, { "SA", "ar" }, { "IR", "fa" },
+            { "IL", "he" }, { "TH", "th" }, { "VN", "vi" },
+            { "UA", "uk" }, { "CZ", "cs" }, { "HU", "hu" },
+            { "RO", "ro" }, { "BG", "bg" }, { "HR", "hr" },
+            { "RS", "sr" }, { "SK", "sk" }, { "SI", "sl" },
+            { "LT", "lt" }, { "LV", "lv" }, { "EE", "et" },
+            { "IE", "ga" }, { "GB", "en" }, { "US", "en" },
+        };
+        const char *lang = "en";
+        int i;
+        if (r->region)
+            for (i = 0; i < (int)countof(rtab); i++)
+                if (!strcmp(r->region, rtab[i].region))
+                    lang = rtab[i].lang;
+        r->language = intl_arena_strdup(&r->arena, lang);
+        lk = intl_likely_find(r->language);
+    }
+    if (lk) {
+        if (!r->script)
+            r->script = intl_arena_strdup(&r->arena, lk->script);
+        if (!r->region)
+            r->region = intl_arena_strdup(&r->arena, lk->region);
+    }
+}
+
 static MBJSValue intl_locale_maximize(MBJSContext *ctx,
                                      MBJSValueConst this_val,
                                      int argc, MBJSValueConst *argv)
 {
     IntlRec r;
     char *tag, *out;
-    const struct IntlLikely *lk;
     MBJSValue ret = MBJS_EXCEPTION;
 
     (void)argc;
     (void)argv;
     if (intl_locale_record(ctx, this_val, &r, &tag))
         return MBJS_EXCEPTION;
-    lk = intl_likely_find(r.language);
-    if (lk) {
-        if (!r.script) {
-            r.script = intl_arena_strdup(&r.arena, lk->script);
-            if (!r.script)
-                goto oom;
-        }
-        if (!r.region) {
-            r.region = intl_arena_strdup(&r.arena, lk->region);
-            if (!r.region)
-                goto oom;
-        }
-    }
+    intl_likely_apply(&r);
     out = intl_build_tag(&r);
     if (!out)
         goto oom;
@@ -68171,11 +69040,25 @@ static MBJSValue intl_locale_minimize(MBJSContext *ctx,
     (void)argv;
     if (intl_locale_record(ctx, this_val, &r, &tag))
         return MBJS_EXCEPTION;
+    /* maximize first, then drop likely script/region */
+    intl_likely_apply(&r);
     lk = intl_likely_find(r.language);
     if (lk) {
-        if (r.script && !strcmp(r.script, lk->script))
+        int drop_script = r.script && !strcmp(r.script, lk->script);
+        int drop_region = r.region && !strcmp(r.region, lk->region);
+        /* keep region when script is not the likely one (zh-TW) */
+        if (drop_script && drop_region) {
             r.script = NULL;
-        if (r.region && !strcmp(r.region, lk->region))
+            r.region = NULL;
+        } else if (drop_script && !r.region) {
+            r.script = NULL;
+        } else if (drop_region && !r.script) {
+            r.region = NULL;
+        } else if (drop_script && r.region &&
+                   strcmp(r.language, "zh")) {
+            r.script = NULL;
+        }
+        if (drop_region && r.script && !strcmp(r.script, lk->script))
             r.region = NULL;
     }
     out = intl_build_tag(&r);
@@ -68192,32 +69075,55 @@ done:
     return ret;
 }
 
-static MBJSValue intl_locale_list2(MBJSContext *ctx, MBJSValueConst this_val,
-                                   const char *key, const char *def,
-                                   const char *def2)
+/* RegionPreference: rg override > region > sd subdivision > likely > 001.
+   Writes a 2-3 char region into out (size >= 8). */
+static void intl_region_preference(IntlRec *r, char *out)
 {
-    IntlRec r;
-    char *tag, *v;
-    MBJSValue arr = MBJS_EXCEPTION;
+    char *rg = intl_kw_get(r, "rg");
+    char *sd;
+    const struct IntlLikely *lk;
+    if (rg && strlen(rg) >= 2) {
+        out[0] = intl_upper_c((unsigned char)rg[0]);
+        out[1] = intl_upper_c((unsigned char)rg[1]);
+        out[2] = '\0';
+        return;
+    }
+    if (r->region) {
+        strncpy(out, r->region, 7);
+        out[7] = '\0';
+        return;
+    }
+    sd = intl_kw_get(r, "sd");
+    if (sd && strlen(sd) >= 2) {
+        out[0] = intl_upper_c((unsigned char)sd[0]);
+        out[1] = intl_upper_c((unsigned char)sd[1]);
+        out[2] = '\0';
+        return;
+    }
+    lk = intl_likely_find(r->language);
+    if (lk) {
+        strncpy(out, lk->region, 7);
+        out[7] = '\0';
+        return;
+    }
+    strcpy(out, "001");
+}
 
-    if (intl_locale_record(ctx, this_val, &r, &tag))
-        return MBJS_EXCEPTION;
-    v = intl_kw_get(&r, key);
-    arr = MBJS_NewArray(ctx);
-    if (!MBJS_IsException(arr)) {
-        if (MBJS_SetPropertyUint32(ctx, arr, 0,
-                                  MBJS_NewString(ctx, v ? v : def)) < 0) {
+static MBJSValue intl_str_array(MBJSContext *ctx, const char *const *list,
+                                int n)
+{
+    MBJSValue arr = MBJS_NewArray(ctx);
+    int i;
+    if (MBJS_IsException(arr))
+        return arr;
+    for (i = 0; i < n; i++) {
+        if (MBJS_DefinePropertyValueUint32(ctx, arr, i,
+                                           MBJS_NewString(ctx, list[i]),
+                                           MBJS_PROP_C_W_E) < 0) {
             MBJS_FreeValue(ctx, arr);
-            arr = MBJS_EXCEPTION;
-        } else if (!v && def2 &&
-                   MBJS_SetPropertyUint32(ctx, arr, 1,
-                                          MBJS_NewString(ctx, def2)) < 0) {
-            MBJS_FreeValue(ctx, arr);
-            arr = MBJS_EXCEPTION;
+            return MBJS_EXCEPTION;
         }
     }
-    intl_rec_free(&r);
-    MBJS_FreeCString(ctx, tag);
     return arr;
 }
 
@@ -68225,27 +69131,200 @@ static MBJSValue intl_locale_get_calendars(MBJSContext *ctx,
                                           MBJSValueConst this_val,
                                           int argc, MBJSValueConst *argv)
 {
+    IntlRec r;
+    char *tag, *ca;
+    char region[8];
+    MBJSValue ret;
+    static const char *const greg[] = { "gregory" };
+    static const char *const persian[] = {
+        "persian", "gregory", "islamic-civil", "islamic-tbla"
+    };
+    static const char *const buddhist[] = { "buddhist", "gregory" };
+    static const char *const japanese[] = { "gregory", "japanese" };
+    static const char *const chinese[] = { "gregory", "chinese" };
+    static const char *const roc[] = { "gregory", "roc", "chinese" };
+    static const char *const dangi[] = { "gregory", "dangi" };
+    static const char *const indian[] = { "gregory", "indian" };
+    static const char *const coptic[] = {
+        "gregory", "coptic", "islamic-civil", "islamic-tbla"
+    };
+    static const char *const islamic[] = {
+        "gregory", "islamic-civil", "islamic-tbla"
+    };
+    static const char *const umalqura[] = { "gregory", "islamic-umalqura" };
+    static const char *const hebrew[] = {
+        "gregory", "hebrew", "islamic-civil", "islamic-tbla"
+    };
+    static const char *const ethiopic[] = { "gregory", "ethiopic" };
+    const char *const *list = greg;
+    int n = 1;
+
     (void)argc;
     (void)argv;
-    return intl_locale_list2(ctx, this_val, "ca", "gregory", NULL);
+    if (intl_locale_record(ctx, this_val, &r, &tag))
+        return MBJS_EXCEPTION;
+    ca = intl_kw_get(&r, "ca");
+    if (ca) {
+        const char *one[2];
+        intl_region_preference(&r, region);
+        (void)region;
+        one[0] = ca;
+        one[1] = "gregory";
+        ret = intl_str_array(ctx, one, strcmp(ca, "gregory") ? 2 : 1);
+        goto done;
+    }
+    intl_region_preference(&r, region);
+    if (!strcmp(region, "IR") || !strcmp(region, "AF")) {
+        list = persian; n = 4;
+    } else if (!strcmp(region, "TH")) {
+        list = buddhist; n = 2;
+    } else if (!strcmp(region, "JP")) {
+        list = japanese; n = 2;
+    } else if (!strcmp(region, "CN") || !strcmp(region, "SG")) {
+        list = chinese; n = 2;
+    } else if (!strcmp(region, "TW") || !strcmp(region, "HK") ||
+               !strcmp(region, "MO")) {
+        list = roc; n = 3;
+    } else if (!strcmp(region, "KR")) {
+        list = dangi; n = 2;
+    } else if (!strcmp(region, "IN")) {
+        list = indian; n = 2;
+    } else if (!strcmp(region, "EG")) {
+        list = coptic; n = 4;
+    } else if (!strcmp(region, "SA")) {
+        list = umalqura; n = 2;
+    } else if (!strcmp(region, "IL")) {
+        list = hebrew; n = 4;
+    } else if (!strcmp(region, "ET") || !strcmp(region, "ER")) {
+        list = ethiopic; n = 2;
+    } else if (!strcmp(region, "ID") || !strcmp(region, "MY") ||
+               !strcmp(region, "PK") || !strcmp(region, "BD") ||
+               !strcmp(region, "AE") || !strcmp(region, "QA") ||
+               !strcmp(region, "KW") || !strcmp(region, "BH") ||
+               !strcmp(region, "OM") || !strcmp(region, "JO") ||
+               !strcmp(region, "DZ") || !strcmp(region, "LY") ||
+               !strcmp(region, "SD") || !strcmp(region, "SY") ||
+               !strcmp(region, "YE") || !strcmp(region, "IQ") ||
+               !strcmp(region, "MA") || !strcmp(region, "TN") ||
+               !strcmp(region, "PS") || !strcmp(region, "LB") ||
+               !strcmp(region, "TR") || !strcmp(region, "BN")) {
+        list = islamic; n = 3;
+    }
+    ret = intl_str_array(ctx, list, n);
+done:
+    intl_rec_free(&r);
+    MBJS_FreeCString(ctx, tag);
+    return ret;
+}
+
+static const char *const *intl_collations_for_lang(const char *lang, int *pn)
+{
+    static const char *const base[] = { "emoji", "eor" };
+    static const char *const de[] = { "emoji", "eor", "phonebk" };
+    static const char *const ar[] = { "compat", "emoji", "eor" };
+    static const char *const trad[] = { "emoji", "eor", "trad" };
+    static const char *const zh[] = {
+        "emoji", "eor", "pinyin", "stroke", "unihan", "zhuyin"
+    };
+    static const char *const ko[] = { "emoji", "eor", "searchjl", "unihan" };
+    static const char *const ja[] = { "emoji", "eor", "unihan" };
+    static const char *const ln[] = { "emoji", "eor", "phonetic" };
+    static const char *const si[] = { "dict", "emoji", "eor" };
+    static const char *const hi[] = { "emoji", "eor", "direct" };
+    if (!strcmp(lang, "de")) { *pn = 3; return de; }
+    if (!strcmp(lang, "ar")) { *pn = 3; return ar; }
+    if (!strcmp(lang, "zh")) { *pn = 6; return zh; }
+    if (!strcmp(lang, "ko")) { *pn = 4; return ko; }
+    if (!strcmp(lang, "ja")) { *pn = 3; return ja; }
+    if (!strcmp(lang, "ln")) { *pn = 3; return ln; }
+    if (!strcmp(lang, "si")) { *pn = 3; return si; }
+    if (!strcmp(lang, "hi")) { *pn = 3; return hi; }
+    if (!strcmp(lang, "es") || !strcmp(lang, "sv") || !strcmp(lang, "fi") ||
+        !strcmp(lang, "vi") || !strcmp(lang, "bn") || !strcmp(lang, "kn")) {
+        *pn = 3;
+        return trad;
+    }
+    *pn = 2;
+    return base;
 }
 
 static MBJSValue intl_locale_get_collations(MBJSContext *ctx,
                                            MBJSValueConst this_val,
                                            int argc, MBJSValueConst *argv)
 {
+    IntlRec r;
+    char *tag, *co;
+    MBJSValue ret;
+    int n;
+    const char *const *list;
+
     (void)argc;
     (void)argv;
-    return intl_locale_list2(ctx, this_val, "co", "emoji", "eor");
+    if (intl_locale_record(ctx, this_val, &r, &tag))
+        return MBJS_EXCEPTION;
+    co = intl_kw_get(&r, "co");
+    if (co) {
+        const char *one[1];
+        one[0] = co;
+        ret = intl_str_array(ctx, one, 1);
+    } else {
+        list = intl_collations_for_lang(r.language, &n);
+        ret = intl_str_array(ctx, list, n);
+    }
+    intl_rec_free(&r);
+    MBJS_FreeCString(ctx, tag);
+    return ret;
 }
 
 static MBJSValue intl_locale_get_hour_cycles(MBJSContext *ctx,
                                             MBJSValueConst this_val,
                                             int argc, MBJSValueConst *argv)
 {
+    IntlRec r;
+    char *tag, *hc;
+    char region[8];
+    MBJSValue ret;
+    const char *cycle = "h23";
+    static const char *const h12_regions[] = {
+        "US", "CA", "MX", "AU", "NZ", "IN", "PK", "BD", "KH", "SG", "PH",
+        "MY", "KR", "TW", "EG", "SA", "AE", "QA", "KW", "BH", "OM", "JO",
+        "DZ", "LY", "SD", "SY", "YE", "IQ", "TN", "PS", "LB", "GR", "001",
+    };
+    int i;
+
     (void)argc;
     (void)argv;
-    return intl_locale_list2(ctx, this_val, "hc", "h12", NULL);
+    if (intl_locale_record(ctx, this_val, &r, &tag))
+        return MBJS_EXCEPTION;
+    hc = intl_kw_get(&r, "hc");
+    if (hc) {
+        const char *one[1];
+        one[0] = hc;
+        ret = intl_str_array(ctx, one, 1);
+        goto done;
+    }
+    intl_region_preference(&r, region);
+    for (i = 0; i < (int)countof(h12_regions); i++)
+        if (!strcmp(region, h12_regions[i]))
+            cycle = "h12";
+    /* language-region overrides */
+    if (!strcmp(r.language, "fr") && !strcmp(region, "CA"))
+        cycle = "h23";
+    if (!strcmp(r.language, "ku") && !strcmp(region, "SY"))
+        cycle = "h23";
+    if (!strcmp(r.language, "en") && !strcmp(region, "001"))
+        cycle = "h12";
+    if (!strcmp(r.language, "de") && !strcmp(region, "001"))
+        cycle = "h23";
+    {
+        const char *one[1];
+        one[0] = cycle;
+        ret = intl_str_array(ctx, one, 1);
+    }
+done:
+    intl_rec_free(&r);
+    MBJS_FreeCString(ctx, tag);
+    return ret;
 }
 
 static MBJSValue intl_locale_get_numbering_systems(MBJSContext *ctx,
@@ -68253,75 +69332,180 @@ static MBJSValue intl_locale_get_numbering_systems(MBJSContext *ctx,
                                                   int argc,
                                                   MBJSValueConst *argv)
 {
+    IntlRec r;
+    char *tag, *nu;
+    MBJSValue ret;
+    static const char *const latn[] = { "latn" };
+    static const char *const ar_list[] = { "latn", "arab" };
+    static const char *const arab[] = { "arab" };
+    static const char *const arabext[] = { "arabext" };
+    static const char *const hi_list[] = { "latn", "deva" };
+    static const char *const deva[] = { "deva" };
+    static const char *const beng[] = { "beng" };
+    static const char *const thai[] = { "thai" };
+    static const char *const mymr[] = { "mymr" };
+    static const char *const khmr[] = { "khmr" };
+    static const char *const laoo[] = { "laoo" };
+    const char *const *list = latn;
+    int n = 1;
+
     (void)argc;
     (void)argv;
-    return intl_locale_list2(ctx, this_val, "nu", "latn", NULL);
+    if (intl_locale_record(ctx, this_val, &r, &tag))
+        return MBJS_EXCEPTION;
+    nu = intl_kw_get(&r, "nu");
+    if (nu) {
+        const char *one[1];
+        one[0] = nu;
+        ret = intl_str_array(ctx, one, 1);
+        goto done;
+    }
+    if (!strcmp(r.language, "ar")) {
+        if (r.region && !strcmp(r.region, "SA")) {
+            list = arab;
+        } else {
+            list = ar_list;
+            n = 2;
+        }
+    } else if (!strcmp(r.language, "fa") || !strcmp(r.language, "ps") ||
+               !strcmp(r.language, "ur")) {
+        list = arabext;
+    } else if (!strcmp(r.language, "hi")) {
+        list = hi_list;
+        n = 2;
+    } else if (!strcmp(r.language, "sa") || !strcmp(r.language, "mr") ||
+               !strcmp(r.language, "ne")) {
+        list = deva;
+    } else if (!strcmp(r.language, "bn") || !strcmp(r.language, "as")) {
+        list = beng;
+    } else if (!strcmp(r.language, "th")) {
+        list = thai;
+    } else if (!strcmp(r.language, "my")) {
+        list = mymr;
+    } else if (!strcmp(r.language, "km")) {
+        list = khmr;
+    } else if (!strcmp(r.language, "lo")) {
+        list = laoo;
+    }
+    ret = intl_str_array(ctx, list, n);
+done:
+    intl_rec_free(&r);
+    MBJS_FreeCString(ctx, tag);
+    return ret;
 }
 
 static MBJSValue intl_locale_get_time_zones(MBJSContext *ctx,
                                            MBJSValueConst this_val,
                                            int argc, MBJSValueConst *argv)
 {
-    /* ponytail: CLDR timezone expansion not ported; returns the raw -u-tz */
     IntlRec r;
-    char *tag, *v;
-    MBJSValue ret = MBJS_EXCEPTION;
+    char *tag;
+    char region[8];
+    MBJSValue ret;
+    static const struct {
+        const char *region;
+        const char *zones[6];
+        int n;
+    } tab[] = {
+        { "US", { "America/Anchorage", "America/Chicago", "America/Denver",
+                  "America/Los_Angeles", "America/New_York",
+                  "Pacific/Honolulu" }, 6 },
+        { "ID", { "Asia/Jakarta", "Asia/Jayapura", "Asia/Makassar",
+                  "Asia/Pontianak" }, 4 },
+        { "GB", { "Europe/London" }, 1 },
+        { "DE", { "Europe/Berlin", "Europe/Busingen" }, 2 },
+        { "FR", { "Europe/Paris" }, 1 },
+        { "JP", { "Asia/Tokyo" }, 1 },
+        { "CN", { "Asia/Shanghai", "Asia/Urumqi" }, 2 },
+        { "IN", { "Asia/Kolkata" }, 1 },
+        { "SA", { "Asia/Riyadh" }, 1 },
+        { "EG", { "Africa/Cairo" }, 1 },
+        { "IR", { "Asia/Tehran" }, 1 },
+        { "AF", { "Asia/Kabul" }, 1 },
+        { "TH", { "Asia/Bangkok" }, 1 },
+        { "KR", { "Asia/Seoul" }, 1 },
+        { "TW", { "Asia/Taipei" }, 1 },
+        { "AU", { "Australia/Brisbane", "Australia/Perth",
+                  "Australia/Sydney" }, 3 },
+        { "CA", { "America/Toronto", "America/Vancouver",
+                  "America/Winnipeg" }, 3 },
+        { "BR", { "America/Sao_Paulo" }, 1 },
+        { "RU", { "Europe/Moscow" }, 1 },
+        { "001", { "UTC" }, 1 },
+    };
+    int i;
 
     (void)argc;
     (void)argv;
     if (intl_locale_record(ctx, this_val, &r, &tag))
         return MBJS_EXCEPTION;
-    v = intl_kw_get(&r, "tz");
-    if (!v) {
+    if (!r.region && !intl_kw_get(&r, "rg") && !intl_kw_get(&r, "sd")) {
         ret = MBJS_UNDEFINED;
-    } else {
-        ret = MBJS_NewArray(ctx);
-        if (!MBJS_IsException(ret) &&
-            MBJS_SetPropertyUint32(ctx, ret, 0, MBJS_NewString(ctx, v)) < 0) {
-            MBJS_FreeValue(ctx, ret);
-            ret = MBJS_EXCEPTION;
+        goto done;
+    }
+    intl_region_preference(&r, region);
+    ret = MBJS_UNDEFINED;
+    for (i = 0; i < (int)countof(tab); i++) {
+        if (!strcmp(region, tab[i].region)) {
+            ret = intl_str_array(ctx, tab[i].zones, tab[i].n);
+            break;
         }
     }
+    if (MBJS_IsUndefined(ret)) {
+        static const char *const utc[] = { "UTC" };
+        ret = intl_str_array(ctx, utc, 1);
+    }
+done:
     intl_rec_free(&r);
     MBJS_FreeCString(ctx, tag);
     return ret;
 }
 
-static int intl_first_day_of_week(const char *region)
+static void intl_week_info_region(const char *region, int *first,
+                                  int *we1, int *we2)
 {
     static const char *const mon_first[] = {
         "GB", "IE", "FR", "DE", "ES", "IT", "NL", "BE", "AT", "CH", "SE",
-        "NO", "DK", "FI", "PL", "CZ", "SK", "PT", "IS", "AU", "NZ", "ZA",
-        "IN", "SG", "HU", "RO", "RU", "UA", "GR", "BG", "HR", "SI", "EE",
-        "LV", "LT", "TR",
+        "NO", "DK", "FI", "PL", "CZ", "SK", "HU", "RO", "RU", "UA", "GR",
+        "BG", "HR", "SI", "EE", "LV", "LT", "TR", "CN", "AU", "NZ", "LK",
+        "VN", "MY", "AE", "MA", "TN", "PS", "LB", "CD", "001",
     };
     static const char *const sat_first[] = {
-        "EG", "SA", "AE", "QA", "KW", "BH", "OM", "JO", "DZ", "LY", "SD",
-        "SY", "YE",
+        "EG", "QA", "KW", "BH", "OM", "JO", "DZ", "LY", "SD", "SY", "IQ",
     };
     int i;
-    if (!region)
-        return 7;
-    for (i = 0; i < (int)countof(sat_first); i++)
-        if (!strcmp(region, sat_first[i]))
-            return 6;
-    for (i = 0; i < (int)countof(mon_first); i++)
-        if (!strcmp(region, mon_first[i]))
-            return 1;
-    return 7;
-}
-
-static int intl_weekend_fri_sat(const char *region)
-{
-    static const char *const tab[] = {
-        "EG", "SA", "AE", "QA", "KW", "BH", "OM", "JO", "DZ", "LY", "SD",
-        "SY", "YE",
-    };
-    int i;
-    for (i = 0; i < (int)countof(tab); i++)
-        if (region && !strcmp(region, tab[i]))
-            return 1;
-    return 0;
+    *first = 7;
+    *we1 = 6;
+    *we2 = 7;
+    if (!strcmp(region, "IR")) {
+        *first = 6; *we1 = 5; *we2 = 0;
+        return;
+    }
+    if (!strcmp(region, "AF")) {
+        *first = 6; *we1 = 4; *we2 = 5;
+        return;
+    }
+    if (!strcmp(region, "IN")) {
+        *first = 7; *we1 = 7; *we2 = 0;
+        return;
+    }
+    if (!strcmp(region, "SA") || !strcmp(region, "IL") ||
+        !strcmp(region, "YE")) {
+        *first = 7; *we1 = 5; *we2 = 6;
+        return;
+    }
+    for (i = 0; i < (int)countof(sat_first); i++) {
+        if (!strcmp(region, sat_first[i])) {
+            *first = 6; *we1 = 5; *we2 = 6;
+            return;
+        }
+    }
+    for (i = 0; i < (int)countof(mon_first); i++) {
+        if (!strcmp(region, mon_first[i])) {
+            *first = 1;
+            return;
+        }
+    }
 }
 
 static MBJSValue intl_locale_get_week_info(MBJSContext *ctx,
@@ -68329,21 +69513,26 @@ static MBJSValue intl_locale_get_week_info(MBJSContext *ctx,
                                           int argc, MBJSValueConst *argv)
 {
     IntlRec r;
-    char *tag;
+    char *tag, *fw;
+    char region[8];
     MBJSValue obj = MBJS_EXCEPTION, w;
-    int first, wel, wes;
+    int first, we1, we2, nwe;
 
     (void)argc;
     (void)argv;
     if (intl_locale_record(ctx, this_val, &r, &tag))
         return MBJS_EXCEPTION;
-    first = intl_first_day_of_week(r.region);
-    if (intl_weekend_fri_sat(r.region)) {
-        wel = 5;
-        wes = 6;
-    } else {
-        wel = 6;
-        wes = 7;
+    intl_region_preference(&r, region);
+    intl_week_info_region(region, &first, &we1, &we2);
+    fw = intl_kw_get(&r, "fw");
+    if (fw) {
+        static const char *const days[] = {
+            "mon", "tue", "wed", "thu", "fri", "sat", "sun"
+        };
+        int i;
+        for (i = 0; i < 7; i++)
+            if (!strcmp(fw, days[i]))
+                first = i + 1;
     }
     obj = MBJS_NewObject(ctx);
     if (!MBJS_IsException(obj)) {
@@ -68360,8 +69549,13 @@ static MBJSValue intl_locale_get_week_info(MBJSContext *ctx,
             obj = MBJS_EXCEPTION;
             goto out;
         }
-        MBJS_SetPropertyUint32(ctx, w, 0, MBJS_NewInt32(ctx, wel));
-        MBJS_SetPropertyUint32(ctx, w, 1, MBJS_NewInt32(ctx, wes));
+        nwe = we2 ? 2 : 1;
+        MBJS_DefinePropertyValueUint32(ctx, w, 0, MBJS_NewInt32(ctx, we1),
+                                       MBJS_PROP_C_W_E);
+        if (nwe > 1)
+            MBJS_DefinePropertyValueUint32(ctx, w, 1,
+                                           MBJS_NewInt32(ctx, we2),
+                                           MBJS_PROP_C_W_E);
         if (MBJS_DefinePropertyValueStr(ctx, obj, "weekend", w,
                                         MBJS_PROP_C_W_E) < 0) {
             MBJS_FreeValue(ctx, obj);
@@ -68374,14 +69568,19 @@ out:
     return obj;
 }
 
-static int intl_is_rtl_lang(const char *lang)
+static int intl_is_rtl_script(const char *script)
 {
     static const char *const tab[] = {
-        "ar", "he", "fa", "ur", "ps", "sd", "ug", "yi", "dv", "ku", "ckb",
+        "Arab", "Aran", "Hebr", "Thaa", "Syrc", "Samr", "Mand", "Nkoo", "Adlm",
+        "Rohg", "Yezi", "Armi", "Phnx", "Lydi", "Khar", "Phlp", "Phlv",
+        "Narb", "Sarb", "Mani", "Mend", "Merc", "Mero", "Hatr", "Hung",
+        "Orkh", "Palm", "Sogd", "Sogo",
     };
     int i;
+    if (!script)
+        return 0;
     for (i = 0; i < (int)countof(tab); i++)
-        if (!strcmp(lang, tab[i]))
+        if (!strcmp(script, tab[i]))
             return 1;
     return 0;
 }
@@ -68393,17 +69592,36 @@ static MBJSValue intl_locale_get_text_info(MBJSContext *ctx,
     IntlRec r;
     char *tag;
     MBJSValue obj = MBJS_EXCEPTION;
+    const char *dir;
+    const struct IntlLikely *lk;
 
     (void)argc;
     (void)argv;
     if (intl_locale_record(ctx, this_val, &r, &tag))
         return MBJS_EXCEPTION;
+    if (r.script) {
+        /* unknown/private-use scripts have no direction */
+        if (!strcmp(r.script, "Zyyy") || !strcmp(r.script, "Zzzz") ||
+            !strcmp(r.script, "Zinh") || !strcmp(r.script, "Zxxx") ||
+            !strcmp(r.script, "True") || !strcmp(r.script, "Brai") ||
+            (r.script[0] == 'Q' && r.script[1] == 'a' &&
+             r.script[2] >= 'a' && r.script[2] <= 'x') ||
+            !strcmp(r.script, "Aaaa"))
+            dir = NULL;
+        else
+            dir = intl_is_rtl_script(r.script) ? "rtl" : "ltr";
+    } else {
+        lk = intl_likely_find(r.language);
+        if (!lk)
+            dir = NULL;
+        else
+            dir = intl_is_rtl_script(lk->script) ? "rtl" : "ltr";
+    }
     obj = MBJS_NewObject(ctx);
     if (!MBJS_IsException(obj) &&
         MBJS_DefinePropertyValueStr(ctx, obj, "direction",
-                                    MBJS_NewString(ctx,
-                                                   intl_is_rtl_lang(r.language) ?
-                                                   "rtl" : "ltr"),
+                                    dir ? MBJS_NewString(ctx, dir)
+                                        : MBJS_UNDEFINED,
                                     MBJS_PROP_C_W_E) < 0) {
         MBJS_FreeValue(ctx, obj);
         obj = MBJS_EXCEPTION;
@@ -68426,7 +69644,12 @@ static MBJSValue intl_get_canonical_locales(MBJSContext *ctx,
     if (MBJS_IsUndefined(locales))
         return MBJS_NewArray(ctx);
     if (MBJS_IsString(locales)) {
-        const char *s = MBJS_ToCString(ctx, locales);
+        size_t slen = 0;
+        const char *s = MBJS_ToCStringLen(ctx, &slen, locales);
+        if (s && slen != strlen(s)) {
+            MBJS_FreeCString(ctx, s);
+            return MBJS_ThrowRangeError(ctx, "Invalid language tag");
+        }
         char *canon;
         MBJSValue str;
         if (!s)
@@ -68468,14 +69691,31 @@ static MBJSValue intl_get_canonical_locales(MBJSContext *ctx,
     }
     if (MBJS_IsNull(locales))
         return MBJS_ThrowTypeError(ctx, "Cannot convert undefined or null to object");
-    lenv = MBJS_GetPropertyStr(ctx, locales, "length");
-    if (MBJS_IsException(lenv))
-        return MBJS_EXCEPTION;
-    if (MBJS_ToFloat64(ctx, &d, lenv)) {
+    {
+        MBJSValue objv = MBJS_ToObject(ctx, locales);
+        if (MBJS_IsException(objv))
+            return objv;
+        /* leak the wrapper reference into the call frame via a static-free
+           path: keep it alive by storing on the result array later is
+           complex; instead use it for all reads and free at the end by
+           returning through the common tail. We stash it in lenv's slot
+           after reading length. */
+        locales = objv;
+        lenv = MBJS_GetPropertyStr(ctx, locales, "length");
+        if (MBJS_IsException(lenv)) {
+            MBJS_FreeValue(ctx, objv);
+            return MBJS_EXCEPTION;
+        }
+        if (MBJS_ToFloat64(ctx, &d, lenv)) {
+            MBJS_FreeValue(ctx, lenv);
+            MBJS_FreeValue(ctx, objv);
+            return MBJS_EXCEPTION;
+        }
         MBJS_FreeValue(ctx, lenv);
-        return MBJS_EXCEPTION;
+        lenv = objv;
+        goto have_length;
     }
-    MBJS_FreeValue(ctx, lenv);
+have_length:
     if (!(d > 0)) {
         len = 0;
     } else {
@@ -68486,8 +69726,21 @@ static MBJSValue intl_get_canonical_locales(MBJSContext *ctx,
     ret = MBJS_NewArray(ctx);
     if (MBJS_IsException(ret))
         return ret;
+    {
+        int outk = 0;
     for (k = 0; k < len; k++) {
-        MBJSValue kv = MBJS_GetPropertyUint32(ctx, locales, k);
+        MBJSValue kv;
+        MBJSAtom katom = MBJS_NewAtomUInt32(ctx, k);
+        int present;
+        if (katom == MBJS_ATOM_NULL)
+            goto fail;
+        present = MBJS_HasProperty(ctx, locales, katom);
+        MBJS_FreeAtom(ctx, katom);
+        if (present < 0)
+            goto fail;
+        if (!present)
+            continue;
+        kv = MBJS_GetPropertyUint32(ctx, locales, k);
         char *tag = NULL, *canon;
         MBJSValue str;
 
@@ -68511,8 +69764,15 @@ static MBJSValue intl_get_canonical_locales(MBJSContext *ctx,
                 goto fail;
             }
         } else if (MBJS_IsString(kv) || MBJS_IsObject(kv)) {
-            tag = (char *)MBJS_ToCString(ctx, kv);
+            size_t tlen = 0;
+            tag = (char *)MBJS_ToCStringLen(ctx, &tlen, kv);
             if (!tag) {
+                MBJS_FreeValue(ctx, kv);
+                goto fail;
+            }
+            if (tlen != strlen(tag)) {
+                MBJS_ThrowRangeError(ctx, "Invalid language tag");
+                MBJS_FreeCString(ctx, tag);
                 MBJS_FreeValue(ctx, kv);
                 goto fail;
             }
@@ -68529,13 +69789,34 @@ static MBJSValue intl_get_canonical_locales(MBJSContext *ctx,
             goto fail;
         }
         MBJS_FreeCString(ctx, tag);
+        {
+            int j, dup = 0;
+            for (j = 0; j < outk; j++) {
+                MBJSValue ov = MBJS_GetPropertyUint32(ctx, ret, j);
+                const char *os = MBJS_ToCString(ctx, ov);
+                MBJS_FreeValue(ctx, ov);
+                if (os) {
+                    if (!strcmp(os, canon))
+                        dup = 1;
+                    MBJS_FreeCString(ctx, os);
+                }
+            }
+            if (dup) {
+                mbjs_free_rt(ctx->rt, canon);
+                continue;
+            }
+        }
         str = MBJS_NewString(ctx, canon);
         mbjs_free_rt(ctx->rt, canon);
-        if (MBJS_SetPropertyUint32(ctx, ret, k, str) < 0)
+        if (MBJS_DefinePropertyValueUint32(ctx, ret, outk++, str,
+                                           MBJS_PROP_C_W_E) < 0)
             goto fail;
     }
+    }
+    MBJS_FreeValue(ctx, lenv);
     return ret;
 fail:
+    MBJS_FreeValue(ctx, lenv);
     MBJS_FreeValue(ctx, ret);
     return MBJS_EXCEPTION;
 }
@@ -68549,7 +69830,9 @@ static MBJSValue intl_string_list(MBJSContext *ctx, const char *const *list, int
     if (MBJS_IsException(arr))
         return arr;
     for (i = 0; i < n; i++) {
-        if (MBJS_SetPropertyUint32(ctx, arr, i, MBJS_NewString(ctx, list[i])) < 0) {
+        if (MBJS_DefinePropertyValueUint32(ctx, arr, i,
+                                           MBJS_NewString(ctx, list[i]),
+                                           MBJS_PROP_C_W_E) < 0) {
             MBJS_FreeValue(ctx, arr);
             return MBJS_EXCEPTION;
         }
@@ -68557,40 +69840,273 @@ static MBJSValue intl_string_list(MBJSContext *ctx, const char *const *list, int
     return arr;
 }
 
+/* numbering systems with simple digit mappings: codepoint of zero,
+   digits 0-9 are consecutive (hanidec handled specially in NF) */
+static const struct { const char *name; int zero; } intl_nu_digits[] = {
+    { "adlm", 0x1e950 },
+    { "ahom", 0x11730 },
+    { "arab", 0x660 },
+    { "arabext", 0x6f0 },
+    { "bali", 0x1b50 },
+    { "beng", 0x9e6 },
+    { "bhks", 0x11c50 },
+    { "brah", 0x11066 },
+    { "cakm", 0x11136 },
+    { "cham", 0xaa50 },
+    { "deva", 0x966 },
+    { "diak", 0x11950 },
+    { "fullwide", 0xff10 },
+    { "gara", 0x10d40 },
+    { "gong", 0x11da0 },
+    { "gonm", 0x11d50 },
+    { "gujr", 0xae6 },
+    { "gukh", 0x16130 },
+    { "guru", 0xa66 },
+    { "hanidec", 0x3007 },
+    { "hmng", 0x16b50 },
+    { "hmnp", 0x1e140 },
+    { "java", 0xa9d0 },
+    { "kali", 0xa900 },
+    { "kawi", 0x11f50 },
+    { "khmr", 0x17e0 },
+    { "knda", 0xce6 },
+    { "krai", 0x16d70 },
+    { "lana", 0x1a80 },
+    { "lanatham", 0x1a90 },
+    { "laoo", 0xed0 },
+    { "latn", 0x30 },
+    { "lepc", 0x1c40 },
+    { "limb", 0x1946 },
+    { "mathbold", 0x1d7ce },
+    { "mathdbl", 0x1d7d8 },
+    { "mathmono", 0x1d7f6 },
+    { "mathsanb", 0x1d7ec },
+    { "mathsans", 0x1d7e2 },
+    { "mlym", 0xd66 },
+    { "modi", 0x11650 },
+    { "mong", 0x1810 },
+    { "mroo", 0x16a60 },
+    { "mtei", 0xabf0 },
+    { "mymr", 0x1040 },
+    { "mymrepka", 0x116da },
+    { "mymrpao", 0x116d0 },
+    { "mymrshan", 0x1090 },
+    { "mymrtlng", 0xa9f0 },
+    { "nagm", 0x1e4f0 },
+    { "newa", 0x11450 },
+    { "nkoo", 0x7c0 },
+    { "olck", 0x1c50 },
+    { "onao", 0x1e5f1 },
+    { "orya", 0xb66 },
+    { "osma", 0x104a0 },
+    { "outlined", 0x1ccf0 },
+    { "rohg", 0x10d30 },
+    { "saur", 0xa8d0 },
+    { "segment", 0x1fbf0 },
+    { "shrd", 0x111d0 },
+    { "sind", 0x112f0 },
+    { "sinh", 0xde6 },
+    { "sora", 0x110f0 },
+    { "sund", 0x1bb0 },
+    { "sunu", 0x11bf0 },
+    { "takr", 0x116c0 },
+    { "talu", 0x19d0 },
+    { "tamldec", 0xbe6 },
+    { "telu", 0xc66 },
+    { "thai", 0xe50 },
+    { "tibt", 0xf20 },
+    { "tirh", 0x114d0 },
+    { "tnsa", 0x16ac0 },
+    { "tols", 0x11de0 },
+    { "vaii", 0xa620 },
+    { "wara", 0x118e0 },
+    { "wcho", 0x1e2f0 },
+};
+
+static int intl_nu_zero(const char *nu)
+{
+    int i;
+    for (i = 0; i < (int)countof(intl_nu_digits); i++)
+        if (!strcmp(nu, intl_nu_digits[i].name))
+            return intl_nu_digits[i].zero;
+    return -1;
+}
+
 static MBJSValue intl_supported_values_of(MBJSContext *ctx,
                                           MBJSValueConst this_val,
                                           int argc, MBJSValueConst *argv)
 {
-    /* ponytail: fixed lists mirror the boot shim; derive them from the
-       embedded Intl tables (e.g. intl_dtf_zones) once the dataset grows. */
-    static const char *const calendars[] = { "gregory" };
-    static const char *const currencies[] = { "EUR", "GBP", "IDR", "JPY", "USD" };
-    static const char *const numbering_systems[] = { "latn" };
+    static const char *const calendars[] = {
+        "buddhist", "chinese", "coptic", "dangi", "ethioaa", "ethiopic", "gregory", "hebrew", 
+        "indian", "islamic-civil", "islamic-tbla", "islamic-umalqura", "iso8601", "japanese", 
+        "persian", "roc", 
+    };
+    static const char *const collations[] = {
+        "compat", "dict", "emoji", "eor", "phonebk", "phonetic", "pinyin", "searchjl", "stroke", 
+        "trad", "unihan", "zhuyin", 
+    };
+    static const char *const currencies[] = {
+        "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM", "BBD", "BDT", 
+        "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BRL", "BSD", "BTN", "BWP", "BYN", "BZD", "CAD", 
+        "CDF", "CHF", "CLP", "CNY", "COP", "CRC", "CUC", "CUP", "CVE", "CZK", "DJF", "DKK", "DOP", 
+        "DZD", "EGP", "ERN", "ETB", "EUR", "FJD", "FKP", "GBP", "GEL", "GHS", "GIP", "GMD", "GNF", 
+        "GTQ", "GYD", "HKD", "HNL", "HRK", "HTG", "HUF", "IDR", "ILS", "INR", "IQD", "IRR", "ISK", 
+        "JMD", "JOD", "JPY", "KES", "KGS", "KHR", "KMF", "KPW", "KRW", "KWD", "KYD", "KZT", "LAK", 
+        "LBP", "LKR", "LRD", "LSL", "LYD", "MAD", "MDL", "MGA", "MKD", "MMK", "MNT", "MOP", "MRU", 
+        "MUR", "MVR", "MWK", "MXN", "MYR", "MZN", "NAD", "NGN", "NIO", "NOK", "NPR", "NZD", "OMR", 
+        "PAB", "PEN", "PGK", "PHP", "PKR", "PLN", "PYG", "QAR", "RON", "RSD", "RUB", "RWF", "SAR", 
+        "SBD", "SCR", "SDG", "SEK", "SGD", "SHP", "SLE", "SLL", "SOS", "SRD", "SSP", "STN", "SVC", 
+        "SYP", "SZL", "THB", "TJS", "TMT", "TND", "TOP", "TRY", "TTD", "TWD", "TZS", "UAH", "UGX", 
+        "USD", "UYU", "UZS", "VES", "VND", "VUV", "WST", "XAF", "XCD", "XCG", "XDR", "XOF", "XPF", 
+        "XSU", "YER", "ZAR", "ZMW", "ZWG", "ZWL", 
+    };
+    static const char *const numbering_systems[] = {
+        "adlm", "ahom", "arab", "arabext", "bali", "beng", "bhks", "brah", "cakm", "cham", "deva", 
+        "diak", "fullwide", "gara", "gong", "gonm", "gujr", "gukh", "guru", "hanidec", "hmng", 
+        "hmnp", "java", "kali", "kawi", "khmr", "knda", "krai", "lana", "lanatham", "laoo", "latn", 
+        "lepc", "limb", "mathbold", "mathdbl", "mathmono", "mathsanb", "mathsans", "mlym", "modi", 
+        "mong", "mroo", "mtei", "mymr", "mymrepka", "mymrpao", "mymrshan", "mymrtlng", "nagm", 
+        "newa", "nkoo", "olck", "onao", "orya", "osma", "outlined", "rohg", "saur", "segment", 
+        "shrd", "sind", "sinh", "sora", "sund", "sunu", "takr", "talu", "tamldec", "telu", "thai", 
+        "tibt", "tirh", "tnsa", "tols", "vaii", "wara", "wcho", 
+    };
     static const char *const time_zones[] = {
-        "Asia/Jakarta", "Asia/Jayapura", "Asia/Makassar", "UTC",
+        "Africa/Abidjan", "Africa/Accra", "Africa/Addis_Ababa", "Africa/Algiers", "Africa/Asmera", 
+        "Africa/Bamako", "Africa/Bangui", "Africa/Banjul", "Africa/Bissau", "Africa/Blantyre", 
+        "Africa/Brazzaville", "Africa/Bujumbura", "Africa/Cairo", "Africa/Casablanca", 
+        "Africa/Ceuta", "Africa/Conakry", "Africa/Dakar", "Africa/Dar_es_Salaam", 
+        "Africa/Djibouti", "Africa/Douala", "Africa/El_Aaiun", "Africa/Freetown", 
+        "Africa/Gaborone", "Africa/Harare", "Africa/Johannesburg", "Africa/Juba", "Africa/Kampala", 
+        "Africa/Khartoum", "Africa/Kigali", "Africa/Kinshasa", "Africa/Lagos", "Africa/Libreville", 
+        "Africa/Lome", "Africa/Luanda", "Africa/Lubumbashi", "Africa/Lusaka", "Africa/Malabo", 
+        "Africa/Maputo", "Africa/Maseru", "Africa/Mbabane", "Africa/Mogadishu", "Africa/Monrovia", 
+        "Africa/Nairobi", "Africa/Ndjamena", "Africa/Niamey", "Africa/Nouakchott", 
+        "Africa/Ouagadougou", "Africa/Porto-Novo", "Africa/Sao_Tome", "Africa/Tripoli", 
+        "Africa/Tunis", "Africa/Windhoek", "America/Adak", "America/Anchorage", "America/Anguilla", 
+        "America/Antigua", "America/Araguaina", "America/Argentina/La_Rioja", 
+        "America/Argentina/Rio_Gallegos", "America/Argentina/Salta", "America/Argentina/San_Juan", 
+        "America/Argentina/San_Luis", "America/Argentina/Tucuman", "America/Argentina/Ushuaia", 
+        "America/Aruba", "America/Asuncion", "America/Bahia", "America/Bahia_Banderas", 
+        "America/Barbados", "America/Belem", "America/Belize", "America/Blanc-Sablon", 
+        "America/Boa_Vista", "America/Bogota", "America/Boise", "America/Buenos_Aires", 
+        "America/Cambridge_Bay", "America/Campo_Grande", "America/Cancun", "America/Caracas", 
+        "America/Catamarca", "America/Cayenne", "America/Cayman", "America/Chicago", 
+        "America/Chihuahua", "America/Ciudad_Juarez", "America/Coral_Harbour", "America/Cordoba", 
+        "America/Costa_Rica", "America/Coyhaique", "America/Creston", "America/Cuiaba", 
+        "America/Curacao", "America/Danmarkshavn", "America/Dawson", "America/Dawson_Creek", 
+        "America/Denver", "America/Detroit", "America/Dominica", "America/Edmonton", 
+        "America/Eirunepe", "America/El_Salvador", "America/Fort_Nelson", "America/Fortaleza", 
+        "America/Glace_Bay", "America/Godthab", "America/Goose_Bay", "America/Grand_Turk", 
+        "America/Grenada", "America/Guadeloupe", "America/Guatemala", "America/Guayaquil", 
+        "America/Guyana", "America/Halifax", "America/Havana", "America/Hermosillo", 
+        "America/Indiana/Knox", "America/Indiana/Marengo", "America/Indiana/Petersburg", 
+        "America/Indiana/Tell_City", "America/Indiana/Vevay", "America/Indiana/Vincennes", 
+        "America/Indiana/Winamac", "America/Indianapolis", "America/Inuvik", "America/Iqaluit", 
+        "America/Jamaica", "America/Jujuy", "America/Juneau", "America/Kentucky/Monticello", 
+        "America/Kralendijk", "America/La_Paz", "America/Lima", "America/Los_Angeles", 
+        "America/Louisville", "America/Lower_Princes", "America/Maceio", "America/Managua", 
+        "America/Manaus", "America/Marigot", "America/Martinique", "America/Matamoros", 
+        "America/Mazatlan", "America/Mendoza", "America/Menominee", "America/Merida", 
+        "America/Metlakatla", "America/Mexico_City", "America/Miquelon", "America/Moncton", 
+        "America/Monterrey", "America/Montevideo", "America/Montserrat", "America/Nassau", 
+        "America/New_York", "America/Nome", "America/Noronha", "America/North_Dakota/Beulah", 
+        "America/North_Dakota/Center", "America/North_Dakota/New_Salem", "America/Ojinaga", 
+        "America/Panama", "America/Paramaribo", "America/Phoenix", "America/Port-au-Prince", 
+        "America/Port_of_Spain", "America/Porto_Velho", "America/Puerto_Rico", 
+        "America/Punta_Arenas", "America/Rankin_Inlet", "America/Recife", "America/Regina", 
+        "America/Resolute", "America/Rio_Branco", "America/Santarem", "America/Santiago", 
+        "America/Santo_Domingo", "America/Sao_Paulo", "America/Scoresbysund", "America/Sitka", 
+        "America/St_Barthelemy", "America/St_Johns", "America/St_Kitts", "America/St_Lucia", 
+        "America/St_Thomas", "America/St_Vincent", "America/Swift_Current", "America/Tegucigalpa", 
+        "America/Thule", "America/Tijuana", "America/Toronto", "America/Tortola", 
+        "America/Vancouver", "America/Whitehorse", "America/Winnipeg", "America/Yakutat", 
+        "Antarctica/Casey", "Antarctica/Davis", "Antarctica/DumontDUrville", 
+        "Antarctica/Macquarie", "Antarctica/Mawson", "Antarctica/McMurdo", "Antarctica/Palmer", 
+        "Antarctica/Rothera", "Antarctica/Syowa", "Antarctica/Troll", "Antarctica/Vostok", 
+        "Arctic/Longyearbyen", "Asia/Aden", "Asia/Almaty", "Asia/Amman", "Asia/Anadyr", 
+        "Asia/Aqtau", "Asia/Aqtobe", "Asia/Ashgabat", "Asia/Atyrau", "Asia/Baghdad", 
+        "Asia/Bahrain", "Asia/Baku", "Asia/Bangkok", "Asia/Barnaul", "Asia/Beirut", "Asia/Bishkek", 
+        "Asia/Brunei", "Asia/Calcutta", "Asia/Chita", "Asia/Colombo", "Asia/Damascus", 
+        "Asia/Dhaka", "Asia/Dili", "Asia/Dubai", "Asia/Dushanbe", "Asia/Famagusta", "Asia/Gaza", 
+        "Asia/Hebron", "Asia/Hong_Kong", "Asia/Hovd", "Asia/Irkutsk", "Asia/Jakarta", 
+        "Asia/Jayapura", "Asia/Jerusalem", "Asia/Kabul", "Asia/Kamchatka", "Asia/Karachi", 
+        "Asia/Katmandu", "Asia/Khandyga", "Asia/Krasnoyarsk", "Asia/Kuala_Lumpur", "Asia/Kuching", 
+        "Asia/Kuwait", "Asia/Macau", "Asia/Magadan", "Asia/Makassar", "Asia/Manila", "Asia/Muscat", 
+        "Asia/Nicosia", "Asia/Novokuznetsk", "Asia/Novosibirsk", "Asia/Omsk", "Asia/Oral", 
+        "Asia/Phnom_Penh", "Asia/Pontianak", "Asia/Pyongyang", "Asia/Qatar", "Asia/Qostanay", 
+        "Asia/Qyzylorda", "Asia/Rangoon", "Asia/Riyadh", "Asia/Saigon", "Asia/Sakhalin", 
+        "Asia/Samarkand", "Asia/Seoul", "Asia/Shanghai", "Asia/Singapore", "Asia/Srednekolymsk", 
+        "Asia/Taipei", "Asia/Tashkent", "Asia/Tbilisi", "Asia/Tehran", "Asia/Thimphu", 
+        "Asia/Tokyo", "Asia/Tomsk", "Asia/Ulaanbaatar", "Asia/Urumqi", "Asia/Ust-Nera", 
+        "Asia/Vientiane", "Asia/Vladivostok", "Asia/Yakutsk", "Asia/Yekaterinburg", "Asia/Yerevan", 
+        "Atlantic/Azores", "Atlantic/Bermuda", "Atlantic/Canary", "Atlantic/Cape_Verde", 
+        "Atlantic/Faeroe", "Atlantic/Madeira", "Atlantic/Reykjavik", "Atlantic/South_Georgia", 
+        "Atlantic/St_Helena", "Atlantic/Stanley", "Australia/Adelaide", "Australia/Brisbane", 
+        "Australia/Broken_Hill", "Australia/Darwin", "Australia/Eucla", "Australia/Hobart", 
+        "Australia/Lindeman", "Australia/Lord_Howe", "Australia/Melbourne", "Australia/Perth", 
+        "Australia/Sydney", "Etc/GMT+1", "UTC", "Etc/GMT+10", "Etc/GMT+11", "Etc/GMT+12", "Etc/GMT+13", 
+        "Etc/GMT+14", "Etc/GMT+2", "Etc/GMT+3", "Etc/GMT+4", "Etc/GMT+5", "Etc/GMT+6", "Etc/GMT+7", 
+        "Etc/GMT+8", "Etc/GMT+9", "Etc/GMT-1", "Etc/GMT-10", "Etc/GMT-11", "Etc/GMT-12", 
+        "Etc/GMT-13", "Etc/GMT-14", "Etc/GMT-2", "Etc/GMT-3", "Etc/GMT-4", "Etc/GMT-5", 
+        "Etc/GMT-6", "Etc/GMT-7", "Etc/GMT-8", "Etc/GMT-9", "Europe/Amsterdam", "Europe/Andorra", 
+        "Europe/Astrakhan", "Europe/Athens", "Europe/Belgrade", "Europe/Berlin", 
+        "Europe/Bratislava", "Europe/Brussels", "Europe/Bucharest", "Europe/Budapest", 
+        "Europe/Busingen", "Europe/Chisinau", "Europe/Copenhagen", "Europe/Dublin", 
+        "Europe/Gibraltar", "Europe/Guernsey", "Europe/Helsinki", "Europe/Isle_of_Man", 
+        "Europe/Istanbul", "Europe/Jersey", "Europe/Kaliningrad", "Europe/Kiev", "Europe/Kirov", 
+        "Europe/Lisbon", "Europe/Ljubljana", "Europe/London", "Europe/Luxembourg", "Europe/Madrid", 
+        "Europe/Malta", "Europe/Mariehamn", "Europe/Minsk", "Europe/Monaco", "Europe/Moscow", 
+        "Europe/Oslo", "Europe/Paris", "Europe/Podgorica", "Europe/Prague", "Europe/Riga", 
+        "Europe/Rome", "Europe/Samara", "Europe/San_Marino", "Europe/Sarajevo", "Europe/Saratov", 
+        "Europe/Simferopol", "Europe/Skopje", "Europe/Sofia", "Europe/Stockholm", "Europe/Tallinn", 
+        "Europe/Tirane", "Europe/Ulyanovsk", "Europe/Vaduz", "Europe/Vatican", "Europe/Vienna", 
+        "Europe/Vilnius", "Europe/Volgograd", "Europe/Warsaw", "Europe/Zagreb", "Europe/Zurich", 
+        "Indian/Antananarivo", "Indian/Chagos", "Indian/Christmas", "Indian/Cocos", 
+        "Indian/Comoro", "Indian/Kerguelen", "Indian/Mahe", "Indian/Maldives", "Indian/Mauritius", 
+        "Indian/Mayotte", "Indian/Reunion", "Pacific/Apia", "Pacific/Auckland", 
+        "Pacific/Bougainville", "Pacific/Chatham", "Pacific/Easter", "Pacific/Efate", 
+        "Pacific/Enderbury", "Pacific/Fakaofo", "Pacific/Fiji", "Pacific/Funafuti", 
+        "Pacific/Galapagos", "Pacific/Gambier", "Pacific/Guadalcanal", "Pacific/Guam", 
+        "Pacific/Honolulu", "Pacific/Kiritimati", "Pacific/Kosrae", "Pacific/Kwajalein", 
+        "Pacific/Majuro", "Pacific/Marquesas", "Pacific/Midway", "Pacific/Nauru", "Pacific/Niue", 
+        "Pacific/Norfolk", "Pacific/Noumea", "Pacific/Pago_Pago", "Pacific/Palau", 
+        "Pacific/Pitcairn", "Pacific/Ponape", "Pacific/Port_Moresby", "Pacific/Rarotonga", 
+        "Pacific/Saipan", "Pacific/Tahiti", "Pacific/Tarawa", "Pacific/Tongatapu", "Pacific/Truk", 
+        "Pacific/Wake", "Pacific/Wallis", 
     };
     static const char *const units[] = {
-        "day", "hour", "minute", "month", "second", "week", "year",
+        "acre", "bit", "byte", "celsius", "centimeter", "day", "degree", "fahrenheit", 
+        "fluid-ounce", "foot", "gallon", "gigabit", "gigabyte", "gram", "hectare", "hour", "inch", 
+        "kilobit", "kilobyte", "kilogram", "kilometer", "liter", "megabit", "megabyte", "meter", 
+        "microsecond", "mile", "mile-scandinavian", "milliliter", "millimeter", "millisecond", 
+        "minute", "month", "nanosecond", "ounce", "percent", "petabyte", "pound", "second", 
+        "stone", "terabit", "terabyte", "week", "yard", "year", 
     };
     const char *key;
     MBJSValue keyv, ret;
+    size_t klen = 0;
 
     (void)this_val;
     keyv = MBJS_ToString(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
     if (MBJS_IsException(keyv))
         return keyv;
-    key = MBJS_ToCString(ctx, keyv);
+    key = MBJS_ToCStringLen(ctx, &klen, keyv);
     MBJS_FreeValue(ctx, keyv);
     if (!key)
         return MBJS_EXCEPTION;
+    if (klen != strlen(key)) {
+        MBJS_FreeCString(ctx, key);
+        return MBJS_ThrowRangeError(ctx, "invalid key");
+    }
     if (!strcmp(key, "calendar")) {
         ret = intl_string_list(ctx, calendars, countof(calendars));
     } else if (!strcmp(key, "collation")) {
-        ret = intl_string_list(ctx, NULL, 0);
+        ret = intl_string_list(ctx, collations, countof(collations));
     } else if (!strcmp(key, "currency")) {
         ret = intl_string_list(ctx, currencies, countof(currencies));
     } else if (!strcmp(key, "numberingSystem")) {
-        ret = intl_string_list(ctx, numbering_systems, countof(numbering_systems));
+        ret = intl_string_list(ctx, numbering_systems,
+                               countof(numbering_systems));
     } else if (!strcmp(key, "timeZone")) {
         ret = intl_string_list(ctx, time_zones, countof(time_zones));
     } else if (!strcmp(key, "unit")) {
@@ -68602,6 +70118,37 @@ static MBJSValue intl_supported_values_of(MBJSContext *ctx,
     MBJS_FreeCString(ctx, key);
     return ret;
 }
+
+/* Set instance prototype from newTarget.prototype (subclassing), falling
+   back to the class prototype when it is not an object. */
+static int intl_apply_newtarget_proto(MBJSContext *ctx, MBJSValueConst obj,
+                                      MBJSValueConst new_target,
+                                      MBJSClassID class_id)
+{
+    MBJSValue proto;
+    if (MBJS_IsUndefined(new_target) || !MBJS_IsObject(new_target))
+        return 0;
+    proto = MBJS_GetPropertyStr(ctx, new_target, "prototype");
+    if (MBJS_IsException(proto))
+        return -1;
+    if (!MBJS_IsObject(proto)) {
+        MBJS_FreeValue(ctx, proto);
+        proto = MBJS_GetClassProto(ctx, class_id);
+        if (MBJS_IsException(proto))
+            return -1;
+    }
+    if (MBJS_SetPrototype(ctx, obj, proto) < 0) {
+        MBJS_FreeValue(ctx, proto);
+        return -1;
+    }
+    MBJS_FreeValue(ctx, proto);
+    return 0;
+}
+
+static int intl_ro_set(MBJSContext *ctx, MBJSValue obj, const char *name,
+                       MBJSValue val);
+static MBJSValue intl_supported_locales_of(MBJSContext *ctx, int argc,
+                                           MBJSValueConst *argv);
 
 /* Intl.ListFormat */
 
@@ -68902,10 +70449,19 @@ static int intl_read_enum_opt(MBJSContext *ctx, MBJSValueConst options,
         MBJS_FreeValue(ctx, v);
         return 0;
     }
-    s = (char *)MBJS_ToCString(ctx, v);
-    MBJS_FreeValue(ctx, v);
-    if (!s)
-        return -1;
+    {
+        size_t slen = 0;
+        s = (char *)MBJS_ToCStringLen(ctx, &slen, v);
+        MBJS_FreeValue(ctx, v);
+        if (!s)
+            return -1;
+        if (slen != strlen(s)) {
+            MBJS_ThrowRangeError(ctx,
+                "Intl option '%s' value is invalid", name);
+            MBJS_FreeCString(ctx, s);
+            return -1;
+        }
+    }
     for (i = 0; i < nallowed; i++) {
         if (!strcmp(s, allowed[i])) {
             MBJS_FreeCString(ctx, s);
@@ -68979,6 +70535,11 @@ static MBJSValue intl_listformat_ctor(MBJSContext *ctx,
         MBJS_FreeValue(ctx, obj);
         goto fail;
     }
+        if (intl_apply_newtarget_proto(ctx, obj, new_target, intl_listformat_class_id) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        obj = MBJS_UNDEFINED;
+        goto fail;
+    }
     goto done;
 fail:
     obj = MBJS_EXCEPTION;
@@ -68999,13 +70560,13 @@ static MBJSValue intl_make_list_part(MBJSContext *ctx, const char *type,
         MBJS_FreeValue(ctx, value);
         return obj;
     }
-    if (MBJS_SetPropertyStr(ctx, obj, "type",
+    if (intl_ro_set(ctx, obj, "type",
                             MBJS_NewString(ctx, type)) < 0) {
         MBJS_FreeValue(ctx, value);
         MBJS_FreeValue(ctx, obj);
         return MBJS_EXCEPTION;
     }
-    if (MBJS_SetPropertyStr(ctx, obj, "value", value) < 0) {
+    if (intl_ro_set(ctx, obj, "value", value) < 0) {
         MBJS_FreeValue(ctx, obj);
         return MBJS_EXCEPTION;
     }
@@ -69160,11 +70721,11 @@ static MBJSValue intl_listformat_resolved_options(MBJSContext *ctx,
     }
     obj = MBJS_NewObject(ctx);
     if (!MBJS_IsException(obj)) {
-        if (MBJS_SetPropertyStr(ctx, obj, "locale",
+        if (intl_ro_set(ctx, obj, "locale",
                                 MBJS_NewString(ctx, locale)) < 0 ||
-            MBJS_SetPropertyStr(ctx, obj, "type",
+            intl_ro_set(ctx, obj, "type",
                                 MBJS_NewString(ctx, type)) < 0 ||
-            MBJS_SetPropertyStr(ctx, obj, "style",
+            intl_ro_set(ctx, obj, "style",
                                 MBJS_NewString(ctx, style)) < 0) {
             MBJS_FreeValue(ctx, obj);
             obj = MBJS_EXCEPTION;
@@ -69181,92 +70742,8 @@ static MBJSValue intl_listformat_supported_locales_of(MBJSContext *ctx,
                                                      int argc,
                                                      MBJSValueConst *argv)
 {
-    MBJSValueConst locales = argc > 0 ? argv[0] : MBJS_UNDEFINED;
-    MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
-    static const char *const matchers[] = { "lookup", "best fit" };
-    static const char *const supported[] = { "en", "es", "id", "fr", "de" };
-    MBJSValue req, out = MBJS_UNDEFINED, lenv;
-    double d;
-    int len, i, oi = 0;
-    const char *lm;
-
     (void)this_val;
-    req = intl_get_canonical_locales(ctx, MBJS_UNDEFINED, 1, &locales);
-    if (MBJS_IsException(req))
-        return req;
-    if (!MBJS_IsUndefined(options)) {
-        if (MBJS_IsNull(options)) {
-            MBJS_FreeValue(ctx, req);
-            return MBJS_ThrowTypeError(ctx, "Intl options must be an object");
-        }
-        if (intl_read_enum_opt(ctx, options, "localeMatcher", matchers, 2,
-                              "best fit", &lm)) {
-            MBJS_FreeValue(ctx, req);
-            return MBJS_EXCEPTION;
-        }
-    }
-    lenv = MBJS_GetPropertyStr(ctx, req, "length");
-    if (MBJS_IsException(lenv))
-        goto fail_req;
-    if (MBJS_ToFloat64(ctx, &d, lenv)) {
-        MBJS_FreeValue(ctx, lenv);
-        goto fail_req;
-    }
-    MBJS_FreeValue(ctx, lenv);
-    len = (d > 0) ? (int)floor(d) : 0;
-    out = MBJS_NewArray(ctx);
-    if (MBJS_IsException(out))
-        goto fail_req;
-    for (i = 0; i < len; i++) {
-        MBJSValue v = MBJS_GetPropertyUint32(ctx, req, i);
-        char *s;
-        int j, ok = 0, dup = 0;
-
-        if (MBJS_IsException(v))
-            goto fail;
-        s = (char *)MBJS_ToCString(ctx, v);
-        MBJS_FreeValue(ctx, v);
-        if (!s)
-            goto fail;
-        {
-            char lang[16];
-            int n = 0;
-            while (s[n] && s[n] != '-' && n < 15) {
-                lang[n] = intl_lower_c((unsigned char)s[n]);
-                n++;
-            }
-            lang[n] = '\0';
-            for (j = 0; j < (int)countof(supported); j++)
-                if (!strcmp(lang, supported[j]))
-                    ok = 1;
-        }
-        if (ok) {
-            for (j = 0; j < oi; j++) {
-                MBJSValue ov = MBJS_GetPropertyUint32(ctx, out, j);
-                char *os = (char *)MBJS_ToCString(ctx, ov);
-                MBJS_FreeValue(ctx, ov);
-                if (os) {
-                    if (!strcmp(os, s))
-                        dup = 1;
-                    MBJS_FreeCString(ctx, os);
-                }
-            }
-            if (!dup &&
-                MBJS_SetPropertyUint32(ctx, out, oi++,
-                                       MBJS_NewString(ctx, s)) < 0) {
-                MBJS_FreeCString(ctx, s);
-                goto fail;
-            }
-        }
-        MBJS_FreeCString(ctx, s);
-    }
-    MBJS_FreeValue(ctx, req);
-    return out;
-fail:
-    MBJS_FreeValue(ctx, out);
-fail_req:
-    MBJS_FreeValue(ctx, req);
-    return MBJS_EXCEPTION;
+    return intl_supported_locales_of(ctx, argc, argv);
 }
 
 static const MBJSCFunctionListEntry intl_listformat_proto_funcs[] = {
@@ -69326,10 +70803,15 @@ static int intl_num_lang(const char *locale)
 static int intl_currency_digits(const char *code)
 {
     static const char *const zero[] = { "IDR", "JPY", "KRW", "VND", "CLP", "ISK" };
+    static const char *const three[] = { "KWD", "BHD", "OMR", "JOD", "LYD",
+                                         "TND", "IQD" };
     int i;
     for (i = 0; i < (int)countof(zero); i++)
         if (!strcmp(code, zero[i]))
             return 0;
+    for (i = 0; i < (int)countof(three); i++)
+        if (!strcmp(code, three[i]))
+            return 3;
     return 2;
 }
 
@@ -69396,14 +70878,16 @@ static const IntlUnitName intl_unit_names[] = {
     { "foot", { "ft", "ft", "ft" }, { "foot", "kaki", "Fu\u00df" }, { "feet", "kaki", "Fu\u00df" }, { "\u2032", NULL, NULL } },
     { "inch", { "in", "in", "in" }, { "inch", "inci", "Zoll" }, { "inches", "inci", "Zoll" }, { "\u2033", NULL, NULL } },
     { "percent", { "%", "%", "%" }, { "percent", "persen", "Prozent" }, { "percent", "persen", "Prozent" }, { "%", NULL, NULL } },
-};
+    { "microsecond", { "\xce\xbcs", "\xce\xbcd", "\xce\xbcs" }, { "microsecond", "mikrodetik", "Mikrosekunde" }, { "microseconds", "mikrodetik", "Mikrosekunden" }, { "\xce\xbcs", NULL, NULL } },
+    { "nanosecond", { "ns", "ndtk", "ns" }, { "nanosecond", "nanodetik", "Nanosekunde" }, { "nanoseconds", "nanodetik", "Nanosekunden" }, { "ns", NULL, NULL } },
+    };
 
 /* accepted sanctioned unit identifiers without display data (shown as-is) */
 static const char *const intl_unit_extra[] = {
-    "acre", "bit", "celsius", "degree", "dozen", "euro", "furlong",
-    "gallon", "gigabit", "gigabyte", "hectare", "joule", "karat", "kelvin",
+    "acre", "bit", "celsius", "degree", "fahrenheit", "fluid-ounce",
+    "gallon", "gigabit", "gigabyte", "hectare", "kilobit",
     "megabit", "microsecond", "mile-scandinavian", "millimeter",
-    "nanosecond", "nautical-mile", "ounce", "petabyte", "pound", "stone",
+    "nanosecond", "ounce", "petabyte", "pound", "stone",
     "terabit", "terabyte", "yard",
 };
 
@@ -69596,9 +71080,115 @@ static MBJSValue intl_first_locale(MBJSContext *ctx, MBJSValueConst locales)
     return ret;
 }
 
+
+static int intl_has_class_proto(MBJSContext *ctx, MBJSValueConst v,
+                                MBJSClassID class_id)
+{
+    MBJSValue proto = MBJS_GetClassProto(ctx, class_id);
+    MBJSValue cur;
+    int depth, found = 0;
+    if (MBJS_IsException(proto))
+        return 0;
+    if (MBJS_IsObject(v) && MBJS_GetClassID(v) == class_id) {
+        MBJS_FreeValue(ctx, proto);
+        return 1;
+    }
+    cur = MBJS_GetPrototype(ctx, v);
+    for (depth = 0; depth < 100 && MBJS_IsObject(cur); depth++) {
+        MBJSValue next;
+        if (MBJS_IsStrictEqual(ctx, cur, proto)) {
+            found = 1;
+            break;
+        }
+        next = MBJS_GetPrototype(ctx, cur);
+        MBJS_FreeValue(ctx, cur);
+        cur = next;
+        if (MBJS_IsException(cur))
+            break;
+    }
+    MBJS_FreeValue(ctx, cur);
+    MBJS_FreeValue(ctx, proto);
+    return found;
+}
+
+/* IntlLegacyConstructedSymbol fallback unwrap. Returns an owned value
+   (the instance to use) or MBJS_EXCEPTION with TypeError thrown. */
+static MBJSValue intl_unwrap(MBJSContext *ctx, MBJSValueConst this_val,
+                             MBJSClassID class_id, const char *what)
+{
+    MBJSValue proto, cur;
+    int depth;
+    if (MBJS_IsObject(this_val) && class_id != 0 &&
+        MBJS_GetClassID(this_val) == class_id)
+        return MBJS_DupValue(ctx, this_val);
+    if (!MBJS_IsObject(this_val))
+        return MBJS_ThrowTypeError(ctx,
+            "%s method called on incompatible receiver", what);
+    proto = MBJS_GetClassProto(ctx, class_id);
+    if (MBJS_IsException(proto))
+        return proto;
+    cur = MBJS_GetPrototype(ctx, this_val);
+    for (depth = 0; depth < 100 && MBJS_IsObject(cur); depth++) {
+        MBJSValue next;
+        if (MBJS_IsStrictEqual(ctx, cur, proto)) {
+            MBJSValue sym = MBJS_NewSymbol(ctx,
+                "IntlLegacyConstructedSymbol", 1);
+            MBJSValue fb;
+            MBJSAtom atom;
+            MBJS_FreeValue(ctx, cur);
+            MBJS_FreeValue(ctx, proto);
+            if (MBJS_IsException(sym))
+                return sym;
+            atom = MBJS_ValueToAtom(ctx, sym);
+            MBJS_FreeValue(ctx, sym);
+            if (atom == MBJS_ATOM_NULL)
+                return MBJS_EXCEPTION;
+            fb = MBJS_GetProperty(ctx, this_val, atom);
+            MBJS_FreeAtom(ctx, atom);
+            if (MBJS_IsException(fb))
+                return fb;
+            if (MBJS_IsObject(fb) && MBJS_GetClassID(fb) == class_id)
+                return fb;
+            MBJS_FreeValue(ctx, fb);
+            return MBJS_ThrowTypeError(ctx,
+                "%s method called on incompatible receiver", what);
+        }
+        next = MBJS_GetPrototype(ctx, cur);
+        MBJS_FreeValue(ctx, cur);
+        cur = next;
+        if (MBJS_IsException(cur)) {
+            MBJS_FreeValue(ctx, proto);
+            return cur;
+        }
+    }
+    MBJS_FreeValue(ctx, cur);
+    MBJS_FreeValue(ctx, proto);
+    return MBJS_ThrowTypeError(ctx,
+        "%s method called on incompatible receiver", what);
+}
+
+/* define the fallback symbol property on a legacy this object */
+static int intl_legacy_define(MBJSContext *ctx, MBJSValueConst this_val,
+                              MBJSValueConst instance)
+{
+    MBJSValue sym = MBJS_NewSymbol(ctx, "IntlLegacyConstructedSymbol", 1);
+    MBJSAtom atom;
+    int r;
+    if (MBJS_IsException(sym))
+        return -1;
+    atom = MBJS_ValueToAtom(ctx, sym);
+    MBJS_FreeValue(ctx, sym);
+    if (atom == MBJS_ATOM_NULL)
+        return -1;
+    r = MBJS_DefinePropertyValue(ctx, this_val, atom,
+                                 MBJS_DupValue(ctx, instance), 0);
+    MBJS_FreeAtom(ctx, atom);
+    return r;
+}
+
 /* ── NumberFormat formatting core ──────────────────────────────── */
 
-#define INTL_NF_MAXBUF 1024
+#define INTL_NF_MAXBUF 4096
 #define INTL_NF_MAXPARTS 260
 
 typedef struct IntlNumFmt {
@@ -69640,6 +71230,557 @@ static int intl_nf_part_str(IntlNumFmt *f, const char *type, const char *s)
     return intl_nf_part_slice(f, type, s, (int)strlen(s));
 }
 
+
+static int intl_utf8_encode(char *buf, int cp)
+{
+    if (cp < 0x80) { buf[0] = (char)cp; return 1; }
+    if (cp < 0x800) {
+        buf[0] = (char)(0xC0 | (cp >> 6));
+        buf[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        buf[0] = (char)(0xE0 | (cp >> 12));
+        buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        buf[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    buf[0] = (char)(0xF0 | (cp >> 18));
+    buf[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    buf[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    buf[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+/* unicode_locale_id type: 3-8 alnum, segments of 3-8 alnum joined by - */
+static int intl_is_unicode_type(const char *s)
+{
+    int seg = 0;
+    const char *p;
+    if (!*s)
+        return 0;
+    for (p = s; ; p++) {
+        if (*p == '-' || *p == '\0') {
+            if (seg < 3 || seg > 8)
+                return 0;
+            seg = 0;
+            if (!*p)
+                return 1;
+        } else if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                   (*p >= '0' && *p <= '9')) {
+            seg++;
+        } else {
+            return 0;
+        }
+    }
+}
+
+/* exact decimal: value = dig[0..ndig) with `point` digits before the
+   decimal point (point may be <= 0 or > ndig). kind: 0 finite, 1 NaN,
+   2 Infinity. dig has no leading/trailing zeros unless the value is 0. */
+typedef struct IntlDec {
+    int kind;
+    int neg;
+    char dig[640];
+    int ndig;
+    int point;
+} IntlDec;
+
+static void intl_dec_zero(IntlDec *d, int neg)
+{
+    d->kind = 0;
+    d->neg = neg;
+    d->dig[0] = '0';
+    d->dig[1] = '\0';
+    d->ndig = 1;
+    d->point = 1;
+}
+
+static int intl_dec_is_zero(const IntlDec *d)
+{
+    return d->kind == 0 && d->ndig == 1 && d->dig[0] == '0';
+}
+
+/* parse a decimal string (already sign-stripped digits handled inside);
+   returns 0 on success (including NaN/Infinity), -1 if not numeric */
+static int intl_dec_parse(IntlDec *d, const char *s)
+{
+    const char *p = s;
+    int neg = 0, nd = 0, point = -1, exp10 = 0, seen_digit = 0;
+
+    for (;;) {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+            *p == '\v' || *p == '\f')
+            p++;
+        else if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
+                 (unsigned char)p[2] == 0xBF)
+            p += 3;
+        else if ((unsigned char)p[0] == 0xC2 && (unsigned char)p[1] == 0xA0)
+            p += 2;
+        else if ((unsigned char)p[0] == 0xE1 && (unsigned char)p[1] == 0x9A &&
+                 (unsigned char)p[2] == 0x80)
+            p += 3;
+        else if ((unsigned char)p[0] == 0xE2 && (unsigned char)p[1] == 0x80 &&
+                 ((unsigned char)p[2] >= 0x80 &&
+                  (unsigned char)p[2] <= 0x8A ||
+                  (unsigned char)p[2] == 0xAF))
+            p += 3;
+        else if ((unsigned char)p[0] == 0xE2 && (unsigned char)p[1] == 0x81 &&
+                 (unsigned char)p[2] == 0x9F)
+            p += 3;
+        else if ((unsigned char)p[0] == 0xE3 && (unsigned char)p[1] == 0x80 &&
+                 (unsigned char)p[2] == 0x80)
+            p += 3;
+        else
+            break;
+    }
+    if (*p == '+' || *p == '-') {
+        neg = (*p == '-');
+        p++;
+    }
+    if (!strncmp(p, "Infinity", 8)) {
+        p += 8;
+        for (;;) {
+            if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+                *p == '\v' || *p == '\f')
+                p++;
+            else if ((unsigned char)p[0] == 0xEF &&
+                     (unsigned char)p[1] == 0xBB &&
+                     (unsigned char)p[2] == 0xBF)
+                p += 3;
+            else if ((unsigned char)p[0] == 0xC2 &&
+                     (unsigned char)p[1] == 0xA0)
+                p += 2;
+            else if ((unsigned char)p[0] == 0xE1 &&
+                     (unsigned char)p[1] == 0x9A &&
+                     (unsigned char)p[2] == 0x80)
+                p += 3;
+            else if ((unsigned char)p[0] == 0xE2 &&
+                     (unsigned char)p[1] == 0x80 &&
+                     ((unsigned char)p[2] >= 0x80 &&
+                      (unsigned char)p[2] <= 0x8A ||
+                      (unsigned char)p[2] == 0xAF))
+                p += 3;
+            else if ((unsigned char)p[0] == 0xE2 &&
+                     (unsigned char)p[1] == 0x81 &&
+                     (unsigned char)p[2] == 0x9F)
+                p += 3;
+            else if ((unsigned char)p[0] == 0xE3 &&
+                     (unsigned char)p[1] == 0x80 &&
+                     (unsigned char)p[2] == 0x80)
+                p += 3;
+            else
+                break;
+        }
+        if (*p)
+            return -1;
+        d->kind = 2;
+        d->neg = neg;
+        d->ndig = 0;
+        d->dig[0] = '\0';
+        d->point = 0;
+        return 0;
+    }
+    d->kind = 0;
+    d->neg = neg;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X' || p[1] == 'b' ||
+                        p[1] == 'B' || p[1] == 'o' || p[1] == 'O')) {
+        int base = (p[1] == 'x' || p[1] == 'X') ? 16
+            : (p[1] == 'b' || p[1] == 'B') ? 2 : 8;
+        int any = 0;
+        if (neg)
+            return -1;
+        p += 2;
+        d->dig[0] = '0';
+        nd = 1;
+        for (; *p; p++) {
+            int v, carry, i2;
+            if (*p >= '0' && *p <= '9')
+                v = *p - '0';
+            else if (*p >= 'a' && *p <= 'f')
+                v = *p - 'a' + 10;
+            else if (*p >= 'A' && *p <= 'F')
+                v = *p - 'A' + 10;
+            else
+                break;
+            if (v >= base)
+                return -1;
+            any = 1;
+            carry = v;
+            for (i2 = nd - 1; i2 >= 0; i2--) {
+                int cur = (d->dig[i2] - '0') * base + carry;
+                d->dig[i2] = (char)('0' + cur % 10);
+                carry = cur / 10;
+            }
+            while (carry) {
+                if (nd >= (int)sizeof(d->dig) - 2)
+                    break;
+                memmove(d->dig + 1, d->dig, nd);
+                d->dig[0] = (char)('0' + carry % 10);
+                nd++;
+                carry /= 10;
+            }
+        }
+        if (!any)
+            return -1;
+        for (;;) {
+            if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+                *p == '\v' || *p == '\f')
+                p++;
+            else if ((unsigned char)p[0] == 0xEF &&
+                     (unsigned char)p[1] == 0xBB &&
+                     (unsigned char)p[2] == 0xBF)
+                p += 3;
+            else if ((unsigned char)p[0] == 0xC2 &&
+                     (unsigned char)p[1] == 0xA0)
+                p += 2;
+            else if ((unsigned char)p[0] == 0xE1 &&
+                     (unsigned char)p[1] == 0x9A &&
+                     (unsigned char)p[2] == 0x80)
+                p += 3;
+            else if ((unsigned char)p[0] == 0xE2 &&
+                     (unsigned char)p[1] == 0x80 &&
+                     ((unsigned char)p[2] >= 0x80 &&
+                      (unsigned char)p[2] <= 0x8A ||
+                      (unsigned char)p[2] == 0xAF))
+                p += 3;
+            else if ((unsigned char)p[0] == 0xE2 &&
+                     (unsigned char)p[1] == 0x81 &&
+                     (unsigned char)p[2] == 0x9F)
+                p += 3;
+            else if ((unsigned char)p[0] == 0xE3 &&
+                     (unsigned char)p[1] == 0x80 &&
+                     (unsigned char)p[2] == 0x80)
+                p += 3;
+            else
+                break;
+        }
+        if (*p)
+            return -1;
+        {
+            int lead = 0;
+            while (lead < nd - 1 && d->dig[lead] == '0')
+                lead++;
+            if (lead) {
+                memmove(d->dig, d->dig + lead, nd - lead);
+                nd -= lead;
+            }
+            d->point = nd;
+            while (nd > 1 && d->dig[nd - 1] == '0')
+                nd--;
+        }
+        d->dig[nd] = '\0';
+        d->ndig = nd;
+        return 0;
+    }
+    for (; *p >= '0' && *p <= '9'; p++) {
+        seen_digit = 1;
+        if (nd < (int)sizeof(d->dig) - 2)
+            d->dig[nd++] = *p;
+        else
+            exp10++;
+    }
+    point = nd + exp10;
+    if (*p == '.') {
+        p++;
+        for (; *p >= '0' && *p <= '9'; p++) {
+            seen_digit = 1;
+            if (nd < (int)sizeof(d->dig) - 2)
+                d->dig[nd++] = *p;
+        }
+    }
+    if (!seen_digit)
+        return -1;
+    if (*p == 'e' || *p == 'E') {
+        int eneg = 0, e = 0, any = 0;
+        p++;
+        if (*p == '+' || *p == '-') {
+            eneg = (*p == '-');
+            p++;
+        }
+        for (; *p >= '0' && *p <= '9'; p++) {
+            any = 1;
+            if (e < 100000)
+                e = e * 10 + (*p - '0');
+        }
+        if (!any)
+            return -1;
+        point += eneg ? -e : e;
+    }
+    for (;;) {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+            *p == '\v' || *p == '\f')
+            p++;
+        else if ((unsigned char)p[0] == 0xEF &&
+                 (unsigned char)p[1] == 0xBB &&
+                 (unsigned char)p[2] == 0xBF)
+            p += 3;
+        else if ((unsigned char)p[0] == 0xC2 &&
+                 (unsigned char)p[1] == 0xA0)
+            p += 2;
+        else
+            break;
+    }
+    if (*p)
+        return -1;
+    /* strip leading zeros (adjusting point) and trailing zeros */
+    {
+        int lead = 0;
+        while (lead < nd && d->dig[lead] == '0')
+            lead++;
+        if (lead == nd) {
+            intl_dec_zero(d, neg);
+            return 0;
+        }
+        if (lead) {
+            memmove(d->dig, d->dig + lead, nd - lead);
+            nd -= lead;
+            point -= lead;
+        }
+        while (nd > 1 && d->dig[nd - 1] == '0')
+            nd--;
+    }
+    d->dig[nd] = '\0';
+    d->ndig = nd;
+    d->point = point;
+    return 0;
+}
+
+/* ToIntlMathematicalValue: BigInt and string keep exact decimal digits,
+   Number uses its shortest round-trip decimal. Returns -1 on exception. */
+static int intl_dec_from_value(MBJSContext *ctx, MBJSValueConst value,
+                               IntlDec *d)
+{
+    if (MBJS_IsBigInt(value) || MBJS_IsString(value)) {
+        MBJSValue sv = MBJS_ToString(ctx, value);
+        const char *s;
+        int r;
+        if (MBJS_IsException(sv))
+            return -1;
+        s = MBJS_ToCString(ctx, sv);
+        MBJS_FreeValue(ctx, sv);
+        if (!s)
+            return -1;
+        r = intl_dec_parse(d, s);
+        MBJS_FreeCString(ctx, s);
+        if (!r && MBJS_IsString(value) && d->kind == 0 &&
+            !intl_dec_is_zero(d)) {
+            static const char threshold[] =
+                "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792";
+            int over = 0;
+            if (d->point > 309)
+                over = 1;
+            else if (d->point == 309) {
+                int i2;
+                for (i2 = 0; i2 < 309; i2++) {
+                    int dig = i2 < d->ndig ? d->dig[i2] : '0';
+                    if (dig != threshold[i2]) {
+                        over = dig > threshold[i2];
+                        break;
+                    }
+                    if (i2 == 308)
+                        over = 1;
+                }
+            }
+            if (over) {
+                d->kind = 2;
+                d->ndig = 0;
+                d->dig[0] = '\0';
+            }
+        }
+        if (r) {
+            d->kind = 1;
+            d->neg = 0;
+            d->ndig = 0;
+            d->dig[0] = '\0';
+            d->point = 0;
+        }
+        return 0;
+    }
+    {
+        double n;
+        char buf[64];
+        int prec;
+        if (MBJS_ToFloat64(ctx, &n, value))
+            return -1;
+        if (n != n) {
+            d->kind = 1;
+            d->neg = 0;
+            d->ndig = 0;
+            d->dig[0] = '\0';
+            d->point = 0;
+            return 0;
+        }
+        if (n == 1.0 / 0.0 || n == -1.0 / 0.0) {
+            d->kind = 2;
+            d->neg = n < 0;
+            d->ndig = 0;
+            d->dig[0] = '\0';
+            d->point = 0;
+            return 0;
+        }
+        if (n == 0) {
+            intl_dec_zero(d, 1.0 / n < 0);
+            return 0;
+        }
+        for (prec = 15; prec <= 17; prec++) {
+            snprintf(buf, sizeof(buf), "%.*g", prec, n);
+            if (strtod(buf, NULL) == n)
+                break;
+        }
+        if (intl_dec_parse(d, buf)) {
+            d->kind = 1;
+            d->neg = 0;
+            d->ndig = 0;
+        }
+        return 0;
+    }
+}
+
+/* Round |d| keeping `keep` significant digits (keep may be <= 0, meaning
+   round at a position left of the first digit). mode is the roundingMode
+   string; neg is the value's sign. Result digits have no trailing zeros
+   beyond what rounding produced (stripped), point adjusted. */
+static void intl_dec_round(IntlDec *d, int keep, const char *mode)
+{
+    int i, up = 0, any_rest = 0, first_rest = -1;
+
+    if (intl_dec_is_zero(d))
+        return;
+    if (keep >= d->ndig)
+        return;
+    for (i = keep < 0 ? 0 : keep; i < d->ndig; i++) {
+        int dig = d->dig[i] - '0';
+        if (first_rest < 0)
+            first_rest = dig;
+        if (dig)
+            any_rest = 1;
+    }
+    if (keep < 0) {
+        /* first digit is `keep` positions right of the rounding place;
+           it is worth 10^keep of the last kept unit */
+        int lead = d->dig[0] - '0';
+        if (!strcmp(mode, "ceil"))
+            up = !d->neg && any_rest;
+        else if (!strcmp(mode, "floor"))
+            up = d->neg && any_rest;
+        else if (!strcmp(mode, "expand"))
+            up = any_rest;
+        else if (!strcmp(mode, "trunc"))
+            up = 0;
+        else {
+            /* half modes: compare 0.lead... against 5 * 10^(keep+1)... */
+            int cmp;
+            if (keep < -1)
+                cmp = -1;
+            else if (lead > 5)
+                cmp = 1;
+            else if (lead < 5)
+                cmp = -1;
+            else {
+                cmp = 0;
+                for (i = 1; i < d->ndig; i++)
+                    if (d->dig[i] != '0') {
+                        cmp = 1;
+                        break;
+                    }
+            }
+            if (cmp > 0)
+                up = 1;
+            else if (cmp == 0) {
+                if (!strcmp(mode, "halfExpand"))
+                    up = 1;
+                else if (!strcmp(mode, "halfCeil"))
+                    up = !d->neg;
+                else if (!strcmp(mode, "halfFloor"))
+                    up = d->neg;
+                else
+                    up = 0; /* halfTrunc / halfEven (kept digit is 0) */
+            }
+        }
+        if (up) {
+            d->dig[0] = '1';
+            d->dig[1] = '\0';
+            d->ndig = 1;
+            d->point = d->point + keep + 1;
+        } else {
+            int neg = d->neg;
+            intl_dec_zero(d, neg);
+        }
+        return;
+    }
+    if (!strcmp(mode, "ceil"))
+        up = !d->neg && any_rest;
+    else if (!strcmp(mode, "floor"))
+        up = d->neg && any_rest;
+    else if (!strcmp(mode, "expand"))
+        up = any_rest;
+    else if (!strcmp(mode, "trunc"))
+        up = 0;
+    else {
+        int cmp;
+        if (first_rest > 5)
+            cmp = 1;
+        else if (first_rest < 5)
+            cmp = -1;
+        else {
+            cmp = 0;
+            for (i = keep + 1; i < d->ndig; i++)
+                if (d->dig[i] != '0') {
+                    cmp = 1;
+                    break;
+                }
+        }
+        if (cmp > 0)
+            up = 1;
+        else if (cmp == 0) {
+            if (!strcmp(mode, "halfExpand"))
+                up = 1;
+            else if (!strcmp(mode, "halfCeil"))
+                up = !d->neg;
+            else if (!strcmp(mode, "halfFloor"))
+                up = d->neg;
+            else if (!strcmp(mode, "halfEven"))
+                up = keep > 0 && ((d->dig[keep - 1] - '0') & 1);
+            else
+                up = 0;
+        }
+    }
+    if (keep == 0) {
+        if (up) {
+            d->dig[0] = '1';
+            d->dig[1] = '\0';
+            d->ndig = 1;
+            d->point += 1;
+        } else {
+            int neg = d->neg;
+            intl_dec_zero(d, neg);
+        }
+        return;
+    }
+    d->ndig = keep;
+    if (up) {
+        i = keep - 1;
+        while (i >= 0 && d->dig[i] == '9') {
+            d->dig[i] = '0';
+            i--;
+        }
+        if (i < 0) {
+            memmove(d->dig + 1, d->dig, keep);
+            d->dig[0] = '1';
+            d->ndig = keep + 1;
+            d->point += 1;
+        } else {
+            d->dig[i]++;
+        }
+    }
+    while (d->ndig > 1 && d->dig[d->ndig - 1] == '0')
+        d->ndig--;
+    d->dig[d->ndig] = '\0';
+    if (intl_dec_is_zero(d))
+        d->point = 1;
+}
+
 /* compact notation suffixes: short, long singular, long plural */
 static const char *const intl_compact_en[4][3] = {
     { "K", "thousand", "thousand" }, { "M", "million", "million" },
@@ -69653,27 +71794,129 @@ static const char *const intl_compact_de[4][3] = {
     { "", "Tausend", "Tausend" }, { "Mio.", "Million", "Millionen" },
     { "Mrd.", "Milliarde", "Milliarden" }, { "Bio.", "Billion", "Billionen" },
 };
+/* ja/ko/zh compact: magnitudes 4, 8, 12, 16 */
+static const char *const intl_compact_ja[4] = {
+    "\xe4\xb8\x87", "\xe5\x84\x84", "\xe5\x85\x86", "\xe4\xba\xac",
+};
+static const char *const intl_compact_ko[4] = {
+    "\xeb\xa7\x8c", "\xec\x96\xb5", "\xec\xa1\xb0", "\xea\xb2\xbd",
+};
+static const char *const intl_compact_zh_tw[4] = {
+    "\xe8\x90\xac", "\xe5\x84\x84", "\xe5\x85\x86", "\xe4\xba\xac",
+};
+static const char *const intl_compact_zh_cn[4] = {
+    "\xe4\xb8\x87", "\xe4\xba\xbf", "\xe5\x85\x86", "\xe4\xba\xac",
+};
+
+/* language index for number data: 0 en/other, 1 id, 2 de, 3 ja, 4 ko,
+   5 zh-TW/HK/MO/Hant, 6 zh other, 7 fr, 8 ar */
+static int intl_nf_lang(const char *locale)
+{
+    char lang[8];
+    int n = 0;
+    while (locale[n] && locale[n] != '-' && n < 7) {
+        lang[n] = intl_lower_c((unsigned char)locale[n]);
+        n++;
+    }
+    lang[n] = '\0';
+    if (!strcmp(lang, "id") || !strcmp(lang, "in"))
+        return 1;
+    if (!strcmp(lang, "de"))
+        return 2;
+    if (!strcmp(lang, "ja"))
+        return 3;
+    if (!strcmp(lang, "ko"))
+        return 4;
+    if (!strcmp(lang, "zh")) {
+        if (strstr(locale, "Hant") || strstr(locale, "-TW") ||
+            strstr(locale, "-HK") || strstr(locale, "-MO"))
+            return 5;
+        return 6;
+    }
+    if (!strcmp(lang, "fr"))
+        return 7;
+    if (!strcmp(lang, "ar"))
+        return 8;
+    if (!strcmp(lang, "pt"))
+        return 9;
+    return 0;
+}
+
+static const char *intl_nf_nan_text(int lang)
+{
+    if (lang == 5)
+        return "\xe9\x9d\x9e\xe6\x95\xb8\xe5\x80\xbc"; /* 非數值 */
+    if (lang == 6)
+        return "\xe9\x9d\x9e\xe6\x95\xb0\xe5\x80\xbc"; /* 非数值 */
+    return "NaN";
+}
+
+/* append a digit part, mapping ASCII digits to the numbering system */
+static int intl_nf_digit_part(IntlNumFmt *f, const char *type,
+                              const char *s, int n, const char *nu)
+{
+    static const char *const hanidec[10] = {
+        "\xe3\x80\x87", "\xe4\xb8\x80", "\xe4\xba\x8c", "\xe4\xb8\x89",
+        "\xe5\x9b\x9b", "\xe4\xba\x94", "\xe5\x85\xad", "\xe4\xb8\x83",
+        "\xe5\x85\xab", "\xe4\xb9\x9d",
+    };
+    char buf[4096];
+    int i, len = 0, zero;
+
+    if (!nu || !strcmp(nu, "latn"))
+        return intl_nf_part_slice(f, type, s, n);
+    zero = intl_nu_zero(nu);
+    if (zero < 0 && strcmp(nu, "hanidec"))
+        return intl_nf_part_slice(f, type, s, n);
+    for (i = 0; i < n; i++) {
+        if (s[i] >= '0' && s[i] <= '9') {
+            if (!strcmp(nu, "hanidec")) {
+                const char *h = hanidec[s[i] - '0'];
+                int hl = (int)strlen(h);
+                if (len + hl >= (int)sizeof(buf))
+                    return -1;
+                memcpy(buf + len, h, hl);
+                len += hl;
+            } else {
+                int cp = zero + (s[i] - '0');
+                if (len + 4 >= (int)sizeof(buf))
+                    return -1;
+                len += intl_utf8_encode(buf + len, cp);
+            }
+        } else {
+            if (len + 1 >= (int)sizeof(buf))
+                return -1;
+            buf[len++] = s[i];
+        }
+    }
+    return intl_nf_part_slice(f, type, buf, len);
+}
 
 static int intl_nf_build(MBJSContext *ctx, MBJSValueConst this_val,
                          MBJSValueConst value, IntlNumFmt *f)
 {
     char *locale = NULL, *style = NULL, *currency = NULL, *cdisp = NULL;
     char *notation = NULL, *ccompact = NULL, *sdisp = NULL, *udisp = NULL;
-    char *unit = NULL;
-    double n, v;
-    int lang, minF, maxF, minInt, useGroup, i, ilen, flen, rinc;
-    int neg, negZero, showMinus = 0, showPlus = 0;
-    char numbuf[512], ip[400], fp[160];
-    char *dot;
+    char *unit = NULL, *csign = NULL, *rmode = NULL, *rprio = NULL;
+    char *tzd = NULL, *nu = NULL;
+    IntlDec d;
+    int lang, minF, maxF, minSig, maxSig, minInt, useGroup, i;
+    int neg, showMinus = 0, showPlus = 0, rounded_zero = 0;
+    char ip[800], fp[400];
+    int ilen, flen;
     const char *groupSep, *decSep, *sym = NULL;
     int ccySuffix = 0, ccySpace = 0, isCurrency, isPercent, isUnit;
-    int mag = 0, expo = 0, maxFuse, minFuse;
+    int mag = 0, expo = 0, rinc, accounting = 0, paren = 0;
     const IntlUnitName *un = NULL;
+    const char *per = NULL;
+    const IntlUnitName *un_per = NULL;
+    char unit_per_id[48];
+    int is_one = 0, used_sig = 0;
 
     f->len = 0;
     f->nparts = 0;
 
-    if (MBJS_ToFloat64(ctx, &n, value))
+    if (intl_dec_from_value(ctx, value, &d))
         return -1;
     locale = intl_listformat_prop(ctx, this_val, "_locale");
     style = intl_listformat_prop(ctx, this_val, "_style");
@@ -69681,35 +71924,368 @@ static int intl_nf_build(MBJSContext *ctx, MBJSValueConst this_val,
     ccompact = intl_listformat_prop(ctx, this_val, "_compactDisplay");
     sdisp = intl_listformat_prop(ctx, this_val, "_signDisplay");
     udisp = intl_listformat_prop(ctx, this_val, "_unitDisplay");
-    if (!locale || !style || !notation || !ccompact || !sdisp || !udisp)
+    csign = intl_listformat_prop(ctx, this_val, "_currencySign");
+    rmode = intl_listformat_prop(ctx, this_val, "_roundingMode");
+    rprio = intl_listformat_prop(ctx, this_val, "_roundingPriority");
+    tzd = intl_listformat_prop(ctx, this_val, "_trailingZeroDisplay");
+    nu = intl_listformat_prop(ctx, this_val, "_nu");
+    if (!locale || !style || !notation || !ccompact || !sdisp || !udisp ||
+        !csign || !rmode || !rprio || !tzd || !nu)
         goto oom;
     minF = intl_slot_int(ctx, this_val, "_minF", 0);
     maxF = intl_slot_int(ctx, this_val, "_maxF", 3);
+    minSig = intl_slot_int(ctx, this_val, "_minSig", -1);
+    maxSig = intl_slot_int(ctx, this_val, "_maxSig", -1);
     rinc = intl_slot_int(ctx, this_val, "_rinc", 1);
     minInt = intl_slot_int(ctx, this_val, "_minInt", 1);
     useGroup = intl_slot_int(ctx, this_val, "_useGrouping", 1);
-    lang = intl_num_lang(locale);
-    groupSep = (lang == 0) ? "," : ".";
-    decSep = (lang == 0) ? "." : ",";
+    lang = intl_nf_lang(locale);
+    if (lang == 1 || lang == 2) {
+        groupSep = ".";
+        decSep = ",";
+    } else if (lang == 7) {
+        groupSep = "\xe2\x80\xaf";
+        decSep = ",";
+    } else if (lang == 9) {
+        groupSep = INTL_NBSP;
+        decSep = ",";
+    } else {
+        groupSep = ",";
+        decSep = ".";
+    }
+    if (!strcmp(nu, "arab") || !strcmp(nu, "arabext")) {
+        groupSep = "\xd9\xac";
+        decSep = "\xd9\xab";
+    }
     isPercent = !strcmp(style, "percent");
     isCurrency = !strcmp(style, "currency");
     isUnit = !strcmp(style, "unit");
+    accounting = isCurrency && !strcmp(csign, "accounting");
     if (isCurrency) {
         currency = intl_listformat_prop(ctx, this_val, "_currency");
         cdisp = intl_listformat_prop(ctx, this_val, "_currencyDisplay");
         if (!currency || !cdisp)
             goto oom;
+        sym = !strcmp(cdisp, "code") ? currency
+            : !strcmp(cdisp, "narrowSymbol")
+                ? (intl_currency_narrow_symbol(currency)
+                       ? intl_currency_narrow_symbol(currency)
+                       : intl_currency_symbol(lang, currency))
+                : intl_currency_symbol(lang, currency);
+        if (!strcmp(currency, "USD") && !strcmp(cdisp, "symbol") &&
+            (lang == 4 || lang == 5 || lang == 6))
+            sym = "US$";
     }
     if (isUnit) {
         unit = intl_listformat_prop(ctx, this_val, "_unit");
         if (!unit)
             goto oom;
-        un = intl_unit_find(unit);
+        per = strstr(unit, "-per-");
+        if (per) {
+            char first[48];
+            int fl = (int)(per - unit);
+            if (fl >= (int)sizeof(first))
+                fl = (int)sizeof(first) - 1;
+            memcpy(first, unit, fl);
+            first[fl] = '\0';
+            un = intl_unit_find(first);
+            snprintf(unit_per_id, sizeof(unit_per_id), "%s", per + 5);
+            un_per = intl_unit_find(unit_per_id);
+        } else {
+            un = intl_unit_find(unit);
+        }
     }
 
-    neg = (n < 0) || (n == 0 && 1.0 / n < 0);
-    negZero = (n == 0 && 1.0 / n < 0);
-    if (!strcmp(sdisp, "never")) {
+    neg = d.neg;
+    if (d.kind == 1) {
+        /* NaN: sign only for signDisplay always */
+        if (!strcmp(sdisp, "always"))
+            showPlus = 1;
+        if (showPlus && intl_nf_part_str(f, "plusSign", "+"))
+            goto oom;
+        if (isCurrency && strcmp(cdisp, "name")) {
+            ccySuffix = (lang == 2 || lang == 9);
+            if (!ccySuffix) {
+                if (intl_nf_part_str(f, "currency", sym))
+                    goto oom;
+                if ((intl_char_is_alnum((unsigned char)sym[strlen(sym) - 1]) ||
+                     !strcmp(cdisp, "code")) &&
+                    intl_nf_part_str(f, "literal", INTL_NBSP))
+                    goto oom;
+            }
+        }
+        if (intl_nf_part_str(f, "nan", intl_nf_nan_text(lang)))
+            goto oom;
+        if (isCurrency && strcmp(cdisp, "name") && ccySuffix) {
+            if (intl_nf_part_str(f, "literal", INTL_NBSP) ||
+                intl_nf_part_str(f, "currency", sym))
+                goto oom;
+        }
+        if (isPercent) {
+            if (lang == 2 && intl_nf_part_str(f, "literal", INTL_NBSP))
+                goto oom;
+            if (intl_nf_part_str(f, "percentSign", "%"))
+                goto oom;
+        }
+        if (isUnit)
+            goto unit_suffix;
+        goto ok;
+    }
+
+    if (isPercent && d.kind == 0)
+        d.point += 2;
+
+    /* notation scaling */
+    if (d.kind == 0 && !intl_dec_is_zero(&d)) {
+        if (!strcmp(notation, "compact")) {
+            if (lang == 4 && d.point == 4) {
+                mag = 3;
+                d.point -= 3;
+            } else if (lang >= 3 && lang <= 6) {
+                if (d.point > 4) {
+                    mag = ((d.point - 1) / 4) * 4;
+                    if (mag > 16)
+                        mag = 16;
+                    d.point -= mag;
+                }
+            } else if (lang == 0 && strstr(locale, "-IN") && d.point > 5) {
+                mag = d.point > 7 ? 7 : 5;
+                d.point -= mag;
+            } else if (d.point > 3) {
+                mag = ((d.point - 1) / 3) * 3;
+                if (mag > 12)
+                    mag = 12;
+                if (lang == 2 && mag == 3 && strcmp(ccompact, "long")) {
+                    mag = 0;
+                } else {
+                    d.point -= mag;
+                }
+            }
+        } else if (!strcmp(notation, "scientific")) {
+            expo = d.point - 1;
+            d.point = 1;
+        } else if (!strcmp(notation, "engineering")) {
+            expo = ((d.point - 1) / 3) * 3;
+            if (d.point - 1 < 0 && (d.point - 1) % 3 != 0)
+                expo -= 3;
+            d.point -= expo;
+        }
+    }
+
+    /* rounding */
+    if (d.kind == 0) {
+        int e = d.point - 1; /* exponent of most significant digit */
+        int frac_keep = maxF >= 0 ? d.point + maxF : -1000000;
+        int sig_keep = maxSig >= 0 ? maxSig : -1000000;
+        int keep, use_sig;
+        if (minSig >= 0 && minF < 0) {
+            use_sig = 1;
+        } else if (minSig < 0) {
+            use_sig = 0;
+        } else if (!strcmp(rprio, "morePrecision")) {
+            use_sig = sig_keep > frac_keep;
+        } else if (!strcmp(rprio, "lessPrecision")) {
+            use_sig = sig_keep < frac_keep;
+        } else {
+            use_sig = 1;
+        }
+        used_sig = use_sig;
+        keep = use_sig ? sig_keep : frac_keep;
+        if (rinc > 1 && !use_sig) {
+            /* round to a multiple of rinc * 10^-maxF */
+            IntlDec t = d;
+            int k = t.point + maxF; /* digits in scaled integer */
+            char scaled[800];
+            int slen, i2, rem, carry;
+            if (k <= 0) {
+                /* value < 10^-maxF: compare against rinc/2 units */
+                IntlDec half;
+                int cmp;
+                intl_dec_parse(&half, "5");
+                half.point = 1 - maxF;
+                /* rinc is even or 5/25/...: half unit = rinc/2 * 10^-maxF;
+                   compare d * 2 against rinc * 10^-maxF via digits */
+                cmp = 0;
+                {
+                    char rb[16];
+                    snprintf(rb, sizeof(rb), "%d", rinc);
+                    /* d < rinc/2 * 10^-maxF  <=>  d.point - 1 < log10(rinc/2) - maxF */
+                    int rl = (int)strlen(rb);
+                    /* threshold exponent: value >= (rinc/2)*10^-maxF iff
+                       d.point > rl - maxF - 1, or equal and digits >= rinc/2 */
+                    if (d.point > rl - maxF)
+                        cmp = 1;
+                    else if (d.point == rl - maxF) {
+                        char hb[16];
+                        snprintf(hb, sizeof(hb), "%d", rinc / 2);
+                        cmp = strncmp(d.dig, hb, strlen(hb)) >= 0 ? 1 : -1;
+                        if (rinc % 2)
+                            cmp = strncmp(d.dig, hb, strlen(hb)) > 0 ? 1 : -1;
+                    } else
+                        cmp = -1;
+                    (void)half;
+                }
+                if (cmp >= 0 && strcmp(rmode, "trunc") &&
+                    strcmp(rmode, "halfTrunc") &&
+                    !(strcmp(rmode, "ceil") && d.neg) &&
+                    !(strcmp(rmode, "floor") && !d.neg) &&
+                    !(strcmp(rmode, "halfCeil") && d.neg) &&
+                    !(strcmp(rmode, "halfFloor") && !d.neg) &&
+                    !(strcmp(rmode, "halfEven") && cmp == 0)) {
+                    char rb[16];
+                    snprintf(rb, sizeof(rb), "%d", rinc);
+                    strcpy(d.dig, rb);
+                    d.ndig = (int)strlen(rb);
+                    while (d.ndig > 1 && d.dig[d.ndig - 1] == '0')
+                        d.dig[--d.ndig] = '\0';
+                    d.point = 1 - maxF + (int)strlen(rb);
+                } else {
+                    intl_dec_zero(&d, d.neg);
+                }
+            } else {
+                /* build scaled integer digits (point+maxF digits, padded) */
+                slen = k;
+                for (i2 = 0; i2 < slen; i2++)
+                    scaled[i2] = i2 < t.ndig ? t.dig[i2] : '0';
+                scaled[slen] = '\0';
+                /* remainder of scaled / rinc, considering dropped digits */
+                rem = 0;
+                for (i2 = 0; i2 < slen; i2++)
+                    rem = (rem * 10 + (scaled[i2] - '0')) % rinc;
+                {
+                    int dropped_any = 0, dropped_first = -1, cmp;
+                    for (i2 = k; i2 < t.ndig; i2++) {
+                        if (dropped_first < 0)
+                            dropped_first = t.dig[i2] - '0';
+                        if (t.dig[i2] != '0')
+                            dropped_any = 1;
+                    }
+                    /* fraction of one increment: (rem + dropped/10^..)/rinc */
+                    if (rem * 2 > rinc)
+                        cmp = 1;
+                    else if (rem * 2 < rinc)
+                        cmp = (rem * 2 == rinc - 1 && dropped_any &&
+                               dropped_first >= 5) ? 0 : -1;
+                    else
+                        cmp = dropped_any ? 1 : 0;
+                    if (rem == 0 && !dropped_any)
+                        cmp = -2; /* exact */
+                    carry = 0;
+                    if (cmp != -2) {
+                        if (!strcmp(rmode, "ceil"))
+                            carry = !d.neg;
+                        else if (!strcmp(rmode, "floor"))
+                            carry = d.neg;
+                        else if (!strcmp(rmode, "expand"))
+                            carry = 1;
+                        else if (!strcmp(rmode, "trunc"))
+                            carry = 0;
+                        else if (cmp > 0)
+                            carry = 1;
+                        else if (cmp == 0) {
+                            if (!strcmp(rmode, "halfExpand"))
+                                carry = 1;
+                            else if (!strcmp(rmode, "halfCeil"))
+                                carry = !d.neg;
+                            else if (!strcmp(rmode, "halfFloor"))
+                                carry = d.neg;
+                            else if (!strcmp(rmode, "halfEven")) {
+                                int q = 0;
+                                for (i2 = 0; i2 < slen; i2++)
+                                    q = (q * 10 + (scaled[i2] - '0')) / rinc % 2;
+                                /* parity of quotient: recompute properly */
+                                {
+                                    long long qq = 0;
+                                    for (i2 = 0; i2 < slen; i2++)
+                                        qq = (qq * 10 + (scaled[i2] - '0')) % (2LL * rinc);
+                                    carry = qq >= rinc;
+                                }
+                                (void)q;
+                            }
+                        }
+                    }
+                    /* scaled -= rem; if carry scaled += rinc */
+                    {
+                        int borrow = rem;
+                        i2 = slen - 1;
+                        while (borrow && i2 >= 0) {
+                            int cur = scaled[i2] - '0' - (borrow % 10);
+                            borrow /= 10;
+                            if (cur < 0) {
+                                cur += 10;
+                                borrow += 1;
+                            }
+                            scaled[i2--] = (char)('0' + cur);
+                        }
+                        if (carry) {
+                            int add = rinc;
+                            i2 = slen - 1;
+                            while (add && i2 >= 0) {
+                                int cur = scaled[i2] - '0' + (add % 10);
+                                add /= 10;
+                                if (cur >= 10) {
+                                    cur -= 10;
+                                    add += 1;
+                                }
+                                scaled[i2--] = (char)('0' + cur);
+                            }
+                            if (add) {
+                                memmove(scaled + 1, scaled, slen + 1);
+                                scaled[0] = '1';
+                                slen++;
+                                k++;
+                            }
+                        }
+                    }
+                    /* back to decimal: point = k - maxF */
+                    {
+                        int lead = 0;
+                        while (lead < slen - 1 && scaled[lead] == '0')
+                            lead++;
+                        memmove(d.dig, scaled + lead, slen - lead);
+                        d.ndig = slen - lead;
+                        d.point = k - maxF - lead;
+                        while (d.ndig > 1 && d.dig[d.ndig - 1] == '0')
+                            d.ndig--;
+                        d.dig[d.ndig] = '\0';
+                        if (intl_dec_is_zero(&d))
+                            d.point = 1;
+                    }
+                }
+            }
+        } else {
+            intl_dec_round(&d, keep, rmode);
+        }
+        /* compact overflow: 999.9 -> 1K */
+        if (!strcmp(notation, "compact") && mag > 0 && d.point > 3 &&
+            lang < 3) {
+            if (mag < 12) {
+                mag += 3;
+                d.point -= 3;
+            }
+        }
+        if (!strcmp(notation, "compact") && mag > 0 && d.point > 4 &&
+            lang >= 3 && lang <= 6 && mag < 16) {
+            mag += 4;
+            d.point -= 4;
+        }
+        if (!strcmp(notation, "scientific") && d.point > 1) {
+            expo += d.point - 1;
+            d.point = 1;
+        }
+        rounded_zero = intl_dec_is_zero(&d);
+        (void)e;
+    }
+
+    /* sign display, based on the rounded value */
+    if (d.kind == 2) {
+        if (!strcmp(sdisp, "never"))
+            ;
+        else if (neg)
+            showMinus = 1;
+        else if (!strcmp(sdisp, "always") || !strcmp(sdisp, "exceptZero"))
+            showPlus = 1;
+    } else if (!strcmp(sdisp, "never")) {
         ;
     } else if (!strcmp(sdisp, "always")) {
         if (neg)
@@ -69717,48 +72293,53 @@ static int intl_nf_build(MBJSContext *ctx, MBJSValueConst this_val,
         else
             showPlus = 1;
     } else if (!strcmp(sdisp, "exceptZero")) {
-        if (!(n == 0)) {
+        if (!rounded_zero) {
             if (neg)
                 showMinus = 1;
             else
                 showPlus = 1;
         }
     } else if (!strcmp(sdisp, "negative")) {
-        if (neg && !negZero)
+        if (neg && !rounded_zero)
             showMinus = 1;
     } else if (neg) {
         showMinus = 1;
     }
-
-    if (n != n) {
-        if (isCurrency && strcmp(cdisp, "name")) {
-            sym = !strcmp(cdisp, "code") ? currency
-                : !strcmp(cdisp, "narrowSymbol")
-                    ? (intl_currency_narrow_symbol(currency) ? intl_currency_narrow_symbol(currency) : intl_currency_symbol(lang, currency))
-                    : intl_currency_symbol(lang, currency);
-            if (intl_nf_part_str(f, "currency", sym))
-                goto oom;
-        }
-        if (intl_nf_part_str(f, "nan", "NaN"))
-            goto oom;
-        if (isPercent && intl_nf_part_str(f, "percentSign", "%"))
-            goto oom;
-        if (isUnit && intl_nf_part_str(f, "unit", un ? un->sn[lang] : unit))
-            goto oom;
-        goto ok;
+    if (accounting && showMinus &&
+        (lang == 0 || lang == 3 || lang == 4 || lang == 5 || lang == 6)) {
+        paren = 1;
+        showMinus = 0;
     }
-    if (n == 1.0 / 0.0 || n == -1.0 / 0.0) {
-        if (showMinus && intl_nf_part_str(f, "minusSign", "-"))
+
+    if (isUnit && per && !strcmp(udisp, "long") &&
+        (int)(per - unit) == 9 && !strncmp(unit, "kilometer", 9) &&
+        !strcmp(unit_per_id, "hour") && lang >= 3 && lang <= 5) {
+        const char *pre = lang == 3 ? "\xe6\x99\x82\xe9\x80\x9f"
+            : lang == 4 ? "\xec\x8b\x9c\xec\x86\x8d"
+                        : "\xe6\xaf\x8f\xe5\xb0\x8f\xe6\x99\x82";
+        if (intl_nf_part_str(f, "unit", pre) ||
+            intl_nf_part_str(f, "literal", " "))
             goto oom;
-        if (showPlus && intl_nf_part_str(f, "plusSign", "+"))
-            goto oom;
+    }
+    if (paren && intl_nf_part_str(f, "literal", "("))
+        goto oom;
+    if (showMinus && intl_nf_part_str(f, "minusSign", "-"))
+        goto oom;
+    if (showPlus && intl_nf_part_str(f, "plusSign", "+"))
+        goto oom;
+
+    if (d.kind == 2) {
         if (isCurrency && strcmp(cdisp, "name")) {
-            sym = !strcmp(cdisp, "code") ? currency
-                : !strcmp(cdisp, "narrowSymbol")
-                    ? (intl_currency_narrow_symbol(currency) ? intl_currency_narrow_symbol(currency) : intl_currency_symbol(lang, currency))
-                    : intl_currency_symbol(lang, currency);
-            if (intl_nf_part_str(f, "currency", sym))
-                goto oom;
+            ccySuffix = (lang == 2 || lang == 9);
+            ccySpace = ccySuffix ||
+                intl_char_is_alnum((unsigned char)sym[strlen(sym) - 1]) ||
+                !strcmp(cdisp, "code");
+            if (!ccySuffix) {
+                if (intl_nf_part_str(f, "currency", sym))
+                    goto oom;
+                if (ccySpace && intl_nf_part_str(f, "literal", INTL_NBSP))
+                    goto oom;
+            }
         }
         if (intl_nf_part_str(f, "infinity", INTL_INFINITY))
             goto oom;
@@ -69768,110 +72349,81 @@ static int intl_nf_build(MBJSContext *ctx, MBJSValueConst this_val,
             if (intl_nf_part_str(f, "percentSign", "%"))
                 goto oom;
         }
-        if (isUnit && intl_nf_part_str(f, "unit", un ? un->sn[lang] : unit))
+        if (isCurrency && strcmp(cdisp, "name") && ccySuffix) {
+            if (intl_nf_part_str(f, "literal", INTL_NBSP) ||
+                intl_nf_part_str(f, "currency", sym))
+                goto oom;
+        }
+        if (paren && intl_nf_part_str(f, "literal", ")"))
             goto oom;
+        if (isUnit)
+            goto unit_suffix;
         goto ok;
     }
 
-    v = fabs(n);
-    if (v == 0.0)
-        v = 0.0; /* normalize -0 (the runtime's fabs keeps the sign) */
-    if (isPercent)
-        v *= 100;
-    if (rinc > 1) {
-        double scale = pow(10.0, maxF);
-        v = round(v * scale / rinc) * rinc / scale;
-    }
-
-    if (!strcmp(notation, "compact") && v >= 1000.0) {
-        double av = v;
-        while (av >= 1000.0 && mag < 12) {
-            av /= 1000.0;
-            mag += 3;
-        }
-        if (lang == 2 && mag == 3 && strcmp(ccompact, "long")) {
-            mag = 0;
+    /* integer / fraction digit strings */
+    {
+        int minFrac, i2;
+        if (used_sig && minSig >= 0) {
+            minFrac = (minSig - 1) - (d.point - 1);
+            if (minFrac < 0)
+                minFrac = 0;
         } else {
-            v = av;
+            minFrac = minF >= 0 ? minF : 0;
         }
-    } else if (!strcmp(notation, "scientific") ||
-               !strcmp(notation, "engineering")) {
-        int sci = !strcmp(notation, "scientific");
-        if (v > 0) {
-            expo = (int)floor(log10(v));
-            if (!sci)
-                expo = (int)floor(expo / 3.0) * 3;
-            v = v / pow(10.0, expo);
-        }
-    }
-
-    maxFuse = maxF;
-    minFuse = minF;
-    if (!intl_slot_bool(ctx, this_val, "_digitsSet", 0)) {
-        if (!strcmp(notation, "compact")) {
-            maxFuse = v < 10.0 ? 1 : 0;
-            minFuse = 0;
-        } else if (!strcmp(notation, "scientific") ||
-                   !strcmp(notation, "engineering")) {
-            maxFuse = 3;
-            minFuse = 0;
-        }
-    }
-
-    snprintf(numbuf, sizeof(numbuf), "%.*f", maxFuse, v);
-    dot = strchr(numbuf, '.');
-    if (dot) {
-        ilen = (int)(dot - numbuf);
-        flen = (int)strlen(dot + 1);
-        if (flen > (int)sizeof(fp) - 1)
-            flen = (int)sizeof(fp) - 1;
-        memcpy(fp, dot + 1, flen);
-        fp[flen] = '\0';
-    } else {
-        ilen = (int)strlen(numbuf);
-        flen = 0;
-        fp[0] = '\0';
-    }
-    if (ilen > (int)sizeof(ip) - 1)
-        ilen = (int)sizeof(ip) - 1;
-    memcpy(ip, numbuf, ilen);
-    ip[ilen] = '\0';
-    while (flen > minFuse && fp[flen - 1] == '0')
-        fp[--flen] = '\0';
-    while (ilen < minInt && ilen < (int)sizeof(ip) - 2) {
-        memmove(ip + 1, ip, ilen + 1);
-        ip[0] = '0';
-        ilen++;
-    }
-    /* rounding may overflow the mantissa in scientific notation */
-    if (!strcmp(notation, "scientific") && ilen > 1) {
-        expo += ilen - 1;
-        snprintf(numbuf, sizeof(numbuf), "%.*f", maxFuse, v / pow(10.0, ilen - 1));
-        dot = strchr(numbuf, '.');
-        ilen = dot ? (int)(dot - numbuf) : (int)strlen(numbuf);
-        flen = dot ? (int)strlen(dot + 1) : 0;
-        memcpy(ip, numbuf, ilen);
-        ip[ilen] = '\0';
-        if (flen) {
-            memcpy(fp, dot + 1, flen);
+        if (d.point <= 0) {
+            ip[0] = '0';
+            ip[1] = '\0';
+            ilen = 1;
+            flen = 0;
+            for (i2 = 0; i2 < -d.point && flen < (int)sizeof(fp) - 1; i2++)
+                fp[flen++] = '0';
+            for (i2 = 0; i2 < d.ndig && flen < (int)sizeof(fp) - 1; i2++)
+                fp[flen++] = d.dig[i2];
             fp[flen] = '\0';
-        } else {
+        } else if (d.point >= d.ndig) {
+            ilen = 0;
+            for (i2 = 0; i2 < d.point && ilen < (int)sizeof(ip) - 1; i2++)
+                ip[ilen++] = i2 < d.ndig ? d.dig[i2] : '0';
+            ip[ilen] = '\0';
+            flen = 0;
             fp[0] = '\0';
+        } else {
+            ilen = d.point;
+            memcpy(ip, d.dig, ilen);
+            ip[ilen] = '\0';
+            flen = d.ndig - d.point;
+            if (flen > (int)sizeof(fp) - 1)
+                flen = (int)sizeof(fp) - 1;
+            memcpy(fp, d.dig + d.point, flen);
+            fp[flen] = '\0';
         }
-        while (flen > minFuse && fp[flen - 1] == '0')
+        while (flen > minFrac && flen > 0 && fp[flen - 1] == '0')
             fp[--flen] = '\0';
+        while (flen < minFrac && flen < (int)sizeof(fp) - 1) {
+            fp[flen++] = '0';
+            fp[flen] = '\0';
+        }
+        if (!strcmp(tzd, "stripIfInteger") && flen > 0) {
+            int allzero = 1;
+            for (i2 = 0; i2 < flen; i2++)
+                if (fp[i2] != '0')
+                    allzero = 0;
+            if (allzero) {
+                flen = 0;
+                fp[0] = '\0';
+            }
+        }
+        while (ilen < minInt && ilen < (int)sizeof(ip) - 2) {
+            memmove(ip + 1, ip, ilen + 1);
+            ip[0] = '0';
+            ilen++;
+        }
+        is_one = !strcmp(ip, "1") && flen == 0;
     }
 
-    if (showMinus && intl_nf_part_str(f, "minusSign", "-"))
-        goto oom;
-    if (showPlus && intl_nf_part_str(f, "plusSign", "+"))
-        goto oom;
     if (isCurrency && strcmp(cdisp, "name")) {
-        sym = !strcmp(cdisp, "code") ? currency
-            : !strcmp(cdisp, "narrowSymbol")
-                ? (intl_currency_narrow_symbol(currency) ? intl_currency_narrow_symbol(currency) : intl_currency_symbol(lang, currency))
-                : intl_currency_symbol(lang, currency);
-        ccySuffix = (lang == 2);
+        ccySuffix = (lang == 2 || lang == 9);
         ccySpace = ccySuffix ||
             intl_char_is_alnum((unsigned char)sym[strlen(sym) - 1]) ||
             !strcmp(cdisp, "code");
@@ -69882,34 +72434,67 @@ static int intl_nf_build(MBJSContext *ctx, MBJSValueConst this_val,
                 goto oom;
         }
     }
-    if (useGroup >= 1 && ilen > 3 && !(useGroup == 2 && ilen % 3 == 1)) {
-        int first = ilen % 3;
-        if (first == 0)
-            first = 3;
-        if (intl_nf_part_slice(f, "integer", ip, first))
-            goto oom;
-        for (i = first; i < ilen; i += 3) {
-            if (intl_nf_part_str(f, "group", groupSep) ||
-                intl_nf_part_slice(f, "integer", ip + i, 3))
+    {
+        int group = 0;
+        if (useGroup == 3)
+            group = ilen > 3;
+        else if (useGroup == 1)
+            group = ilen > 3;
+        else if (useGroup == 2)
+            group = ilen > 4;
+        if (group) {
+            int in_pattern = strstr(locale, "-IN") != NULL && lang == 0;
+            if (in_pattern && ilen > 3) {
+                int first = ilen - 3;
+                int pos = 0;
+                int first_group = first % 2;
+                if (first_group == 0)
+                    first_group = 2;
+                if (intl_nf_digit_part(f, "integer", ip, first_group, nu))
+                    goto oom;
+                pos = first_group;
+                while (pos < first) {
+                    if (intl_nf_part_str(f, "group", groupSep) ||
+                        intl_nf_digit_part(f, "integer", ip + pos, 2, nu))
+                        goto oom;
+                    pos += 2;
+                }
+                if (intl_nf_part_str(f, "group", groupSep) ||
+                    intl_nf_digit_part(f, "integer", ip + first, 3, nu))
+                    goto oom;
+            } else {
+                int first = ilen % 3;
+                if (first == 0)
+                    first = 3;
+                if (intl_nf_digit_part(f, "integer", ip, first, nu))
+                    goto oom;
+                for (i = first; i < ilen; i += 3) {
+                    if (intl_nf_part_str(f, "group", groupSep) ||
+                        intl_nf_digit_part(f, "integer", ip + i, 3, nu))
+                        goto oom;
+                }
+            }
+        } else {
+            if (intl_nf_digit_part(f, "integer", ip, ilen, nu))
                 goto oom;
         }
-    } else {
-        if (intl_nf_part_slice(f, "integer", ip, ilen))
-            goto oom;
     }
     if (flen > 0) {
         if (intl_nf_part_str(f, "decimal", decSep) ||
-            intl_nf_part_slice(f, "fraction", fp, flen))
+            intl_nf_digit_part(f, "fraction", fp, flen, nu))
             goto oom;
     }
-    if (mag >= 3) {
+    if ((mag == 5 || mag == 7) && lang == 0) {
+        if (intl_nf_part_str(f, "compact", mag == 5 ? "L" : "Cr"))
+            goto oom;
+    } else if (mag >= 3 && lang < 3) {
         const char *const (*tab)[3] = lang == 1 ? intl_compact_id
             : lang == 2 ? intl_compact_de : intl_compact_en;
         int longForm = !strcmp(ccompact, "long");
         const char *suf = tab[mag / 3 - 1][0];
         const char *sep = lang == 0 ? "" : INTL_NBSP;
         if (longForm) {
-            suf = tab[mag / 3 - 1][(v == 1.0 && flen == 0) ? 1 : 2];
+            suf = tab[mag / 3 - 1][is_one ? 1 : 2];
             sep = " ";
         }
         if (suf[0]) {
@@ -69919,6 +72504,18 @@ static int intl_nf_build(MBJSContext *ctx, MBJSValueConst this_val,
                 goto oom;
         }
     }
+    if (mag == 3 && lang == 4) {
+        if (intl_nf_part_str(f, "compact", "\xec\xb2\x9c"))
+            goto oom;
+    }
+    if (mag >= 4 && lang >= 3 && lang <= 6) {
+        const char *suf = lang == 3 ? intl_compact_ja[mag / 4 - 1]
+            : lang == 4 ? intl_compact_ko[mag / 4 - 1]
+            : lang == 5 ? intl_compact_zh_tw[mag / 4 - 1]
+                        : intl_compact_zh_cn[mag / 4 - 1];
+        if (intl_nf_part_str(f, "compact", suf))
+            goto oom;
+    }
     if (!strcmp(notation, "scientific") || !strcmp(notation, "engineering")) {
         char eb[16];
         if (intl_nf_part_str(f, "exponentSeparator", "E"))
@@ -69926,7 +72523,8 @@ static int intl_nf_build(MBJSContext *ctx, MBJSValueConst this_val,
         if (expo < 0 && intl_nf_part_str(f, "exponentMinusSign", "-"))
             goto oom;
         snprintf(eb, sizeof(eb), "%d", expo < 0 ? -expo : expo);
-        if (intl_nf_part_str(f, "exponentInteger", eb))
+        if (intl_nf_digit_part(f, "exponentInteger", eb,
+                               (int)strlen(eb), nu))
             goto oom;
     }
     if (isPercent) {
@@ -69938,7 +72536,7 @@ static int intl_nf_build(MBJSContext *ctx, MBJSValueConst this_val,
     if (isCurrency) {
         if (!strcmp(cdisp, "name")) {
             const IntlCcyName *cn = NULL;
-            int plural = !(v == 1.0 && flen == 0);
+            int plural = !is_one;
             for (i = 0; i < (int)countof(intl_ccy_names); i++)
                 if (!strcmp(intl_ccy_names[i].code, currency)) {
                     cn = &intl_ccy_names[i];
@@ -69958,28 +72556,109 @@ static int intl_nf_build(MBJSContext *ctx, MBJSValueConst this_val,
                 goto oom;
         }
     }
+    if (paren && intl_nf_part_str(f, "literal", ")"))
+        goto oom;
     if (isUnit) {
-        const char *uf = unit;
+        char uf[256];
         int noSpace;
-        if (un) {
+        int ul = lang > 2 ? 0 : lang;
+        if (per) {
+            const char *a, *b;
+            if (!strcmp(udisp, "long")) {
+                a = un ? (is_one ? un->l1[ul] : un->lp[ul]) : unit;
+                b = un_per ? un_per->l1[ul] : unit_per_id;
+                if ((int)(per - unit) == 9 &&
+                    !strncmp(unit, "kilometer", 9) &&
+                    !strcmp(unit_per_id, "hour") && lang >= 3 && lang <= 5) {
+                    snprintf(uf, sizeof(uf), "%s",
+                             lang == 3 ? "\xe3\x82\xad\xe3\x83\xad\xe3\x83\xa1\xe3\x83\xbc\xe3\x83\x88\xe3\x83\xab"
+                             : lang == 4 ? "\xed\x82\xac\xeb\xa1\x9c\xeb\xaf\xb8\xed\x84\xb0"
+                                         : "\xe5\x85\xac\xe9\x87\x8c");
+                } else if (lang == 2) {
+                    snprintf(uf, sizeof(uf), "%s pro %s", a, b);
+                } else {
+                    snprintf(uf, sizeof(uf), "%s per %s", a, b);
+                }
+            } else if (!strcmp(udisp, "narrow")) {
+                a = un ? (un->nn[ul] ? un->nn[ul] : un->sn[ul]) : unit;
+                b = un_per ? (un_per->nn[ul] ? un_per->nn[ul]
+                                             : un_per->sn[ul])
+                           : unit_per_id;
+                if (!strcmp(unit_per_id, "hour") && lang != 5)
+                    b = "h";
+                if (lang == 5 && (int)(per - unit) == 9 &&
+                    !strncmp(unit, "kilometer", 9) &&
+                    !strcmp(unit_per_id, "hour"))
+                    snprintf(uf, sizeof(uf),
+                             "\xe5\x85\xac\xe9\x87\x8c/\xe5\xb0\x8f\xe6\x99\x82");
+                else
+                    snprintf(uf, sizeof(uf), "%s/%s", a, b);
+            } else {
+                a = un ? un->sn[ul] : unit;
+                b = un_per ? un_per->sn[ul] : unit_per_id;
+                if (lang >= 3 && lang <= 6) {
+                    if ((int)(per - unit) == 9 &&
+                        !strncmp(unit, "kilometer", 9) &&
+                        !strcmp(unit_per_id, "hour")) {
+                        if (lang == 5)
+                            snprintf(uf, sizeof(uf),
+                                     "\xe5\x85\xac\xe9\x87\x8c/\xe5\xb0\x8f\xe6\x99\x82");
+                        else
+                            snprintf(uf, sizeof(uf), "km/h");
+                    } else {
+                        snprintf(uf, sizeof(uf), "%s/%s", a,
+                                 !strcmp(unit_per_id, "hour") ? "h" : b);
+                    }
+                } else {
+                    snprintf(uf, sizeof(uf), "%s/%s", a,
+                             !strcmp(unit_per_id, "hour") ? "h" : b);
+                }
+            }
+        } else if (un) {
+            const char *s;
             if (!strcmp(udisp, "long"))
-                uf = (v == 1.0 && flen == 0) ? un->l1[lang] : un->lp[lang];
+                s = is_one ? un->l1[ul] : un->lp[ul];
             else if (!strcmp(udisp, "narrow"))
-                uf = un->nn[lang] ? un->nn[lang] : un->sn[lang];
+                s = un->nn[ul] ? un->nn[ul] : un->sn[ul];
+            else if (is_one && ul == 0 && !strcmp(unit, "year"))
+                s = "yr";
+            else if (is_one && ul == 0 && !strcmp(unit, "month"))
+                s = "mth";
+            else if (is_one && ul == 0 && !strcmp(unit, "week"))
+                s = "wk";
+            else if (is_one && ul == 0 && !strcmp(unit, "day"))
+                s = "day";
             else
-                uf = un->sn[lang];
+                s = un->sn[ul];
+            snprintf(uf, sizeof(uf), "%s", s);
+        } else {
+            snprintf(uf, sizeof(uf), "%s", unit);
         }
-        noSpace = (!strcmp(unit, "percent") &&
+        noSpace = (!per && !strcmp(unit, "percent") &&
                    strcmp(udisp, "long") && lang != 2) ||
-            (lang == 0 && !strcmp(udisp, "narrow"));
+            (lang == 0 && !strcmp(udisp, "narrow")) ||
+            (lang == 4 && per) ||
+            (lang == 5 && per && !strcmp(udisp, "narrow"));
         if (!noSpace &&
             intl_nf_part_str(f, "literal",
-                             (lang == 2 && (!strcmp(unit, "milliliter") ||
-                                            (!strcmp(unit, "percent") &&
-                                             strcmp(udisp, "long"))))
+                             (lang == 2 && !per &&
+                              (!strcmp(unit, "milliliter") ||
+                               (!strcmp(unit, "percent") &&
+                                strcmp(udisp, "long"))))
                                  ? INTL_NBSP : " "))
             goto oom;
         if (intl_nf_part_str(f, "unit", uf))
+            goto oom;
+    }
+    goto ok;
+
+unit_suffix:
+    if (isUnit) {
+        const char *uf = un ? un->sn[lang > 2 ? 0 : lang] : unit;
+        if (per)
+            uf = unit;
+        if (intl_nf_part_str(f, "literal", " ") ||
+            intl_nf_part_str(f, "unit", uf))
             goto oom;
     }
 
@@ -69993,6 +72672,11 @@ ok:
     if (sdisp) MBJS_FreeCString(ctx, sdisp);
     if (udisp) MBJS_FreeCString(ctx, udisp);
     if (unit) MBJS_FreeCString(ctx, unit);
+    if (csign) MBJS_FreeCString(ctx, csign);
+    if (rmode) MBJS_FreeCString(ctx, rmode);
+    if (rprio) MBJS_FreeCString(ctx, rprio);
+    if (tzd) MBJS_FreeCString(ctx, tzd);
+    if (nu) MBJS_FreeCString(ctx, nu);
     return 0;
 oom:
     if (locale) MBJS_FreeCString(ctx, locale);
@@ -70004,7 +72688,103 @@ oom:
     if (sdisp) MBJS_FreeCString(ctx, sdisp);
     if (udisp) MBJS_FreeCString(ctx, udisp);
     if (unit) MBJS_FreeCString(ctx, unit);
+    if (csign) MBJS_FreeCString(ctx, csign);
+    if (rmode) MBJS_FreeCString(ctx, rmode);
+    if (rprio) MBJS_FreeCString(ctx, rprio);
+    if (tzd) MBJS_FreeCString(ctx, tzd);
+    if (nu) MBJS_FreeCString(ctx, nu);
     return -1;
+}
+
+/* Read a string option, validate as unicode type when is_type.
+   Returns owned MBJSValue string or UNDEFINED; EXCEPTION on error. */
+static MBJSValue intl_read_str_value_opt(MBJSContext *ctx,
+                                      MBJSValueConst options,
+                                      const char *name)
+{
+    MBJSValue v = intl_read_value_opt(ctx, options, name);
+    MBJSValue sv;
+    if (MBJS_IsException(v) || MBJS_IsUndefined(v))
+        return v;
+    sv = MBJS_ToString(ctx, v);
+    MBJS_FreeValue(ctx, v);
+    return sv;
+}
+
+/* extract -u-<key>-<value> from a canonical locale; returns 1 + copies */
+static int intl_locale_u_value(const char *locale, const char *key,
+                               char *out, int outsize)
+{
+    char pat[8];
+    const char *p;
+    int n = 0;
+    snprintf(pat, sizeof(pat), "-u-%s-", key);
+    p = strstr(locale, pat);
+    if (!p) {
+        snprintf(pat, sizeof(pat), "-%s-", key);
+        /* only inside a -u- extension */
+        {
+            const char *u = strstr(locale, "-u-");
+            if (!u)
+                return 0;
+            p = strstr(u, pat);
+            if (!p)
+                return 0;
+        }
+    }
+    p += strlen(pat);
+    while (p[n] && p[n] != '-' && n < outsize - 1) {
+        out[n] = p[n];
+        n++;
+    }
+    out[n] = '\0';
+    return n > 0;
+}
+
+/* strip the whole -u- extension (and anything after it) from locale */
+static void intl_locale_strip_u(char *locale)
+{
+    char *u = strstr(locale, "-u-");
+    if (u)
+        *u = '\0';
+    else if ((u = strstr(locale, "-u")) && u[2] == '\0')
+        *u = '\0';
+}
+
+/* default numbering system by language/region */
+static const char *intl_default_nu(const char *locale)
+{
+    char lang[8];
+    int n = 0;
+    while (locale[n] && locale[n] != '-' && n < 7) {
+        lang[n] = intl_lower_c((unsigned char)locale[n]);
+        n++;
+    }
+    lang[n] = '\0';
+    if (!strcmp(lang, "fa") || !strcmp(lang, "ps") || !strcmp(lang, "ur"))
+        return "arabext";
+    if (!strcmp(lang, "bn") || !strcmp(lang, "as"))
+        return "beng";
+    if (!strcmp(lang, "my"))
+        return "mymr";
+    if (!strcmp(lang, "km"))
+        return "khmr";
+    if (!strcmp(lang, "lo"))
+        return "laoo";
+    if (!strcmp(lang, "ne") || !strcmp(lang, "mr") || !strcmp(lang, "sa"))
+        return "deva";
+    if (!strcmp(lang, "ar")) {
+        if (strstr(locale, "-SA") || strstr(locale, "-EG") ||
+            strstr(locale, "-SD") || strstr(locale, "-LY") ||
+            strstr(locale, "-IQ") || strstr(locale, "-JO") ||
+            strstr(locale, "-SY") || strstr(locale, "-YE") ||
+            strstr(locale, "-KW") || strstr(locale, "-QA") ||
+            strstr(locale, "-BH") || strstr(locale, "-OM") ||
+            strstr(locale, "-LB") || strstr(locale, "-PS"))
+            return "arab";
+        return "latn";
+    }
+    return "latn";
 }
 
 static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
@@ -70015,22 +72795,31 @@ static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
     MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
     static const char *const styles[] = { "decimal", "percent", "currency", "unit" };
     static const char *const cdisps[] = { "symbol", "code", "name", "narrowSymbol" };
+    static const char *const csigns[] = { "standard", "accounting" };
     static const char *const matchers[] = { "lookup", "best fit" };
     static const char *const nots[] = { "standard", "scientific", "engineering", "compact" };
     static const char *const ccompacts[] = { "short", "long" };
     static const char *const sdisps[] = { "auto", "always", "never", "exceptZero", "negative" };
     static const char *const udisps[] = { "short", "long", "narrow" };
-    const char *style, *cdisp = "symbol", *lm, *notation, *ccompact = "short";
+    static const char *const rmodes[] = { "ceil", "floor", "expand", "trunc",
+        "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven" };
+    static const char *const rprios[] = { "auto", "morePrecision", "lessPrecision" };
+    static const char *const tzds[] = { "auto", "stripIfInteger" };
+    const char *style = "decimal", *cdisp = "symbol", *csign = "standard";
+    const char *lm, *notation = "standard", *ccompact = "short";
     const char *sdisp = "auto", *udisp = "short", *unit = NULL;
-    MBJSValue locale = MBJS_UNDEFINED, ccyv = MBJS_UNDEFINED;
-    MBJSValue obj = MBJS_UNDEFINED, ccyjv = MBJS_UNDEFINED;
-    MBJSValue unitv = MBJS_UNDEFINED;
-    int minF = -1, maxF = -1, minInt = 1, useGroup = 1, digitsSet = 0, rinc = 1;
-    int ugSet = 0;
-    int dmin, dmax, digits = 2;
-    char code[8];
+    const char *rmode = "halfExpand", *rprio = "auto", *tzd = "auto";
+    MBJSValue locale = MBJS_UNDEFINED, obj = MBJS_UNDEFINED;
+    MBJSValue nuv = MBJS_UNDEFINED, ccyv = MBJS_UNDEFINED;
+    MBJSValue unitv = MBJS_UNDEFINED, ugv = MBJS_UNDEFINED;
+    int minF = -1, maxF = -1, minSig = -1, maxSig = -1, minInt = 1;
+    int useGroup = 1, ugSet = 0, rinc = 1;
+    int dmin, dmax, digits = 2, user_frac = 0;
+    char code[8], nu[40], locale_buf[256];
+    const char *locale_str;
 
-    (void)new_target;
+    nu[0] = '\0';
+    code[0] = '\0';
     locale = intl_first_locale(ctx, locales);
     if (MBJS_IsException(locale))
         goto fail;
@@ -70038,55 +72827,59 @@ static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
         MBJS_ThrowTypeError(ctx, "Intl options must be an object");
         goto fail;
     }
+    locale_str = MBJS_ToCString(ctx, locale);
+    if (!locale_str)
+        goto fail;
+    snprintf(locale_buf, sizeof(locale_buf), "%s", locale_str);
+    MBJS_FreeCString(ctx, locale_str);
+
     if (intl_read_enum_opt(ctx, options, "localeMatcher", matchers, 2,
-                          "best fit", &lm) ||
-        intl_read_enum_opt(ctx, options, "style", styles, 4,
-                           "decimal", &style) ||
-        intl_read_enum_opt(ctx, options, "notation", nots, 4,
-                           "standard", &notation) ||
-        intl_read_enum_opt(ctx, options, "compactDisplay", ccompacts, 2,
-                           "short", &ccompact) ||
-        intl_read_enum_opt(ctx, options, "signDisplay", sdisps, 5,
-                           "auto", &sdisp) ||
-        intl_read_enum_opt(ctx, options, "unitDisplay", udisps, 3,
-                           "short", &udisp))
+                          "best fit", &lm))
         goto fail;
-    {
-        MBJSValue ugv = intl_read_value_opt(ctx, options, "useGrouping");
-        if (MBJS_IsException(ugv))
+    /* numberingSystem */
+    nuv = intl_read_str_value_opt(ctx, options, "numberingSystem");
+    if (MBJS_IsException(nuv))
+        goto fail;
+    if (!MBJS_IsUndefined(nuv)) {
+        const char *ns = MBJS_ToCString(ctx, nuv);
+        if (!ns)
             goto fail;
-        if (!MBJS_IsUndefined(ugv)) {
-            useGroup = MBJS_ToBool(ctx, ugv) ? 3 : 0;
-            if (useGroup < 0)
-                goto fail;
-            ugSet = 1;
+        if (!intl_is_unicode_type(ns)) {
+            MBJS_FreeCString(ctx, ns);
+            MBJS_ThrowRangeError(ctx,
+                "Intl.NumberFormat: invalid numberingSystem");
+            goto fail;
         }
-        MBJS_FreeValue(ctx, ugv);
+        if (intl_nu_zero(ns) >= 0 || !strcmp(ns, "hanidec"))
+            snprintf(nu, sizeof(nu), "%s", ns);
+        MBJS_FreeCString(ctx, ns);
     }
-    if (!strcmp(notation, "compact") && !ugSet)
-        useGroup = 2;
-    if (intl_read_number_opt(ctx, options, "minimumIntegerDigits", 1, 21,
-                             &minInt) ||
-        intl_read_number_opt(ctx, options, "minimumFractionDigits", 0, 100,
-                             &minF) ||
-        intl_read_number_opt(ctx, options, "maximumFractionDigits", 0, 100,
-                             &maxF))
-        goto fail;
-    digitsSet = minF >= 0 || maxF >= 0;
-    if (!strcmp(style, "currency")) {
-        int i, ok;
-        char *cs;
-        if (intl_read_enum_opt(ctx, options, "currencyDisplay", cdisps, 4,
-                               "symbol", &cdisp))
-            goto fail;
-        ccyv = intl_read_value_opt(ctx, options, "currency");
-        if (MBJS_IsException(ccyv))
-            goto fail;
-        if (MBJS_IsUndefined(ccyv)) {
-            MBJS_ThrowTypeError(ctx, "Intl.NumberFormat: currency code is required with currency style");
-            goto fail;
+    {
+        char ext[40];
+        int have_ext = intl_locale_u_value(locale_buf, "nu", ext,
+                                           sizeof(ext)) &&
+            (intl_nu_zero(ext) >= 0 || !strcmp(ext, "hanidec"));
+        intl_locale_strip_u(locale_buf);
+        if (have_ext && (!nu[0] || !strcmp(nu, ext))) {
+            char tmp[300];
+            snprintf(nu, sizeof(nu), "%s", ext);
+            snprintf(tmp, sizeof(tmp), "%s-u-nu-%s", locale_buf, ext);
+            snprintf(locale_buf, sizeof(locale_buf), "%s", tmp);
+        } else if (!nu[0]) {
+            snprintf(nu, sizeof(nu), "%s", intl_default_nu(locale_buf));
         }
-        cs = (char *)MBJS_ToCString(ctx, ccyv);
+    }
+
+    /* SetNumberFormatUnitOptions */
+    if (intl_read_enum_opt(ctx, options, "style", styles, 4,
+                           "decimal", &style))
+        goto fail;
+    ccyv = intl_read_str_value_opt(ctx, options, "currency");
+    if (MBJS_IsException(ccyv))
+        goto fail;
+    if (!MBJS_IsUndefined(ccyv)) {
+        const char *cs = MBJS_ToCString(ctx, ccyv);
+        int i, ok;
         if (!cs)
             goto fail;
         ok = strlen(cs) == 3;
@@ -70101,22 +72894,25 @@ static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
         code[3] = '\0';
         MBJS_FreeCString(ctx, cs);
         if (!ok) {
-            MBJS_ThrowRangeError(ctx, "Intl.NumberFormat: invalid currency code");
+            MBJS_ThrowRangeError(ctx,
+                "Intl.NumberFormat: invalid currency code");
             goto fail;
         }
         digits = intl_currency_digits(code);
-        ccyjv = MBJS_NewString(ctx, code);
-        if (MBJS_IsException(ccyjv))
-            goto fail;
+    } else if (!strcmp(style, "currency")) {
+        MBJS_ThrowTypeError(ctx,
+            "Intl.NumberFormat: currency code is required with currency style");
+        goto fail;
     }
-    if (!strcmp(style, "unit")) {
-        unitv = intl_read_value_opt(ctx, options, "unit");
-        if (MBJS_IsException(unitv))
-            goto fail;
-        if (MBJS_IsUndefined(unitv)) {
-            MBJS_ThrowTypeError(ctx, "Invalid unit argument for Intl.NumberFormat() ''");
-            goto fail;
-        }
+    if (intl_read_enum_opt(ctx, options, "currencyDisplay", cdisps, 4,
+                           "symbol", &cdisp) ||
+        intl_read_enum_opt(ctx, options, "currencySign", csigns, 2,
+                           "standard", &csign))
+        goto fail;
+    unitv = intl_read_str_value_opt(ctx, options, "unit");
+    if (MBJS_IsException(unitv))
+        goto fail;
+    if (!MBJS_IsUndefined(unitv)) {
         unit = (char *)MBJS_ToCString(ctx, unitv);
         if (!unit)
             goto fail;
@@ -70125,29 +72921,29 @@ static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
                 "Invalid unit argument for Intl.NumberFormat() '%s'", unit);
             goto fail;
         }
-    }
-    if (!strcmp(style, "percent")) {
-        dmin = 0;
-        dmax = 0;
-    } else if (!strcmp(style, "currency")) {
-        dmin = digits;
-        dmax = digits;
-    } else {
-        dmin = 0;
-        dmax = 3;
-    }
-    if (maxF >= 0 && minF < 0)
-        minF = dmin < maxF ? dmin : maxF;
-    if (minF >= 0 && maxF < 0)
-        maxF = dmax > minF ? dmax : minF;
-    if (minF < 0)
-        minF = dmin;
-    if (maxF < 0)
-        maxF = dmax;
-    if (minF > maxF) {
-        MBJS_ThrowRangeError(ctx, "Intl.NumberFormat: minimumFractionDigits exceeds maximumFractionDigits");
+    } else if (!strcmp(style, "unit")) {
+        MBJS_ThrowTypeError(ctx,
+            "Invalid unit argument for Intl.NumberFormat() ''");
         goto fail;
     }
+    if (intl_read_enum_opt(ctx, options, "unitDisplay", udisps, 3,
+                           "short", &udisp) ||
+        intl_read_enum_opt(ctx, options, "notation", nots, 4,
+                           "standard", &notation))
+        goto fail;
+
+    /* SetNumberFormatDigitOptions */
+    if (intl_read_number_opt(ctx, options, "minimumIntegerDigits", 1, 21,
+                             &minInt) ||
+        intl_read_number_opt(ctx, options, "minimumFractionDigits", 0, 100,
+                             &minF) ||
+        intl_read_number_opt(ctx, options, "maximumFractionDigits", 0, 100,
+                             &maxF) ||
+        intl_read_number_opt(ctx, options, "minimumSignificantDigits", 1, 21,
+                             &minSig) ||
+        intl_read_number_opt(ctx, options, "maximumSignificantDigits", 1, 21,
+                             &maxSig))
+        goto fail;
     {
         static const int increments[] = { 1, 2, 5, 10, 20, 25, 50, 100, 200,
                                           250, 500, 1000, 2000, 2500, 5000 };
@@ -70165,31 +72961,197 @@ static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
             if (rd == increments[i])
                 ok = 1;
         if (!ok) {
-            MBJS_ThrowRangeError(ctx, "Intl.NumberFormat: invalid roundingIncrement");
+            MBJS_ThrowRangeError(ctx,
+                "Intl.NumberFormat: invalid roundingIncrement");
             goto fail;
         }
         rinc = (int)rd;
-        if (rinc != 1 && minF != maxF) {
+    }
+    if (intl_read_enum_opt(ctx, options, "roundingMode", rmodes, 9,
+                           "halfExpand", &rmode) ||
+        intl_read_enum_opt(ctx, options, "roundingPriority", rprios, 3,
+                           "auto", &rprio) ||
+        intl_read_enum_opt(ctx, options, "trailingZeroDisplay", tzds, 2,
+                           "auto", &tzd))
+        goto fail;
+    if (rinc != 1 && (minSig >= 0 || maxSig >= 0 ||
+                      strcmp(rprio, "auto"))) {
+        MBJS_ThrowTypeError(ctx,
+            "Intl.NumberFormat: roundingIncrement is incompatible with "
+            "significant digits / roundingPriority");
+        goto fail;
+    }
+    user_frac = minF >= 0 || maxF >= 0;
+    /* digit defaults */
+    if (!strcmp(style, "percent")) {
+        dmin = 0;
+        dmax = 0;
+    } else if (!strcmp(style, "currency") &&
+               !strcmp(notation, "standard")) {
+        dmin = digits;
+        dmax = digits;
+    } else {
+        dmin = 0;
+        dmax = 3;
+    }
+    if (minSig >= 0 || maxSig >= 0) {
+        if (minSig < 0)
+            minSig = 1;
+        if (maxSig < 0)
+            maxSig = 21;
+        if (minSig > maxSig) {
             MBJS_ThrowRangeError(ctx,
-                "Intl.NumberFormat: roundingIncrement requires equal minimumFractionDigits and maximumFractionDigits");
+                "Intl.NumberFormat: minimumSignificantDigits exceeds "
+                "maximumSignificantDigits");
             goto fail;
         }
+        if (minF >= 0 || maxF >= 0) {
+            if (maxF < 0)
+                maxF = dmax > minF ? dmax : minF;
+            if (minF < 0)
+                minF = dmin < maxF ? dmin : maxF;
+        }
+    } else if (!strcmp(rprio, "auto")) {
+        if (maxF >= 0 && minF < 0)
+            minF = dmin < maxF ? dmin : maxF;
+        if (minF >= 0 && maxF < 0)
+            maxF = dmax > minF ? dmax : minF;
+        if (minF < 0)
+            minF = dmin;
+        if (maxF < 0)
+            maxF = dmax;
+        if (!strcmp(notation, "compact")) {
+            /* compact defaults: significant 1..2, fraction 0..0,
+               roundingPriority morePrecision (unless user set digits) */
+            int user_digits = user_frac;
+            if (!user_digits) {
+                minSig = 1;
+                maxSig = 2;
+                minF = 0;
+                maxF = 0;
+                rprio = "morePrecision";
+            }
+        }
+    } else {
+        /* more/lessPrecision without explicit significant digits */
+        minSig = 1;
+        maxSig = 21;
+        if (maxF >= 0 && minF < 0)
+            minF = dmin < maxF ? dmin : maxF;
+        if (minF >= 0 && maxF < 0)
+            maxF = dmax > minF ? dmax : minF;
+        if (minF < 0)
+            minF = dmin;
+        if (maxF < 0)
+            maxF = dmax;
     }
+    if (minF >= 0 && maxF >= 0 && minF > maxF) {
+        MBJS_ThrowRangeError(ctx,
+            "Intl.NumberFormat: minimumFractionDigits exceeds "
+            "maximumFractionDigits");
+        goto fail;
+    }
+    if (rinc != 1 && minF != maxF) {
+        MBJS_ThrowRangeError(ctx,
+            "Intl.NumberFormat: roundingIncrement requires equal "
+            "minimumFractionDigits and maximumFractionDigits");
+        goto fail;
+    }
+    if (intl_read_enum_opt(ctx, options, "compactDisplay", ccompacts, 2,
+                           "short", &ccompact))
+        goto fail;
+    ugv = intl_read_value_opt(ctx, options, "useGrouping");
+    if (MBJS_IsException(ugv))
+        goto fail;
+    if (!MBJS_IsUndefined(ugv)) {
+        ugSet = 1;
+        if (MBJS_IsString(ugv)) {
+            const char *us = MBJS_ToCString(ctx, ugv);
+            if (!us)
+                goto fail;
+            if (!strcmp(us, "always"))
+                useGroup = 3;
+            else if (!strcmp(us, "auto"))
+                useGroup = 1;
+            else if (!strcmp(us, "min2"))
+                useGroup = 2;
+            else if (!strcmp(us, "true") || !strcmp(us, "false"))
+                useGroup = 1;
+            else if (!strcmp(us, ""))
+                useGroup = 0;
+            else {
+                MBJS_FreeCString(ctx, us);
+                MBJS_ThrowRangeError(ctx,
+                    "Intl.NumberFormat: invalid useGrouping");
+                goto fail;
+            }
+            MBJS_FreeCString(ctx, us);
+        } else if (MBJS_IsBool(ugv) || MBJS_IsNull(ugv)) {
+            int b = MBJS_ToBool(ctx, ugv);
+            if (b < 0)
+                goto fail;
+            useGroup = b ? 3 : 0;
+        } else if (MBJS_IsNumber(ugv)) {
+            double d;
+            if (MBJS_ToFloat64(ctx, &d, ugv))
+                goto fail;
+            if (d == 0 || d != d) {
+                useGroup = 0;
+            } else {
+                MBJS_ThrowRangeError(ctx,
+                    "Intl.NumberFormat: invalid useGrouping");
+                goto fail;
+            }
+        } else {
+            /* empty string handled above as string; other types:
+               falsy (undefined handled) -> false, else RangeError */
+            int b = MBJS_ToBool(ctx, ugv);
+            if (b < 0)
+                goto fail;
+            if (!b) {
+                useGroup = 0;
+            } else {
+                MBJS_ThrowRangeError(ctx,
+                    "Intl.NumberFormat: invalid useGrouping");
+                goto fail;
+            }
+        }
+    }
+    if (!ugSet)
+        useGroup = !strcmp(notation, "compact") ? 2 : 1;
+    if (intl_read_enum_opt(ctx, options, "signDisplay", sdisps, 5,
+                           "auto", &sdisp))
+        goto fail;
+
     obj = MBJS_NewObjectClass(ctx, intl_numberformat_class_id);
     if (MBJS_IsException(obj))
         goto fail;
-    if (intl_set_hidden_str(ctx, obj, "_locale", &locale) < 0 ||
-        intl_set_hidden_num(ctx, obj, "_minF", minF) < 0 ||
+    {
+        MBJSValue locv = MBJS_NewString(ctx, locale_buf);
+        int bad = MBJS_IsException(locv) ||
+            intl_set_hidden_str(ctx, obj, "_locale", &locv) < 0;
+        MBJS_FreeValue(ctx, locv);
+        if (bad) {
+            MBJS_FreeValue(ctx, obj);
+            obj = MBJS_UNDEFINED;
+            goto fail;
+        }
+    }
+    if (intl_set_hidden_num(ctx, obj, "_minF", minF) < 0 ||
         intl_set_hidden_num(ctx, obj, "_maxF", maxF) < 0 ||
+        intl_set_hidden_num(ctx, obj, "_minSig", minSig) < 0 ||
+        intl_set_hidden_num(ctx, obj, "_maxSig", maxSig) < 0 ||
         intl_set_hidden_num(ctx, obj, "_rinc", rinc) < 0 ||
         intl_set_hidden_num(ctx, obj, "_minInt", minInt) < 0 ||
         intl_set_hidden_num(ctx, obj, "_useGrouping", useGroup) < 0 ||
-        intl_set_hidden_bool(ctx, obj, "_digitsSet", digitsSet) < 0 ||
         MBJS_DefinePropertyValueStr(ctx, obj, "_style",
                                     MBJS_NewString(ctx, style),
                                     MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
         MBJS_DefinePropertyValueStr(ctx, obj, "_currencyDisplay",
                                     MBJS_NewString(ctx, cdisp),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_currencySign",
+                                    MBJS_NewString(ctx, csign),
                                     MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
         MBJS_DefinePropertyValueStr(ctx, obj, "_notation",
                                     MBJS_NewString(ctx, notation),
@@ -70202,8 +73164,29 @@ static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
                                     MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
         MBJS_DefinePropertyValueStr(ctx, obj, "_unitDisplay",
                                     MBJS_NewString(ctx, udisp),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_roundingMode",
+                                    MBJS_NewString(ctx, rmode),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_roundingPriority",
+                                    MBJS_NewString(ctx, rprio),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_trailingZeroDisplay",
+                                    MBJS_NewString(ctx, tzd),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_nu",
+                                    MBJS_NewString(ctx, nu),
                                     MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
         MBJS_FreeValue(ctx, obj);
+        obj = MBJS_UNDEFINED;
+        goto fail;
+    }
+    if (code[0] &&
+        MBJS_DefinePropertyValueStr(ctx, obj, "_currency",
+                                    MBJS_NewString(ctx, code),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        obj = MBJS_UNDEFINED;
         goto fail;
     }
     if (unit &&
@@ -70211,25 +73194,45 @@ static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
                                     MBJS_NewString(ctx, unit),
                                     MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
         MBJS_FreeValue(ctx, obj);
+        obj = MBJS_UNDEFINED;
         goto fail;
     }
-    if (MBJS_IsException(ccyjv))
-        ccyjv = MBJS_UNDEFINED;
-    if (!MBJS_IsUndefined(ccyjv) &&
-        intl_set_hidden_str(ctx, obj, "_currency", &ccyjv) < 0) {
+    if (MBJS_IsObject(new_target) &&
+        !MBJS_IsFunction(ctx, new_target) &&
+        intl_has_class_proto(ctx, new_target,
+                             intl_numberformat_class_id)) {
+        /* legacy call: Intl.NumberFormat.call(thisArg) */
+        if (intl_legacy_define(ctx, new_target, obj) < 0) {
+            MBJS_FreeValue(ctx, obj);
+            obj = MBJS_UNDEFINED;
+            goto fail;
+        }
+        {
+            MBJSValue ret = MBJS_DupValue(ctx, new_target);
+            MBJS_FreeValue(ctx, obj);
+            obj = ret;
+        }
+        goto done;
+    }
+    if (intl_apply_newtarget_proto(ctx, obj, new_target,
+                                   intl_numberformat_class_id) < 0) {
         MBJS_FreeValue(ctx, obj);
+        obj = MBJS_UNDEFINED;
         goto fail;
     }
     goto done;
 fail:
+    if (!MBJS_IsUndefined(obj) && !MBJS_IsException(obj))
+        MBJS_FreeValue(ctx, obj);
     obj = MBJS_EXCEPTION;
 done:
     MBJS_FreeValue(ctx, locale);
+    MBJS_FreeValue(ctx, nuv);
     MBJS_FreeValue(ctx, ccyv);
-    MBJS_FreeValue(ctx, ccyjv);
     MBJS_FreeValue(ctx, unitv);
+    MBJS_FreeValue(ctx, ugv);
     if (unit)
-        MBJS_FreeCString(ctx, unit);
+        MBJS_FreeCString(ctx, (char *)unit);
     return obj;
 }
 
@@ -70238,11 +73241,64 @@ static MBJSValue intl_numberformat_format(MBJSContext *ctx,
                                          int argc, MBJSValueConst *argv)
 {
     IntlNumFmt f;
-    if (!intl_is_numberformat(ctx, this_val))
-        return MBJS_ThrowTypeError(ctx, "Intl.NumberFormat method called on incompatible receiver");
-    if (intl_nf_build(ctx, this_val, argc > 0 ? argv[0] : MBJS_UNDEFINED, &f))
+    MBJSValue inst = intl_unwrap(ctx, this_val, intl_numberformat_class_id,
+                                 "Intl.NumberFormat");
+    MBJSValue ret;
+    if (MBJS_IsException(inst))
+        return inst;
+    if (intl_nf_build(ctx, inst, argc > 0 ? argv[0] : MBJS_UNDEFINED, &f)) {
+        MBJS_FreeValue(ctx, inst);
         return MBJS_EXCEPTION;
-    return MBJS_NewStringLen(ctx, f.buf, f.len);
+    }
+    ret = MBJS_NewStringLen(ctx, f.buf, f.len);
+    MBJS_FreeValue(ctx, inst);
+    return ret;
+}
+
+static MBJSValue intl_numberformat_bound_format(MBJSContext *ctx,
+                                                MBJSValueConst this_val,
+                                                int argc,
+                                                MBJSValueConst *argv,
+                                                int magic,
+                                                MBJSValueConst *func_data)
+{
+    (void)this_val;
+    (void)magic;
+    return intl_numberformat_format(ctx, func_data[0], argc, argv);
+}
+
+static MBJSValue intl_numberformat_format_getter(MBJSContext *ctx,
+                                                 MBJSValueConst this_val)
+{
+    MBJSValue inst = intl_unwrap(ctx, this_val, intl_numberformat_class_id,
+                                 "Intl.NumberFormat");
+    MBJSValue bound;
+    if (MBJS_IsException(inst))
+        return inst;
+    bound = MBJS_GetPropertyStr(ctx, inst, "_boundFormat");
+    if (MBJS_IsException(bound)) {
+        MBJS_FreeValue(ctx, inst);
+        return bound;
+    }
+    if (MBJS_IsUndefined(bound)) {
+        MBJS_FreeValue(ctx, bound);
+        bound = MBJS_NewCFunctionData(ctx, intl_numberformat_bound_format,
+                                      1, 0, 1, &inst);
+        if (MBJS_IsException(bound)) {
+            MBJS_FreeValue(ctx, inst);
+            return bound;
+        }
+        if (MBJS_DefinePropertyValueStr(ctx, inst, "_boundFormat",
+                                        MBJS_DupValue(ctx, bound),
+                                        MBJS_PROP_WRITABLE |
+                                        MBJS_PROP_CONFIGURABLE) < 0) {
+            MBJS_FreeValue(ctx, bound);
+            MBJS_FreeValue(ctx, inst);
+            return MBJS_EXCEPTION;
+        }
+    }
+    MBJS_FreeValue(ctx, inst);
+    return bound;
 }
 
 static int intl_add_typed_part(MBJSContext *ctx, MBJSValue arr, int *idx,
@@ -70252,15 +73308,21 @@ static int intl_add_typed_part(MBJSContext *ctx, MBJSValue arr, int *idx,
     MBJSValue obj = MBJS_NewObject(ctx);
     if (MBJS_IsException(obj))
         return -1;
-    if (MBJS_SetPropertyStr(ctx, obj, "type", MBJS_NewString(ctx, type)) < 0)
+    if (MBJS_DefinePropertyValueStr(ctx, obj, "type",
+                                    MBJS_NewString(ctx, type),
+                                    MBJS_PROP_C_W_E) < 0)
         goto fail;
-    if (MBJS_SetPropertyStr(ctx, obj, "value",
-                            MBJS_NewStringLen(ctx, val, vlen)) < 0)
+    if (MBJS_DefinePropertyValueStr(ctx, obj, "value",
+                                    MBJS_NewStringLen(ctx, val, vlen),
+                                    MBJS_PROP_C_W_E) < 0)
         goto fail;
     if (source &&
-        MBJS_SetPropertyStr(ctx, obj, "source", MBJS_NewString(ctx, source)) < 0)
+        MBJS_DefinePropertyValueStr(ctx, obj, "source",
+                                    MBJS_NewString(ctx, source),
+                                    MBJS_PROP_C_W_E) < 0)
         goto fail;
-    if (MBJS_SetPropertyUint32(ctx, arr, (*idx)++, obj) < 0)
+    if (MBJS_DefinePropertyValueUint32(ctx, arr, (*idx)++, obj,
+                                       MBJS_PROP_C_W_E) < 0)
         return -1;
     return 0;
 fail:
@@ -70277,10 +73339,19 @@ static MBJSValue intl_numberformat_format_to_parts(MBJSContext *ctx,
     MBJSValue arr;
     int i, idx = 0;
 
-    if (!intl_is_numberformat(ctx, this_val))
-        return MBJS_ThrowTypeError(ctx, "Intl.NumberFormat method called on incompatible receiver");
-    if (intl_nf_build(ctx, this_val, argc > 0 ? argv[0] : MBJS_UNDEFINED, &f))
-        return MBJS_EXCEPTION;
+    {
+        MBJSValue inst = intl_unwrap(ctx, this_val,
+                                     intl_numberformat_class_id,
+                                     "Intl.NumberFormat");
+        int bad;
+        if (MBJS_IsException(inst))
+            return inst;
+        bad = intl_nf_build(ctx, inst,
+                            argc > 0 ? argv[0] : MBJS_UNDEFINED, &f);
+        MBJS_FreeValue(ctx, inst);
+        if (bad)
+            return MBJS_EXCEPTION;
+    }
     arr = MBJS_NewArray(ctx);
     if (MBJS_IsException(arr))
         return arr;
@@ -70316,22 +73387,50 @@ static MBJSValue intl_numberformat_format_range_to_parts(MBJSContext *ctx,
     char *locale, *style;
     int lang;
 
-    if (!intl_is_numberformat(ctx, this_val))
-        return MBJS_ThrowTypeError(ctx, "Intl.NumberFormat method called on incompatible receiver");
-    if (intl_nf_build(ctx, this_val, argc > 0 ? argv[0] : MBJS_UNDEFINED, &fa) ||
-        intl_nf_build(ctx, this_val, argc > 1 ? argv[1] : MBJS_UNDEFINED, &fb))
-        return MBJS_EXCEPTION;
-    locale = intl_listformat_prop(ctx, this_val, "_locale");
-    if (!locale)
-        return MBJS_EXCEPTION;
-    style = intl_listformat_prop(ctx, this_val, "_style");
-    if (!style) {
-        MBJS_FreeCString(ctx, locale);
-        return MBJS_EXCEPTION;
+    {
+        MBJSValue inst = intl_unwrap(ctx, this_val,
+                                     intl_numberformat_class_id,
+                                     "Intl.NumberFormat");
+        IntlDec da, db;
+        int bad;
+        if (MBJS_IsException(inst))
+            return inst;
+        if (argc < 2 || MBJS_IsUndefined(argv[0]) ||
+            MBJS_IsUndefined(argv[1])) {
+            MBJS_FreeValue(ctx, inst);
+            return MBJS_ThrowTypeError(ctx,
+                "Intl.NumberFormat.formatRange: start and end are required");
+        }
+        if (intl_dec_from_value(ctx, argv[0], &da) ||
+            intl_dec_from_value(ctx, argv[1], &db)) {
+            MBJS_FreeValue(ctx, inst);
+            return MBJS_EXCEPTION;
+        }
+        if (da.kind == 1 || db.kind == 1) {
+            MBJS_FreeValue(ctx, inst);
+            return MBJS_ThrowRangeError(ctx,
+                "Intl.NumberFormat.formatRange: NaN is not a valid range value");
+        }
+        bad = intl_nf_build(ctx, inst, argv[0], &fa) ||
+            intl_nf_build(ctx, inst, argv[1], &fb);
+        if (bad) {
+            MBJS_FreeValue(ctx, inst);
+            return MBJS_EXCEPTION;
+        }
+        locale = intl_listformat_prop(ctx, inst, "_locale");
+        style = intl_listformat_prop(ctx, inst, "_style");
+        MBJS_FreeValue(ctx, inst);
+        if (!locale || !style) {
+            if (locale) MBJS_FreeCString(ctx, locale);
+            if (style) MBJS_FreeCString(ctx, style);
+            return MBJS_EXCEPTION;
+        }
+        goto have_locale_style;
     }
-    lang = intl_num_lang(locale);
-    collapse = !strcmp(style, "decimal") ||
-        (!strcmp(style, "percent") && lang == 2);
+    locale = intl_listformat_prop(ctx, this_val, "_locale");
+have_locale_style:
+    lang = intl_nf_lang(locale);
+    collapse = 1;
     MBJS_FreeCString(ctx, locale);
     MBJS_FreeCString(ctx, style);
     arr = MBJS_NewArray(ctx);
@@ -70341,12 +73440,32 @@ static MBJSValue intl_numberformat_format_range_to_parts(MBJSContext *ctx,
     nb = fb.nparts;
     pre = 0;
     suf = 0;
+    if (fa.len == fb.len && !memcmp(fa.buf, fb.buf, fa.len)) {
+        if (intl_add_typed_part(ctx, arr, &idx, "approximatelySign", "~", 1, "shared"))
+            goto fail;
+        for (i = 0; i < na; i++) {
+            if (intl_add_typed_part(ctx, arr, &idx, fa.parts[i].type,
+                                   fa.buf + fa.parts[i].off, fa.parts[i].len,
+                                   "shared"))
+                goto fail;
+        }
+        return arr;
+    }
     if (collapse && na == nb) {
-        while (pre < na && intl_nf_part_eq(&fa, pre, &fb, pre))
-            pre++;
-        while (suf < na - pre &&
-               intl_nf_part_eq(&fa, na - 1 - suf, &fb, nb - 1 - suf))
-            suf++;
+        int p0 = 0, s0 = 0, sign_shared = 0, i2;
+        while (p0 < na && intl_nf_part_eq(&fa, p0, &fb, p0))
+            p0++;
+        while (s0 < na - p0 &&
+               intl_nf_part_eq(&fa, na - 1 - s0, &fb, nb - 1 - s0))
+            s0++;
+        for (i2 = 0; i2 < p0; i2++)
+            if (!strcmp(fa.parts[i2].type, "plusSign") ||
+                !strcmp(fa.parts[i2].type, "minusSign"))
+                sign_shared = 1;
+        if (s0 > 0 || sign_shared) {
+            pre = p0;
+            suf = s0;
+        }
     }
     if (pre + suf > 0) {
         for (i = 0; i < pre; i++) {
@@ -70361,8 +73480,9 @@ static MBJSValue intl_numberformat_format_range_to_parts(MBJSContext *ctx,
                                    "startRange"))
                 goto fail;
         }
-        if (intl_add_typed_part(ctx, arr, &idx, "literal", INTL_RANGE_DASH, 3,
-                               "shared"))
+        if (intl_add_typed_part(ctx, arr, &idx, "literal",
+                               lang == 9 ? " - " : INTL_RANGE_DASH,
+                               lang == 9 ? 3 : 3, "shared"))
             goto fail;
         for (i = pre; i < nb - suf; i++) {
             if (intl_add_typed_part(ctx, arr, &idx, fb.parts[i].type,
@@ -70377,7 +73497,9 @@ static MBJSValue intl_numberformat_format_range_to_parts(MBJSContext *ctx,
                 goto fail;
         }
     } else {
-        const char *sep = collapse ? INTL_RANGE_DASH : " \xE2\x80\x93 ";
+        const char *sep = lang == 9 ? " - "
+            : !strcmp(style, "currency") ? " \xE2\x80\x93 "
+                                         : INTL_RANGE_DASH;
         for (i = 0; i < na; i++) {
             if (intl_add_typed_part(ctx, arr, &idx, fa.parts[i].type,
                                    fa.buf + fa.parts[i].off, fa.parts[i].len,
@@ -70410,12 +73532,8 @@ static MBJSValue intl_numberformat_format_range(MBJSContext *ctx,
     uint32_t len, i;
     IntlBuf b;
 
-    if (!intl_is_numberformat(ctx, this_val))
-        return MBJS_ThrowTypeError(ctx, "Intl.NumberFormat method called on incompatible receiver");
     if (argc < 2)
         return MBJS_ThrowTypeError(ctx, "Intl.NumberFormat.formatRange: start and end are required");
-    if (MBJS_ToFloat64(ctx, &d, argv[0]) || MBJS_ToFloat64(ctx, &d, argv[1]))
-        return MBJS_EXCEPTION;
     args[0] = argv[0];
     args[1] = argv[1];
     parts = intl_numberformat_format_range_to_parts(ctx, this_val, 2, args);
@@ -70467,144 +73585,190 @@ fail:
     return MBJS_EXCEPTION;
 }
 
+static int intl_ro_set(MBJSContext *ctx, MBJSValue obj, const char *name,
+                       MBJSValue val)
+{
+    if (MBJS_IsException(val))
+        return -1;
+    return MBJS_DefinePropertyValueStr(ctx, obj, name, val, MBJS_PROP_C_W_E);
+}
+
 static MBJSValue intl_numberformat_resolved_options(MBJSContext *ctx,
                                                    MBJSValueConst this_val,
                                                    int argc,
                                                    MBJSValueConst *argv)
 {
     MBJSValue obj = MBJS_UNDEFINED;
-    char *locale = NULL, *style = NULL, *cdisp = NULL;
+    char *locale = NULL, *style = NULL, *cdisp = NULL, *csign = NULL;
     char *notation = NULL, *sdisp = NULL, *unit = NULL, *udisp = NULL;
-    char *ccompact = NULL;
-    MBJSValue ccy = MBJS_UNDEFINED;
-    int ug;
+    char *ccompact = NULL, *rmode = NULL, *rprio = NULL, *tzd = NULL;
+    char *nu = NULL, *ccy = NULL;
+    int ug, minF, maxF, minSig, maxSig;
 
     (void)argc;
     (void)argv;
-    if (!intl_is_numberformat(ctx, this_val))
-        return MBJS_ThrowTypeError(ctx, "Intl.NumberFormat method called on incompatible receiver");
+    {
+        MBJSValue inst = intl_unwrap(ctx, this_val,
+                                     intl_numberformat_class_id,
+                                     "Intl.NumberFormat");
+        MBJSValue ret;
+        if (MBJS_IsException(inst))
+            return inst;
+        if (!MBJS_IsStrictEqual(ctx, inst, this_val)) {
+            ret = intl_numberformat_resolved_options(ctx, inst, argc, argv);
+            MBJS_FreeValue(ctx, inst);
+            return ret;
+        }
+        MBJS_FreeValue(ctx, inst);
+    }
     locale = intl_listformat_prop(ctx, this_val, "_locale");
     style = intl_listformat_prop(ctx, this_val, "_style");
     notation = intl_listformat_prop(ctx, this_val, "_notation");
     sdisp = intl_listformat_prop(ctx, this_val, "_signDisplay");
-    if (!locale || !style || !notation || !sdisp)
+    rmode = intl_listformat_prop(ctx, this_val, "_roundingMode");
+    rprio = intl_listformat_prop(ctx, this_val, "_roundingPriority");
+    tzd = intl_listformat_prop(ctx, this_val, "_trailingZeroDisplay");
+    nu = intl_listformat_prop(ctx, this_val, "_nu");
+    if (!locale || !style || !notation || !sdisp || !rmode || !rprio ||
+        !tzd || !nu)
         goto fail;
     obj = MBJS_NewObject(ctx);
     if (MBJS_IsException(obj))
         goto fail;
     ug = intl_slot_int(ctx, this_val, "_useGrouping", 1);
-    if (MBJS_SetPropertyStr(ctx, obj, "locale", MBJS_NewString(ctx, locale)) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "numberingSystem",
-                            MBJS_NewString(ctx, "latn")) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "style", MBJS_NewString(ctx, style)) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "minimumIntegerDigits",
-                            MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val, "_minInt", 1))) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "minimumFractionDigits",
-                            MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val, "_minF", 0))) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "maximumFractionDigits",
-                            MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val, "_maxF", 3))) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "useGrouping",
-                            ug == 0 ? MBJS_NewBool(ctx, 0)
-                            : ug == 2 ? MBJS_NewString(ctx, "min2")
-                            : ug == 3 ? MBJS_NewString(ctx, "always")
-                            : MBJS_NewString(ctx, "auto")) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "notation",
-                            MBJS_NewString(ctx, notation)) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "signDisplay",
-                            MBJS_NewString(ctx, sdisp)) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "roundingIncrement",
-                            MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val, "_rinc", 1))) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "roundingMode",
-                            MBJS_NewString(ctx, "halfExpand")) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "roundingPriority",
-                            MBJS_NewString(ctx, "auto")) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "trailingZeroDisplay",
-                            MBJS_NewString(ctx, "auto")) < 0)
+    minF = intl_slot_int(ctx, this_val, "_minF", -1);
+    maxF = intl_slot_int(ctx, this_val, "_maxF", -1);
+    minSig = intl_slot_int(ctx, this_val, "_minSig", -1);
+    maxSig = intl_slot_int(ctx, this_val, "_maxSig", -1);
+    if (intl_ro_set(ctx, obj, "locale", MBJS_NewString(ctx, locale)) < 0 ||
+        intl_ro_set(ctx, obj, "numberingSystem",
+                    MBJS_NewString(ctx, nu)) < 0 ||
+        intl_ro_set(ctx, obj, "style", MBJS_NewString(ctx, style)) < 0)
         goto fail_obj;
-    if (!strcmp(notation, "compact")) {
-        ccompact = intl_listformat_prop(ctx, this_val, "_compactDisplay");
-        if (!ccompact ||
-            MBJS_SetPropertyStr(ctx, obj, "compactDisplay",
-                                MBJS_NewString(ctx, ccompact)) < 0)
-            goto fail_obj;
-    }
     if (!strcmp(style, "currency")) {
         cdisp = intl_listformat_prop(ctx, this_val, "_currencyDisplay");
-        ccy = MBJS_GetPropertyStr(ctx, this_val, "_currency");
-        if (!cdisp || MBJS_IsException(ccy))
-            goto fail_obj;
-        if (MBJS_SetPropertyStr(ctx, obj, "currency", ccy) < 0)
-            goto fail_obj;
-        ccy = MBJS_UNDEFINED;
-        if (MBJS_SetPropertyStr(ctx, obj, "currencyDisplay",
-                                MBJS_NewString(ctx, cdisp)) < 0)
+        csign = intl_listformat_prop(ctx, this_val, "_currencySign");
+        ccy = intl_listformat_prop(ctx, this_val, "_currency");
+        if (!cdisp || !csign || !ccy ||
+            intl_ro_set(ctx, obj, "currency",
+                        MBJS_NewString(ctx, ccy)) < 0 ||
+            intl_ro_set(ctx, obj, "currencyDisplay",
+                        MBJS_NewString(ctx, cdisp)) < 0 ||
+            intl_ro_set(ctx, obj, "currencySign",
+                        MBJS_NewString(ctx, csign)) < 0)
             goto fail_obj;
     }
     if (!strcmp(style, "unit")) {
         unit = intl_listformat_prop(ctx, this_val, "_unit");
         udisp = intl_listformat_prop(ctx, this_val, "_unitDisplay");
         if (!unit || !udisp ||
-            MBJS_SetPropertyStr(ctx, obj, "unit",
-                                MBJS_NewString(ctx, unit)) < 0 ||
-            MBJS_SetPropertyStr(ctx, obj, "unitDisplay",
-                                MBJS_NewString(ctx, udisp)) < 0)
+            intl_ro_set(ctx, obj, "unit", MBJS_NewString(ctx, unit)) < 0 ||
+            intl_ro_set(ctx, obj, "unitDisplay",
+                        MBJS_NewString(ctx, udisp)) < 0)
             goto fail_obj;
     }
+    if (intl_ro_set(ctx, obj, "minimumIntegerDigits",
+                    MBJS_NewInt32(ctx,
+                        intl_slot_int(ctx, this_val, "_minInt", 1))) < 0)
+        goto fail_obj;
+    if (minF >= 0 &&
+        (intl_ro_set(ctx, obj, "minimumFractionDigits",
+                     MBJS_NewInt32(ctx, minF)) < 0 ||
+         intl_ro_set(ctx, obj, "maximumFractionDigits",
+                     MBJS_NewInt32(ctx, maxF)) < 0))
+        goto fail_obj;
+    if (minSig >= 0 &&
+        (intl_ro_set(ctx, obj, "minimumSignificantDigits",
+                     MBJS_NewInt32(ctx, minSig)) < 0 ||
+         intl_ro_set(ctx, obj, "maximumSignificantDigits",
+                     MBJS_NewInt32(ctx, maxSig)) < 0))
+        goto fail_obj;
+    if (intl_ro_set(ctx, obj, "useGrouping",
+                    ug == 0 ? MBJS_NewBool(ctx, 0)
+                    : ug == 2 ? MBJS_NewString(ctx, "min2")
+                    : ug == 3 ? MBJS_NewString(ctx, "always")
+                    : MBJS_NewString(ctx, "auto")) < 0 ||
+        intl_ro_set(ctx, obj, "notation",
+                    MBJS_NewString(ctx, notation)) < 0)
+        goto fail_obj;
+    if (!strcmp(notation, "compact")) {
+        ccompact = intl_listformat_prop(ctx, this_val, "_compactDisplay");
+        if (!ccompact ||
+            intl_ro_set(ctx, obj, "compactDisplay",
+                        MBJS_NewString(ctx, ccompact)) < 0)
+            goto fail_obj;
+    }
+    if (intl_ro_set(ctx, obj, "signDisplay",
+                    MBJS_NewString(ctx, sdisp)) < 0 ||
+        intl_ro_set(ctx, obj, "roundingIncrement",
+                    MBJS_NewInt32(ctx,
+                        intl_slot_int(ctx, this_val, "_rinc", 1))) < 0 ||
+        intl_ro_set(ctx, obj, "roundingMode",
+                    MBJS_NewString(ctx, rmode)) < 0 ||
+        intl_ro_set(ctx, obj, "roundingPriority",
+                    MBJS_NewString(ctx, rprio)) < 0 ||
+        intl_ro_set(ctx, obj, "trailingZeroDisplay",
+                    MBJS_NewString(ctx, tzd)) < 0)
+        goto fail_obj;
     goto done;
 fail_obj:
     MBJS_FreeValue(ctx, obj);
     obj = MBJS_EXCEPTION;
+    goto done;
 fail:
-    if (!MBJS_IsException(obj) && !MBJS_IsUndefined(obj))
-        MBJS_FreeValue(ctx, obj);
     obj = MBJS_EXCEPTION;
 done:
-    MBJS_FreeValue(ctx, ccy);
-    if (cdisp)
-        MBJS_FreeCString(ctx, cdisp);
-    if (locale)
-        MBJS_FreeCString(ctx, locale);
-    if (style)
-        MBJS_FreeCString(ctx, style);
-    if (notation)
-        MBJS_FreeCString(ctx, notation);
-    if (sdisp)
-        MBJS_FreeCString(ctx, sdisp);
-    if (unit)
-        MBJS_FreeCString(ctx, unit);
-    if (udisp)
-        MBJS_FreeCString(ctx, udisp);
-    if (ccompact)
-        MBJS_FreeCString(ctx, ccompact);
+    if (cdisp) MBJS_FreeCString(ctx, cdisp);
+    if (csign) MBJS_FreeCString(ctx, csign);
+    if (ccy) MBJS_FreeCString(ctx, ccy);
+    if (locale) MBJS_FreeCString(ctx, locale);
+    if (style) MBJS_FreeCString(ctx, style);
+    if (notation) MBJS_FreeCString(ctx, notation);
+    if (sdisp) MBJS_FreeCString(ctx, sdisp);
+    if (unit) MBJS_FreeCString(ctx, unit);
+    if (udisp) MBJS_FreeCString(ctx, udisp);
+    if (ccompact) MBJS_FreeCString(ctx, ccompact);
+    if (rmode) MBJS_FreeCString(ctx, rmode);
+    if (rprio) MBJS_FreeCString(ctx, rprio);
+    if (tzd) MBJS_FreeCString(ctx, tzd);
+    if (nu) MBJS_FreeCString(ctx, nu);
     return obj;
 }
 
-static int intl_lang_supported_3(const char *s)
+/* generic supportedLocalesOf: validate options, return canonical list */
+static MBJSValue intl_supported_locales_of(MBJSContext *ctx,
+                                           int argc,
+                                           MBJSValueConst *argv)
 {
-    char lang[16];
-    int n = 0;
-    while (s[n] && s[n] != '-' && n < 15) {
-        lang[n] = intl_lower_c((unsigned char)s[n]);
-        n++;
-    }
-    lang[n] = '\0';
-    return !strcmp(lang, "en") || !strcmp(lang, "id") || !strcmp(lang, "de");
-}
-
-static MBJSValue intl_num_supported_locales_of(MBJSContext *ctx,
-                                              MBJSValueConst this_val,
-                                              int argc,
-                                              MBJSValueConst *argv)
-{
+    static const char *const matchers[] = { "lookup", "best fit" };
     MBJSValueConst locales = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+    MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
     MBJSValue req, out;
+    const char *lm;
     double d;
-    int len, i, oi = 0;
+    int len, i;
 
-    (void)this_val;
     req = intl_get_canonical_locales(ctx, MBJS_UNDEFINED, 1, &locales);
     if (MBJS_IsException(req))
         return req;
+    if (MBJS_IsNull(options)) {
+        MBJS_FreeValue(ctx, req);
+        return MBJS_ThrowTypeError(ctx, "Intl options must be an object");
+    }
+    if (!MBJS_IsUndefined(options)) {
+        MBJSValue o = MBJS_ToObject(ctx, options);
+        if (MBJS_IsException(o)) {
+            MBJS_FreeValue(ctx, req);
+            return o;
+        }
+        if (intl_read_enum_opt(ctx, o, "localeMatcher", matchers, 2,
+                               "best fit", &lm)) {
+            MBJS_FreeValue(ctx, o);
+            MBJS_FreeValue(ctx, req);
+            return MBJS_EXCEPTION;
+        }
+        MBJS_FreeValue(ctx, o);
+    }
     {
         MBJSValue lenv = MBJS_GetPropertyStr(ctx, req, "length");
         if (MBJS_IsException(lenv) || MBJS_ToFloat64(ctx, &d, lenv)) {
@@ -70620,45 +73784,50 @@ static MBJSValue intl_num_supported_locales_of(MBJSContext *ctx,
         MBJS_FreeValue(ctx, req);
         return out;
     }
-    for (i = 0; i < len; i++) {
+    {
+        int oi = 0;
+        for (i = 0; i < len; i++) {
         MBJSValue v = MBJS_GetPropertyUint32(ctx, req, i);
-        char *s;
-        int j, dup = 0;
-        if (MBJS_IsException(v))
-            goto fail;
-        s = (char *)MBJS_ToCString(ctx, v);
-        MBJS_FreeValue(ctx, v);
-        if (!s)
-            goto fail;
-        if (intl_lang_supported_3(s)) {
-            for (j = 0; j < oi; j++) {
-                MBJSValue ov = MBJS_GetPropertyUint32(ctx, out, j);
-                char *os = (char *)MBJS_ToCString(ctx, ov);
-                MBJS_FreeValue(ctx, ov);
-                if (os) {
-                    if (!strcmp(os, s))
-                        dup = 1;
-                    MBJS_FreeCString(ctx, os);
-                }
-            }
-            if (!dup && MBJS_SetPropertyUint32(ctx, out, oi++,
-                                              MBJS_NewString(ctx, s)) < 0) {
-                MBJS_FreeCString(ctx, s);
-                goto fail;
-            }
+        const char *vs;
+        int skip = 0;
+        if (MBJS_IsException(v)) {
+            MBJS_FreeValue(ctx, out);
+            MBJS_FreeValue(ctx, req);
+            return MBJS_EXCEPTION;
         }
-        MBJS_FreeCString(ctx, s);
+        vs = MBJS_ToCString(ctx, v);
+        if (vs) {
+            if (!strncmp(vs, "zxx", 3) && (vs[3] == '\0' || vs[3] == '-'))
+                skip = 1;
+            MBJS_FreeCString(ctx, vs);
+        }
+        if (skip) {
+            MBJS_FreeValue(ctx, v);
+            continue;
+        }
+        if (MBJS_DefinePropertyValueUint32(ctx, out, oi++, v,
+                                           MBJS_PROP_C_W_E) < 0) {
+            MBJS_FreeValue(ctx, out);
+            MBJS_FreeValue(ctx, req);
+            return MBJS_EXCEPTION;
+        }
+        }
     }
     MBJS_FreeValue(ctx, req);
     return out;
-fail:
-    MBJS_FreeValue(ctx, out);
-    MBJS_FreeValue(ctx, req);
-    return MBJS_EXCEPTION;
+}
+
+static MBJSValue intl_num_supported_locales_of(MBJSContext *ctx,
+                                              MBJSValueConst this_val,
+                                              int argc,
+                                              MBJSValueConst *argv)
+{
+    (void)this_val;
+    return intl_supported_locales_of(ctx, argc, argv);
 }
 
 static const MBJSCFunctionListEntry intl_numberformat_proto_funcs[] = {
-    MBJS_CFUNC_DEF("format", 1, intl_numberformat_format),
+    MBJS_CGETSET_DEF("format", intl_numberformat_format_getter, NULL),
     MBJS_CFUNC_DEF("formatToParts", 1, intl_numberformat_format_to_parts),
     MBJS_CFUNC_DEF("formatRange", 2, intl_numberformat_format_range),
     MBJS_CFUNC_DEF("formatRangeToParts", 2,
@@ -70674,47 +73843,320 @@ static const MBJSCFunctionListEntry intl_numberformat_funcs[] = {
 
 /* ── PluralRules ───────────────────────────────────────────────── */
 
-static const char *intl_plural_category(double n, int lang, int ordinal,
-                                        int minF, int maxF)
+static void intl_plural_lang(const char *locale, char *lang, int size)
 {
-    double a;
-    int v = 0;
-
-    if (n != n)
-        return "other";
-    a = fabs(n);
-    {
-        char buf[512];
-        char *dot, *end;
-
-        snprintf(buf, sizeof(buf), "%.*f", maxF, a);
-        dot = strchr(buf, '.');
-        if (dot) {
-            end = buf + strlen(buf);
-            while (end > dot + 1 + minF && end[-1] == '0')
-                *--end = '\0';
-            v = (int)strlen(dot + 1);
-        }
-        a = strtod(buf, NULL);
+    int n = 0;
+    while (locale[n] && locale[n] != '-' && n < size - 1) {
+        lang[n] = intl_lower_c((unsigned char)locale[n]);
+        n++;
     }
-    if (lang == 1)
-        return "other";
-    if (ordinal) {
-        double m10, m100;
+    lang[n] = '\0';
+}
 
-        if (lang != 0)
+static int intl_lang_in(const char *lang, const char *list)
+{
+    /* list: space-separated */
+    int ll = (int)strlen(lang);
+    const char *p = list;
+    while (*p) {
+        const char *sp = strchr(p, ' ');
+        int n = sp ? (int)(sp - p) : (int)strlen(p);
+        if (n == ll && !strncmp(p, lang, ll))
+            return 1;
+        if (!sp)
+            break;
+        p = sp + 1;
+    }
+    return 0;
+}
+
+/* operands from a rounded decimal: i = integer part mod 1000000-ish
+   (exact for values < 1e15 via double), v = visible fraction digits,
+   is_int, n as double */
+static const char *intl_plural_category_dec(const IntlDec *din,
+                                            const char *lang, int ordinal,
+                                            int compact)
+{
+    IntlDec d = *din;
+    double n = 0, ipart;
+    int v = 0, is_int;
+    long long imod10, imod100, imod1000000;
+    int e = 0;
+
+    if (d.kind != 0)
+        return "other";
+    /* visible fraction digits */
+    if (d.point < d.ndig)
+        v = d.ndig - (d.point > 0 ? d.point : 0);
+    if (d.point <= 0)
+        v = -d.point + d.ndig;
+    /* strip trailing zeros already done in parse/round; but minF padding
+       is applied by caller via v_override encoded in point? caller
+       adjusts v through trailing zeros in dig (not stripped there) */
+    {
+        char buf[700];
+        int pos = 0, i;
+        if (d.point <= 0) {
+            buf[pos++] = '0';
+            buf[pos++] = '.';
+            for (i = 0; i < -d.point && pos < 690; i++)
+                buf[pos++] = '0';
+            for (i = 0; i < d.ndig && pos < 690; i++)
+                buf[pos++] = d.dig[i];
+        } else {
+            for (i = 0; i < d.point && pos < 690; i++)
+                buf[pos++] = i < d.ndig ? d.dig[i] : '0';
+            if (d.ndig > d.point) {
+                buf[pos++] = '.';
+                for (i = d.point; i < d.ndig && pos < 690; i++)
+                    buf[pos++] = d.dig[i];
+            }
+        }
+        buf[pos] = '\0';
+        n = strtod(buf, NULL);
+    }
+    ipart = floor(n);
+    is_int = (v == 0);
+    imod10 = (long long)fmod(ipart, 10.0);
+    imod100 = (long long)fmod(ipart, 100.0);
+    imod1000000 = (long long)fmod(ipart, 1000000.0);
+    e = d.point - 1;
+    if (intl_dec_is_zero(&d))
+        e = 0;
+
+    if (ordinal) {
+        if (!strcmp(lang, "en")) {
+            if (imod10 == 1 && imod100 != 11)
+                return "one";
+            if (imod10 == 2 && imod100 != 12)
+                return "two";
+            if (imod10 == 3 && imod100 != 13)
+                return "few";
             return "other";
-        m10 = fmod(a, 10.0);
-        m100 = fmod(a, 100.0);
-        if (m10 == 1 && m100 != 11)
+        }
+        if (!strcmp(lang, "fr"))
+            return n == 1 ? "one" : "other";
+        if (!strcmp(lang, "it"))
+            return n == 8 || n == 11 || n == 80 || n == 800 ? "many"
+                                                             : "other";
+        if (!strcmp(lang, "sv"))
+            return (imod10 == 1 || imod10 == 2) && imod100 != 11 &&
+                   imod100 != 12 ? "one" : "other";
+        if (!strcmp(lang, "uk"))
+            return imod10 == 3 && imod100 != 13 ? "few" : "other";
+        if (!strcmp(lang, "be") || !strcmp(lang, "ru"))
+            return "other";
+        if (!strcmp(lang, "ca"))
+            return n == 1 || n == 3 ? "one" : n == 2 ? "two"
+                   : n == 4 ? "few" : "other";
+        if (!strcmp(lang, "cy"))
+            return n == 0 || n == 7 || n == 8 || n == 9 ? "zero"
+                   : n == 1 ? "one" : n == 2 ? "two" : n == 3 || n == 4
+                   ? "few" : n == 5 || n == 6 ? "many" : "other";
+        if (!strcmp(lang, "ga"))
+            return n == 1 ? "one" : "other";
+        if (!strcmp(lang, "gu") || !strcmp(lang, "hi") ||
+            !strcmp(lang, "mr"))
+            return n == 1 ? "one" : n == 2 || n == 3 ? "two"
+                   : n == 4 ? "few" : n == 6 ? "many" : "other";
+        if (!strcmp(lang, "mk"))
+            return imod10 == 1 && imod100 != 11 ? "one"
+                   : imod10 == 2 && imod100 != 12 ? "two"
+                   : (imod10 == 7 || imod10 == 8) && imod100 != 17 &&
+                     imod100 != 18 ? "many" : "other";
+        if (!strcmp(lang, "sq"))
+            return n == 1 ? "one" : imod10 == 4 && imod100 != 14 ? "many"
+                                                             : "other";
+        return "other";
+    }
+
+    /* cardinal */
+    if (intl_lang_in(lang, "id ms ja ko zh th vi lo km my yue"))
+        return "other";
+    if (!strcmp(lang, "ar")) {
+        double m100 = fmod(n, 100.0);
+        if (n == 0) return "zero";
+        if (n == 1) return "one";
+        if (n == 2) return "two";
+        if (is_int && m100 >= 3 && m100 <= 10) return "few";
+        if (is_int && m100 >= 11 && m100 <= 99) return "many";
+        return "other";
+    }
+    if (!strcmp(lang, "fr") || !strcmp(lang, "pt") ||
+        !strcmp(lang, "hy") || !strcmp(lang, "kab")) {
+        if (compact && e >= 6)
+            return "many";
+        if (ipart == 0 || ipart == 1)
             return "one";
-        if (m10 == 2 && m100 != 12)
-            return "two";
-        if (m10 == 3 && m100 != 13)
+        if (is_int && imod1000000 == 0 && n != 0)
+            return "many";
+        return "other";
+    }
+    if (intl_lang_in(lang, "pl ru uk be hr sr bs sh")) {
+        if (!is_int)
+            return "other";
+        if (imod10 == 1 && imod100 != 11)
+            return "one";
+        if (imod10 >= 2 && imod10 <= 4 &&
+            !(imod100 >= 12 && imod100 <= 14))
+            return "few";
+        return "many";
+    }
+    if (!strcmp(lang, "cs") || !strcmp(lang, "sk")) {
+        if (n == 1 && is_int) return "one";
+        if (is_int && n >= 2 && n <= 4) return "few";
+        if (!is_int) return "many";
+        return "other";
+    }
+    if (!strcmp(lang, "sl")) {
+        if (!is_int) return "few";
+        if (imod100 == 1) return "one";
+        if (imod100 == 2) return "two";
+        if (imod100 == 3 || imod100 == 4) return "few";
+        return "other";
+    }
+    if (!strcmp(lang, "gv")) {
+        if (imod10 == 1) return "one";
+        if (imod10 == 2) return "two";
+        if (imod100 == 0 || imod100 == 20 || imod100 == 40 ||
+            imod100 == 60 || imod100 == 80)
+            return "few";
+        if (!is_int) return "many";
+        return "other";
+    }
+    if (!strcmp(lang, "ro") || !strcmp(lang, "mo")) {
+        if (n == 1 && is_int) return "one";
+        if (!is_int || n == 0 || (imod100 >= 1 && imod100 <= 19))
             return "few";
         return "other";
     }
-    return a == 1.0 && v == 0 ? "one" : "other";
+    if (!strcmp(lang, "lt")) {
+        double m10 = fmod(n, 10.0);
+        if (!is_int) return "many";
+        if (m10 == 1 && !(imod100 >= 11 && imod100 <= 19)) return "one";
+        if (m10 >= 2 && m10 <= 9 && !(imod100 >= 11 && imod100 <= 19))
+            return "few";
+        return "other";
+    }
+    if (!strcmp(lang, "lv")) {
+        if (n == 0) return "zero";
+        if (imod10 == 1 && imod100 != 11) return "one";
+        return "other";
+    }
+    if (!strcmp(lang, "ga")) {
+        if (n == 1) return "one";
+        if (n == 2) return "two";
+        if (n >= 3 && n <= 6) return "few";
+        if (n >= 7 && n <= 10) return "many";
+        return "other";
+    }
+    if (!strcmp(lang, "cy")) {
+        if (n == 0) return "zero";
+        if (n == 1) return "one";
+        if (n == 2) return "two";
+        if (n == 3) return "few";
+        if (n == 6) return "many";
+        return "other";
+    }
+    if (!strcmp(lang, "mt")) {
+        if (n == 1) return "one";
+        if (n == 0 || (imod100 >= 2 && imod100 <= 10)) return "few";
+        if (imod100 >= 11 && imod100 <= 19) return "many";
+        return "other";
+    }
+    if (!strcmp(lang, "he") || !strcmp(lang, "iw")) {
+        if (n == 1 && is_int) return "one";
+        if (n == 2 && is_int) return "two";
+        if (is_int && n > 10 && imod10 == 0) return "many";
+        return "other";
+    }
+    if (intl_lang_in(lang, "fa hi bn gu kn mr or pa ta te ur as")) {
+        if (ipart == 0 || n == 1)
+            return "one";
+        return "other";
+    }
+    if (intl_lang_in(lang, "am bh fil tl")) {
+        if (ipart == 0 || n == 1)
+            return "one";
+        return "other";
+    }
+    /* default one/other */
+    return n == 1 && is_int ? "one" : "other";
+}
+
+static void intl_plural_categories(const char *lang, int ordinal,
+                                   const char *const **cats, int *ncats)
+{
+    static const char *const one_other[] = { "one", "other" };
+    static const char *const other_only[] = { "other" };
+    static const char *const ar_cats[] = { "zero", "one", "two", "few",
+                                           "many", "other" };
+    static const char *const fr_cats[] = { "one", "many", "other" };
+    static const char *const gv_cats[] = { "one", "two", "few", "many",
+                                           "other" };
+    static const char *const sl_cats[] = { "one", "two", "few", "other" };
+    static const char *const pl_cats[] = { "one", "few", "many", "other" };
+    static const char *const cs_cats[] = { "one", "few", "many", "other" };
+    static const char *const ro_cats[] = { "one", "few", "other" };
+    static const char *const lt_cats[] = { "one", "few", "many", "other" };
+    static const char *const lv_cats[] = { "zero", "one", "other" };
+    static const char *const ga_cats[] = { "one", "two", "few", "many",
+                                           "other" };
+    static const char *const cy_cats[] = { "zero", "one", "two", "few",
+                                           "many", "other" };
+    static const char *const mt_cats[] = { "one", "few", "many", "other" };
+    static const char *const he_cats[] = { "one", "two", "many", "other" };
+    static const char *const en_ord[] = { "one", "two", "few", "other" };
+
+    if (ordinal) {
+        if (!strcmp(lang, "en")) { *cats = en_ord; *ncats = 4; }
+        else if (!strcmp(lang, "fr") || !strcmp(lang, "sv") ||
+                 !strcmp(lang, "ga") || !strcmp(lang, "sq"))
+            { *cats = one_other; *ncats = 2; }
+        else if (!strcmp(lang, "it"))
+            { static const char *const c[] = { "many", "other" };
+              *cats = c; *ncats = 2; }
+        else if (!strcmp(lang, "uk"))
+            { static const char *const c[] = { "few", "other" };
+              *cats = c; *ncats = 2; }
+        else if (!strcmp(lang, "ca"))
+            { static const char *const c[] = { "one", "two", "few", "other" };
+              *cats = c; *ncats = 4; }
+        else if (!strcmp(lang, "cy"))
+            { static const char *const c[] = { "zero", "one", "two", "few",
+                                               "many", "other" };
+              *cats = c; *ncats = 6; }
+        else if (intl_lang_in(lang, "gu hi mr"))
+            { static const char *const c[] = { "one", "two", "few", "many",
+                                               "other" };
+              *cats = c; *ncats = 5; }
+        else if (!strcmp(lang, "mk"))
+            { static const char *const c[] = { "one", "two", "many", "other" };
+              *cats = c; *ncats = 4; }
+        else { *cats = other_only; *ncats = 1; }
+        return;
+    }
+    if (intl_lang_in(lang, "id ms ja ko zh th vi lo km my yue"))
+        { *cats = other_only; *ncats = 1; }
+    else if (!strcmp(lang, "ar")) { *cats = ar_cats; *ncats = 6; }
+    else if (intl_lang_in(lang, "fr pt hy kab"))
+        { *cats = fr_cats; *ncats = 3; }
+    else if (!strcmp(lang, "gv")) { *cats = gv_cats; *ncats = 5; }
+    else if (!strcmp(lang, "sl")) { *cats = sl_cats; *ncats = 4; }
+    else if (intl_lang_in(lang, "pl ru uk be hr sr bs sh"))
+        { *cats = pl_cats; *ncats = 4; }
+    else if (!strcmp(lang, "cs") || !strcmp(lang, "sk"))
+        { *cats = cs_cats; *ncats = 4; }
+    else if (!strcmp(lang, "ro") || !strcmp(lang, "mo"))
+        { *cats = ro_cats; *ncats = 3; }
+    else if (!strcmp(lang, "lt")) { *cats = lt_cats; *ncats = 4; }
+    else if (!strcmp(lang, "lv")) { *cats = lv_cats; *ncats = 3; }
+    else if (!strcmp(lang, "ga")) { *cats = ga_cats; *ncats = 5; }
+    else if (!strcmp(lang, "cy")) { *cats = cy_cats; *ncats = 6; }
+    else if (!strcmp(lang, "mt")) { *cats = mt_cats; *ncats = 4; }
+    else if (!strcmp(lang, "he") || !strcmp(lang, "iw"))
+        { *cats = he_cats; *ncats = 4; }
+    else { *cats = one_other; *ncats = 2; }
 }
 
 static MBJSValue intl_pluralrules_ctor(MBJSContext *ctx,
@@ -70725,9 +74167,21 @@ static MBJSValue intl_pluralrules_ctor(MBJSContext *ctx,
     MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
     static const char *const types[] = { "cardinal", "ordinal" };
     static const char *const matchers[] = { "lookup", "best fit" };
-    const char *type, *lm;
+    static const char *const nots[] = { "standard", "scientific",
+                                        "engineering", "compact" };
+    static const char *const ccompacts[] = { "short", "long" };
+    static const char *const rmodes[] = { "ceil", "floor", "expand",
+        "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc",
+        "halfEven" };
+    static const char *const rprios[] = { "auto", "morePrecision",
+                                          "lessPrecision" };
+    static const char *const tzds[] = { "auto", "stripIfInteger" };
+    const char *type = "cardinal", *lm, *notation = "standard";
+    const char *ccompact = "short", *rmode = "halfExpand";
+    const char *rprio = "auto", *tzd = "auto";
     MBJSValue locale = MBJS_UNDEFINED, obj = MBJS_UNDEFINED;
-    int minF = -1, maxF = -1, minInt = 1;
+    int minF = -1, maxF = -1, minSig = -1, maxSig = -1, minInt = 1;
+    int rinc = 1, user_frac;
 
     if (MBJS_IsUndefined(new_target))
         return MBJS_ThrowTypeError(ctx, "Constructor Intl.PluralRules requires 'new'");
@@ -70742,19 +74196,97 @@ static MBJSValue intl_pluralrules_ctor(MBJSContext *ctx,
                           "best fit", &lm) ||
         intl_read_enum_opt(ctx, options, "type", types, 2,
                            "cardinal", &type) ||
+        intl_read_enum_opt(ctx, options, "notation", nots, 4,
+                           "standard", &notation) ||
+        intl_read_enum_opt(ctx, options, "compactDisplay", ccompacts, 2,
+                           "short", &ccompact) ||
         intl_read_number_opt(ctx, options, "minimumIntegerDigits", 1, 21,
                              &minInt) ||
         intl_read_number_opt(ctx, options, "minimumFractionDigits", 0, 100,
                              &minF) ||
         intl_read_number_opt(ctx, options, "maximumFractionDigits", 0, 100,
-                             &maxF))
+                             &maxF) ||
+        intl_read_number_opt(ctx, options, "minimumSignificantDigits", 1, 21,
+                             &minSig) ||
+        intl_read_number_opt(ctx, options, "maximumSignificantDigits", 1, 21,
+                             &maxSig))
         goto fail;
-    if (minF < 0)
-        minF = 0;
-    if (maxF < 0)
-        maxF = 3;
-    if (minF > maxF) {
+    {
+        static const int increments[] = { 1, 2, 5, 10, 20, 25, 50, 100, 200,
+                                          250, 500, 1000, 2000, 2500, 5000 };
+        MBJSValue rv = intl_read_value_opt(ctx, options, "roundingIncrement");
+        double rd = 1;
+        int i, ok = 0;
+        if (MBJS_IsException(rv))
+            goto fail;
+        if (!MBJS_IsUndefined(rv) && MBJS_ToFloat64(ctx, &rd, rv)) {
+            MBJS_FreeValue(ctx, rv);
+            goto fail;
+        }
+        MBJS_FreeValue(ctx, rv);
+        for (i = 0; i < (int)countof(increments); i++)
+            if (rd == increments[i])
+                ok = 1;
+        if (!ok) {
+            MBJS_ThrowRangeError(ctx, "Intl.PluralRules: invalid roundingIncrement");
+            goto fail;
+        }
+        rinc = (int)rd;
+    }
+    if (intl_read_enum_opt(ctx, options, "roundingMode", rmodes, 9,
+                           "halfExpand", &rmode) ||
+        intl_read_enum_opt(ctx, options, "roundingPriority", rprios, 3,
+                           "auto", &rprio) ||
+        intl_read_enum_opt(ctx, options, "trailingZeroDisplay", tzds, 2,
+                           "auto", &tzd))
+        goto fail;
+    if (rinc != 1 && (minSig >= 0 || maxSig >= 0 ||
+                      strcmp(rprio, "auto"))) {
+        MBJS_ThrowTypeError(ctx,
+            "Intl.PluralRules: roundingIncrement is incompatible with "
+            "significant digits / roundingPriority");
+        goto fail;
+    }
+    user_frac = minF >= 0 || maxF >= 0;
+    if (minSig >= 0 || maxSig >= 0) {
+        if (minSig < 0) minSig = 1;
+        if (maxSig < 0) maxSig = 21;
+        if (minSig > maxSig) {
+            MBJS_ThrowRangeError(ctx,
+                "Intl.PluralRules: minimumSignificantDigits exceeds maximumSignificantDigits");
+            goto fail;
+        }
+        if (user_frac) {
+            if (maxF < 0) maxF = 3 > minF ? 3 : minF;
+            if (minF < 0) minF = 0 < maxF ? 0 : maxF;
+        }
+    } else if (!strcmp(rprio, "auto")) {
+        if (maxF >= 0 && minF < 0) minF = 0 < maxF ? 0 : maxF;
+        if (minF >= 0 && maxF < 0) maxF = 3 > minF ? 3 : minF;
+        if (minF < 0) minF = 0;
+        if (maxF < 0) maxF = 3;
+        if (!strcmp(notation, "compact") && !user_frac) {
+            minSig = 1;
+            maxSig = 2;
+            minF = 0;
+            maxF = 0;
+            rprio = "morePrecision";
+        }
+    } else {
+        minSig = 1;
+        maxSig = 21;
+        if (maxF >= 0 && minF < 0) minF = 0 < maxF ? 0 : maxF;
+        if (minF >= 0 && maxF < 0) maxF = 3 > minF ? 3 : minF;
+        if (minF < 0) minF = 0;
+        if (maxF < 0) maxF = 3;
+    }
+    if (minF >= 0 && maxF >= 0 && minF > maxF) {
         MBJS_ThrowRangeError(ctx, "Intl.PluralRules: minimumFractionDigits exceeds maximumFractionDigits");
+        goto fail;
+    }
+    if (rinc != 1 && minF != maxF) {
+        MBJS_ThrowRangeError(ctx,
+            "Intl.PluralRules: roundingIncrement requires equal minimumFractionDigits and maximumFractionDigits");
         goto fail;
     }
     obj = MBJS_NewObjectClass(ctx, intl_pluralrules_class_id);
@@ -70763,49 +74295,147 @@ static MBJSValue intl_pluralrules_ctor(MBJSContext *ctx,
     if (intl_set_hidden_str(ctx, obj, "_locale", &locale) < 0 ||
         intl_set_hidden_num(ctx, obj, "_minF", minF) < 0 ||
         intl_set_hidden_num(ctx, obj, "_maxF", maxF) < 0 ||
+        intl_set_hidden_num(ctx, obj, "_minSig", minSig) < 0 ||
+        intl_set_hidden_num(ctx, obj, "_maxSig", maxSig) < 0 ||
+        intl_set_hidden_num(ctx, obj, "_rinc", rinc) < 0 ||
         intl_set_hidden_num(ctx, obj, "_minInt", minInt) < 0 ||
         MBJS_DefinePropertyValueStr(ctx, obj, "_type",
                                     MBJS_NewString(ctx, type),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_notation",
+                                    MBJS_NewString(ctx, notation),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_compactDisplay",
+                                    MBJS_NewString(ctx, ccompact),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_roundingMode",
+                                    MBJS_NewString(ctx, rmode),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_roundingPriority",
+                                    MBJS_NewString(ctx, rprio),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_trailingZeroDisplay",
+                                    MBJS_NewString(ctx, tzd),
                                     MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
         MBJS_FreeValue(ctx, obj);
+        obj = MBJS_UNDEFINED;
+        goto fail;
+    }
+    if (intl_apply_newtarget_proto(ctx, obj, new_target,
+                                   intl_pluralrules_class_id) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        obj = MBJS_UNDEFINED;
         goto fail;
     }
     goto done;
 fail:
+    if (!MBJS_IsUndefined(obj) && !MBJS_IsException(obj))
+        MBJS_FreeValue(ctx, obj);
     obj = MBJS_EXCEPTION;
 done:
     MBJS_FreeValue(ctx, locale);
     return obj;
 }
 
+static int intl_plural_round(MBJSContext *ctx, MBJSValueConst this_val,
+                             MBJSValueConst value, IntlDec *d)
+{
+    char *rmode = NULL, *rprio = NULL, *notation = NULL;
+    int minF, maxF, minSig, maxSig;
+
+    if (intl_dec_from_value(ctx, value, d))
+        return -1;
+    if (d->kind != 0)
+        return 0;
+    minF = intl_slot_int(ctx, this_val, "_minF", 0);
+    maxF = intl_slot_int(ctx, this_val, "_maxF", 3);
+    minSig = intl_slot_int(ctx, this_val, "_minSig", -1);
+    maxSig = intl_slot_int(ctx, this_val, "_maxSig", -1);
+    rmode = intl_listformat_prop(ctx, this_val, "_roundingMode");
+    rprio = intl_listformat_prop(ctx, this_val, "_roundingPriority");
+    notation = intl_listformat_prop(ctx, this_val, "_notation");
+    if (!rmode || !rprio || !notation) {
+        if (rmode) MBJS_FreeCString(ctx, rmode);
+        if (rprio) MBJS_FreeCString(ctx, rprio);
+        if (notation) MBJS_FreeCString(ctx, notation);
+        return -1;
+    }
+    {
+        int frac_keep = maxF >= 0 ? d->point + maxF : -1000000;
+        int sig_keep = maxSig >= 0 ? maxSig : -1000000;
+        int use_sig, keep, min_frac;
+        if (minSig >= 0 && minF < 0)
+            use_sig = 1;
+        else if (minSig < 0)
+            use_sig = 0;
+        else if (!strcmp(rprio, "morePrecision"))
+            use_sig = sig_keep > frac_keep;
+        else if (!strcmp(rprio, "lessPrecision"))
+            use_sig = sig_keep < frac_keep;
+        else
+            use_sig = 1;
+        keep = use_sig ? sig_keep : frac_keep;
+        intl_dec_round(d, keep, rmode);
+        /* pad visible fraction digits to minimum */
+        if (use_sig && minSig >= 0) {
+            min_frac = (minSig - 1) - (d->point - 1);
+            if (min_frac < 0)
+                min_frac = 0;
+        } else {
+            min_frac = minF >= 0 ? minF : 0;
+        }
+        if (min_frac > 0) {
+            int cur_frac = d->point < d->ndig
+                ? d->ndig - (d->point > 0 ? d->point : 0) + (d->point <= 0 ? -d->point : 0)
+                : 0;
+            while (cur_frac < min_frac && d->ndig < 600) {
+                if (d->point > d->ndig) {
+                    /* integer with implicit zeros: materialize */
+                    while (d->ndig < d->point && d->ndig < 600)
+                        d->dig[d->ndig++] = '0';
+                    d->dig[d->ndig] = '\0';
+                }
+                d->dig[d->ndig++] = '0';
+                d->dig[d->ndig] = '\0';
+                cur_frac++;
+            }
+        }
+    }
+    MBJS_FreeCString(ctx, rmode);
+    MBJS_FreeCString(ctx, rprio);
+    MBJS_FreeCString(ctx, notation);
+    return 0;
+}
+
 static MBJSValue intl_pluralrules_select(MBJSContext *ctx,
                                         MBJSValueConst this_val,
                                         int argc, MBJSValueConst *argv)
 {
-    double n;
-    char *locale, *type;
-    int lang, ordinal;
+    IntlDec d;
+    char *locale, *type, *notation, lang[16];
     const char *cat;
 
     if (!intl_is_pluralrules(ctx, this_val))
         return MBJS_ThrowTypeError(ctx, "Intl.PluralRules method called on incompatible receiver");
-    if (MBJS_ToFloat64(ctx, &n, argc > 0 ? argv[0] : MBJS_UNDEFINED))
+    if (intl_plural_round(ctx, this_val,
+                          argc > 0 ? argv[0] : MBJS_UNDEFINED, &d))
         return MBJS_EXCEPTION;
     locale = intl_listformat_prop(ctx, this_val, "_locale");
     if (!locale)
         return MBJS_EXCEPTION;
     type = intl_listformat_prop(ctx, this_val, "_type");
-    if (!type) {
+    notation = type ? intl_listformat_prop(ctx, this_val, "_notation") : NULL;
+    if (!type || !notation) {
         MBJS_FreeCString(ctx, locale);
+        if (type) MBJS_FreeCString(ctx, type);
         return MBJS_EXCEPTION;
     }
-    lang = intl_num_lang(locale);
-    ordinal = !strcmp(type, "ordinal");
-    cat = intl_plural_category(n, lang, ordinal,
-                               intl_slot_int(ctx, this_val, "_minF", 0),
-                               intl_slot_int(ctx, this_val, "_maxF", 3));
+    intl_plural_lang(locale, lang, sizeof(lang));
+    cat = intl_plural_category_dec(&d, lang, !strcmp(type, "ordinal"),
+                                   !strcmp(notation, "compact"));
     MBJS_FreeCString(ctx, locale);
     MBJS_FreeCString(ctx, type);
+    MBJS_FreeCString(ctx, notation);
     return MBJS_NewString(ctx, cat);
 }
 
@@ -70814,41 +74444,43 @@ static MBJSValue intl_pluralrules_select_range(MBJSContext *ctx,
                                               int argc,
                                               MBJSValueConst *argv)
 {
-    double a, b;
-    char *locale, *type;
-    int lang, ordinal, minF, maxF;
-    const char *ca, *cb, *res = "other";
+    IntlDec da, db;
+    char *locale, *type, *notation, lang[16];
+    const char *ca, *cb, *res;
 
     if (!intl_is_pluralrules(ctx, this_val))
         return MBJS_ThrowTypeError(ctx, "Intl.PluralRules method called on incompatible receiver");
     if (argc < 2 || MBJS_IsUndefined(argv[0]) || MBJS_IsUndefined(argv[1]))
         return MBJS_ThrowTypeError(ctx, "start and end are required");
-    if (MBJS_ToFloat64(ctx, &a, argv[0]) || MBJS_ToFloat64(ctx, &b, argv[1]))
+    if (intl_plural_round(ctx, this_val, argv[0], &da) ||
+        intl_plural_round(ctx, this_val, argv[1], &db))
         return MBJS_EXCEPTION;
-    if (a != a)
+    if (da.kind == 1)
         return MBJS_ThrowRangeError(ctx, "Invalid startRange : NaN");
-    if (b != b)
+    if (db.kind == 1)
         return MBJS_ThrowRangeError(ctx, "Invalid endRange : NaN");
     locale = intl_listformat_prop(ctx, this_val, "_locale");
     if (!locale)
         return MBJS_EXCEPTION;
     type = intl_listformat_prop(ctx, this_val, "_type");
-    if (!type) {
+    notation = type ? intl_listformat_prop(ctx, this_val, "_notation") : NULL;
+    if (!type || !notation) {
         MBJS_FreeCString(ctx, locale);
+        if (type) MBJS_FreeCString(ctx, type);
         return MBJS_EXCEPTION;
     }
-    lang = intl_num_lang(locale);
-    ordinal = !strcmp(type, "ordinal");
-    minF = intl_slot_int(ctx, this_val, "_minF", 0);
-    maxF = intl_slot_int(ctx, this_val, "_maxF", 3);
+    intl_plural_lang(locale, lang, sizeof(lang));
+    ca = intl_plural_category_dec(&da, lang, !strcmp(type, "ordinal"),
+                                  !strcmp(notation, "compact"));
+    cb = intl_plural_category_dec(&db, lang, !strcmp(type, "ordinal"),
+                                  !strcmp(notation, "compact"));
     MBJS_FreeCString(ctx, locale);
     MBJS_FreeCString(ctx, type);
-    if (lang == 2 && !ordinal) {
-        ca = intl_plural_category(a, lang, 0, minF, maxF);
-        cb = intl_plural_category(b, lang, 0, minF, maxF);
-        if (!strcmp(cb, "one") && strcmp(ca, "one"))
-            res = "one";
-    }
+    MBJS_FreeCString(ctx, notation);
+    /* range result: end category wins in most locales (CLDR pluralRanges
+       simplified) */
+    res = cb;
+    (void)ca;
     return MBJS_NewString(ctx, res);
 }
 
@@ -70857,12 +74489,10 @@ static MBJSValue intl_pluralrules_resolved_options(MBJSContext *ctx,
                                                    int argc,
                                                    MBJSValueConst *argv)
 {
-    static const char *const en_card[] = { "one", "other" };
-    static const char *const en_ord[] = { "one", "two", "few", "other" };
-    static const char *const other_cat[] = { "other" };
     const char *const *cats;
-    int ncats, i, lang, ordinal;
-    char *locale, *type;
+    int ncats, i, ordinal, minF, maxF, minSig, maxSig;
+    char *locale = NULL, *type = NULL, *notation = NULL, *ccompact = NULL, *rmode = NULL, *rprio = NULL, *tzd = NULL;
+    char lang[16];
     MBJSValue obj = MBJS_UNDEFINED, arr = MBJS_UNDEFINED;
 
     (void)argc;
@@ -70870,44 +74500,68 @@ static MBJSValue intl_pluralrules_resolved_options(MBJSContext *ctx,
     if (!intl_is_pluralrules(ctx, this_val))
         return MBJS_ThrowTypeError(ctx, "Intl.PluralRules method called on incompatible receiver");
     locale = intl_listformat_prop(ctx, this_val, "_locale");
-    if (!locale)
-        return MBJS_EXCEPTION;
-    type = intl_listformat_prop(ctx, this_val, "_type");
-    if (!type) {
-        MBJS_FreeCString(ctx, locale);
-        return MBJS_EXCEPTION;
-    }
-    lang = intl_num_lang(locale);
+    type = locale ? intl_listformat_prop(ctx, this_val, "_type") : NULL;
+    notation = type ? intl_listformat_prop(ctx, this_val, "_notation") : NULL;
+    ccompact = notation ? intl_listformat_prop(ctx, this_val, "_compactDisplay") : NULL;
+    rmode = ccompact ? intl_listformat_prop(ctx, this_val, "_roundingMode") : NULL;
+    rprio = rmode ? intl_listformat_prop(ctx, this_val, "_roundingPriority") : NULL;
+    tzd = rprio ? intl_listformat_prop(ctx, this_val, "_trailingZeroDisplay") : NULL;
+    if (!locale || !type || !notation || !ccompact || !rmode || !rprio || !tzd)
+        goto fail;
+    intl_plural_lang(locale, lang, sizeof(lang));
     ordinal = !strcmp(type, "ordinal");
-    if (lang == 0 && ordinal) {
-        cats = en_ord;
-        ncats = 4;
-    } else if (lang == 0 || lang == 2) {
-        cats = en_card;
-        ncats = 2;
-    } else {
-        cats = other_cat;
-        ncats = 1;
-    }
+    intl_plural_categories(lang, ordinal, &cats, &ncats);
     arr = MBJS_NewArray(ctx);
     if (MBJS_IsException(arr))
         goto fail;
     for (i = 0; i < ncats; i++) {
-        if (MBJS_SetPropertyUint32(ctx, arr, i, MBJS_NewString(ctx, cats[i])) < 0)
+        if (MBJS_DefinePropertyValueUint32(ctx, arr, i,
+                                           MBJS_NewString(ctx, cats[i]),
+                                           MBJS_PROP_C_W_E) < 0)
             goto fail;
     }
     obj = MBJS_NewObject(ctx);
     if (MBJS_IsException(obj))
         goto fail;
-    if (MBJS_SetPropertyStr(ctx, obj, "locale", MBJS_NewString(ctx, locale)) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "type", MBJS_NewString(ctx, type)) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "minimumIntegerDigits",
-                            MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val, "_minInt", 1))) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "minimumFractionDigits",
-                            MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val, "_minF", 0))) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "maximumFractionDigits",
-                            MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val, "_maxF", 3))) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "pluralCategories", arr) < 0) {
+    minF = intl_slot_int(ctx, this_val, "_minF", -1);
+    maxF = intl_slot_int(ctx, this_val, "_maxF", -1);
+    minSig = intl_slot_int(ctx, this_val, "_minSig", -1);
+    maxSig = intl_slot_int(ctx, this_val, "_maxSig", -1);
+    if (intl_ro_set(ctx, obj, "locale", MBJS_NewString(ctx, locale)) < 0 ||
+        intl_ro_set(ctx, obj, "type", MBJS_NewString(ctx, type)) < 0 ||
+        intl_ro_set(ctx, obj, "notation",
+                    MBJS_NewString(ctx, notation)) < 0)
+        goto fail;
+    if (!strcmp(notation, "compact") &&
+        intl_ro_set(ctx, obj, "compactDisplay",
+                    MBJS_NewString(ctx, ccompact)) < 0)
+        goto fail;
+    if (intl_ro_set(ctx, obj, "minimumIntegerDigits",
+                    MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val,
+                                                     "_minInt", 1))) < 0)
+        goto fail;
+    if (minF >= 0 &&
+        (intl_ro_set(ctx, obj, "minimumFractionDigits",
+                     MBJS_NewInt32(ctx, minF)) < 0 ||
+         intl_ro_set(ctx, obj, "maximumFractionDigits",
+                     MBJS_NewInt32(ctx, maxF)) < 0))
+        goto fail;
+    if (minSig >= 0 &&
+        (intl_ro_set(ctx, obj, "minimumSignificantDigits",
+                     MBJS_NewInt32(ctx, minSig)) < 0 ||
+         intl_ro_set(ctx, obj, "maximumSignificantDigits",
+                     MBJS_NewInt32(ctx, maxSig)) < 0))
+        goto fail;
+    if (intl_ro_set(ctx, obj, "pluralCategories", arr) < 0 ||
+        intl_ro_set(ctx, obj, "roundingIncrement",
+                    MBJS_NewInt32(ctx, intl_slot_int(ctx, this_val,
+                                                     "_rinc", 1))) < 0 ||
+        intl_ro_set(ctx, obj, "roundingMode",
+                    MBJS_NewString(ctx, rmode)) < 0 ||
+        intl_ro_set(ctx, obj, "roundingPriority",
+                    MBJS_NewString(ctx, rprio)) < 0 ||
+        intl_ro_set(ctx, obj, "trailingZeroDisplay",
+                    MBJS_NewString(ctx, tzd)) < 0) {
         arr = MBJS_UNDEFINED;
         goto fail;
     }
@@ -70918,8 +74572,13 @@ fail:
     MBJS_FreeValue(ctx, obj);
     obj = MBJS_EXCEPTION;
 done:
-    MBJS_FreeCString(ctx, locale);
-    MBJS_FreeCString(ctx, type);
+    if (locale) MBJS_FreeCString(ctx, locale);
+    if (type) MBJS_FreeCString(ctx, type);
+    if (notation) MBJS_FreeCString(ctx, notation);
+    if (ccompact) MBJS_FreeCString(ctx, ccompact);
+    if (rmode) MBJS_FreeCString(ctx, rmode);
+    if (rprio) MBJS_FreeCString(ctx, rprio);
+    if (tzd) MBJS_FreeCString(ctx, tzd);
     return obj;
 }
 
@@ -70937,76 +74596,174 @@ static const MBJSCFunctionListEntry intl_pluralrules_funcs[] = {
 
 /* ── Collator ──────────────────────────────────────────────────── */
 
-static int intl_fold_byte(int c)
+static int intl_utf8_decode(const char *s, int *cp)
 {
-    c &= 0xFF;
-    if (c >= 'A' && c <= 'Z')
-        return c - 'A' + 'a';
-    return c;
+    unsigned char c = (unsigned char)s[0];
+    if (c < 0x80) { *cp = c; return 1; }
+    if ((c & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) {
+        *cp = ((c & 0x1F) << 6) | (s[1] & 0x3F);
+        return 2;
+    }
+    if ((c & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 &&
+        (s[2] & 0xC0) == 0x80) {
+        *cp = ((c & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+        return 3;
+    }
+    if ((c & 0xF8) == 0xF0 && (s[1] & 0xC0) == 0x80 &&
+        (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) {
+        *cp = ((c & 0x07) << 18) | ((s[1] & 0x3F) << 12) |
+            ((s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+        return 4;
+    }
+    *cp = c;
+    return 1;
 }
 
-static int intl_cmp_primary(const char *x, const char *y, int numeric)
+/* decompose a codepoint into primary base letter(s) + accent + case.
+   Returns number of primary codepoints written to prim[]. */
+static int intl_decompose(int cp, int *prim, int *accent, int *is_upper,
+                          int phonebook)
 {
-    while (*x && *y) {
-        if (numeric && *x >= '0' && *x <= '9' &&
-            *y >= '0' && *y <= '9') {
-            const char *xa = x, *ya = y, *xb, *yb;
-            int lx, ly, c;
-            while (*xa == '0')
-                xa++;
-            while (*ya == '0')
-                ya++;
-            xb = xa;
-            while (*xb >= '0' && *xb <= '9')
-                xb++;
-            yb = ya;
-            while (*yb >= '0' && *yb <= '9')
-                yb++;
-            lx = (int)(xb - xa);
-            ly = (int)(yb - ya);
-            if (lx != ly)
-                return lx < ly ? -1 : 1;
-            c = memcmp(xa, ya, lx);
-            if (c)
-                return c < 0 ? -1 : 1;
-            x = xb;
-            y = yb;
+    *accent = 0;
+    *is_upper = 0;
+    if (cp >= 'A' && cp <= 'Z') {
+        *is_upper = 1;
+        prim[0] = cp - 'A' + 'a';
+        return 1;
+    }
+    if (cp < 0xC0) {
+        prim[0] = cp;
+        return 1;
+    }
+    /* Latin-1 supplement letters */
+    if (cp >= 0xC0 && cp <= 0xFF && cp != 0xD7 && cp != 0xF7) {
+        static const char bases[] =
+            "aaaaaaaceeeeiiiidnoooooxouuuuytsaaaaaaaceeeeiiiidnoooooxouuuuyty";
+        int idx = cp - 0xC0;
+        int base = bases[idx];
+        *is_upper = cp < 0xE0;
+        if (phonebook && (cp == 0xC4 || cp == 0xE4 || cp == 0xD6 ||
+                          cp == 0xF6 || cp == 0xDC || cp == 0xFC)) {
+            prim[0] = base;
+            prim[1] = 'e';
+            *accent = 1;
+            return 2;
+        }
+        if (cp == 0xC6 || cp == 0xE6) { prim[0] = 'a'; prim[1] = 'e'; return 2; }
+        if (cp == 0xDF) { prim[0] = 's'; prim[1] = 's'; return 2; }
+        if (cp == 0xDE || cp == 0xFE) { prim[0] = 't'; prim[1] = 'h'; return 2; }
+        prim[0] = base;
+        *accent = (cp == 0xC7 || cp == 0xE7) ? 128
+            : (cp != 0xD0 && cp != 0xF0 && cp != 0xD8 && cp != 0xF8) ? 1 : 0;
+        if (cp == 0xC0 || cp == 0xE0 || cp == 0xC8 || cp == 0xE8 ||
+            cp == 0xCC || cp == 0xEC || cp == 0xD2 || cp == 0xF2 ||
+            cp == 0xD9 || cp == 0xF9)
+            *accent = 2; /* grave bit */
+        if (cp == 0xC1 || cp == 0xE1 || cp == 0xC9 || cp == 0xE9 ||
+            cp == 0xCD || cp == 0xED || cp == 0xD3 || cp == 0xF3 ||
+            cp == 0xDA || cp == 0xFA || cp == 0xDD || cp == 0xFD)
+            *accent = 4; /* acute bit */
+        if (cp == 0xC2 || cp == 0xE2 || cp == 0xCA || cp == 0xEA ||
+            cp == 0xCE || cp == 0xEE || cp == 0xD4 || cp == 0xF4 ||
+            cp == 0xDB || cp == 0xFB)
+            *accent = 8; /* circumflex bit */
+        if (cp == 0xC3 || cp == 0xE3 || cp == 0xD1 || cp == 0xF1 ||
+            cp == 0xD5 || cp == 0xF5)
+            *accent = 16; /* tilde bit */
+        return 1;
+    }
+    /* Latin Extended-A common */
+    if (cp >= 0x100 && cp <= 0x17F) {
+        static const char bases[] =
+            "aaaaaaccccccccdd" "eeeeeeeeeegggg" "hhhhiiiiiiiiiijj"
+            "kkklllllllnnnnnn" "nnnnooooooooeerr" "rrsssssssstttt"
+            "ttuuuuuuuuuuuuww" "yyyzzzzzzs";
+        int idx = (cp - 0x100) / 2;
+        if (idx < (int)sizeof(bases) - 1) {
+            prim[0] = bases[idx];
+            *accent = 1;
+            *is_upper = !(cp & 1);
+            return 1;
+        }
+    }
+    if (cp == 0x130) { prim[0] = 'i'; *is_upper = 1; *accent = 1; return 1; }
+    if (cp == 0x131) { prim[0] = 'i'; return 1; }
+    prim[0] = cp;
+    return 1;
+}
+
+typedef struct IntlCollKey {
+    int prim[512];
+    int nprim;
+    int accent[512];
+    int nacc;
+    int kase[512];
+    int ncase;
+} IntlCollKey;
+
+static void intl_coll_key(const char *s, int numeric, int ignore_punct,
+                          int phonebook, IntlCollKey *k)
+{
+    const char *p = s;
+    k->nprim = k->nacc = k->ncase = 0;
+    while (*p) {
+        int cp, n = intl_utf8_decode(p, &cp);
+        if (numeric && cp >= '0' && cp <= '9') {
+            /* encode digit run as length-prefixed value */
+            const char *q = p;
+            int len = 0, i;
+            while (*q == '0')
+                q++;
+            while (q[len] >= '0' && q[len] <= '9')
+                len++;
+            if (k->nprim < 500)
+                k->prim[k->nprim++] = 0x10000 + len;
+            for (i = 0; i < len && k->nprim < 510; i++)
+                k->prim[k->nprim++] = q[i];
+            p = q + len;
+            continue;
+        }
+        if (cp >= 0x300 && cp <= 0x36F) {
+            int acc = cp == 0x300 ? 2 : cp == 0x301 ? 4 : cp == 0x302 ? 8
+                : cp == 0x303 ? 16 : cp == 0x308 ? 1 : cp == 0x327 ? 128
+                : cp == 0x30A ? 32 : cp == 0x304 ? 64
+                : cp == 0x323 ? 256 : 512;
+            if (k->nacc > 0)
+                k->accent[k->nacc - 1] |= acc;
+            p += n;
+            continue;
+        }
+        if (ignore_punct &&
+            (cp == ' ' || cp == '-' || cp == '\'' || cp == '.' ||
+             cp == ',' || cp == '!' || cp == '?' || cp == ';' ||
+             cp == ':' || cp == '(' || cp == ')' || cp == '[' ||
+             cp == ']' || cp == '"' || cp == '/' || cp == '*' || cp == '_' ||
+             cp == 0x2019)) {
+            p += n;
             continue;
         }
         {
-            int cx = intl_fold_byte((unsigned char)*x);
-            int cy = intl_fold_byte((unsigned char)*y);
-            if (cx != cy)
-                return cx < cy ? -1 : 1;
+            int prim[2], accent, upper, np, i;
+            np = intl_decompose(cp, prim, &accent, &upper, phonebook);
+            for (i = 0; i < np && k->nprim < 510; i++)
+                k->prim[k->nprim++] = prim[i];
+            if (k->nacc < 510)
+                k->accent[k->nacc++] = accent;
+            if (k->ncase < 510)
+                k->kase[k->ncase++] = upper;
         }
-        x++;
-        y++;
+        p += n;
     }
-    if (*x)
-        return 1;
-    if (*y)
-        return -1;
-    return 0;
 }
 
-static int intl_cmp_case(const char *x, const char *y)
-{    while (*x && *y) {
-        unsigned char a = (unsigned char)*x, b = (unsigned char)*y;
-        int fa = intl_fold_byte(a), fb = intl_fold_byte(b);
-        int ua, ub;
-        if (fa != fb)
-            return fa < fb ? -1 : 1;
-        ua = (a >= 'A' && a <= 'Z');
-        ub = (b >= 'A' && b <= 'Z');
-        if (ua != ub)
-            return ua ? 1 : -1;
-        x++;
-        y++;
-    }
-    if (*x)
-        return 1;
-    if (*y)
-        return -1;
+static int intl_coll_cmp_arr(const int *a, int na, const int *b, int nb)
+{
+    int i, n = na < nb ? na : nb;
+    for (i = 0; i < n; i++)
+        if (a[i] != b[i])
+            return a[i] < b[i] ? -1 : 1;
+    if (na != nb)
+        return na < nb ? -1 : 1;
     return 0;
 }
 
@@ -71015,6 +74772,36 @@ static MBJSValue intl_collator_compare_bound(MBJSContext *ctx,
                                             int argc, MBJSValueConst *argv,
                                             int magic,
                                             MBJSValueConst *func_data);
+
+static const char *const intl_collations_all[] = {
+    "compat", "dict", "emoji", "eor", "phonebk", "phonetic", "pinyin",
+    "searchjl", "stroke", "trad", "unihan", "zhuyin",
+};
+
+static int intl_collation_supported(const char *lang, const char *co)
+{
+    if (!strcmp(co, "emoji") || !strcmp(co, "eor"))
+        return 1;
+    if (!strcmp(lang, "de"))
+        return !strcmp(co, "phonebk");
+    if (!strcmp(lang, "ar"))
+        return !strcmp(co, "compat");
+    if (!strcmp(lang, "zh"))
+        return !strcmp(co, "pinyin") || !strcmp(co, "stroke") ||
+            !strcmp(co, "unihan") || !strcmp(co, "zhuyin");
+    if (!strcmp(lang, "ko"))
+        return !strcmp(co, "searchjl") || !strcmp(co, "unihan");
+    if (!strcmp(lang, "ja"))
+        return !strcmp(co, "unihan");
+    if (!strcmp(lang, "ln"))
+        return !strcmp(co, "phonetic");
+    if (!strcmp(lang, "si"))
+        return !strcmp(co, "dict");
+    if (!strcmp(lang, "es") || !strcmp(lang, "sv") || !strcmp(lang, "fi") ||
+        !strcmp(lang, "vi") || !strcmp(lang, "bn") || !strcmp(lang, "kn"))
+        return !strcmp(co, "trad");
+    return 0;
+}
 
 static MBJSValue intl_collator_ctor(MBJSContext *ctx,
                                    MBJSValueConst new_target,
@@ -71025,11 +74812,19 @@ static MBJSValue intl_collator_ctor(MBJSContext *ctx,
     static const char *const usages[] = { "sort", "search" };
     static const char *const senss[] = { "base", "accent", "case", "variant" };
     static const char *const matchers[] = { "lookup", "best fit" };
-    const char *usage, *sens, *lm;
+    static const char *const casefirsts[] = { "upper", "lower", "false" };
+    const char *usage = "sort", *sens = "variant", *lm;
+    const char *case_first_opt = NULL;
     MBJSValue locale = MBJS_UNDEFINED, obj = MBJS_UNDEFINED;
-    int numeric = 0, ignorePunct = 0;
+    MBJSValue cov = MBJS_UNDEFINED, cfv = MBJS_UNDEFINED;
+    MBJSValue numv = MBJS_UNDEFINED, igv = MBJS_UNDEFINED;
+    int numeric = -1, ignorePunct = -1;
+    char locale_buf[300], lang[16], co[40], kf[16];
+    int have_co_ext = 0, have_kn_ext = 0, kn_ext = 0, have_kf_ext = 0;
+    char attrs[128];
+    const char *locale_str;
 
-    (void)new_target;
+    co[0] = kf[0] = attrs[0] = '\0';
     locale = intl_first_locale(ctx, locales);
     if (MBJS_IsException(locale))
         goto fail;
@@ -71037,52 +74832,258 @@ static MBJSValue intl_collator_ctor(MBJSContext *ctx,
         MBJS_ThrowTypeError(ctx, "Intl options must be an object");
         goto fail;
     }
+    locale_str = MBJS_ToCString(ctx, locale);
+    if (!locale_str)
+        goto fail;
+    snprintf(locale_buf, sizeof(locale_buf), "%s", locale_str);
+    MBJS_FreeCString(ctx, locale_str);
+    {
+        int n = 0;
+        while (locale_buf[n] && locale_buf[n] != '-' && n < 15) {
+            lang[n] = intl_lower_c((unsigned char)locale_buf[n]);
+            n++;
+        }
+        lang[n] = '\0';
+    }
+    /* parse -u- extension (not in private use) */
+    {
+        char *u = strstr(locale_buf, "-u-");
+        char *x = strstr(locale_buf, "-x-");
+        if (u && (!x || u < x)) {
+            char *p = u + 3, *save = NULL, *tok;
+            char ext[256];
+            snprintf(ext, sizeof(ext), "%s", p);
+            /* cut at next singleton extension */
+            {
+                char *q = ext;
+                while (*q) {
+                    if (q[0] == '-' && q[1] && q[2] == '-' &&
+                        q[1] != 'u')
+                        break;
+                    q++;
+                }
+                /* simpler: leave; keys we read are 2-char */
+            }
+            tok = strtok_r(ext, "-", &save);
+            while (tok) {
+                if (strlen(tok) == 2) {
+                    char key[3];
+                    char val[64];
+                    val[0] = '\0';
+                    snprintf(key, sizeof(key), "%s", tok);
+                    tok = strtok_r(NULL, "-", &save);
+                    while (tok && strlen(tok) != 2) {
+                        if (val[0])
+                            strncat(val, "-", sizeof(val) - strlen(val) - 1);
+                        strncat(val, tok, sizeof(val) - strlen(val) - 1);
+                        tok = strtok_r(NULL, "-", &save);
+                    }
+                    if (!strcmp(key, "co") && val[0]) {
+                        snprintf(co, sizeof(co), "%s", val);
+                        have_co_ext = 1;
+                    } else if (!strcmp(key, "kn")) {
+                        have_kn_ext = 1;
+                        kn_ext = strcmp(val, "false") != 0;
+                    } else if (!strcmp(key, "kf") && val[0]) {
+                        snprintf(kf, sizeof(kf), "%s", val);
+                        have_kf_ext = 1;
+                    }
+                } else {
+                    if (attrs[0])
+                        strncat(attrs, "-", sizeof(attrs) - strlen(attrs) - 1);
+                    strncat(attrs, tok, sizeof(attrs) - strlen(attrs) - 1);
+                    tok = strtok_r(NULL, "-", &save);
+                }
+            }
+        }
+    }
     if (intl_read_enum_opt(ctx, options, "localeMatcher", matchers, 2,
                           "best fit", &lm) ||
         intl_read_enum_opt(ctx, options, "usage", usages, 2,
-                           "sort", &usage) ||
-        intl_read_enum_opt(ctx, options, "sensitivity", senss, 4,
-                           "variant", &sens) ||
-        intl_read_bool_flag_opt(ctx, options, "numeric", &numeric) ||
-        intl_read_bool_flag_opt(ctx, options, "ignorePunctuation", &ignorePunct))
+                           "sort", &usage))
         goto fail;
+    cov = intl_read_str_value_opt(ctx, options, "collation");
+    if (MBJS_IsException(cov))
+        goto fail;
+    if (!MBJS_IsUndefined(cov)) {
+        const char *cs = MBJS_ToCString(ctx, cov);
+        if (!cs)
+            goto fail;
+        if (!intl_is_unicode_type(cs)) {
+            MBJS_FreeCString(ctx, cs);
+            MBJS_ThrowRangeError(ctx, "Intl.Collator: invalid collation");
+            goto fail;
+        }
+        if (intl_collation_supported(lang, cs)) {
+            /* option wins unless ext also supported and different:
+               ext is used when option unsupported for locale; when both
+               supported and differ, option wins and ext dropped.
+               (de-u-co-phonebk + pinyin: pinyin unsupported for de) */
+            if (!have_co_ext || !strcmp(co, cs)) {
+                snprintf(co, sizeof(co), "%s", cs);
+                have_co_ext = have_co_ext && !strcmp(co, cs);
+            } else {
+                snprintf(co, sizeof(co), "%s", cs);
+                have_co_ext = 0;
+            }
+        }
+        MBJS_FreeCString(ctx, cs);
+    }
+    if (have_co_ext && !intl_collation_supported(lang, co)) {
+        co[0] = '\0';
+        have_co_ext = 0;
+    }
+    numv = intl_read_value_opt(ctx, options, "numeric");
+    if (MBJS_IsException(numv))
+        goto fail;
+    if (!MBJS_IsUndefined(numv)) {
+        numeric = MBJS_ToBool(ctx, numv);
+        if (numeric < 0)
+            goto fail;
+    }
+    cfv = intl_read_str_value_opt(ctx, options, "caseFirst");
+    if (MBJS_IsException(cfv))
+        goto fail;
+    if (!MBJS_IsUndefined(cfv)) {
+        const char *cs = MBJS_ToCString(ctx, cfv);
+        int i, ok = 0;
+        if (!cs)
+            goto fail;
+        for (i = 0; i < 3; i++)
+            if (!strcmp(cs, casefirsts[i])) {
+                case_first_opt = casefirsts[i];
+                ok = 1;
+            }
+        MBJS_FreeCString(ctx, cs);
+        if (!ok) {
+            MBJS_ThrowRangeError(ctx, "Intl.Collator: invalid caseFirst");
+            goto fail;
+        }
+    }
+    if (intl_read_enum_opt(ctx, options, "sensitivity", senss, 4,
+                           "variant", &sens))
+        goto fail;
+    igv = intl_read_value_opt(ctx, options, "ignorePunctuation");
+    if (MBJS_IsException(igv))
+        goto fail;
+    if (!MBJS_IsUndefined(igv)) {
+        ignorePunct = MBJS_ToBool(ctx, igv);
+        if (ignorePunct < 0)
+            goto fail;
+    }
+    if (numeric < 0)
+        numeric = have_kn_ext ? kn_ext : 0;
+    if (ignorePunct < 0)
+        ignorePunct = !strcmp(lang, "th");
+    if (case_first_opt) {
+        if (have_kf_ext && strcmp(kf, case_first_opt))
+            have_kf_ext = 0;
+        snprintf(kf, sizeof(kf), "%s", case_first_opt);
+    } else if (!have_kf_ext) {
+        snprintf(kf, sizeof(kf), "false");
+    }
+    if (strcmp(kf, "upper") && strcmp(kf, "lower") && strcmp(kf, "false")) {
+        snprintf(kf, sizeof(kf), "false");
+        have_kf_ext = 0;
+    }
+    /* rebuild resolved locale: base + kept u keys */
+    {
+        char base[300], out[400];
+        snprintf(base, sizeof(base), "%s", locale_buf);
+        intl_locale_strip_u(base);
+        /* re-attach private use if present after u ext: dropped (rare) */
+        snprintf(out, sizeof(out), "%s", base);
+        {
+            char kept[256];
+            kept[0] = '\0';
+            (void)attrs;
+            if (have_co_ext && co[0]) {
+                strncat(kept, "co-", sizeof(kept) - strlen(kept) - 1);
+                strncat(kept, co, sizeof(kept) - strlen(kept) - 1);
+            }
+            if (have_kn_ext &&
+                ((numeric && kn_ext) || (!numeric && !kn_ext))) {
+                if (kept[0])
+                    strncat(kept, "-", sizeof(kept) - strlen(kept) - 1);
+                strncat(kept, numeric ? "kn" : "kn-false",
+                        sizeof(kept) - strlen(kept) - 1);
+            }
+            if (have_kf_ext) {
+                if (kept[0])
+                    strncat(kept, "-", sizeof(kept) - strlen(kept) - 1);
+                strncat(kept, "kf-", sizeof(kept) - strlen(kept) - 1);
+                strncat(kept, kf, sizeof(kept) - strlen(kept) - 1);
+            }
+            if (kept[0]) {
+                strncat(out, "-u-", sizeof(out) - strlen(out) - 1);
+                strncat(out, kept, sizeof(out) - strlen(out) - 1);
+            }
+        }
+        snprintf(locale_buf, sizeof(locale_buf), "%s", out);
+    }
     obj = MBJS_NewObjectClass(ctx, intl_collator_class_id);
     if (MBJS_IsException(obj))
         goto fail;
-    if (intl_set_hidden_str(ctx, obj, "_locale", &locale) < 0 ||
-        intl_set_hidden_bool(ctx, obj, "_numeric", numeric) < 0 ||
+    {
+        MBJSValue locv = MBJS_NewString(ctx, locale_buf);
+        int bad = MBJS_IsException(locv) ||
+            intl_set_hidden_str(ctx, obj, "_locale", &locv) < 0;
+        MBJS_FreeValue(ctx, locv);
+        if (bad) {
+            MBJS_FreeValue(ctx, obj);
+            obj = MBJS_UNDEFINED;
+            goto fail;
+        }
+    }
+    if (intl_set_hidden_bool(ctx, obj, "_numeric", numeric) < 0 ||
         intl_set_hidden_bool(ctx, obj, "_ignorePunctuation", ignorePunct) < 0 ||
         MBJS_DefinePropertyValueStr(ctx, obj, "_usage",
                                     MBJS_NewString(ctx, usage),
                                     MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
         MBJS_DefinePropertyValueStr(ctx, obj, "_sensitivity",
                                     MBJS_NewString(ctx, sens),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_collation",
+                                    MBJS_NewString(ctx, co[0] ? co : "default"),
+                                    MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
+        MBJS_DefinePropertyValueStr(ctx, obj, "_caseFirst",
+                                    MBJS_NewString(ctx, kf),
                                     MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
         MBJS_FreeValue(ctx, obj);
+        obj = MBJS_UNDEFINED;
         goto fail;
     }
-    {
-        MBJSValueConst data[1];
-        MBJSValue bound;
-        data[0] = obj;
-        bound = MBJS_NewCFunctionData(ctx, intl_collator_compare_bound, 2, 0,
-                                      1, data);
-        if (MBJS_IsException(bound)) {
+    if (MBJS_IsObject(new_target) && !MBJS_IsFunction(ctx, new_target) &&
+        MBJS_GetClassID(new_target) != intl_collator_class_id &&
+        intl_has_class_proto(ctx, new_target, intl_collator_class_id)) {
+        MBJSValue ret;
+        if (intl_legacy_define(ctx, new_target, obj) < 0) {
             MBJS_FreeValue(ctx, obj);
+            obj = MBJS_UNDEFINED;
             goto fail;
         }
-        if (MBJS_DefinePropertyValueStr(ctx, obj, "compare", bound,
-                                       MBJS_PROP_WRITABLE |
-                                       MBJS_PROP_CONFIGURABLE) < 0) {
-            MBJS_FreeValue(ctx, obj);
-            goto fail;
-        }
+        ret = MBJS_DupValue(ctx, new_target);
+        MBJS_FreeValue(ctx, obj);
+        obj = ret;
+        goto done;
+    }
+    if (intl_apply_newtarget_proto(ctx, obj, new_target,
+                                   intl_collator_class_id) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        obj = MBJS_UNDEFINED;
+        goto fail;
     }
     goto done;
 fail:
+    if (!MBJS_IsUndefined(obj) && !MBJS_IsException(obj))
+        MBJS_FreeValue(ctx, obj);
     obj = MBJS_EXCEPTION;
 done:
     MBJS_FreeValue(ctx, locale);
+    MBJS_FreeValue(ctx, cov);
+    MBJS_FreeValue(ctx, cfv);
+    MBJS_FreeValue(ctx, numv);
+    MBJS_FreeValue(ctx, igv);
     return obj;
 }
 
@@ -71091,23 +75092,41 @@ static MBJSValue intl_collator_compare_impl(MBJSContext *ctx,
                                            int argc, MBJSValueConst *argv)
 {
     MBJSValue x = MBJS_UNDEFINED, y = MBJS_UNDEFINED;
-    char *sx = NULL, *sy = NULL, *sens = NULL;
-    int numeric = 0, sensLevel = 3, r = 0;
+    MBJSValue inst;
+    char *sx = NULL, *sy = NULL, *sens = NULL, *co = NULL, *locale = NULL;
+    char *kf = NULL;
+    int numeric = 0, ignore_punct = 0, sensLevel = 3, r = 0, phonebook = 0;
+    IntlCollKey kx, ky;
 
-    if (intl_is_collator(ctx, this_val)) {
-        numeric = intl_slot_bool(ctx, this_val, "_numeric", 0);
-        sens = intl_listformat_prop(ctx, this_val, "_sensitivity");
-        if (sens) {
-            if (!strcmp(sens, "base"))
-                sensLevel = 0;
-            else if (!strcmp(sens, "accent"))
-                sensLevel = 1;
-            else if (!strcmp(sens, "case"))
-                sensLevel = 2;
-            else
-                sensLevel = 3;
-        }
+    inst = intl_unwrap(ctx, this_val, intl_collator_class_id,
+                       "Intl.Collator");
+    if (MBJS_IsException(inst))
+        return inst;
+    numeric = intl_slot_bool(ctx, inst, "_numeric", 0);
+    ignore_punct = intl_slot_bool(ctx, inst, "_ignorePunctuation", 0);
+    sens = intl_listformat_prop(ctx, inst, "_sensitivity");
+    co = intl_listformat_prop(ctx, inst, "_collation");
+    locale = intl_listformat_prop(ctx, inst, "_locale");
+    kf = intl_listformat_prop(ctx, inst, "_caseFirst");
+    {
+        char *usage = intl_listformat_prop(ctx, inst, "_usage");
+        if (usage && !strcmp(usage, "search") && locale &&
+            locale[0] == 'd' && locale[1] == 'e')
+            phonebook = 1;
+        if (usage)
+            MBJS_FreeCString(ctx, usage);
     }
+    MBJS_FreeValue(ctx, inst);
+    if (sens) {
+        if (!strcmp(sens, "base"))
+            sensLevel = 0;
+        else if (!strcmp(sens, "accent"))
+            sensLevel = 1;
+        else if (!strcmp(sens, "case"))
+            sensLevel = 2;
+    }
+    if (co && !strcmp(co, "phonebk"))
+        phonebook = 1;
     x = MBJS_ToString(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
     if (MBJS_IsException(x))
         goto done;
@@ -71116,36 +75135,31 @@ static MBJSValue intl_collator_compare_impl(MBJSContext *ctx,
         goto done;
     sx = (char *)MBJS_ToCString(ctx, x);
     sy = (char *)MBJS_ToCString(ctx, y);
-    if (!sx || !sy) {
-        r = 0;
+    if (!sx || !sy)
         goto done;
+    intl_coll_key(sx, numeric, ignore_punct, phonebook, &kx);
+    intl_coll_key(sy, numeric, ignore_punct, phonebook, &ky);
+    r = intl_coll_cmp_arr(kx.prim, kx.nprim, ky.prim, ky.nprim);
+    if (r == 0 && (sensLevel == 1 || sensLevel == 3))
+        r = intl_coll_cmp_arr(kx.accent, kx.nacc, ky.accent, ky.nacc);
+    if (r == 0 && sensLevel >= 2) {
+        r = intl_coll_cmp_arr(kx.kase, kx.ncase, ky.kase, ky.ncase);
+        if (kf && !strcmp(kf, "upper"))
+            r = -r;
     }
-    r = intl_cmp_primary(sx, sy, numeric);
-    if (r == 0 && sensLevel >= 2)
-        r = intl_cmp_case(sx, sy);
-    if (r == 0 && sensLevel == 3) {
-        int c = strcmp(sx, sy);
-        r = c < 0 ? -1 : (c > 0 ? 1 : 0);
-    }
+    (void)ignore_punct;
 done:
-    if (sx)
-        MBJS_FreeCString(ctx, sx);
-    if (sy)
-        MBJS_FreeCString(ctx, sy);
-    if (sens)
-        MBJS_FreeCString(ctx, sens);
+    if (sx) MBJS_FreeCString(ctx, sx);
+    if (sy) MBJS_FreeCString(ctx, sy);
+    if (sens) MBJS_FreeCString(ctx, sens);
+    if (co) MBJS_FreeCString(ctx, co);
+    if (locale) MBJS_FreeCString(ctx, locale);
+    if (kf) MBJS_FreeCString(ctx, kf);
     MBJS_FreeValue(ctx, x);
     MBJS_FreeValue(ctx, y);
-    if (MBJS_IsException(x) || MBJS_IsException(y))
+    if (MBJS_IsException(x) || MBJS_IsException(y) || !sx || !sy)
         return MBJS_EXCEPTION;
     return MBJS_NewInt32(ctx, r);
-}
-
-static MBJSValue intl_collator_compare(MBJSContext *ctx,
-                                      MBJSValueConst this_val,
-                                      int argc, MBJSValueConst *argv)
-{
-    return intl_collator_compare_impl(ctx, this_val, argc, argv);
 }
 
 static MBJSValue intl_collator_compare_bound(MBJSContext *ctx,
@@ -71159,53 +75173,101 @@ static MBJSValue intl_collator_compare_bound(MBJSContext *ctx,
     return intl_collator_compare_impl(ctx, func_data[0], argc, argv);
 }
 
+static MBJSValue intl_collator_compare_getter(MBJSContext *ctx,
+                                              MBJSValueConst this_val)
+{
+    MBJSValue inst = intl_unwrap(ctx, this_val, intl_collator_class_id,
+                                 "Intl.Collator");
+    MBJSValue bound;
+    if (MBJS_IsException(inst))
+        return inst;
+    bound = MBJS_GetPropertyStr(ctx, inst, "_boundCompare");
+    if (MBJS_IsException(bound)) {
+        MBJS_FreeValue(ctx, inst);
+        return bound;
+    }
+    if (MBJS_IsUndefined(bound)) {
+        MBJS_FreeValue(ctx, bound);
+        bound = MBJS_NewCFunctionData(ctx, intl_collator_compare_bound,
+                                      2, 0, 1, &inst);
+        if (MBJS_IsException(bound)) {
+            MBJS_FreeValue(ctx, inst);
+            return bound;
+        }
+        if (MBJS_DefinePropertyValueStr(ctx, inst, "_boundCompare",
+                                        MBJS_DupValue(ctx, bound),
+                                        MBJS_PROP_WRITABLE |
+                                        MBJS_PROP_CONFIGURABLE) < 0) {
+            MBJS_FreeValue(ctx, bound);
+            MBJS_FreeValue(ctx, inst);
+            return MBJS_EXCEPTION;
+        }
+    }
+    MBJS_FreeValue(ctx, inst);
+    return bound;
+}
+
 static MBJSValue intl_collator_resolved_options(MBJSContext *ctx,
                                                MBJSValueConst this_val,
                                                int argc,
                                                MBJSValueConst *argv)
 {
-    MBJSValue obj = MBJS_UNDEFINED;
-    char *locale, *usage, *sens;
+    MBJSValue obj = MBJS_UNDEFINED, inst;
+    char *locale, *usage, *sens, *co, *kf;
 
     (void)argc;
     (void)argv;
-    if (!intl_is_collator(ctx, this_val))
-        return MBJS_ThrowTypeError(ctx, "Intl.Collator method called on incompatible receiver");
-    locale = intl_listformat_prop(ctx, this_val, "_locale");
-    if (!locale)
-        return MBJS_EXCEPTION;
-    usage = intl_listformat_prop(ctx, this_val, "_usage");
-    sens = usage ? intl_listformat_prop(ctx, this_val, "_sensitivity") : NULL;
-    if (!usage || !sens) {
-        MBJS_FreeCString(ctx, locale);
-        if (usage)
-            MBJS_FreeCString(ctx, usage);
+    inst = intl_unwrap(ctx, this_val, intl_collator_class_id,
+                       "Intl.Collator");
+    if (MBJS_IsException(inst))
+        return inst;
+    locale = intl_listformat_prop(ctx, inst, "_locale");
+    usage = locale ? intl_listformat_prop(ctx, inst, "_usage") : NULL;
+    sens = usage ? intl_listformat_prop(ctx, inst, "_sensitivity") : NULL;
+    co = sens ? intl_listformat_prop(ctx, inst, "_collation") : NULL;
+    kf = co ? intl_listformat_prop(ctx, inst, "_caseFirst") : NULL;
+    if (!locale || !usage || !sens || !co || !kf) {
+        MBJS_FreeValue(ctx, inst);
+        if (locale) MBJS_FreeCString(ctx, locale);
+        if (usage) MBJS_FreeCString(ctx, usage);
+        if (sens) MBJS_FreeCString(ctx, sens);
+        if (co) MBJS_FreeCString(ctx, co);
+        if (kf) MBJS_FreeCString(ctx, kf);
         return MBJS_EXCEPTION;
     }
     obj = MBJS_NewObject(ctx);
     if (!MBJS_IsException(obj)) {
-        if (MBJS_SetPropertyStr(ctx, obj, "locale",
-                                MBJS_NewString(ctx, locale)) < 0 ||
-            MBJS_SetPropertyStr(ctx, obj, "usage",
-                                MBJS_NewString(ctx, usage)) < 0 ||
-            MBJS_SetPropertyStr(ctx, obj, "sensitivity",
-                                MBJS_NewString(ctx, sens)) < 0 ||
-            MBJS_SetPropertyStr(ctx, obj, "numeric",
-                                MBJS_NewBool(ctx, intl_slot_bool(ctx, this_val, "_numeric", 0))) < 0 ||
-            MBJS_SetPropertyStr(ctx, obj, "ignorePunctuation",
-                                MBJS_NewBool(ctx, intl_slot_bool(ctx, this_val, "_ignorePunctuation", 0))) < 0) {
+        if (intl_ro_set(ctx, obj, "locale",
+                        MBJS_NewString(ctx, locale)) < 0 ||
+            intl_ro_set(ctx, obj, "usage",
+                        MBJS_NewString(ctx, usage)) < 0 ||
+            intl_ro_set(ctx, obj, "sensitivity",
+                        MBJS_NewString(ctx, sens)) < 0 ||
+            intl_ro_set(ctx, obj, "ignorePunctuation",
+                        MBJS_NewBool(ctx, intl_slot_bool(ctx, inst,
+                            "_ignorePunctuation", 0))) < 0 ||
+            intl_ro_set(ctx, obj, "collation",
+                        MBJS_NewString(ctx, co)) < 0 ||
+            intl_ro_set(ctx, obj, "numeric",
+                        MBJS_NewBool(ctx, intl_slot_bool(ctx, inst,
+                            "_numeric", 0))) < 0 ||
+            intl_ro_set(ctx, obj, "caseFirst",
+                        MBJS_NewString(ctx, kf)) < 0) {
             MBJS_FreeValue(ctx, obj);
             obj = MBJS_EXCEPTION;
         }
     }
+    MBJS_FreeValue(ctx, inst);
     MBJS_FreeCString(ctx, locale);
     MBJS_FreeCString(ctx, usage);
     MBJS_FreeCString(ctx, sens);
+    MBJS_FreeCString(ctx, co);
+    MBJS_FreeCString(ctx, kf);
     return obj;
 }
 
 static const MBJSCFunctionListEntry intl_collator_proto_funcs[] = {
-    MBJS_CFUNC_DEF("compare", 2, intl_collator_compare),
+    MBJS_CGETSET_DEF("compare", intl_collator_compare_getter, NULL),
     MBJS_CFUNC_DEF("resolvedOptions", 0, intl_collator_resolved_options),
     MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Intl.Collator",
                          MBJS_PROP_CONFIGURABLE),
@@ -71635,6 +75697,10 @@ static int intl_rtf_number_parts(MBJSContext *ctx, double v, int lang,
     return 0;
 }
 
+static const char *intl_locale_nu_ext(const char *locale, char *buf,
+                                      int bufsize);
+static int intl_is_supported_nu(const char *nu);
+
 static MBJSValue intl_rtf_format_parts(MBJSContext *ctx,
                                       MBJSValueConst this_val,
                                       MBJSValueConst value,
@@ -71685,6 +75751,17 @@ static MBJSValue intl_rtf_format_parts(MBJSContext *ctx,
     a = fabs(v);
     if (!strcmp(numeric, "auto")) {
         double r = floor(a * 1000 + 0.5) / 1000;
+        if (r == 0 && lang == 0 && unit <= 2) {
+            const char *w = unit == 2 ? "this hour"
+                : (unit == 1 && styleIdx == 0) ? "this minute" : "now";
+            arr = MBJS_NewArray(ctx);
+            if (MBJS_IsException(arr))
+                goto done;
+            if (intl_add_rtf_part(ctx, arr, &idx, "literal", w,
+                                  (int)strlen(w), NULL))
+                goto fail;
+            goto done;
+        }
         if (r == floor(r) && r <= 2) {
             const char *sp = intl_rtf_auto_lookup(lang, styleIdx, unit,
                                                  past ? -(int)r : (int)r);
@@ -71714,8 +75791,88 @@ static MBJSValue intl_rtf_format_parts(MBJSContext *ctx,
     if (pre[0] && intl_add_rtf_part(ctx, arr, &idx, "literal", pre,
                                    (int)strlen(pre), NULL))
         goto fail;
-    if (intl_rtf_number_parts(ctx, a, lang, unit, arr, &idx))
-        goto fail;
+    {
+        /* numbering system digits */
+        MBJSValue nuv2 = MBJS_GetPropertyStr(ctx, this_val, "_nuOption");
+        char *optNu = NULL, extBuf[40];
+        const char *nu = NULL;
+        if (!MBJS_IsException(nuv2) && !MBJS_IsUndefined(nuv2))
+            optNu = (char *)MBJS_ToCString(ctx, nuv2);
+        MBJS_FreeValue(ctx, nuv2);
+        if (optNu && intl_is_supported_nu(optNu))
+            nu = optNu;
+        else if (intl_locale_nu_ext(locale, extBuf, sizeof(extBuf)) &&
+                 intl_is_supported_nu(extBuf))
+            nu = extBuf;
+        if (nu && strcmp(nu, "latn")) {
+            /* format via NumberFormat-like digit mapping on the fly:
+               temporarily use a helper by rewriting parts after */
+            int start_idx = idx;
+            if (intl_rtf_number_parts(ctx, a, lang, unit, arr, &idx)) {
+                if (optNu) MBJS_FreeCString(ctx, optNu);
+                goto fail;
+            }
+            {
+                int pi;
+                for (pi = start_idx; pi < idx; pi++) {
+                    MBJSValue pv = MBJS_GetPropertyUint32(ctx, arr, pi);
+                    MBJSValue tv = MBJS_GetPropertyStr(ctx, pv, "type");
+                    const char *ts = MBJS_ToCString(ctx, tv);
+                    if (ts && (!strcmp(ts, "group") &&
+                               !strcmp(nu, "arab"))) {
+                        MBJS_DefinePropertyValueStr(ctx, pv, "value",
+                            MBJS_NewString(ctx, "\xd9\xac"),
+                            MBJS_PROP_C_W_E);
+                    } else if (ts && (!strcmp(ts, "integer") ||
+                               !strcmp(ts, "fraction"))) {
+                        MBJSValue vv = MBJS_GetPropertyStr(ctx, pv, "value");
+                        const char *vs = MBJS_ToCString(ctx, vv);
+                        if (vs) {
+                            char mapped[256];
+                            int mi = 0, zero = intl_nu_zero(nu);
+                            const char *q;
+                            {
+                                static const char *const hanidec[10] = {
+                                    "\xe3\x80\x87", "\xe4\xb8\x80",
+                                    "\xe4\xba\x8c", "\xe4\xb8\x89",
+                                    "\xe5\x9b\x9b", "\xe4\xba\x94",
+                                    "\xe5\x85\xad", "\xe4\xb8\x83",
+                                    "\xe5\x85\xab", "\xe4\xb9\x9d"
+                                };
+                                for (q = vs; *q && mi < 240; q++) {
+                                    if (*q >= '0' && *q <= '9' &&
+                                        !strcmp(nu, "hanidec")) {
+                                        const char *h = hanidec[*q - '0'];
+                                        int hl = (int)strlen(h);
+                                        memcpy(mapped + mi, h, hl);
+                                        mi += hl;
+                                    } else if (*q >= '0' && *q <= '9' &&
+                                               zero >= 0)
+                                        mi += intl_utf8_encode(mapped + mi,
+                                                               zero + (*q - '0'));
+                                    else
+                                        mapped[mi++] = *q;
+                                }
+                            }
+                            mapped[mi] = '\0';
+                            MBJS_DefinePropertyValueStr(ctx, pv, "value",
+                                MBJS_NewString(ctx, mapped), MBJS_PROP_C_W_E);
+                        }
+                        if (vs) MBJS_FreeCString(ctx, vs);
+                        MBJS_FreeValue(ctx, vv);
+                    }
+                    if (ts) MBJS_FreeCString(ctx, ts);
+                    MBJS_FreeValue(ctx, tv);
+                    MBJS_FreeValue(ctx, pv);
+                }
+            }
+        } else if (intl_rtf_number_parts(ctx, a, lang, unit, arr, &idx)) {
+            if (optNu) MBJS_FreeCString(ctx, optNu);
+            goto fail;
+        }
+        if (optNu)
+            MBJS_FreeCString(ctx, optNu);
+    }
     if (suf[0] && intl_add_rtf_part(ctx, arr, &idx, "literal", suf,
                                    (int)strlen(suf), NULL))
         goto fail;
@@ -71834,7 +75991,12 @@ static MBJSValue intl_negotiate_locale(MBJSContext *ctx,
         MBJS_FreeValue(ctx, v);
         if (!s)
             goto fail;
-        if (supported(s) && MBJS_IsUndefined(ret))
+        (void)supported;
+        if (MBJS_IsUndefined(ret) &&
+            !(s[0] == 'z' && s[1] == 'x' && s[2] == 'x' &&
+              (s[3] == '\0' || s[3] == '-')) &&
+            !(s[0] && s[1] && s[2] && (s[3] == '\0' || s[3] == '-') &&
+              !intl_lang_in(s, "fil yue cmn hak nan hsn gan wuu kor jpn zho deu fra spa por ita nld rus ara hin ben tam tel mar urd pan guj kan mal ori asm nep sin khm lao mya tha vie ind msa tur pol ukr ces slk hrv srp bos mkd slv lit lav est fin dan nor swe isl gle cym eus cat glg")))
             ret = MBJS_NewString(ctx, s);
         MBJS_FreeCString(ctx, s);
         if (MBJS_IsException(ret))
@@ -71852,18 +76014,9 @@ fail:
 static int intl_check_unicode_type(MBJSContext *ctx, const char *name,
                                    const char *v)
 {
-    int i, n = (int)strlen(v);
-    if (n < 3 || n > 8) {
+    if (!intl_is_unicode_type(v)) {
         MBJS_ThrowRangeError(ctx, "Intl.%s: invalid value %s", name, v);
         return -1;
-    }
-    for (i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)v[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
-              (c >= 'A' && c <= 'Z'))) {
-            MBJS_ThrowRangeError(ctx, "Intl.%s: invalid value %s", name, v);
-            return -1;
-        }
     }
     return 0;
 }
@@ -71887,17 +76040,10 @@ static MBJSValue intl_relativetimeformat_ctor(MBJSContext *ctx,
             "Intl.RelativeTimeFormat: options cannot be null");
         return MBJS_EXCEPTION;
     }
-    locale = intl_negotiate_locale(ctx, locales, intl_rtf_lang_supported);
-    if (MBJS_IsException(locale))
-        return locale;
     if (intl_read_enum_opt(ctx, options, "localeMatcher", matchers, 2,
-                          "best fit", &lm) ||
-        intl_read_enum_opt(ctx, options, "style", styles, 3,
-                           "long", &style) ||
-        intl_read_enum_opt(ctx, options, "numeric", numerics, 2,
-                           "always", &numeric))
+                          "best fit", &lm))
         goto fail;
-    nuv = intl_read_value_opt(ctx, options, "numberingSystem");
+    nuv = intl_read_str_value_opt(ctx, options, "numberingSystem");
     if (MBJS_IsException(nuv))
         goto fail;
     if (!MBJS_IsUndefined(nuv)) {
@@ -71909,10 +76055,15 @@ static MBJSValue intl_relativetimeformat_ctor(MBJSContext *ctx,
         MBJS_FreeCString(ctx, s);
         if (bad)
             goto fail;
-    } else {
-        MBJS_FreeValue(ctx, nuv);
-        nuv = MBJS_UNDEFINED;
     }
+    if (intl_read_enum_opt(ctx, options, "style", styles, 3,
+                           "long", &style) ||
+        intl_read_enum_opt(ctx, options, "numeric", numerics, 2,
+                           "always", &numeric))
+        goto fail;
+    locale = intl_negotiate_locale(ctx, locales, intl_rtf_lang_supported);
+    if (MBJS_IsException(locale))
+        goto fail;
     obj = MBJS_NewObjectClass(ctx, intl_relativetimeformat_class_id);
     if (MBJS_IsException(obj))
         goto fail;
@@ -71929,6 +76080,11 @@ static MBJSValue intl_relativetimeformat_ctor(MBJSContext *ctx,
     if (!MBJS_IsUndefined(nuv) &&
         intl_set_hidden_str(ctx, obj, "_nuOption", &nuv) < 0) {
         MBJS_FreeValue(ctx, obj);
+        goto fail;
+    }
+        if (intl_apply_newtarget_proto(ctx, obj, new_target, intl_relativetimeformat_class_id) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        obj = MBJS_UNDEFINED;
         goto fail;
     }
     goto done;
@@ -71975,8 +76131,7 @@ static const char *intl_locale_nu_ext(const char *locale, char *buf,
 
 static int intl_is_supported_nu(const char *nu)
 {
-    return !strcmp(nu, "latn") || !strcmp(nu, "arab") ||
-        !strcmp(nu, "deva") || !strcmp(nu, "hanidec");
+    return intl_nu_zero(nu) >= 0 || !strcmp(nu, "hanidec");
 }
 
 static MBJSValue intl_filter_supported_locales(MBJSContext *ctx,
@@ -72091,14 +76246,14 @@ static MBJSValue intl_rtf_resolved_options(MBJSContext *ctx,
             localev = MBJS_NewStringLen(ctx, locale, (int)(u - locale));
         else
             localev = MBJS_NewString(ctx, locale);
-        if (MBJS_SetPropertyStr(ctx, obj, "locale", localev) < 0)
+        if (intl_ro_set(ctx, obj, "locale", localev) < 0)
             goto fail_obj;
     }
-    if (MBJS_SetPropertyStr(ctx, obj, "style",
+    if (intl_ro_set(ctx, obj, "style",
                             MBJS_NewString(ctx, style)) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "numeric",
+        intl_ro_set(ctx, obj, "numeric",
                             MBJS_NewString(ctx, numeric)) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "numberingSystem",
+        intl_ro_set(ctx, obj, "numberingSystem",
                             MBJS_NewString(ctx, nu)) < 0) {
 fail_obj:
         MBJS_FreeValue(ctx, obj);
@@ -72129,8 +76284,8 @@ static MBJSValue intl_rtf_supported_locales_of(MBJSContext *ctx,
                                               MBJSValueConst this_val,
                                               int argc, MBJSValueConst *argv)
 {
-    return intl_filter_supported_locales(ctx,
-        argc > 0 ? argv[0] : MBJS_UNDEFINED, intl_rtf_lang_supported);
+    (void)this_val;
+    return intl_supported_locales_of(ctx, argc, argv);
 }
 
 static const MBJSCFunctionListEntry intl_relativetimeformat_funcs[] = {
@@ -72143,10 +76298,10 @@ static MBJSClassID intl_durationformat_class_id;
 
 /* options snapshot; lang: 0 en, 1 id, 2 de;
    style: 0 long, 1 short, 2 narrow, 3 digital (numeric accepted as alias);
-   unit_style: 0 long, 1 short, 2 narrow, 3 numeric;
+   unit_style: 0 long, 1 short, 2 narrow, 3 numeric, 4 2-digit;
    unit_display: 0 auto, 1 always; frac_digits: -1 unset. */
 typedef struct {
-    char locale[32];
+    char locale[340];
     char nu[16];
     signed char lang, style;
     signed char unit_style[10];
@@ -72432,51 +76587,139 @@ static int intl_df_add_label(MBJSContext *ctx, MBJSValue arr, int *idx,
 }
 
 static int intl_df_parse_duration_string(const char *s, double *vals,
-                                         int *present)
+                                         int *present, int *sign)
 {
-    int mode_time = 0;
+    int mode_time = 0, any = 0;
+    *sign = 1;
+    if (*s == '+' || *s == '-') {
+        if (*s == '-')
+            *sign = -1;
+        s++;
+    }
     if (*s++ != 'P')
+        return -1;
+    if (!*s)
         return -1;
     while (*s) {
         char *end;
         double v;
         if (*s == 'T') {
+            if (mode_time)
+                return -1;
             mode_time = 1;
             s++;
+            if (!*s)
+                return -1;
             continue;
         }
-        v = strtod(s, &end);
-        if (end == s || v < 0 || v != floor(v))
+        v = 0;
+        end = (char *)s;
+        while (*end >= '0' && *end <= '9') {
+            v = v * 10 + (*end - '0');
+            end++;
+        }
+        if (end == s)
             return -1;
         s = end;
+        if (*s == '.' || *s == ',') {
+            /* fractional part only allowed on smallest unit; handle
+               seconds fraction into ms/us/ns */
+            char *fend;
+            double frac = strtod(s, &fend);
+            if (fend == s)
+                return -1;
+            s = fend;
+            if (*s != 'S' || !mode_time)
+                return -1;
+            vals[6] = v;
+            present[6] = 1;
+            {
+                double sub = frac * 1e9;
+                vals[7] = floor(sub / 1e6);
+                vals[8] = floor(fmod(sub, 1e6) / 1e3);
+                vals[9] = floor(fmod(sub, 1e3) + 0.5);
+                present[7] = present[8] = present[9] = 1;
+            }
+            any = 1;
+            s++;
+            if (*s)
+                return -1;
+            break;
+        }
+        if (v != floor(v))
+            return -1;
         switch (*s) {
         case 'Y':
+            if (mode_time) return -1;
             vals[0] = v; present[0] = 1; break;
         case 'M':
             if (mode_time) { vals[5] = v; present[5] = 1; }
             else { vals[1] = v; present[1] = 1; }
             break;
         case 'W':
+            if (mode_time) return -1;
             vals[2] = v; present[2] = 1; break;
         case 'D':
+            if (mode_time) return -1;
             vals[3] = v; present[3] = 1; break;
         case 'H':
+            if (!mode_time) return -1;
             vals[4] = v; present[4] = 1; break;
         case 'S':
+            if (!mode_time) return -1;
             vals[6] = v; present[6] = 1; break;
         default:
             return -1;
         }
+        any = 1;
         s++;
     }
+    return any ? 0 : -1;
+}
+
+static __int128 intl_df_to_i128(double v);
+static int intl_df_validate(double *vals, int *sign)
+{
+    int i, sgn = 0;
+    double norm;
+    for (i = 0; i < 10; i++) {
+        if (vals[i] > 0) {
+            if (sgn < 0)
+                return -1;
+            sgn = 1;
+        } else if (vals[i] < 0) {
+            if (sgn > 0)
+                return -1;
+            sgn = -1;
+        }
+        if (i < 4 && fabs(vals[i]) > 4294967295.0)
+            return -1;
+    }
+    *sign = sgn ? sgn : 1;
+    {
+        __int128 total_ns =
+            intl_df_to_i128(fabs(vals[3])) * 86400000000000LL +
+            intl_df_to_i128(fabs(vals[4])) * 3600000000000LL +
+            intl_df_to_i128(fabs(vals[5])) * 60000000000LL +
+            intl_df_to_i128(fabs(vals[6])) * 1000000000LL +
+            intl_df_to_i128(fabs(vals[7])) * 1000000LL +
+            intl_df_to_i128(fabs(vals[8])) * 1000LL +
+            intl_df_to_i128(fabs(vals[9]));
+        __int128 limit = (__int128)9007199254740992LL * 1000000000LL;
+        (void)norm;
+        if (total_ns >= limit)
+            return -1;
+    }
+    for (i = 0; i < 10; i++)
+        vals[i] = fabs(vals[i]);
     return 0;
 }
 
 static int intl_df_read_duration(MBJSContext *ctx, MBJSValueConst dv,
-                                 double *vals, int *present)
+                                 double *vals, int *present, int *sign)
 {
     int i, any = 0;
-
+    *sign = 1;
     for (i = 0; i < 10; i++) {
         vals[i] = 0;
         present[i] = 0;
@@ -72486,15 +76729,13 @@ static int intl_df_read_duration(MBJSContext *ctx, MBJSValueConst dv,
         int r;
         if (!s)
             return -1;
-        r = intl_df_parse_duration_string(s, vals, present);
+        r = intl_df_parse_duration_string(s, vals, present, sign);
         MBJS_FreeCString(ctx, s);
         if (r) {
             MBJS_ThrowRangeError(ctx, "Invalid duration string");
             return -1;
         }
-        for (i = 0; i < 10; i++)
-            if (present[i])
-                any = 1;
+        any = 1;
     } else if (MBJS_IsObject(dv)) {
         for (i = 0; i < 10; i++) {
             MBJSValue v = MBJS_GetPropertyStr(ctx, dv,
@@ -72514,11 +76755,9 @@ static int intl_df_read_duration(MBJSContext *ctx, MBJSValueConst dv,
                         intl_df_unit_names[i]);
                     return -1;
                 }
-                if (d < 0) {
-                    MBJS_ThrowRangeError(ctx, "Duration was not valid");
-                    return -1;
-                }
-                vals[i] = d;
+                vals[i] = d + 0.0; /* normalize -0 */
+                if (vals[i] == 0)
+                    vals[i] = 0;
                 present[i] = 1;
                 any = 1;
             } else {
@@ -72530,7 +76769,35 @@ static int intl_df_read_duration(MBJSContext *ctx, MBJSValueConst dv,
         MBJS_ThrowTypeError(ctx, "Did not provide any valid Duration fields");
         return -1;
     }
+    {
+        int sgn = *sign;
+        if (intl_df_validate(vals, sign)) {
+            MBJS_ThrowRangeError(ctx, "Duration was not valid");
+            return -1;
+        }
+        if (MBJS_IsString(dv))
+            *sign = sgn;
+    }
     return 0;
+}
+
+static __int128 intl_df_to_i128(double v)
+{
+    int e;
+    double m;
+    unsigned long long mant;
+    __int128 r;
+    if (v == 0)
+        return 0;
+    m = frexp(fabs(v), &e); /* v = m * 2^e, m in [0.5,1) */
+    mant = (unsigned long long)ldexp(m, 53);
+    r = mant;
+    e -= 53;
+    if (e >= 0)
+        r <<= e;
+    else
+        r >>= -e;
+    return v < 0 ? -r : r;
 }
 
 static MBJSValue intl_df_format_parts(MBJSContext *ctx, MBJSValueConst this_val,
@@ -72542,7 +76809,8 @@ static MBJSValue intl_df_format_parts(MBJSContext *ctx, MBJSValueConst this_val,
     MBJSValue arr = MBJS_EXCEPTION, ret = MBJS_EXCEPTION;
     double vals[10];
     int present[10], shown[10];
-    int idx = 0, i, nword = 0, total, frag = 0, clock = 0, has_time;
+    int idx = 0, i, nword = 0, total, frag = 0, clock = 0, sign = 1;
+    int clock_start = -1, frac_unit = -1;
     char frac[16];
     int frac_len = 0;
 
@@ -72551,44 +76819,131 @@ static MBJSValue intl_df_format_parts(MBJSContext *ctx, MBJSValueConst this_val,
     d = MBJS_GetOpaque2(ctx, this_val, intl_durationformat_class_id);
     if (!d)
         return MBJS_EXCEPTION;
-    if (intl_df_read_duration(ctx, dv, vals, present))
+    if (intl_df_read_duration(ctx, dv, vals, present, &sign))
         return MBJS_EXCEPTION;
 
-    has_time = present[4] || present[5] || present[6] || present[7] ||
-        present[8] || present[9];
-    if (d->style == 3 && has_time)
+    /* clock chain: first numeric/2-digit among hours/minutes/seconds,
+       continuing while styles are numeric/2-digit */
+    for (i = 4; i <= 6; i++) {
+        if (d->unit_style[i] == 3 || d->unit_style[i] == 4) {
+            clock_start = i;
+            break;
+        }
+    }
+    if (clock_start >= 0) {
         clock = 1;
+        for (i = clock_start; i <= 6; i++) {
+            if (d->unit_style[i] != 3 && d->unit_style[i] != 4) {
+                clock = 0;
+                clock_start = -1;
+                break;
+            }
+        }
+    }
+    /* fractional subsecond: first numeric subsecond unit absorbs rest */
+    if (clock) {
+        for (i = 7; i <= 9; i++) {
+            if (d->unit_style[i] == 3) {
+                frac_unit = 6; /* fraction of second */
+                break;
+            }
+        }
+    } else {
+        /* e.g. seconds short, milliseconds numeric: fraction of ms */
+        for (i = 7; i <= 9; i++) {
+            if (d->unit_style[i] == 3) {
+                frac_unit = i - 1;
+                break;
+            }
+        }
+        if (frac_unit >= 0 && d->unit_style[frac_unit] == 3)
+            frac_unit = -1;
+    }
+
     for (i = 0; i < 10; i++) {
         shown[i] = 0;
-        if (d->style == 3 && i >= 4)
+        if (clock && i >= clock_start)
+            continue;
+        if (frac_unit >= 0 && i > frac_unit)
+            continue;
+        if (i >= 7 && frac_unit >= 0 && i == frac_unit + 1)
             continue;
         shown[i] = vals[i] != 0 || d->unit_display[i];
+        /* numeric subsecond shown as fraction of previous unit even
+           when previous is zero? handled by frac_unit logic */
         if (shown[i])
             nword++;
     }
     total = nword + clock;
 
-    if (clock) {
-        double sub = vals[7] * 1e6 + vals[8] * 1e3 + vals[9];
-        if (sub > 0) {
-            snprintf(frac, sizeof frac, "%09.0f", sub);
-            frac_len = 9;
+    if (frac_unit >= 0) {
+        /* exact integer carry of subsecond units into frac_unit */
+        __int128 subtotal = 0, scale = 1, carry, rem;
+        int digits = 0, j;
+        if (frac_unit == 6) {
+            subtotal = intl_df_to_i128(vals[7]) * 1000000 +
+                intl_df_to_i128(vals[8]) * 1000 + intl_df_to_i128(vals[9]);
+            digits = 9;
+        } else if (frac_unit == 7) {
+            subtotal = intl_df_to_i128(vals[8]) * 1000 +
+                intl_df_to_i128(vals[9]);
+            digits = 6;
+        } else if (frac_unit == 8) {
+            subtotal = intl_df_to_i128(vals[9]);
+            digits = 3;
+        }
+        for (j = 0; j < digits; j++)
+            scale *= 10;
+        carry = subtotal / scale;
+        rem = subtotal % scale;
+        if (carry)
+            vals[frac_unit] += (double)carry;
+        if (rem > 0 || d->frac_digits > 0) {
+            char tmp[32];
+            int tl = 0;
+            __int128 r = rem;
+            while (r > 0) {
+                tmp[tl++] = '0' + (int)(r % 10);
+                r /= 10;
+            }
+            while (tl < digits)
+                tmp[tl++] = '0';
+            for (j = 0; j < digits; j++)
+                frac[j] = tmp[digits - 1 - j];
+            frac[digits] = '\0';
+            frac_len = digits;
             while (frac_len > 0 && frac[frac_len - 1] == '0')
                 frac_len--;
-            if (d->frac_digits >= 0) {
+            if (d->frac_digits >= 0)
                 frac_len = d->frac_digits;
-            }
-        } else if (d->frac_digits > 0) {
-            memset(frac, '0', 9);
-            frac_len = d->frac_digits;
+            if (frac_len > digits)
+                frac_len = digits;
         }
-        if (frac_len > 9)
-            frac_len = 9;
+        /* recompute shown for frac_unit after carry */
+        if (vals[frac_unit] != 0 && !shown[frac_unit] &&
+            !(clock && frac_unit >= clock_start)) {
+            shown[frac_unit] = 1;
+            nword++;
+            total = nword + clock;
+        }
     }
 
     arr = MBJS_NewArray(ctx);
     if (MBJS_IsException(arr))
         return MBJS_EXCEPTION;
+
+    if (sign < 0) {
+        const char *mu = NULL;
+        for (i = 0; i < 10; i++)
+            if (shown[i]) {
+                mu = intl_df_unit_singular[i];
+                break;
+            }
+        if (!mu && clock)
+            mu = intl_df_unit_singular[clock_start];
+        if (intl_add_rtf_part(ctx, arr, &idx, "minusSign", "-", 1, mu))
+            goto fail;
+    }
 
     for (i = 0; i < 10; i++) {
         const char *label;
@@ -72606,8 +76961,16 @@ static MBJSValue intl_df_format_parts(MBJSContext *ctx, MBJSValueConst this_val,
         }
         if (intl_df_number_parts(ctx, vals[i], d->lang, i, arr, &idx))
             goto fail;
+        if (frac_unit == i && frac_len > 0) {
+            const char *dsep = d->lang == 0 ? "." : ",";
+            if (intl_add_rtf_part(ctx, arr, &idx, "decimal", dsep, 1,
+                                 intl_df_unit_singular[i]) ||
+                intl_add_rtf_part(ctx, arr, &idx, "fraction", frac,
+                                  frac_len, intl_df_unit_singular[i]))
+                goto fail;
+        }
         style = d->unit_style[i];
-        if (style == 3)
+        if (style >= 3)
             style = 1;
         label = intl_df_unit_label(d->lang, style, i, vals[i] == 1 ? 0 : 1);
         if (intl_df_add_label(ctx, arr, &idx, label, i))
@@ -72617,7 +76980,7 @@ static MBJSValue intl_df_format_parts(MBJSContext *ctx, MBJSValueConst this_val,
 
     if (clock) {
         char numbuf[40];
-        int len;
+        int len, first_clock = 1;
         const char *tsep = d->lang == 1 ? "." : ":";
         const char *dsep = d->lang == 0 ? "." : ",";
         if (frag > 0) {
@@ -72629,29 +76992,38 @@ static MBJSValue intl_df_format_parts(MBJSContext *ctx, MBJSValueConst this_val,
                                  (int)strlen(sep), NULL))
                 goto fail;
         }
-        len = snprintf(numbuf, sizeof numbuf, "%.0f", vals[4]);
-        if (intl_add_rtf_part(ctx, arr, &idx, "integer", numbuf, len,
-                             "hour"))
-            goto fail;
-        if (intl_add_rtf_part(ctx, arr, &idx, "literal", tsep, 1, NULL))
-            goto fail;
-        len = snprintf(numbuf, sizeof numbuf, "%02.0f", vals[5]);
-        if (intl_add_rtf_part(ctx, arr, &idx, "integer", numbuf, len,
-                             "minute"))
-            goto fail;
-        if (intl_add_rtf_part(ctx, arr, &idx, "literal", tsep, 1, NULL))
-            goto fail;
-        len = snprintf(numbuf, sizeof numbuf, "%02.0f", vals[6]);
-        if (intl_add_rtf_part(ctx, arr, &idx, "integer", numbuf, len,
-                             "second"))
-            goto fail;
-        if (frac_len > 0) {
-            if (intl_add_rtf_part(ctx, arr, &idx, "literal", dsep, 1,
-                                 "second"))
+        {
+            int all_zero = 1;
+            for (i = 0; i < 10; i++)
+                if (vals[i] != 0)
+                    all_zero = 0;
+            for (i = clock_start; i <= 6; i++) {
+            int show = vals[i] != 0 || d->unit_display[i] ||
+                !first_clock;
+            (void)all_zero;
+            if (!show)
+                continue;
+            if (!first_clock &&
+                intl_add_rtf_part(ctx, arr, &idx, "literal", tsep, 1, NULL))
                 goto fail;
-            if (intl_add_rtf_part(ctx, arr, &idx, "fraction", frac,
-                                 frac_len, "second"))
+            if (first_clock && d->unit_style[i] == 4)
+                len = snprintf(numbuf, sizeof numbuf, "%02.0f", vals[i]);
+            else if (!first_clock)
+                len = snprintf(numbuf, sizeof numbuf, "%02.0f", vals[i]);
+            else
+                len = snprintf(numbuf, sizeof numbuf, "%.0f", vals[i]);
+            if (intl_add_rtf_part(ctx, arr, &idx, "integer", numbuf, len,
+                                 intl_df_unit_singular[i]))
                 goto fail;
+            first_clock = 0;
+            if (i == 6 && frac_len > 0) {
+                if (intl_add_rtf_part(ctx, arr, &idx, "decimal", dsep, 1,
+                                     "second") ||
+                    intl_add_rtf_part(ctx, arr, &idx, "fraction", frac,
+                                      frac_len, "second"))
+                    goto fail;
+            }
+            }
         }
     }
 
@@ -72687,7 +77059,10 @@ static MBJSValue intl_durationformat_resolved_options(MBJSContext *ctx,
                                                       MBJSValueConst *argv)
 {
     static const char *const style_names[] = {
-        "long", "short", "narrow", "digital", "numeric"
+        "long", "short", "narrow", "digital", "numeric", "2-digit"
+    };
+    static const char *const unit_style_names[] = {
+        "long", "short", "narrow", "numeric", "2-digit"
     };
     static const char *const display_names[] = { "auto", "always" };
     IntlDfData *d;
@@ -72704,17 +77079,17 @@ static MBJSValue intl_durationformat_resolved_options(MBJSContext *ctx,
     obj = MBJS_NewObject(ctx);
     if (MBJS_IsException(obj))
         return MBJS_EXCEPTION;
-    if (MBJS_SetPropertyStr(ctx, obj, "locale",
+    if (intl_ro_set(ctx, obj, "locale",
                             MBJS_NewString(ctx, d->locale)) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "numberingSystem",
+        intl_ro_set(ctx, obj, "numberingSystem",
                             MBJS_NewString(ctx, d->nu[0] ? d->nu : "latn")) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "style",
+        intl_ro_set(ctx, obj, "style",
                             MBJS_NewString(ctx, style_names[d->style])) < 0) {
         MBJS_FreeValue(ctx, obj);
         return MBJS_EXCEPTION;
     }
     if (d->frac_digits >= 0 &&
-        MBJS_SetPropertyStr(ctx, obj, "fractionalDigits",
+        intl_ro_set(ctx, obj, "fractionalDigits",
                             MBJS_NewInt32(ctx, d->frac_digits)) < 0) {
         MBJS_FreeValue(ctx, obj);
         return MBJS_EXCEPTION;
@@ -72722,10 +77097,10 @@ static MBJSValue intl_durationformat_resolved_options(MBJSContext *ctx,
     for (i = 0; i < 10; i++) {
         char namebuf[24];
         snprintf(namebuf, sizeof namebuf, "%sDisplay", intl_df_unit_names[i]);
-        if (MBJS_SetPropertyStr(ctx, obj, intl_df_unit_names[i],
+        if (intl_ro_set(ctx, obj, intl_df_unit_names[i],
                                 MBJS_NewString(ctx,
-                                    style_names[d->unit_style[i]])) < 0 ||
-            MBJS_SetPropertyStr(ctx, obj, namebuf,
+                                    unit_style_names[d->unit_style[i]])) < 0 ||
+            intl_ro_set(ctx, obj, namebuf,
                                 MBJS_NewString(ctx,
                                     display_names[d->unit_display[i]])) < 0) {
             MBJS_FreeValue(ctx, obj);
@@ -72742,37 +77117,75 @@ static MBJSValue intl_durationformat_ctor(MBJSContext *ctx,
     MBJSValueConst locales = argc > 0 ? argv[0] : MBJS_UNDEFINED;
     MBJSValueConst options = argc > 1 ? argv[1] : MBJS_UNDEFINED;
     static const char *const styles[] = {
-        "long", "short", "narrow", "digital", "numeric"
+        "long", "short", "narrow", "digital"
     };
-    static const char *const unit_styles[] = {
+    static const char *const unit_styles_date[] = {
+        "long", "short", "narrow"
+    };
+    static const char *const unit_styles_time[] = {
+        "long", "short", "narrow", "numeric", "2-digit"
+    };
+    static const char *const unit_styles_sub[] = {
         "long", "short", "narrow", "numeric"
     };
     static const char *const displays[] = { "auto", "always" };
-    const char *style_s, *us, *ds;
+    static const char *const matchers[] = { "lookup", "best fit" };
+    const char *style_s, *lm;
     MBJSValue locale = MBJS_UNDEFINED, obj = MBJS_UNDEFINED, nuv;
     IntlDfData *d = NULL;
-    char namebuf[24];
-    int i, style, frac;
+    char namebuf[24], nu_opt[40], locale_buf[300];
+    int i, style, frac = -1, prev_numeric = 0;
 
+    nu_opt[0] = '\0';
     if (MBJS_IsUndefined(new_target))
         return MBJS_ThrowTypeError(ctx,
             "Constructor Intl.DurationFormat requires 'new'");
     if (MBJS_IsNull(options))
         return MBJS_ThrowTypeError(ctx,
             "Intl.DurationFormat options must be an object");
-    if (intl_read_enum_opt(ctx, options, "style", styles, 5, "short",
+    if (intl_read_enum_opt(ctx, options, "localeMatcher", matchers, 2,
+                          "best fit", &lm))
+        return MBJS_EXCEPTION;
+    nuv = intl_read_str_value_opt(ctx, options, "numberingSystem");
+    if (MBJS_IsException(nuv))
+        return MBJS_EXCEPTION;
+    if (!MBJS_IsUndefined(nuv)) {
+        const char *s = MBJS_ToCString(ctx, nuv);
+        if (!s) {
+            MBJS_FreeValue(ctx, nuv);
+            return MBJS_EXCEPTION;
+        }
+        if (!intl_is_unicode_type(s)) {
+            MBJS_FreeCString(ctx, s);
+            MBJS_FreeValue(ctx, nuv);
+            return MBJS_ThrowRangeError(ctx,
+                "Intl.DurationFormat: invalid numberingSystem");
+        }
+        if (intl_is_supported_nu(s))
+            snprintf(nu_opt, sizeof nu_opt, "%s", s);
+        MBJS_FreeCString(ctx, s);
+    }
+    MBJS_FreeValue(ctx, nuv);
+    if (intl_read_enum_opt(ctx, options, "style", styles, 4, "short",
                           &style_s))
         return MBJS_EXCEPTION;
     style = 1;
-    for (i = 0; i < 5; i++)
+    for (i = 0; i < 4; i++)
         if (!strcmp(style_s, styles[i]))
             style = i;
-    if (style == 4)
-        style = 3;
 
     locale = intl_negotiate_locale(ctx, locales, intl_df_lang_supported);
     if (MBJS_IsException(locale))
         return MBJS_EXCEPTION;
+    {
+        const char *ls = MBJS_ToCString(ctx, locale);
+        if (!ls) {
+            MBJS_FreeValue(ctx, locale);
+            return MBJS_EXCEPTION;
+        }
+        snprintf(locale_buf, sizeof locale_buf, "%s", ls);
+        MBJS_FreeCString(ctx, ls);
+    }
     obj = MBJS_NewObjectClass(ctx, intl_durationformat_class_id);
     if (MBJS_IsException(obj))
         goto fail;
@@ -72782,40 +77195,143 @@ static MBJSValue intl_durationformat_ctor(MBJSContext *ctx,
         goto fail;
     }
     memset(d, 0, sizeof *d);
-    {
-        const char *ls = MBJS_ToCString(ctx, locale);
-        if (!ls)
-            goto fail;
-        snprintf(d->locale, sizeof d->locale, "%s", ls);
-        MBJS_FreeCString(ctx, ls);
-    }
-    d->lang = intl_df_lang_of(d->locale);
+    d->lang = intl_df_lang_of(locale_buf);
     d->style = style;
     d->frac_digits = -1;
+    /* numbering system resolution */
+    {
+        char ext[40];
+        int have_ext = intl_locale_u_value(locale_buf, "nu", ext,
+                                           sizeof ext) &&
+            intl_is_supported_nu(ext);
+        intl_locale_strip_u(locale_buf);
+        if (have_ext && (!nu_opt[0] || !strcmp(nu_opt, ext))) {
+            char tmp[340];
+            snprintf(d->nu, sizeof d->nu, "%s", ext);
+            snprintf(tmp, sizeof tmp, "%s-u-nu-%s", locale_buf, ext);
+            snprintf(locale_buf, sizeof locale_buf, "%s", tmp);
+        } else if (nu_opt[0]) {
+            snprintf(d->nu, sizeof d->nu, "%s", nu_opt);
+        } else {
+            snprintf(d->nu, sizeof d->nu, "%s",
+                     intl_default_nu(locale_buf));
+        }
+        snprintf(d->locale, sizeof d->locale, "%s", locale_buf);
+    }
 
     for (i = 0; i < 10; i++) {
+        const char *const *allowed;
+        int nallowed, def_style, def_display = 0;
+        MBJSValue uv, dv;
+        const char *us = NULL, *ds = NULL;
+        int explicit_style = 0;
+
+        if (i < 4) {
+            allowed = unit_styles_date;
+            nallowed = 3;
+        } else if (i < 7) {
+            allowed = unit_styles_time;
+            nallowed = 5;
+        } else {
+            allowed = unit_styles_sub;
+            nallowed = 4;
+        }
+        /* defaults */
+        if (style == 3) {
+            def_style = i < 4 ? 1 : i == 4 ? 3 : i < 7 ? 4 : 3;
+            def_display = i >= 4 && i < 7 ? 1 : 0;
+        } else {
+            def_style = style;
+        }
+        if (prev_numeric) {
+            def_style = (i == 5 || i == 6) ? 4 : 3;
+            def_display = i < 7 ? 1 : 0;
+        }
         snprintf(namebuf, sizeof namebuf, "%s", intl_df_unit_names[i]);
-        if (intl_read_enum_opt(ctx, options, namebuf, unit_styles, 4,
-                              style == 3 ? "short" : styles[style], &us))
+        uv = intl_read_value_opt(ctx, options, namebuf);
+        if (MBJS_IsException(uv))
             goto fail;
-        d->unit_style[i] = 1;
-        {
-            int k;
-            for (k = 0; k < 4; k++)
-                if (!strcmp(us, unit_styles[k]))
-                    d->unit_style[i] = k;
+        if (!MBJS_IsUndefined(uv)) {
+            MBJSValue sv = MBJS_ToString(ctx, uv);
+            const char *ss;
+            int k, ok = 0;
+            MBJS_FreeValue(ctx, uv);
+            if (MBJS_IsException(sv))
+                goto fail;
+            ss = MBJS_ToCString(ctx, sv);
+            if (!ss) {
+                MBJS_FreeValue(ctx, sv);
+                goto fail;
+            }
+            for (k = 0; k < nallowed; k++) {
+                if (!strcmp(ss, allowed[k])) {
+                    us = allowed[k];
+                    ok = 1;
+                }
+            }
+            MBJS_FreeCString(ctx, ss);
+            MBJS_FreeValue(ctx, sv);
+            if (!ok) {
+                MBJS_ThrowRangeError(ctx,
+                    "Intl.DurationFormat: invalid %s style",
+                    intl_df_unit_names[i]);
+                goto fail;
+            }
+            explicit_style = 1;
+            d->unit_style[i] = !strcmp(us, "long") ? 0
+                : !strcmp(us, "short") ? 1
+                : !strcmp(us, "narrow") ? 2
+                : !strcmp(us, "numeric") ? 3 : 4;
+        } else {
+            MBJS_FreeValue(ctx, uv);
+            d->unit_style[i] = def_style;
+        }
+        if (prev_numeric && explicit_style && d->unit_style[i] < 3) {
+            MBJS_ThrowRangeError(ctx,
+                "Intl.DurationFormat: %s style conflicts with previous "
+                "numeric unit", intl_df_unit_names[i]);
+            goto fail;
         }
         snprintf(namebuf, sizeof namebuf, "%sDisplay",
                  intl_df_unit_names[i]);
-        if (intl_read_enum_opt(ctx, options, namebuf, displays, 2, "auto",
-                              &ds))
+        dv = intl_read_value_opt(ctx, options, namebuf);
+        if (MBJS_IsException(dv))
             goto fail;
-        d->unit_display[i] = !strcmp(ds, "always");
+        if (!MBJS_IsUndefined(dv)) {
+            MBJSValue sv = MBJS_ToString(ctx, dv);
+            const char *ss;
+            int k, ok = 0;
+            MBJS_FreeValue(ctx, dv);
+            if (MBJS_IsException(sv))
+                goto fail;
+            ss = MBJS_ToCString(ctx, sv);
+            if (!ss) {
+                MBJS_FreeValue(ctx, sv);
+                goto fail;
+            }
+            for (k = 0; k < 2; k++) {
+                if (!strcmp(ss, displays[k])) {
+                    ds = displays[k];
+                    ok = 1;
+                }
+            }
+            MBJS_FreeCString(ctx, ss);
+            MBJS_FreeValue(ctx, sv);
+            if (!ok) {
+                MBJS_ThrowRangeError(ctx,
+                    "Intl.DurationFormat: invalid %sDisplay",
+                    intl_df_unit_names[i]);
+                goto fail;
+            }
+            d->unit_display[i] = !strcmp(ds, "always");
+        } else {
+            MBJS_FreeValue(ctx, dv);
+            d->unit_display[i] = def_display;
+        }
+        if (d->unit_style[i] >= 3)
+            prev_numeric = 1;
     }
 
-    if (intl_read_number_opt(ctx, options, "fractionalDigits", 0, 9, &frac))
-        goto fail;
-    /* intl_read_number_opt floors, so reject 1.5 and -1 explicitly */
     {
         MBJSValue fv = intl_read_value_opt(ctx, options, "fractionalDigits");
         double fd;
@@ -72827,42 +77343,28 @@ static MBJSValue intl_durationformat_ctor(MBJSContext *ctx,
                 goto fail;
             }
             MBJS_FreeValue(ctx, fv);
-            if (!(fd >= 0 && fd <= 9 && fd == floor(fd))) {
+            fd = floor(fd);
+            if (!(fd >= 0 && fd <= 9)) {
                 MBJS_ThrowRangeError(ctx,
                     "fractionalDigits value is out of range");
                 goto fail;
             }
-            d->frac_digits = (int)fd;
+            frac = (int)fd;
+            d->frac_digits = frac;
         } else {
             MBJS_FreeValue(ctx, fv);
         }
-    }
-
-    nuv = intl_read_value_opt(ctx, options, "numberingSystem");
-    if (MBJS_IsException(nuv))
-        goto fail;
-    if (!MBJS_IsUndefined(nuv)) {
-        char *s = (char *)MBJS_ToCString(ctx, nuv);
-        int bad;
-        if (!s) {
-            MBJS_FreeValue(ctx, nuv);
-            goto fail;
-        }
-        bad = intl_check_unicode_type(ctx, "numberingSystem", s);
-        if (!bad)
-            snprintf(d->nu, sizeof d->nu, "%s", s);
-        MBJS_FreeCString(ctx, s);
-        MBJS_FreeValue(ctx, nuv);
-        if (bad)
-            goto fail;
-    } else {
-        MBJS_FreeValue(ctx, nuv);
     }
 
     if (MBJS_SetOpaque(obj, d) < 0)
         goto fail;
     d = NULL;
     MBJS_FreeValue(ctx, locale);
+    if (intl_apply_newtarget_proto(ctx, obj, new_target,
+                                   intl_durationformat_class_id) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
     return obj;
 fail:
     if (d)
@@ -73494,119 +77996,586 @@ static void intl_dtf_zone_name(int lang, const char *zone_lower, int dst,
 }
 
 
+static const char *const intl_dtf_zone_canon[] = {
+    "Africa/Abidjan",
+    "Africa/Accra",
+    "Africa/Addis_Ababa",
+    "Africa/Algiers",
+    "Africa/Asmara",
+    "Africa/Asmera",
+    "Africa/Bamako",
+    "Africa/Bangui",
+    "Africa/Banjul",
+    "Africa/Bissau",
+    "Africa/Blantyre",
+    "Africa/Brazzaville",
+    "Africa/Bujumbura",
+    "Africa/Cairo",
+    "Africa/Casablanca",
+    "Africa/Ceuta",
+    "Africa/Conakry",
+    "Africa/Dakar",
+    "Africa/Dar_es_Salaam",
+    "Africa/Djibouti",
+    "Africa/Douala",
+    "Africa/El_Aaiun",
+    "Africa/Freetown",
+    "Africa/Gaborone",
+    "Africa/Harare",
+    "Africa/Johannesburg",
+    "Africa/Juba",
+    "Africa/Kampala",
+    "Africa/Khartoum",
+    "Africa/Kigali",
+    "Africa/Kinshasa",
+    "Africa/Lagos",
+    "Africa/Libreville",
+    "Africa/Lome",
+    "Africa/Luanda",
+    "Africa/Lubumbashi",
+    "Africa/Lusaka",
+    "Africa/Malabo",
+    "Africa/Maputo",
+    "Africa/Maseru",
+    "Africa/Mbabane",
+    "Africa/Mogadishu",
+    "Africa/Monrovia",
+    "Africa/Nairobi",
+    "Africa/Ndjamena",
+    "Africa/Niamey",
+    "Africa/Nouakchott",
+    "Africa/Ouagadougou",
+    "Africa/Porto-Novo",
+    "Africa/Sao_Tome",
+    "Africa/Timbuktu",
+    "Africa/Tripoli",
+    "Africa/Tunis",
+    "Africa/Windhoek",
+    "America/Adak",
+    "America/Anchorage",
+    "America/Anguilla",
+    "America/Antigua",
+    "America/Araguaina",
+    "America/Argentina/Buenos_Aires",
+    "America/Argentina/Catamarca",
+    "America/Argentina/Cordoba",
+    "America/Argentina/Jujuy",
+    "America/Argentina/La_Rioja",
+    "America/Argentina/Mendoza",
+    "America/Argentina/Rio_Gallegos",
+    "America/Argentina/Salta",
+    "America/Argentina/San_Juan",
+    "America/Argentina/San_Luis",
+    "America/Argentina/Tucuman",
+    "America/Argentina/Ushuaia",
+    "America/Aruba",
+    "America/Asuncion",
+    "America/Atikokan",
+    "America/Atka",
+    "America/Bahia",
+    "America/Bahia_Banderas",
+    "America/Barbados",
+    "America/Belem",
+    "America/Belize",
+    "America/Blanc-Sablon",
+    "America/Boa_Vista",
+    "America/Bogota",
+    "America/Boise",
+    "America/Buenos_Aires",
+    "America/Cambridge_Bay",
+    "America/Campo_Grande",
+    "America/Cancun",
+    "America/Caracas",
+    "America/Catamarca",
+    "America/Cayenne",
+    "America/Cayman",
+    "America/Chicago",
+    "America/Chihuahua",
+    "America/Ciudad_Juarez",
+    "America/Coral_Harbour",
+    "America/Cordoba",
+    "America/Costa_Rica",
+    "America/Coyhaique",
+    "America/Creston",
+    "America/Cuiaba",
+    "America/Curacao",
+    "America/Danmarkshavn",
+    "America/Dawson",
+    "America/Dawson_Creek",
+    "America/Denver",
+    "America/Detroit",
+    "America/Dominica",
+    "America/Edmonton",
+    "America/Eirunepe",
+    "America/El_Salvador",
+    "America/Ensenada",
+    "America/Fort_Nelson",
+    "America/Fortaleza",
+    "America/Glace_Bay",
+    "America/Godthab",
+    "America/Goose_Bay",
+    "America/Grand_Turk",
+    "America/Grenada",
+    "America/Guadeloupe",
+    "America/Guatemala",
+    "America/Guayaquil",
+    "America/Guyana",
+    "America/Halifax",
+    "America/Havana",
+    "America/Hermosillo",
+    "America/Indiana/Indianapolis",
+    "America/Indiana/Knox",
+    "America/Indiana/Marengo",
+    "America/Indiana/Petersburg",
+    "America/Indiana/Tell_City",
+    "America/Indiana/Vevay",
+    "America/Indiana/Vincennes",
+    "America/Indiana/Winamac",
+    "America/Indianapolis",
+    "America/Inuvik",
+    "America/Iqaluit",
+    "America/Jamaica",
+    "America/Jujuy",
+    "America/Juneau",
+    "America/Kentucky/Louisville",
+    "America/Kentucky/Monticello",
+    "America/Kralendijk",
+    "America/La_Paz",
+    "America/Lima",
+    "America/Los_Angeles",
+    "America/Louisville",
+    "America/Lower_Princes",
+    "America/Maceio",
+    "America/Managua",
+    "America/Manaus",
+    "America/Marigot",
+    "America/Martinique",
+    "America/Matamoros",
+    "America/Mazatlan",
+    "America/Mendoza",
+    "America/Menominee",
+    "America/Merida",
+    "America/Metlakatla",
+    "America/Mexico_City",
+    "America/Miquelon",
+    "America/Moncton",
+    "America/Monterrey",
+    "America/Montevideo",
+    "America/Montreal",
+    "America/Montserrat",
+    "America/Nassau",
+    "America/New_York",
+    "America/Nipigon",
+    "America/Nome",
+    "America/Noronha",
+    "America/North_Dakota/Beulah",
+    "America/North_Dakota/Center",
+    "America/North_Dakota/New_Salem",
+    "America/Nuuk",
+    "America/Ojinaga",
+    "America/Panama",
+    "America/Pangnirtung",
+    "America/Paramaribo",
+    "America/Phoenix",
+    "America/Port-au-Prince",
+    "America/Port_of_Spain",
+    "America/Porto_Acre",
+    "America/Porto_Velho",
+    "America/Puerto_Rico",
+    "America/Punta_Arenas",
+    "America/Rainy_River",
+    "America/Rankin_Inlet",
+    "America/Recife",
+    "America/Regina",
+    "America/Resolute",
+    "America/Rio_Branco",
+    "America/Santa_Isabel",
+    "America/Santarem",
+    "America/Santiago",
+    "America/Santo_Domingo",
+    "America/Sao_Paulo",
+    "America/Scoresbysund",
+    "America/Shiprock",
+    "America/Sitka",
+    "America/St_Barthelemy",
+    "America/St_Johns",
+    "America/St_Kitts",
+    "America/St_Lucia",
+    "America/St_Thomas",
+    "America/St_Vincent",
+    "America/Swift_Current",
+    "America/Tegucigalpa",
+    "America/Thule",
+    "America/Thunder_Bay",
+    "America/Tijuana",
+    "America/Toronto",
+    "America/Tortola",
+    "America/Vancouver",
+    "America/Virgin",
+    "America/Whitehorse",
+    "America/Winnipeg",
+    "America/Yakutat",
+    "America/Yellowknife",
+    "Antarctica/Casey",
+    "Antarctica/Davis",
+    "Antarctica/DumontDUrville",
+    "Antarctica/Macquarie",
+    "Antarctica/Mawson",
+    "Antarctica/McMurdo",
+    "Antarctica/Palmer",
+    "Antarctica/Rothera",
+    "Antarctica/Syowa",
+    "Antarctica/Troll",
+    "Antarctica/Vostok",
+    "Arctic/Longyearbyen",
+    "Asia/Aden",
+    "Asia/Almaty",
+    "Asia/Amman",
+    "Asia/Anadyr",
+    "Asia/Aqtau",
+    "Asia/Aqtobe",
+    "Asia/Ashgabat",
+    "Asia/Atyrau",
+    "Asia/Baghdad",
+    "Asia/Bahrain",
+    "Asia/Baku",
+    "Asia/Bangkok",
+    "Asia/Barnaul",
+    "Asia/Beirut",
+    "Asia/Bishkek",
+    "Asia/Brunei",
+    "Asia/Calcutta",
+    "Asia/Chita",
+    "Asia/Choibalsan",
+    "Asia/Chongqing",
+    "Asia/Colombo",
+    "Asia/Damascus",
+    "Asia/Dhaka",
+    "Asia/Dili",
+    "Asia/Dubai",
+    "Asia/Dushanbe",
+    "Asia/Famagusta",
+    "Asia/Gaza",
+    "Asia/Harbin",
+    "Asia/Hebron",
+    "Asia/Ho_Chi_Minh",
+    "Asia/Hong_Kong",
+    "Asia/Hovd",
+    "Asia/Irkutsk",
+    "Asia/Istanbul",
+    "Asia/Jakarta",
+    "Asia/Jayapura",
+    "Asia/Jerusalem",
+    "Asia/Kabul",
+    "Asia/Kamchatka",
+    "Asia/Karachi",
+    "Asia/Kashgar",
+    "Asia/Kathmandu",
+    "Asia/Katmandu",
+    "Asia/Khandyga",
+    "Asia/Kolkata",
+    "Asia/Krasnoyarsk",
+    "Asia/Kuala_Lumpur",
+    "Asia/Kuching",
+    "Asia/Kuwait",
+    "Asia/Macau",
+    "Asia/Magadan",
+    "Asia/Makassar",
+    "Asia/Manila",
+    "Asia/Muscat",
+    "Asia/Nicosia",
+    "Asia/Novokuznetsk",
+    "Asia/Novosibirsk",
+    "Asia/Omsk",
+    "Asia/Oral",
+    "Asia/Phnom_Penh",
+    "Asia/Pontianak",
+    "Asia/Pyongyang",
+    "Asia/Qatar",
+    "Asia/Qostanay",
+    "Asia/Qyzylorda",
+    "Asia/Rangoon",
+    "Asia/Riyadh",
+    "Asia/Saigon",
+    "Asia/Sakhalin",
+    "Asia/Samarkand",
+    "Asia/Seoul",
+    "Asia/Shanghai",
+    "Asia/Singapore",
+    "Asia/Srednekolymsk",
+    "Asia/Taipei",
+    "Asia/Tashkent",
+    "Asia/Tbilisi",
+    "Asia/Tehran",
+    "Asia/Tel_Aviv",
+    "Asia/Thimphu",
+    "Asia/Tokyo",
+    "Asia/Tomsk",
+    "Asia/Ulaanbaatar",
+    "Asia/Urumqi",
+    "Asia/Ust-Nera",
+    "Asia/Vientiane",
+    "Asia/Vladivostok",
+    "Asia/Yakutsk",
+    "Asia/Yangon",
+    "Asia/Yekaterinburg",
+    "Asia/Yerevan",
+    "Atlantic/Azores",
+    "Atlantic/Bermuda",
+    "Atlantic/Canary",
+    "Atlantic/Cape_Verde",
+    "Atlantic/Faeroe",
+    "Atlantic/Faroe",
+    "Atlantic/Jan_Mayen",
+    "Atlantic/Madeira",
+    "Atlantic/Reykjavik",
+    "Atlantic/South_Georgia",
+    "Atlantic/St_Helena",
+    "Atlantic/Stanley",
+    "Australia/Adelaide",
+    "Australia/Brisbane",
+    "Australia/Broken_Hill",
+    "Australia/Canberra",
+    "Australia/Currie",
+    "Australia/Darwin",
+    "Australia/Eucla",
+    "Australia/Hobart",
+    "Australia/Lindeman",
+    "Australia/Lord_Howe",
+    "Australia/Melbourne",
+    "Australia/Perth",
+    "Australia/Sydney",
+    "Australia/Yancowinna",
+    "Etc/GMT",
+    "Etc/GMT+0",
+    "Etc/GMT+1",
+    "Etc/GMT+10",
+    "Etc/GMT+11",
+    "Etc/GMT+12",
+    "Etc/GMT+2",
+    "Etc/GMT+3",
+    "Etc/GMT+4",
+    "Etc/GMT+5",
+    "Etc/GMT+6",
+    "Etc/GMT+7",
+    "Etc/GMT+8",
+    "Etc/GMT+9",
+    "Etc/GMT-0",
+    "Etc/GMT-1",
+    "Etc/GMT-10",
+    "Etc/GMT-11",
+    "Etc/GMT-12",
+    "Etc/GMT-13",
+    "Etc/GMT-14",
+    "Etc/GMT-2",
+    "Etc/GMT-3",
+    "Etc/GMT-4",
+    "Etc/GMT-5",
+    "Etc/GMT-6",
+    "Etc/GMT-7",
+    "Etc/GMT-8",
+    "Etc/GMT-9",
+    "Etc/GMT0",
+    "Etc/Greenwich",
+    "Etc/UCT",
+    "Etc/UTC",
+    "Etc/Universal",
+    "Etc/Zulu",
+    "Europe/Amsterdam",
+    "Europe/Andorra",
+    "Europe/Astrakhan",
+    "Europe/Athens",
+    "Europe/Belfast",
+    "Europe/Belgrade",
+    "Europe/Berlin",
+    "Europe/Bratislava",
+    "Europe/Brussels",
+    "Europe/Bucharest",
+    "Europe/Budapest",
+    "Europe/Busingen",
+    "Europe/Chisinau",
+    "Europe/Copenhagen",
+    "Europe/Dublin",
+    "Europe/Gibraltar",
+    "Europe/Guernsey",
+    "Europe/Helsinki",
+    "Europe/Isle_of_Man",
+    "Europe/Istanbul",
+    "Europe/Jersey",
+    "Europe/Kaliningrad",
+    "Europe/Kiev",
+    "Europe/Kirov",
+    "Europe/Kyiv",
+    "Europe/Lisbon",
+    "Europe/Ljubljana",
+    "Europe/London",
+    "Europe/Luxembourg",
+    "Europe/Madrid",
+    "Europe/Malta",
+    "Europe/Mariehamn",
+    "Europe/Minsk",
+    "Europe/Monaco",
+    "Europe/Moscow",
+    "Europe/Nicosia",
+    "Europe/Oslo",
+    "Europe/Paris",
+    "Europe/Podgorica",
+    "Europe/Prague",
+    "Europe/Riga",
+    "Europe/Rome",
+    "Europe/Samara",
+    "Europe/San_Marino",
+    "Europe/Sarajevo",
+    "Europe/Saratov",
+    "Europe/Simferopol",
+    "Europe/Skopje",
+    "Europe/Sofia",
+    "Europe/Stockholm",
+    "Europe/Tallinn",
+    "Europe/Tirane",
+    "Europe/Tiraspol",
+    "Europe/Ulyanovsk",
+    "Europe/Vaduz",
+    "Europe/Vatican",
+    "Europe/Vienna",
+    "Europe/Vilnius",
+    "Europe/Volgograd",
+    "Europe/Warsaw",
+    "Europe/Zagreb",
+    "Europe/Zurich",
+    "GMT",
+    "Indian/Antananarivo",
+    "Indian/Chagos",
+    "Indian/Christmas",
+    "Indian/Cocos",
+    "Indian/Comoro",
+    "Indian/Kerguelen",
+    "Indian/Mahe",
+    "Indian/Maldives",
+    "Indian/Mauritius",
+    "Indian/Mayotte",
+    "Indian/Reunion",
+    "Pacific/Apia",
+    "Pacific/Auckland",
+    "Pacific/Bougainville",
+    "Pacific/Chatham",
+    "Pacific/Chuuk",
+    "Pacific/Easter",
+    "Pacific/Efate",
+    "Pacific/Enderbury",
+    "Pacific/Fakaofo",
+    "Pacific/Fiji",
+    "Pacific/Funafuti",
+    "Pacific/Galapagos",
+    "Pacific/Gambier",
+    "Pacific/Guadalcanal",
+    "Pacific/Guam",
+    "Pacific/Honolulu",
+    "Pacific/Johnston",
+    "Pacific/Kanton",
+    "Pacific/Kiritimati",
+    "Pacific/Kosrae",
+    "Pacific/Kwajalein",
+    "Pacific/Majuro",
+    "Pacific/Marquesas",
+    "Pacific/Midway",
+    "Pacific/Nauru",
+    "Pacific/Niue",
+    "Pacific/Norfolk",
+    "Pacific/Noumea",
+    "Pacific/Pago_Pago",
+    "Pacific/Palau",
+    "Pacific/Pitcairn",
+    "Pacific/Pohnpei",
+    "Pacific/Ponape",
+    "Pacific/Port_Moresby",
+    "Pacific/Rarotonga",
+    "Pacific/Saipan",
+    "Pacific/Samoa",
+    "Pacific/Tahiti",
+    "Pacific/Tarawa",
+    "Pacific/Tongatapu",
+    "Pacific/Truk",
+    "Pacific/Wake",
+    "Pacific/Wallis",
+    "Pacific/Yap",
+    "UTC",
+    "CET", "CST6CDT", "EET", "EST", "EST5EDT", "HST", "MST", "MST7MDT",
+    "PST8PDT", "WET",
+};
+
+static const char *intl_dtf_zone_canon_find(const char *lower)
+{
+    int i;
+    for (i = 0; i < (int)countof(intl_dtf_zone_canon); i++) {
+        char buf[128];
+        intl_dtf_lower(intl_dtf_zone_canon[i], buf, sizeof(buf));
+        if (!strcmp(buf, lower))
+            return intl_dtf_zone_canon[i];
+    }
+    return NULL;
+}
+
 static int intl_dtf_known_zone(const char *id)
 {
     char lower[128];
-    const char *slash;
-    int i;
-
     intl_dtf_lower(id, lower, sizeof(lower));
-    slash = strchr(lower, '/');
-    if (!slash) {
-        /* the shim's TZ_NAMES[""] is undefined: single names never match */
-        return 0;
+    if (!strcmp(lower, "utc") || !strcmp(lower, "gmt"))
+        return 1;
+    if (!strncmp(lower, "etc/gmt", 7) &&
+        (lower[7] == '+' || lower[7] == '-')) {
+        int k, v = 0;
+        for (k = 8; lower[k] >= '0' && lower[k] <= '9'; k++)
+            v = v * 10 + (lower[k] - '0');
+        return lower[k] == '\0' && k > 8 && v >= 1 && v <= 14;
     }
-    {
-        int area_len = (int)(slash - lower);
-        const char *loc = slash + 1;
-        char area[32];
-        if (area_len >= (int)sizeof(area))
-            return 0;
-        memcpy(area, lower, area_len);
-        area[area_len] = '\0';
-        if (!strcmp(area, "etc")) {
-            int k;
-            if (!strcmp(loc, "utc") || !strcmp(loc, "gmt"))
-                return 1;
-            if (strncmp(loc, "gmt", 3) || (loc[3] != '+' && loc[3] != '-'))
-                return 0;
-            for (k = 4; loc[k] >= '0' && loc[k] <= '9'; k++)
-                ;
-            return loc[k] == '\0' && k > 4 && k <= 6;
-        }
-        for (i = 0; i < (int)countof(intl_dtf_areas); i++)
-            if (!strcmp(intl_dtf_areas[i].area, area))
-                return intl_token_contains(intl_dtf_areas[i].names, loc);
-    }
-    return 0;
+    return intl_dtf_zone_canon_find(lower) != NULL;
 }
 
 static void intl_dtf_canon_tz(const char *lower, char *buf, int bufsize)
 {
-    const char *slash = strchr(lower, '/');
-    int n = 0;
-    if (!slash) {
-        snprintf(buf, bufsize, "%s", !strcmp(lower, "utc") ? "UTC" : lower);
+    const char *canon = intl_dtf_zone_canon_find(lower);
+    if (canon) {
+        snprintf(buf, bufsize, "%s", canon);
         return;
     }
-    if (!strcmp(lower, "etc/utc") || !strcmp(lower, "etc/gmt")) {
-        snprintf(buf, bufsize, "UTC");
+    if (!strncmp(lower, "etc/gmt", 7)) {
+        snprintf(buf, bufsize, "Etc/GMT%s", lower + 7);
         return;
     }
-    buf[n++] = (char)intl_upper_c((unsigned char)lower[0]);
-    {
-        const char *p = lower + 1;
-        while (p < slash && n < bufsize - 1)
-            buf[n++] = *p++;
-    }
-    buf[n++] = '/';
-    {
-        const char *p = slash + 1;
-        int start = 1;
-        if (!strncmp(p, "gmt", 3) && (p[3] == '+' || p[3] == '-')) {
-            if (n < bufsize - 4) {
-                memcpy(buf + n, "GMT", 3);
-                n += 3;
-            }
-            p += 3;
-            while (*p && n < bufsize - 1)
-                buf[n++] = *p++;
-        } else {
-            while (*p && n < bufsize - 1) {
-                if (*p == '_') {
-                    buf[n++] = '_';
-                    start = 1;
-                } else {
-                    buf[n++] = start
-                        ? (char)intl_upper_c((unsigned char)*p) : *p;
-                    start = 0;
-                }
-                p++;
-            }
-        }
-    }
-    buf[n] = '\0';
+    snprintf(buf, bufsize, "%s", lower);
 }
 
-/* fixed offset "+hh", "-hh:mm", "+hhmm": sentinel -2147483647 if no match */
+/* fixed offset "+hh:mm" / "-hh:mm" (also +hhmm accepted leniently
+   only when exactly 4 digits); sentinel -2147483647 if no match.
+   Canonical resolved form is "+hh:mm" with +00:00 for zero. */
 static int intl_dtf_fixed_offset(const char *tz)
 {
     const char *p = tz;
-    int sign, h = 0, m = 0, n = 0;
-
+    int sign, h, m = 0;
     if (*p != '+' && *p != '-')
         return -2147483647;
     sign = *p == '-' ? -1 : 1;
     p++;
-    while (*p >= '0' && *p <= '9' && n < 2) {
-        h = h * 10 + (*p - '0');
-        p++;
-        n++;
-    }
-    if (n == 0)
+    if (!(p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9'))
         return -2147483647;
-    if (*p == ':')
+    h = (p[0] - '0') * 10 + (p[1] - '0');
+    p += 2;
+    if (*p == ':') {
         p++;
-    if (*p) {
-        int k = 0;
-        while (*p >= '0' && *p <= '9' && k < 2) {
-            m = m * 10 + (*p - '0');
-            p++;
-            k++;
-        }
-        if (k != 2 || *p)
+        if (!(p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9'))
             return -2147483647;
+        m = (p[0] - '0') * 10 + (p[1] - '0');
+        p += 2;
+    } else if (p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9' &&
+               !p[2]) {
+        m = (p[0] - '0') * 10 + (p[1] - '0');
+        p += 2;
+    } else if (*p) {
+        return -2147483647;
     }
+    if (*p || h > 23 || m > 59)
+        return -2147483647;
     return sign * (h * 3600 + m * 60);
 }
 
@@ -73757,28 +78726,10 @@ static int intl_dtf_time_ms(MBJSContext *ctx, MBJSValueConst value,
         *out = NAN;
         return 0;
     }
-    {
-        MBJSValue global = MBJS_GetGlobalObject(ctx);
-        MBJSValue date_ctor = MBJS_GetPropertyStr(ctx, global, "Date");
-        MBJSValue dobj, dv;
-        int rc = 0;
-        MBJS_FreeValue(ctx, global);
-        if (MBJS_IsException(date_ctor))
-            return -1;
-        dobj = MBJS_CallConstructor(ctx, date_ctor, 1, &value);
-        MBJS_FreeValue(ctx, date_ctor);
-        if (MBJS_IsException(dobj))
-            return -1;
-        dv = MBJS_VALUE_GET_OBJ(dobj)->u.object_data;
-        if (MBJS_IsNumber(dv)) {
-            if (MBJS_ToFloat64(ctx, out, dv))
-                rc = -1;
-        } else {
-            *out = NAN;
-        }
-        MBJS_FreeValue(ctx, dobj);
-        return rc;
-    }
+    /* ToNumber(value): strings are not parsed as dates */
+    if (MBJS_ToFloat64(ctx, out, value))
+        return -1;
+    return 0;
 }
 
 static int intl_dtf_num_part(MBJSContext *ctx, MBJSValue arr, int *idx,
@@ -73799,6 +78750,7 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
     char *locale = NULL, *dstyle = NULL, *tstyle = NULL;
     char *ys = NULL, *ms = NULL, *ds = NULL, *wds = NULL;
     char *hs = NULL, *mins = NULL, *secs = NULL, *hc = NULL, *dps = NULL;
+    char *eras = NULL, *tzns = NULL, *nus = NULL;
     const IntlDtfLocale *ld;
     int lang, order, de, zone_idx, fixed, local, h12, frac, cycle;
     int y, mo, d, wd, h, mi, s, msf, epoch_sec, idx = 0;
@@ -73833,14 +78785,17 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
     secs = intl_dtf_opt_str(ctx, this_val, "_second");
     hc = intl_dtf_opt_str(ctx, this_val, "_hc");
     dps = intl_dtf_opt_str(ctx, this_val, "_dayPeriod");
+    eras = intl_dtf_opt_str(ctx, this_val, "_era");
+    tzns = intl_dtf_opt_str(ctx, this_val, "_tzName");
+    nus = intl_dtf_opt_str(ctx, this_val, "_nu");
     cycle = hc ? (!strcmp(hc, "h11") ? 0 : !strcmp(hc, "h12") ? 1 :
                   !strcmp(hc, "h23") ? 2 : 3) : 1;
 
     {
         int tkind = intl_temporal_kind(ctx, value);
-        if (tkind == 8) {
+        if (tkind == 8 || tkind == 7) {
             MBJS_ThrowTypeError(ctx,
-                "Intl.DateTimeFormat: Temporal.Duration cannot be formatted");
+                "Intl.DateTimeFormat: Temporal value cannot be formatted");
             goto done;
         }
         if (tkind) {
@@ -73935,13 +78890,9 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
             goto done;
         }
     }
-    if (t != t) {
-        arr = MBJS_NewArray(ctx);
-        if (MBJS_IsException(arr))
-            goto done;
-        if (intl_add_rtf_part(ctx, arr, &idx, "literal", "Invalid Date", 12,
-                             NULL))
-            goto fail;
+    if (t != t || (!intl_temporal_kind(ctx, value) &&
+                   (t > 8640000000000000.0 || t < -8640000000000000.0))) {
+        MBJS_ThrowRangeError(ctx, "Invalid time value");
         goto done;
     }
     epoch_sec = (int)floor(t / 1000.0);
@@ -74322,6 +79273,107 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
                               NULL))
             goto fail;
     }
+    if (dps && !have_time) {
+        if (idx && intl_add_rtf_part(ctx, arr, &idx, "literal", ", ", 2,
+                                     NULL))
+            goto fail;
+        {
+            int width = !strcmp(dps, "long") ? 0
+                : !strcmp(dps, "narrow") ? 2 : 1;
+            const char *nm = intl_dtf_day_period(lang, h, width);
+            if (intl_add_rtf_part(ctx, arr, &idx, "dayPeriod", nm,
+                                  (int)strlen(nm), NULL))
+                goto fail;
+        }
+    }
+    if (eras) {
+        const char *en = y <= 0 ? (lang == 0 ? "BC" : "v. Chr.") : "AD";
+        if (!strcmp(eras, "long"))
+            en = y <= 0 ? "Before Christ" : "Anno Domini";
+        else if (!strcmp(eras, "narrow"))
+            en = y <= 0 ? "B" : "A";
+        if (idx && intl_add_rtf_part(ctx, arr, &idx, "literal", " ", 1,
+                                     NULL))
+            goto fail;
+        if (intl_add_rtf_part(ctx, arr, &idx, "era", en,
+                              (int)strlen(en), NULL))
+            goto fail;
+    }
+    if (tzns && !(tstyle && (!strcmp(tstyle, "long") ||
+                             !strcmp(tstyle, "full")))) {
+        char zn[128];
+        int full = strstr(tzns, "long") != NULL;
+        if (strstr(tzns, "Offset")) {
+            int ao = (int)off;
+            int aao = ao < 0 ? -ao : ao;
+            if (full)
+                snprintf(zn, sizeof zn, "GMT%c%02d:%02d",
+                         ao < 0 ? '-' : '+', aao / 3600,
+                         (aao % 3600) / 60);
+            else if (ao == 0)
+                snprintf(zn, sizeof zn, "GMT");
+            else
+                snprintf(zn, sizeof zn, "GMT%c%d", ao < 0 ? '-' : '+',
+                         aao / 3600);
+        } else {
+            intl_dtf_zone_name(lang, name_zone, name_dst, (int)off, full,
+                               zn, sizeof(zn));
+        }
+        if (idx && intl_add_rtf_part(ctx, arr, &idx, "literal", " ", 1,
+                                     NULL))
+            goto fail;
+        if (intl_add_rtf_part(ctx, arr, &idx, "timeZoneName", zn,
+                              (int)strlen(zn), NULL))
+            goto fail;
+    }
+    if (nus && strcmp(nus, "latn")) {
+        int zero = intl_nu_zero(nus), pi;
+        if (zero >= 0 || !strcmp(nus, "hanidec")) {
+            static const char *const hanidec[10] = {
+                "\xe3\x80\x87", "\xe4\xb8\x80", "\xe4\xba\x8c",
+                "\xe4\xb8\x89", "\xe5\x9b\x9b", "\xe4\xba\x94",
+                "\xe5\x85\xad", "\xe4\xb8\x83", "\xe5\x85\xab",
+                "\xe4\xb9\x9d"
+            };
+            for (pi = 0; pi < idx; pi++) {
+                MBJSValue pv = MBJS_GetPropertyUint32(ctx, arr, pi);
+                MBJSValue tv = MBJS_GetPropertyStr(ctx, pv, "type");
+                const char *ts = MBJS_ToCString(ctx, tv);
+                int numeric_part = ts && (strcmp(ts, "literal") &&
+                    strcmp(ts, "weekday") && strcmp(ts, "era") &&
+                    strcmp(ts, "dayPeriod") && strcmp(ts, "timeZoneName"));
+                if (numeric_part) {
+                    MBJSValue vv = MBJS_GetPropertyStr(ctx, pv, "value");
+                    const char *vs = MBJS_ToCString(ctx, vv);
+                    if (vs) {
+                        char mapped[256];
+                        int mi = 0;
+                        const char *q;
+                        for (q = vs; *q && mi < 240; q++) {
+                            if (*q >= '0' && *q <= '9' &&
+                                !strcmp(nus, "hanidec")) {
+                                int hl = (int)strlen(hanidec[*q - '0']);
+                                memcpy(mapped + mi, hanidec[*q - '0'], hl);
+                                mi += hl;
+                            } else if (*q >= '0' && *q <= '9' && zero >= 0)
+                                mi += intl_utf8_encode(mapped + mi,
+                                                       zero + (*q - '0'));
+                            else
+                                mapped[mi++] = *q;
+                        }
+                        mapped[mi] = '\0';
+                        MBJS_DefinePropertyValueStr(ctx, pv, "value",
+                            MBJS_NewString(ctx, mapped), MBJS_PROP_C_W_E);
+                    }
+                    if (vs) MBJS_FreeCString(ctx, vs);
+                    MBJS_FreeValue(ctx, vv);
+                }
+                if (ts) MBJS_FreeCString(ctx, ts);
+                MBJS_FreeValue(ctx, tv);
+                MBJS_FreeValue(ctx, pv);
+            }
+        }
+    }
     goto done;
 fail:
     MBJS_FreeValue(ctx, arr);
@@ -74351,6 +79403,12 @@ done:
         MBJS_FreeCString(ctx, hc);
     if (dps)
         MBJS_FreeCString(ctx, dps);
+    if (eras)
+        MBJS_FreeCString(ctx, eras);
+    if (tzns)
+        MBJS_FreeCString(ctx, tzns);
+    if (nus)
+        MBJS_FreeCString(ctx, nus);
     return arr;
 }
 
@@ -74363,10 +79421,21 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
     MBJSValue locale = MBJS_UNDEFINED, obj = MBJS_UNDEFINED;
     MBJSValue tzv = MBJS_UNDEFINED, calv = MBJS_UNDEFINED;
     MBJSValue h12v = MBJS_UNDEFINED, fracv = MBJS_UNDEFINED;
+    MBJSValue nuv = MBJS_UNDEFINED;
     const char *dstyle = NULL, *tstyle = NULL, *hcycle = NULL;
     const char *ys = NULL, *ms = NULL, *ds = NULL, *wds = NULL;
     const char *hs = NULL, *mins = NULL, *secs = NULL, *dayp = NULL;
+    const char *era = NULL, *tzname = NULL, *lm = NULL, *fm = NULL;
     static const char *const dayperiods[] = { "narrow", "short", "long" };
+    static const char *const matchers[] = { "lookup", "best fit" };
+    static const char *const format_matchers[] = { "basic", "best fit" };
+    static const char *const tznames[] = {
+        "short", "long", "shortOffset", "longOffset", "shortGeneric",
+        "longGeneric"
+    };
+    char nu_opt[40], cal_opt[64], locale_buf[340];
+    int explicit_fields = 0;
+    nu_opt[0] = cal_opt[0] = locale_buf[0] = '\0';
     char tz_buf[128];
     char tz_default[128];
     const char *tz_resolved;
@@ -74393,30 +79462,45 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
     }
     ld = &intl_dtf_locales[lang];
 
-    if (intl_read_enum_opt(ctx, options, "dateStyle", intl_dtf_date_styles,
-                          4, NULL, &dstyle) ||
-        intl_read_enum_opt(ctx, options, "timeStyle", intl_dtf_date_styles,
-                           4, NULL, &tstyle) ||
-        intl_read_enum_opt(ctx, options, "year", intl_dtf_num_styles, 2,
-                           NULL, &ys) ||
-        intl_read_enum_opt(ctx, options, "month", intl_dtf_month_styles, 5,
-                           NULL, &ms) ||
-        intl_read_enum_opt(ctx, options, "day", intl_dtf_num_styles, 2,
-                           NULL, &ds) ||
-        intl_read_enum_opt(ctx, options, "weekday", intl_dtf_wd_styles, 3,
-                           NULL, &wds) ||
-        intl_read_enum_opt(ctx, options, "hour", intl_dtf_num_styles, 2,
-                           NULL, &hs) ||
-        intl_read_enum_opt(ctx, options, "minute", intl_dtf_num_styles, 2,
-                           NULL, &mins) ||
-        intl_read_enum_opt(ctx, options, "second", intl_dtf_num_styles, 2,
-                           NULL, &secs) ||
-        intl_read_enum_opt(ctx, options, "hourCycle", intl_dtf_hour_cycles,
-                           4, NULL, &hcycle) ||
-        intl_read_enum_opt(ctx, options, "dayPeriod", dayperiods, 3,
-                           NULL, &dayp))
+    /* spec order: localeMatcher, calendar, numberingSystem, hour12,
+       hourCycle, timeZone, weekday, era, year, month, day, dayPeriod,
+       hour, minute, second, fractionalSecondDigits, timeZoneName,
+       formatMatcher, dateStyle, timeStyle */
+    if (intl_read_enum_opt(ctx, options, "localeMatcher", matchers, 2,
+                          "best fit", &lm))
         goto fail;
-
+    calv = intl_read_str_value_opt(ctx, options, "calendar");
+    if (MBJS_IsException(calv))
+        goto fail;
+    if (!MBJS_IsUndefined(calv)) {
+        const char *cs = MBJS_ToCString(ctx, calv);
+        if (!cs)
+            goto fail;
+        if (!intl_is_unicode_type(cs)) {
+            MBJS_FreeCString(ctx, cs);
+            MBJS_ThrowRangeError(ctx, "Intl.DateTimeFormat: invalid calendar");
+            goto fail;
+        }
+        snprintf(cal_opt, sizeof cal_opt, "%s", cs);
+        MBJS_FreeCString(ctx, cs);
+    }
+    nuv = intl_read_str_value_opt(ctx, options, "numberingSystem");
+    if (MBJS_IsException(nuv))
+        goto fail;
+    if (!MBJS_IsUndefined(nuv)) {
+        const char *cs = MBJS_ToCString(ctx, nuv);
+        if (!cs)
+            goto fail;
+        if (!intl_is_unicode_type(cs)) {
+            MBJS_FreeCString(ctx, cs);
+            MBJS_ThrowRangeError(ctx,
+                "Intl.DateTimeFormat: invalid numberingSystem");
+            goto fail;
+        }
+        if (intl_is_supported_nu(cs))
+            snprintf(nu_opt, sizeof nu_opt, "%s", cs);
+        MBJS_FreeCString(ctx, cs);
+    }
     h12v = intl_read_value_opt(ctx, options, "hour12");
     if (MBJS_IsException(h12v))
         goto fail;
@@ -74425,22 +79509,8 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
         if (h12_opt < 0)
             goto fail;
     }
-    fracv = intl_read_value_opt(ctx, options, "fractionalSecondDigits");
-    if (MBJS_IsException(fracv))
-        goto fail;
-    if (!MBJS_IsUndefined(fracv)) {
-        double fd;
-        if (MBJS_ToFloat64(ctx, &fd, fracv))
-            goto fail;
-        if (fd != 1 && fd != 2 && fd != 3) {
-            MBJS_ThrowRangeError(ctx,
-                "Intl.DateTimeFormat: invalid fractionalSecondDigits");
-            goto fail;
-        }
-        frac = (int)fd;
-    }
-    calv = intl_read_value_opt(ctx, options, "calendar");
-    if (MBJS_IsException(calv))
+    if (intl_read_enum_opt(ctx, options, "hourCycle", intl_dtf_hour_cycles,
+                           4, NULL, &hcycle))
         goto fail;
     tzv = intl_read_value_opt(ctx, options, "timeZone");
     if (MBJS_IsException(tzv))
@@ -74453,19 +79523,32 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
             goto fail;
         use_local = 0;
         intl_dtf_lower(tzs, lower, sizeof(lower));
-        snprintf(tz_buf, sizeof(tz_buf), "%s", tzs);
-        tz_resolved = tz_buf;
         zone = intl_dtf_zone_find(lower);
         if (zone) {
             zone_idx = (int)(zone - intl_dtf_zones);
             intl_dtf_canon_tz(lower, tz_buf, sizeof(tz_buf));
+            tz_resolved = tz_buf;
         } else {
             int fo = intl_dtf_fixed_offset(tzs);
             if (fo != -2147483647) {
+                int ah = fo < 0 ? -fo : fo;
                 fixed = fo;
+                snprintf(tz_buf, sizeof(tz_buf), "%c%02d:%02d",
+                         fo < 0 ? '-' : '+', ah / 3600, (ah % 3600) / 60);
+                tz_resolved = tz_buf;
             } else if (!strncmp(lower, "etc/gmt", 7) &&
-                       (fo = intl_dtf_fixed_offset(tzs + 7)) != -2147483647) {
-                fixed = -fo;
+                       (lower[7] == '+' || lower[7] == '-')) {
+                /* Etc/GMT+3 means UTC-3 */
+                int v = atoi(lower + 8);
+                if (v < 1 || v > 14 || !intl_dtf_known_zone(tzs)) {
+                    MBJS_ThrowRangeError(ctx,
+                        "Invalid time zone specified: %s", tzs);
+                    MBJS_FreeCString(ctx, tzs);
+                    goto fail;
+                }
+                fixed = (lower[7] == '+' ? -1 : 1) * v * 3600;
+                intl_dtf_canon_tz(lower, tz_buf, sizeof(tz_buf));
+                tz_resolved = tz_buf;
             } else if (!intl_dtf_known_zone(tzs)) {
                 MBJS_ThrowRangeError(ctx,
                     "Invalid time zone specified: %s", tzs);
@@ -74473,18 +79556,69 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
                 goto fail;
             } else {
                 intl_dtf_canon_tz(lower, tz_buf, sizeof(tz_buf));
+                tz_resolved = tz_buf;
+                if (!strcmp(lower, "utc") || !strcmp(lower, "etc/utc") ||
+                    !strcmp(lower, "etc/gmt") || !strcmp(lower, "gmt") ||
+                    !strcmp(lower, "etc/uct") || !strcmp(lower, "etc/gmt0"))
+                    fixed = 0;
             }
         }
         MBJS_FreeCString(ctx, tzs);
     }
+    if (intl_read_enum_opt(ctx, options, "weekday", intl_dtf_wd_styles, 3,
+                           NULL, &wds) ||
+        intl_read_enum_opt(ctx, options, "era", dayperiods, 3, NULL, &era) ||
+        intl_read_enum_opt(ctx, options, "year", intl_dtf_num_styles, 2,
+                           NULL, &ys) ||
+        intl_read_enum_opt(ctx, options, "month", intl_dtf_month_styles, 5,
+                           NULL, &ms) ||
+        intl_read_enum_opt(ctx, options, "day", intl_dtf_num_styles, 2,
+                           NULL, &ds) ||
+        intl_read_enum_opt(ctx, options, "dayPeriod", dayperiods, 3,
+                           NULL, &dayp) ||
+        intl_read_enum_opt(ctx, options, "hour", intl_dtf_num_styles, 2,
+                           NULL, &hs) ||
+        intl_read_enum_opt(ctx, options, "minute", intl_dtf_num_styles, 2,
+                           NULL, &mins) ||
+        intl_read_enum_opt(ctx, options, "second", intl_dtf_num_styles, 2,
+                           NULL, &secs))
+        goto fail;
+    fracv = intl_read_value_opt(ctx, options, "fractionalSecondDigits");
+    if (MBJS_IsException(fracv))
+        goto fail;
+    if (!MBJS_IsUndefined(fracv)) {
+        double fd;
+        if (MBJS_ToFloat64(ctx, &fd, fracv))
+            goto fail;
+        if (!(fd >= 1 && fd <= 3)) {
+            MBJS_ThrowRangeError(ctx,
+                "Intl.DateTimeFormat: invalid fractionalSecondDigits");
+            goto fail;
+        }
+        frac = (int)floor(fd);
+    }
+    if (intl_read_enum_opt(ctx, options, "timeZoneName", tznames, 6,
+                           NULL, &tzname) ||
+        intl_read_enum_opt(ctx, options, "formatMatcher", format_matchers,
+                           2, "best fit", &fm) ||
+        intl_read_enum_opt(ctx, options, "dateStyle", intl_dtf_date_styles,
+                           4, NULL, &dstyle) ||
+        intl_read_enum_opt(ctx, options, "timeStyle", intl_dtf_date_styles,
+                           4, NULL, &tstyle))
+        goto fail;
+    (void)lm; (void)fm;
+    explicit_fields = ys || ms || ds || wds || hs || mins || secs ||
+        frac >= 0 || dayp || era || tzname || dstyle || tstyle;
+
     if ((dstyle || tstyle) &&
-        (ys || ms || ds || wds || hs || mins || secs || frac >= 0 || dayp)) {
+        (ys || ms || ds || wds || hs || mins || secs || frac >= 0 || dayp ||
+         era || tzname)) {
         MBJS_ThrowTypeError(ctx,
             "Intl.DateTimeFormat: dateStyle/timeStyle cannot be combined with component options");
         goto fail;
     }
     if (!dstyle && !tstyle && !ys && !ms && !ds && !wds && !hs && !mins &&
-        !secs && frac < 0) {
+        !secs && frac < 0 && !dayp && !era && !tzname) {
         ys = "numeric";
         ms = "numeric";
         ds = "numeric";
@@ -74496,7 +79630,16 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
 
     hc = hcycle;
     if (h12_opt == 1) {
-        hc = (hc && !strcmp(hc, "h11")) ? "h11" : "h12";
+        int is_ja = 0;
+        {
+            char *ls = (char *)MBJS_ToCString(ctx, locale);
+            if (ls) {
+                is_ja = ls[0] == 'j' && ls[1] == 'a' &&
+                    (ls[2] == '\0' || ls[2] == '-');
+                MBJS_FreeCString(ctx, ls);
+            }
+        }
+        hc = (hc && !strcmp(hc, "h11")) || is_ja ? "h11" : "h12";
     } else if (h12_opt == 0) {
         hc = (hc && !strcmp(hc, "h24")) ? "h24" : "h23";
     } else if (!hc) {
@@ -74511,6 +79654,92 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
     }
     h12 = h12_opt >= 0 ? h12_opt
         : (!strcmp(hc, "h11") || !strcmp(hc, "h12"));
+
+    /* resolved locale: keep ca/nu/hc extensions only when used */
+    {
+        char *ls = (char *)MBJS_ToCString(ctx, locale);
+        char ext_ca[64], ext_nu[40], ext_hc[16];
+        int have_ca, have_nu, have_hc;
+        static const char *const calendars[] = {
+            "buddhist", "chinese", "coptic", "dangi", "ethioaa",
+            "ethiopic", "gregory", "hebrew", "indian", "islamic-civil",
+            "islamic-tbla", "islamic-umalqura", "iso8601", "japanese",
+            "persian", "roc"
+        };
+        int i, cal_supported = 0;
+        if (!ls)
+            goto fail;
+        snprintf(locale_buf, sizeof locale_buf, "%s", ls);
+        MBJS_FreeCString(ctx, ls);
+        have_ca = intl_locale_u_value(locale_buf, "ca", ext_ca,
+                                      sizeof ext_ca);
+        have_nu = intl_locale_u_value(locale_buf, "nu", ext_nu,
+                                      sizeof ext_nu) &&
+            intl_is_supported_nu(ext_nu);
+        have_hc = intl_locale_u_value(locale_buf, "hc", ext_hc,
+                                      sizeof ext_hc);
+        /* calendar resolution: option > extension > default; unsupported
+           falls back (islamic-rgsa and unknown values are ignored) */
+        {
+            const char *want = cal_opt[0] ? cal_opt
+                : have_ca ? ext_ca : NULL;
+            if (want) {
+                for (i = 0; i < (int)countof(calendars); i++)
+                    if (!strcmp(want, calendars[i]))
+                        cal_supported = 1;
+                if (cal_supported)
+                    snprintf(cal_opt, sizeof cal_opt, "%s", want);
+                else if (have_ca && cal_opt[0] &&
+                         strcmp(ext_ca, cal_opt)) {
+                    /* unsupported option: extension still applies */
+                    cal_supported = 0;
+                    for (i = 0; i < (int)countof(calendars); i++)
+                        if (!strcmp(ext_ca, calendars[i]))
+                            cal_supported = 1;
+                    if (cal_supported)
+                        snprintf(cal_opt, sizeof cal_opt, "%s", ext_ca);
+                    else
+                        cal_opt[0] = '\0';
+                } else
+                    cal_opt[0] = '\0';
+            }
+        }
+        intl_locale_strip_u(locale_buf);
+        {
+            char kept[200];
+            kept[0] = '\0';
+            if (cal_opt[0] && have_ca && !strcmp(ext_ca, cal_opt)) {
+                strncat(kept, "ca-", sizeof(kept) - strlen(kept) - 1);
+                strncat(kept, cal_opt, sizeof(kept) - strlen(kept) - 1);
+            }
+            if (have_nu && (!nu_opt[0] || !strcmp(nu_opt, ext_nu))) {
+                if (kept[0])
+                    strncat(kept, "-", sizeof(kept) - strlen(kept) - 1);
+                strncat(kept, "nu-", sizeof(kept) - strlen(kept) - 1);
+                strncat(kept, ext_nu, sizeof(kept) - strlen(kept) - 1);
+                snprintf(nu_opt, sizeof nu_opt, "%s", ext_nu);
+            }
+            if (have_hc && !strcmp(ext_hc, hc) && h12_opt < 0) {
+                if (kept[0])
+                    strncat(kept, "-", sizeof(kept) - strlen(kept) - 1);
+                strncat(kept, "hc-", sizeof(kept) - strlen(kept) - 1);
+                strncat(kept, ext_hc, sizeof(kept) - strlen(kept) - 1);
+            }
+            if (kept[0]) {
+                strncat(locale_buf, "-u-",
+                        sizeof(locale_buf) - strlen(locale_buf) - 1);
+                strncat(locale_buf, kept,
+                        sizeof(locale_buf) - strlen(locale_buf) - 1);
+            }
+        }
+        if (!nu_opt[0])
+            snprintf(nu_opt, sizeof nu_opt, "%s",
+                     intl_default_nu(locale_buf));
+        MBJS_FreeValue(ctx, locale);
+        locale = MBJS_NewString(ctx, locale_buf);
+        if (MBJS_IsException(locale))
+            goto fail;
+    }
 
     obj = MBJS_NewObjectClass(ctx, intl_datetimeformat_class_id);
     if (MBJS_IsException(obj))
@@ -74544,9 +79773,10 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
                                     MBJS_NewInt32(ctx, frac),
                                     MBJS_PROP_WRITABLE |
                                     MBJS_PROP_CONFIGURABLE) < 0 ||
-        intl_dtf_set_opt(ctx, obj, "_cal",
-                         !MBJS_IsUndefined(calv) ? (char *)MBJS_ToCString(ctx, calv)
-                                                : NULL) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_cal", cal_opt[0] ? cal_opt : NULL) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_era", era) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_tzName", tzname) < 0 ||
+        intl_dtf_set_opt(ctx, obj, "_nu", nu_opt) < 0 ||
         intl_dtf_set_opt(ctx, obj, "_dstyle", dstyle) < 0 ||
         intl_dtf_set_opt(ctx, obj, "_tstyle", tstyle) < 0 ||
         intl_dtf_set_opt(ctx, obj, "_year", ys) < 0 ||
@@ -74558,10 +79788,7 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
         intl_dtf_set_opt(ctx, obj, "_second", secs) < 0 ||
         intl_dtf_set_opt(ctx, obj, "_dayPeriod", dayp) < 0 ||
         MBJS_DefinePropertyValueStr(ctx, obj, "_explicit",
-            MBJS_NewBool(ctx, !(ys && ms && ds && !strcmp(ys, "numeric") &&
-                !strcmp(ms, "numeric") && !strcmp(ds, "numeric") &&
-                !dstyle && !tstyle && !wds && !hs && !mins && !secs &&
-                frac < 0)),
+            MBJS_NewBool(ctx, explicit_fields),
             MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0 ||
         MBJS_DefinePropertyValueStr(ctx, obj, "_tzExplicit",
             MBJS_NewBool(ctx, !use_local),
@@ -74578,6 +79805,7 @@ done:
     MBJS_FreeValue(ctx, calv);
     MBJS_FreeValue(ctx, h12v);
     MBJS_FreeValue(ctx, fracv);
+    MBJS_FreeValue(ctx, nuv);
     return obj;
 }
 
@@ -74898,7 +80126,7 @@ static MBJSValue intl_dtf_resolved_options(MBJSContext *ctx,
                                           int argc, MBJSValueConst *argv)
 {
     MBJSValue obj;
-    char *locale, *tz, *hc, *cal, *v;
+    char *locale, *tz, *hc, *cal, *nu, *v;
     int h12;
 
     (void)argc;
@@ -74909,27 +80137,25 @@ static MBJSValue intl_dtf_resolved_options(MBJSContext *ctx,
     tz = intl_dtf_opt_str(ctx, this_val, "_tz");
     hc = intl_dtf_opt_str(ctx, this_val, "_hc");
     cal = intl_dtf_opt_str(ctx, this_val, "_cal");
+    nu = intl_dtf_opt_str(ctx, this_val, "_nu");
     h12 = intl_dtf_bool_prop(ctx, this_val, "_h12", 1);
     if (!locale || !tz || !hc) {
-        if (locale)
-            MBJS_FreeCString(ctx, locale);
-        if (tz)
-            MBJS_FreeCString(ctx, tz);
-        if (hc)
-            MBJS_FreeCString(ctx, hc);
-        if (cal)
-            MBJS_FreeCString(ctx, cal);
+        if (locale) MBJS_FreeCString(ctx, locale);
+        if (tz) MBJS_FreeCString(ctx, tz);
+        if (hc) MBJS_FreeCString(ctx, hc);
+        if (cal) MBJS_FreeCString(ctx, cal);
+        if (nu) MBJS_FreeCString(ctx, nu);
         return MBJS_EXCEPTION;
     }
     obj = MBJS_NewObject(ctx);
     if (MBJS_IsException(obj))
         goto fail;
-    if (MBJS_SetPropertyStr(ctx, obj, "locale", MBJS_NewString(ctx, locale)) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "calendar",
-                            MBJS_NewString(ctx, cal ? cal : "gregory")) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "numberingSystem",
-                            MBJS_NewString(ctx, "latn")) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "timeZone", MBJS_NewString(ctx, tz)) < 0) {
+    if (intl_ro_set(ctx, obj, "locale", MBJS_NewString(ctx, locale)) < 0 ||
+        intl_ro_set(ctx, obj, "calendar",
+                    MBJS_NewString(ctx, cal ? cal : "gregory")) < 0 ||
+        intl_ro_set(ctx, obj, "numberingSystem",
+                    MBJS_NewString(ctx, nu ? nu : "latn")) < 0 ||
+        intl_ro_set(ctx, obj, "timeZone", MBJS_NewString(ctx, tz)) < 0) {
         MBJS_FreeValue(ctx, obj);
         obj = MBJS_EXCEPTION;
         goto fail;
@@ -74937,16 +80163,15 @@ static MBJSValue intl_dtf_resolved_options(MBJSContext *ctx,
     {
         char *hv = intl_dtf_opt_str(ctx, this_val, "_hour");
         char *tv = intl_dtf_opt_str(ctx, this_val, "_tstyle");
-        int has_hour = hv != NULL || tv != NULL;
-        if (hv)
-            MBJS_FreeCString(ctx, hv);
-        if (tv)
-            MBJS_FreeCString(ctx, tv);
+        char *dp = intl_dtf_opt_str(ctx, this_val, "_dayPeriod");
+        int has_hour = hv != NULL || tv != NULL || dp != NULL;
+        if (hv) MBJS_FreeCString(ctx, hv);
+        if (tv) MBJS_FreeCString(ctx, tv);
+        if (dp) MBJS_FreeCString(ctx, dp);
         if (has_hour &&
-            (MBJS_SetPropertyStr(ctx, obj, "hour12",
-                                 MBJS_NewBool(ctx, h12)) < 0 ||
-             MBJS_SetPropertyStr(ctx, obj, "hourCycle",
-                                 MBJS_NewString(ctx, hc)) < 0)) {
+            (intl_ro_set(ctx, obj, "hourCycle",
+                         MBJS_NewString(ctx, hc)) < 0 ||
+             intl_ro_set(ctx, obj, "hour12", MBJS_NewBool(ctx, h12)) < 0)) {
             MBJS_FreeValue(ctx, obj);
             obj = MBJS_EXCEPTION;
             goto fail;
@@ -74954,33 +80179,41 @@ static MBJSValue intl_dtf_resolved_options(MBJSContext *ctx,
     }
     {
         static const char *const names[] = {
-            "_year", "_month", "_day", "_wd", "_hour", "_minute", "_second",
-            "_dstyle", "_tstyle",
+            "_wd", "_era", "_year", "_month", "_day", "_dayPeriod",
+            "_hour", "_minute", "_second",
         };
         static const char *const keys[] = {
-            "year", "month", "day", "weekday", "hour", "minute", "second",
-            "dateStyle", "timeStyle",
+            "weekday", "era", "year", "month", "day", "dayPeriod",
+            "hour", "minute", "second",
         };
         int i;
         for (i = 0; i < (int)countof(names); i++) {
             v = intl_dtf_opt_str(ctx, this_val, names[i]);
             if (v) {
-                MBJS_SetPropertyStr(ctx, obj, keys[i], MBJS_NewString(ctx, v));
+                intl_ro_set(ctx, obj, keys[i], MBJS_NewString(ctx, v));
                 MBJS_FreeCString(ctx, v);
             }
         }
         {
             int fr = intl_dtf_int_prop(ctx, this_val, "_frac", -1);
             if (fr >= 0)
-                MBJS_SetPropertyStr(ctx, obj, "fractionalSecondDigits",
-                                    MBJS_NewInt32(ctx, fr));
-            if (!strncmp(locale, "en", 2)) {
-                v = intl_dtf_opt_str(ctx, this_val, "_dayPeriod");
-                if (v) {
-                    MBJS_SetPropertyStr(ctx, obj, "dayPeriod",
-                                        MBJS_NewString(ctx, v));
-                    MBJS_FreeCString(ctx, v);
-                }
+                intl_ro_set(ctx, obj, "fractionalSecondDigits",
+                            MBJS_NewInt32(ctx, fr));
+            v = intl_dtf_opt_str(ctx, this_val, "_tzName");
+            if (v) {
+                intl_ro_set(ctx, obj, "timeZoneName",
+                            MBJS_NewString(ctx, v));
+                MBJS_FreeCString(ctx, v);
+            }
+            v = intl_dtf_opt_str(ctx, this_val, "_dstyle");
+            if (v) {
+                intl_ro_set(ctx, obj, "dateStyle", MBJS_NewString(ctx, v));
+                MBJS_FreeCString(ctx, v);
+            }
+            v = intl_dtf_opt_str(ctx, this_val, "_tstyle");
+            if (v) {
+                intl_ro_set(ctx, obj, "timeStyle", MBJS_NewString(ctx, v));
+                MBJS_FreeCString(ctx, v);
             }
         }
     }
@@ -74990,6 +80223,8 @@ fail:
     MBJS_FreeCString(ctx, hc);
     if (cal)
         MBJS_FreeCString(ctx, cal);
+    if (nu)
+        MBJS_FreeCString(ctx, nu);
     return obj;
 }
 
@@ -74998,8 +80233,7 @@ static MBJSValue intl_dtf_supported_locales_of(MBJSContext *ctx,
                                               int argc, MBJSValueConst *argv)
 {
     (void)this_val;
-    return intl_filter_supported_locales(ctx,
-        argc > 0 ? argv[0] : MBJS_UNDEFINED, intl_dtf_lang_supported);
+    return intl_supported_locales_of(ctx, argc, argv);
 }
 
 static const MBJSCFunctionListEntry intl_datetimeformat_proto_funcs[] = {
@@ -75371,38 +80605,168 @@ static const IntlDnName intl_dn_scripts_de[] = {
 static const IntlDnName *const intl_dn_scripts[3] = { intl_dn_scripts_en, intl_dn_scripts_id, intl_dn_scripts_de };
 
 static const IntlDnName intl_dn_currencies_en[] = {
-    { "USD", "US Dollar", NULL, NULL },
-    { "IDR", "Indonesian Rupiah", NULL, NULL },
-    { "EUR", "Euro", NULL, NULL },
-    { "GBP", "British Pound", NULL, NULL },
-    { "JPY", "Japanese Yen", NULL, NULL },
-    { "CNY", "Chinese Yuan", NULL, NULL },
-    { "INR", "Indian Rupee", NULL, NULL },
-    { "RUB", "Russian Ruble", NULL, NULL },
-    { "KRW", "South Korean Won", NULL, NULL },
-    { "SGD", "Singapore Dollar", NULL, NULL },
-    { "MYR", "Malaysian Ringgit", NULL, NULL },
-    { "THB", "Thai Baht", NULL, NULL },
-    { "VND", "Vietnamese Dong", NULL, NULL },
-    { "PHP", "Philippine Peso", NULL, NULL },
-    { "AUD", "Australian Dollar", NULL, NULL },
-    { "CAD", "Canadian Dollar", NULL, NULL },
-    { "CHF", "Swiss Franc", NULL, NULL },
-    { "SEK", "Swedish Krona", NULL, NULL },
-    { "NOK", "Norwegian Krone", NULL, NULL },
-    { "DKK", "Danish Krone", NULL, NULL },
-    { "PLN", "Polish Zloty", NULL, NULL },
-    { "TRY", "Turkish Lira", NULL, NULL },
-    { "BRL", "Brazilian Real", NULL, NULL },
-    { "MXN", "Mexican Peso", NULL, NULL },
-    { "ZAR", "South African Rand", NULL, NULL },
-    { "SAR", "Saudi Riyal", NULL, NULL },
     { "AED", "United Arab Emirates Dirham", NULL, NULL },
-    { "ILS", "Israeli New Shekel", NULL, NULL },
+    { "AFN", "Afghan Afghani", NULL, NULL },
+    { "ALL", "Albanian Lek", NULL, NULL },
+    { "AMD", "Armenian Dram", NULL, NULL },
+    { "ANG", "Netherlands Antillean Guilder", NULL, NULL },
+    { "AOA", "Angolan Kwanza", NULL, NULL },
+    { "ARS", "Argentine Peso", NULL, NULL },
+    { "AUD", "Australian Dollar", NULL, NULL },
+    { "AWG", "Aruban Florin", NULL, NULL },
+    { "AZN", "Azerbaijani Manat", NULL, NULL },
+    { "BAM", "Bosnia-Herzegovina Convertible Mark", NULL, NULL },
+    { "BBD", "Barbadian Dollar", NULL, NULL },
+    { "BDT", "Bangladeshi Taka", NULL, NULL },
+    { "BGN", "Bulgarian Lev", NULL, NULL },
+    { "BHD", "Bahraini Dinar", NULL, NULL },
+    { "BIF", "Burundian Franc", NULL, NULL },
+    { "BMD", "Bermudan Dollar", NULL, NULL },
+    { "BND", "Brunei Dollar", NULL, NULL },
+    { "BOB", "Bolivian Boliviano", NULL, NULL },
+    { "BRL", "Brazilian Real", NULL, NULL },
+    { "BSD", "Bahamian Dollar", NULL, NULL },
+    { "BTN", "Bhutanese Ngultrum", NULL, NULL },
+    { "BWP", "Botswanan Pula", NULL, NULL },
+    { "BYN", "Belarusian Ruble", NULL, NULL },
+    { "BZD", "Belize Dollar", NULL, NULL },
+    { "CAD", "Canadian Dollar", NULL, NULL },
+    { "CDF", "Congolese Franc", NULL, NULL },
+    { "CHF", "Swiss Franc", NULL, NULL },
+    { "CLP", "Chilean Peso", NULL, NULL },
+    { "CNY", "Chinese Yuan", NULL, NULL },
+    { "COP", "Colombian Peso", NULL, NULL },
+    { "CRC", "Costa Rican Colón", NULL, NULL },
+    { "CUC", "Cuban Convertible Peso", NULL, NULL },
+    { "CUP", "Cuban Peso", NULL, NULL },
+    { "CVE", "Cape Verdean Escudo", NULL, NULL },
+    { "CZK", "Czech Koruna", NULL, NULL },
+    { "DJF", "Djiboutian Franc", NULL, NULL },
+    { "DKK", "Danish Krone", NULL, NULL },
+    { "DOP", "Dominican Peso", NULL, NULL },
+    { "DZD", "Algerian Dinar", NULL, NULL },
+    { "EGP", "Egyptian Pound", NULL, NULL },
+    { "ERN", "Eritrean Nakfa", NULL, NULL },
+    { "ETB", "Ethiopian Birr", NULL, NULL },
+    { "EUR", "Euro", NULL, NULL },
+    { "FJD", "Fijian Dollar", NULL, NULL },
+    { "FKP", "Falkland Islands Pound", NULL, NULL },
+    { "GBP", "British Pound", NULL, NULL },
+    { "GEL", "Georgian Lari", NULL, NULL },
+    { "GHS", "Ghanaian Cedi", NULL, NULL },
+    { "GIP", "Gibraltar Pound", NULL, NULL },
+    { "GMD", "Gambian Dalasi", NULL, NULL },
+    { "GNF", "Guinean Franc", NULL, NULL },
+    { "GTQ", "Guatemalan Quetzal", NULL, NULL },
+    { "GYD", "Guyanaese Dollar", NULL, NULL },
     { "HKD", "Hong Kong Dollar", NULL, NULL },
-    { "TWD", "New Taiwan Dollar", NULL, NULL },
+    { "HNL", "Honduran Lempira", NULL, NULL },
+    { "HRK", "Croatian Kuna", NULL, NULL },
+    { "HTG", "Haitian Gourde", NULL, NULL },
+    { "HUF", "Hungarian Forint", NULL, NULL },
+    { "IDR", "Indonesian Rupiah", NULL, NULL },
+    { "ILS", "Israeli New Shekel", NULL, NULL },
+    { "INR", "Indian Rupee", NULL, NULL },
+    { "IQD", "Iraqi Dinar", NULL, NULL },
+    { "IRR", "Iranian Rial", NULL, NULL },
+    { "ISK", "Icelandic Króna", NULL, NULL },
+    { "JMD", "Jamaican Dollar", NULL, NULL },
+    { "JOD", "Jordanian Dinar", NULL, NULL },
+    { "JPY", "Japanese Yen", NULL, NULL },
+    { "KES", "Kenyan Shilling", NULL, NULL },
+    { "KGS", "Kyrgyz Som", NULL, NULL },
+    { "KHR", "Cambodian Riel", NULL, NULL },
+    { "KMF", "Comorian Franc", NULL, NULL },
+    { "KPW", "North Korean Won", NULL, NULL },
+    { "KRW", "South Korean Won", NULL, NULL },
+    { "KWD", "Kuwaiti Dinar", NULL, NULL },
+    { "KYD", "Cayman Islands Dollar", NULL, NULL },
+    { "KZT", "Kazakhstani Tenge", NULL, NULL },
+    { "LAK", "Laotian Kip", NULL, NULL },
+    { "LBP", "Lebanese Pound", NULL, NULL },
+    { "LKR", "Sri Lankan Rupee", NULL, NULL },
+    { "LRD", "Liberian Dollar", NULL, NULL },
+    { "LSL", "Lesotho Loti", NULL, NULL },
+    { "LYD", "Libyan Dinar", NULL, NULL },
+    { "MAD", "Moroccan Dirham", NULL, NULL },
+    { "MDL", "Moldovan Leu", NULL, NULL },
+    { "MGA", "Malagasy Ariary", NULL, NULL },
+    { "MKD", "Macedonian Denar", NULL, NULL },
+    { "MMK", "Myanmar Kyat", NULL, NULL },
+    { "MNT", "Mongolian Tugrik", NULL, NULL },
+    { "MOP", "Macanese Pataca", NULL, NULL },
+    { "MRU", "Mauritanian Ouguiya", NULL, NULL },
+    { "MUR", "Mauritian Rupee", NULL, NULL },
+    { "MVR", "Maldivian Rufiyaa", NULL, NULL },
+    { "MWK", "Malawian Kwacha", NULL, NULL },
+    { "MXN", "Mexican Peso", NULL, NULL },
+    { "MYR", "Malaysian Ringgit", NULL, NULL },
+    { "MZN", "Mozambican Metical", NULL, NULL },
+    { "NAD", "Namibian Dollar", NULL, NULL },
+    { "NGN", "Nigerian Naira", NULL, NULL },
+    { "NIO", "Nicaraguan Córdoba", NULL, NULL },
+    { "NOK", "Norwegian Krone", NULL, NULL },
+    { "NPR", "Nepalese Rupee", NULL, NULL },
     { "NZD", "New Zealand Dollar", NULL, NULL },
-    { "XXX", "Unknown Currency", NULL, NULL },
+    { "OMR", "Omani Rial", NULL, NULL },
+    { "PAB", "Panamanian Balboa", NULL, NULL },
+    { "PEN", "Peruvian Sol", NULL, NULL },
+    { "PGK", "Papua New Guinean Kina", NULL, NULL },
+    { "PHP", "Philippine Peso", NULL, NULL },
+    { "PKR", "Pakistani Rupee", NULL, NULL },
+    { "PLN", "Polish Zloty", NULL, NULL },
+    { "PYG", "Paraguayan Guarani", NULL, NULL },
+    { "QAR", "Qatari Riyal", NULL, NULL },
+    { "RON", "Romanian Leu", NULL, NULL },
+    { "RSD", "Serbian Dinar", NULL, NULL },
+    { "RUB", "Russian Ruble", NULL, NULL },
+    { "RWF", "Rwandan Franc", NULL, NULL },
+    { "SAR", "Saudi Riyal", NULL, NULL },
+    { "SBD", "Solomon Islands Dollar", NULL, NULL },
+    { "SCR", "Seychellois Rupee", NULL, NULL },
+    { "SDG", "Sudanese Pound", NULL, NULL },
+    { "SEK", "Swedish Krona", NULL, NULL },
+    { "SGD", "Singapore Dollar", NULL, NULL },
+    { "SHP", "St. Helena Pound", NULL, NULL },
+    { "SLE", "Sierra Leonean Leone", NULL, NULL },
+    { "SLL", "Sierra Leonean Leone (1964—2022)", NULL, NULL },
+    { "SOS", "Somali Shilling", NULL, NULL },
+    { "SRD", "Surinamese Dollar", NULL, NULL },
+    { "SSP", "South Sudanese Pound", NULL, NULL },
+    { "STN", "São Tomé & Príncipe Dobra", NULL, NULL },
+    { "SVC", "Salvadoran Colón", NULL, NULL },
+    { "SYP", "Syrian Pound", NULL, NULL },
+    { "SZL", "Swazi Lilangeni", NULL, NULL },
+    { "THB", "Thai Baht", NULL, NULL },
+    { "TJS", "Tajikistani Somoni", NULL, NULL },
+    { "TMT", "Turkmenistani Manat", NULL, NULL },
+    { "TND", "Tunisian Dinar", NULL, NULL },
+    { "TOP", "Tongan Paʻanga", NULL, NULL },
+    { "TRY", "Turkish Lira", NULL, NULL },
+    { "TTD", "Trinidad & Tobago Dollar", NULL, NULL },
+    { "TWD", "New Taiwan Dollar", NULL, NULL },
+    { "TZS", "Tanzanian Shilling", NULL, NULL },
+    { "UAH", "Ukrainian Hryvnia", NULL, NULL },
+    { "UGX", "Ugandan Shilling", NULL, NULL },
+    { "USD", "US Dollar", NULL, NULL },
+    { "UYU", "Uruguayan Peso", NULL, NULL },
+    { "UZS", "Uzbekistani Som", NULL, NULL },
+    { "VES", "Venezuelan Bolívar", NULL, NULL },
+    { "VND", "Vietnamese Dong", NULL, NULL },
+    { "VUV", "Vanuatu Vatu", NULL, NULL },
+    { "WST", "Samoan Tala", NULL, NULL },
+    { "XAF", "Central African CFA Franc", NULL, NULL },
+    { "XCD", "East Caribbean Dollar", NULL, NULL },
+    { "XCG", "Caribbean guilder", NULL, NULL },
+    { "XDR", "Special Drawing Rights", NULL, NULL },
+    { "XOF", "West African CFA Franc", NULL, NULL },
+    { "XPF", "CFP Franc", NULL, NULL },
+    { "XSU", "Sucre", NULL, NULL },
+    { "YER", "Yemeni Rial", NULL, NULL },
+    { "ZAR", "South African Rand", NULL, NULL },
+    { "ZMW", "Zambian Kwacha", NULL, NULL },
+    { "ZWG", "Zimbabwean Gold", NULL, NULL },
+    { "ZWL", "Zimbabwean Dollar (2009–2024)", NULL, NULL },
     { NULL, NULL, NULL, NULL },
 };
 static const IntlDnName intl_dn_currencies_id[] = {
@@ -75705,7 +81069,7 @@ static int intl_dn_valid_language(const char *s)
             sub++;
             i++;
         }
-        if (sub == 0 || sub > 8)
+        if (sub < 2 || sub > 8)
             return 0;
     }
     return 1;
@@ -75734,6 +81098,13 @@ static MBJSValue intl_displaynames_ctor(MBJSContext *ctx,
         MBJS_ThrowTypeError(ctx, "Intl.DisplayNames: options cannot be null");
         return MBJS_EXCEPTION;
     }
+    {
+        static const char *const matchers[] = { "lookup", "best fit" };
+        const char *lm;
+        if (intl_read_enum_opt(ctx, options, "localeMatcher", matchers, 2,
+                               "best fit", &lm))
+            return MBJS_EXCEPTION;
+    }
     locale = intl_negotiate_locale(ctx, locales, intl_dn_lang_supported);
     if (MBJS_IsException(locale))
         return locale;
@@ -75758,6 +81129,11 @@ static MBJSValue intl_displaynames_ctor(MBJSContext *ctx,
         intl_dtf_set_opt(ctx, obj, "_style", style) < 0 ||
         intl_dtf_set_opt(ctx, obj, "_fallback", fallback) < 0 ||
         intl_dtf_set_opt(ctx, obj, "_ldisp", ldisp) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        obj = MBJS_UNDEFINED;
+        goto fail;
+    }
+        if (intl_apply_newtarget_proto(ctx, obj, new_target, intl_displaynames_class_id) < 0) {
         MBJS_FreeValue(ctx, obj);
         obj = MBJS_UNDEFINED;
         goto fail;
@@ -75898,12 +81274,12 @@ static MBJSValue intl_displaynames_resolved_options(MBJSContext *ctx,
     obj = MBJS_NewObject(ctx);
     if (MBJS_IsException(obj))
         goto done;
-    MBJS_SetPropertyStr(ctx, obj, "locale", MBJS_NewString(ctx, locale));
-    MBJS_SetPropertyStr(ctx, obj, "style", MBJS_NewString(ctx, style));
-    MBJS_SetPropertyStr(ctx, obj, "type", MBJS_NewString(ctx, type));
-    MBJS_SetPropertyStr(ctx, obj, "fallback", MBJS_NewString(ctx, fallback));
+    intl_ro_set(ctx, obj, "locale", MBJS_NewString(ctx, locale));
+    intl_ro_set(ctx, obj, "style", MBJS_NewString(ctx, style));
+    intl_ro_set(ctx, obj, "type", MBJS_NewString(ctx, type));
+    intl_ro_set(ctx, obj, "fallback", MBJS_NewString(ctx, fallback));
     if (!strcmp(type, "language") && ldisp)
-        MBJS_SetPropertyStr(ctx, obj, "languageDisplay",
+        intl_ro_set(ctx, obj, "languageDisplay",
                             MBJS_NewString(ctx, ldisp));
 done:
     MBJS_FreeCString(ctx, locale);
@@ -75920,8 +81296,7 @@ static MBJSValue intl_dn_supported_locales_of(MBJSContext *ctx,
                                               int argc, MBJSValueConst *argv)
 {
     (void)this_val;
-    return intl_filter_supported_locales(ctx,
-        argc > 0 ? argv[0] : MBJS_UNDEFINED, intl_dn_lang_supported);
+    return intl_supported_locales_of(ctx, argc, argv);
 }
 
 static const MBJSCFunctionListEntry intl_displaynames_proto_funcs[] = {
@@ -76492,6 +81867,10 @@ static MBJSValue intl_segmenter_ctor(MBJSContext *ctx,
         MBJS_FreeValue(ctx, locale);
         return MBJS_EXCEPTION;
     }
+        if (intl_apply_newtarget_proto(ctx, obj, new_target, intl_segmenter_class_id) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        return MBJS_EXCEPTION;
+    }
     return obj;
 }
 
@@ -76551,8 +81930,8 @@ static MBJSValue intl_segmenter_resolved_options(MBJSContext *ctx,
     localev = MBJS_GetPropertyStr(ctx, this_val, "_locale");
     granv = MBJS_GetPropertyStr(ctx, this_val, "_granularity");
     if (MBJS_IsException(localev) || MBJS_IsException(granv) ||
-        MBJS_SetPropertyStr(ctx, obj, "locale", localev) < 0 ||
-        MBJS_SetPropertyStr(ctx, obj, "granularity", granv) < 0) {
+        intl_ro_set(ctx, obj, "locale", localev) < 0 ||
+        intl_ro_set(ctx, obj, "granularity", granv) < 0) {
         MBJS_FreeValue(ctx, obj);
         return MBJS_EXCEPTION;
     }
@@ -76564,8 +81943,7 @@ static MBJSValue intl_seg_supported_locales_of(MBJSContext *ctx,
                                                int argc, MBJSValueConst *argv)
 {
     (void)this_val;
-    return intl_filter_supported_locales(ctx,
-        argc > 0 ? argv[0] : MBJS_UNDEFINED, intl_dn_lang_supported);
+    return intl_supported_locales_of(ctx, argc, argv);
 }
 
 static MBJSValue intl_segments_containing(MBJSContext *ctx,
@@ -76835,6 +82213,7 @@ static int mbjs_register_class_once(MBJSRuntime *rt, MBJSClassID *pid,
     return 0;
 }
 
+
 static int intl_install(MBJSContext *ctx)
 {
     MBJSRuntime *rt = ctx->rt;
@@ -76900,6 +82279,12 @@ static int intl_install(MBJSContext *ctx)
     intl_obj = MBJS_NewObject(ctx);
     if (MBJS_IsException(intl_obj))
         return -1;
+    if (MBJS_DefinePropertyValue(ctx, intl_obj, MBJS_ATOM_Symbol_toStringTag,
+                                 MBJS_NewString(ctx, "Intl"),
+                                 MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, intl_obj);
+        return -1;
+    }
     {
         MBJSValue f = MBJS_NewCFunction(ctx, intl_get_canonical_locales,
                                        "getCanonicalLocales", 1);
@@ -76968,7 +82353,7 @@ static int intl_install(MBJSContext *ctx)
     }
     ctor = MBJS_NewCConstructor(ctx, intl_numberformat_class_id, "NumberFormat",
                                 intl_numberformat_ctor, 0, MBJS_CFUNC_constructor_or_func,
-                                0, MBJS_UNDEFINED,
+                                77, MBJS_UNDEFINED,
                                 intl_numberformat_funcs,
                                 countof(intl_numberformat_funcs),
                                 intl_numberformat_proto_funcs,
@@ -77004,7 +82389,7 @@ static int intl_install(MBJSContext *ctx)
     }
     ctor = MBJS_NewCConstructor(ctx, intl_collator_class_id, "Collator",
                                 intl_collator_ctor, 0, MBJS_CFUNC_constructor_or_func,
-                                0, MBJS_UNDEFINED,
+                                77, MBJS_UNDEFINED,
                                 intl_collator_funcs,
                                 countof(intl_collator_funcs),
                                 intl_collator_proto_funcs,
@@ -77941,6 +83326,10 @@ static MBJSValue temporal_get_round_options(MBJSContext *ctx, MBJSValueConst v,
 {
     MBJSValue obj;
 
+    if (MBJS_IsUndefined(v)) {
+        MBJS_ThrowTypeError(ctx, "options is required");
+        return MBJS_EXCEPTION;
+    }
     if (!MBJS_IsString(v))
         return temporal_get_options(ctx, v);
     obj = MBJS_NewObjectProto(ctx, MBJS_NULL);
@@ -78102,11 +83491,14 @@ static int temporal_get_fractional_digits(MBJSContext *ctx, MBJSValueConst optio
     MBJS_FreeValue(ctx, v);
     if (MBJS_IsException(s))
         return -1;
-    str = MBJS_ToCString(ctx, s);
-    MBJS_FreeValue(ctx, s);
-    if (!str)
-        return -1;
-    ok = strcmp(str, "auto") == 0;
+    {
+        size_t slen;
+        str = MBJS_ToCStringLen(ctx, &slen, s);
+        MBJS_FreeValue(ctx, s);
+        if (!str)
+            return -1;
+        ok = slen == 4 && strcmp(str, "auto") == 0;
+    }
     MBJS_FreeCString(ctx, str);
     if (!ok) {
         MBJS_ThrowRangeError(ctx, "fractionalSecondDigits must be 'auto' or 0 through 9");
@@ -78143,12 +83535,26 @@ static int temporal_validate_duration(MBJSContext *ctx, TemporalDurationFields *
         MBJS_ThrowRangeError(ctx, "years, months, and weeks must be < 2^32");
         return -1;
     }
-    total_sec = f->v[TD_DAYS] * 86400 + f->v[TD_HOURS] * 3600 +
-        f->v[TD_MINUTES] * 60 + f->v[TD_SECONDS] +
-        f->v[TD_MS] / 1e3 + f->v[TD_US] / 1e6 + f->v[TD_NS] / 1e9;
-    if (!(fabs(total_sec) <= 9007199254740991.0)) {
-        MBJS_ThrowRangeError(ctx, "total of duration time units out of range");
-        return -1;
+    {
+        /* IsValidDuration: |total ns| <= (2^53-1) seconds + 999999999 ns.
+           Long double keeps the integer seconds exact at the boundary. */
+        long double sec_int = (long double)f->v[TD_DAYS] * 86400.0L +
+            (long double)f->v[TD_HOURS] * 3600.0L +
+            (long double)f->v[TD_MINUTES] * 60.0L +
+            (long double)f->v[TD_SECONDS];
+        long double frac_ns = (long double)f->v[TD_MS] * 1000000.0L +
+            (long double)f->v[TD_US] * 1000.0L + (long double)f->v[TD_NS];
+        long double carry = truncl(frac_ns / 1000000000.0L);
+        long double rem = frac_ns - carry * 1000000000.0L;
+        sec_int += carry;
+        (void)total_sec;
+        if (!(fabsl(sec_int) < 9007199254740992.0L) ||
+            (fabsl(sec_int) == 9007199254740991.0L &&
+             fabsl(rem) > 999999999.0L)) {
+            MBJS_ThrowRangeError(ctx,
+                "total of duration time units out of range");
+            return -1;
+        }
     }
     return 0;
 }
@@ -79294,6 +84700,7 @@ static MBJSValue temporal_duration_new(MBJSContext *ctx, const double *fields)
         return MBJS_ThrowOutOfMemory(ctx);
     }
     memcpy(d->v, fields, sizeof(d->v));
+    { int i; for (i = 0; i < 10; i++) if (d->v[i] == 0) d->v[i] = 0; }
     if (MBJS_SetOpaque(obj, d)) {
         mbjs_free_rt(ctx->rt, d);
         MBJS_FreeValue(ctx, obj);
@@ -79501,16 +84908,21 @@ static void temporal_duration_balance_time(int64_t sec, int64_t ns, int largest,
         out[TD_US] = (double)((ans / 1000) % 1000);
         out[TD_NS] = (double)(ans % 1000);
     } else {
-        double total = (double)asec * 1e9 + (double)ans;
+        /* Exact total in long double; each field is the float64 rounding
+           of the exact truncated quotient, remainder stays exact. */
+        long double total = (long double)asec * 1000000000.0L +
+                            (long double)ans;
         if (largest == TD_MS) {
-            out[TD_MS] = trunc(total / 1e6);
-            total -= out[TD_MS] * 1e6;
+            long double q = truncl(total / 1000000.0L);
+            out[TD_MS] = (double)q;
+            total -= q * 1000000.0L;
         }
         if (largest <= TD_US) {
-            out[TD_US] = trunc(total / 1e3);
-            total -= out[TD_US] * 1e3;
+            long double q = truncl(total / 1000.0L);
+            out[TD_US] = (double)q;
+            total -= q * 1000.0L;
         }
-        out[TD_NS] = total;
+        out[TD_NS] = (double)total;
     }
     if (sign < 0) {
         for (i = 0; i < 10; i++)
@@ -79538,12 +84950,19 @@ static void temporal_duration_format(const TemporalDurationFields *f,
                                      int precision, char *buf, size_t bufsize)
 {
     char frac[10];
-    int64_t secs = temporal_duration_abs_field(f, TD_SECONDS);
-    int64_t frac_ns = temporal_duration_abs_field(f, TD_MS) * 1000000 +
-                      temporal_duration_abs_field(f, TD_US) * 1000 +
-                      temporal_duration_abs_field(f, TD_NS);
+    long double secs_ld = fabsl((long double)f->v[TD_SECONDS]);
+    long double frac_ld = fabsl((long double)f->v[TD_MS]) * 1000000.0L +
+                          fabsl((long double)f->v[TD_US]) * 1000.0L +
+                          fabsl((long double)f->v[TD_NS]);
+    int64_t frac_ns;
     int sign = temporal_duration_sign(f);
     int nd, n;
+    int secs_nonzero;
+
+    secs_ld += truncl(frac_ld / 1000000000.0L);
+    frac_ns = (int64_t)(frac_ld -
+                        truncl(frac_ld / 1000000000.0L) * 1000000000.0L);
+    secs_nonzero = secs_ld != 0;
 
     snprintf(frac, sizeof(frac), "%09lld", (long long)frac_ns);
     if (precision == 0) {
@@ -79569,7 +84988,8 @@ static void temporal_duration_format(const TemporalDurationFields *f,
         n += snprintf(buf + n, bufsize - n, "%lldD",
                       (long long)temporal_duration_abs_field(f, TD_DAYS));
     if (temporal_duration_abs_field(f, TD_HOURS) ||
-        temporal_duration_abs_field(f, TD_MINUTES) || secs || frac_ns || sign == 0) {
+        temporal_duration_abs_field(f, TD_MINUTES) || secs_nonzero ||
+        frac_ns || sign == 0) {
         n += snprintf(buf + n, bufsize - n, "T");
         if (temporal_duration_abs_field(f, TD_HOURS))
             n += snprintf(buf + n, bufsize - n, "%lldH",
@@ -79577,13 +84997,13 @@ static void temporal_duration_format(const TemporalDurationFields *f,
         if (temporal_duration_abs_field(f, TD_MINUTES))
             n += snprintf(buf + n, bufsize - n, "%lldM",
                           (long long)temporal_duration_abs_field(f, TD_MINUTES));
-        if (secs || frac_ns || precision != -2 ||
+        if (secs_nonzero || frac_ns || precision != -2 ||
             (!temporal_duration_abs_field(f, TD_HOURS) &&
              !temporal_duration_abs_field(f, TD_MINUTES))) {
             if (nd > 0)
-                n += snprintf(buf + n, bufsize - n, "%lld.%.*sS", (long long)secs, nd, frac);
+                n += snprintf(buf + n, bufsize - n, "%.0Lf.%.*sS", secs_ld, nd, frac);
             else
-                n += snprintf(buf + n, bufsize - n, "%lldS", (long long)secs);
+                n += snprintf(buf + n, bufsize - n, "%.0LfS", secs_ld);
         }
     }
     (void)n;
@@ -81034,8 +86454,41 @@ static const char *temporal_skip_annotations(MBJSContext *ctx, const char *p)
             len--;
         }
         if (memchr(k, '=', len) == NULL) {
+            /* time zone annotation: UTC offset or IANA name grammar
+               (components start with a letter; [?] and [Bad/IANA/00]
+               are malformed even where the zone is ignored) */
+            int j = 0;
             if (seen_tz || seen_kv)
                 goto invalid;
+            if (len > 0 && (k[0] == '+' || k[0] == '-')) {
+                for (j = 1; j < len; j++)
+                    if (!((k[j] >= '0' && k[j] <= '9') || k[j] == ':' ||
+                          k[j] == '.'))
+                        goto invalid;
+            } else {
+                int comp_start = 1;
+                for (j = 0; j < len; j++) {
+                    char ch = k[j];
+                    if (ch == '/') {
+                        if (comp_start)
+                            goto invalid;
+                        comp_start = 1;
+                    } else if (comp_start) {
+                        if (!((ch >= 'A' && ch <= 'Z') ||
+                              (ch >= 'a' && ch <= 'z')))
+                            goto invalid;
+                        comp_start = 0;
+                    } else if (!((ch >= 'A' && ch <= 'Z') ||
+                                 (ch >= 'a' && ch <= 'z') ||
+                                 (ch >= '0' && ch <= '9') ||
+                                 ch == '.' || ch == '_' || ch == '+' ||
+                                 ch == '-')) {
+                        goto invalid;
+                    }
+                }
+                if (comp_start)
+                    goto invalid;
+            }
             seen_tz = 1;
         } else {
             for (i = 0; i < len && k[i] != '='; i++) {
@@ -81233,8 +86686,14 @@ static int temporal_plaintime_from_value(MBJSContext *ctx, MBJSValueConst v,
         MBJS_FreeCString(ctx, str);
         return ret;
     }
-    if (MBJS_IsObject(v))
+    if (MBJS_IsObject(v)) {
+        int64_t *slot = MBJS_GetOpaque(v, temporal_plaintime_class_id);
+        if (slot) {
+            memcpy(out, slot, 6 * sizeof(*out));
+            return 0;
+        }
         return temporal_plaintime_record(ctx, v, NULL, out, overflow, true);
+    }
     MBJS_ThrowTypeError(ctx, "invalid value for Temporal.PlainTime");
     return -1;
 }
@@ -81384,7 +86843,7 @@ static MBJSValue temporal_plaintime_until_since(MBJSContext *ctx, MBJSValueConst
         return MBJS_ThrowRangeError(ctx, "invalid largestUnit for Temporal.PlainTime");
     if (smallest != -1 && smallest < TD_HOURS)
         return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for Temporal.PlainTime");
-    if (smallest != -1 && temporal_validate_increment(ctx, smallest, inc))
+    if (temporal_validate_increment(ctx, smallest == -1 ? TD_NS : smallest, inc))
         return MBJS_EXCEPTION;
     temporal_plaintime_sec_ns(cur, &sec, &ns);
     temporal_plaintime_sec_ns(other, &sec2, &ns2);
@@ -81395,13 +86854,11 @@ static MBJSValue temporal_plaintime_until_since(MBJSContext *ctx, MBJSValueConst
         dsec = -dsec;
         dns = -dns;
         temporal_normalize(&dsec, &dns);
-        mode = temporal_negate_mode(mode);
     }
-    inc_ns = smallest != -1 ? (int64_t)(temporal_unit_ns(smallest) * (double)inc) : 1;
+    inc_ns = (int64_t)(temporal_unit_ns(smallest == -1 ? TD_NS : smallest) *
+                       (double)inc);
     temporal_round_parts(&dsec, &dns, inc_ns, mode);
     chosen = largest == -2 ? TD_HOURS : largest;
-    if (smallest != -1 && smallest > chosen)
-        chosen = smallest;
     temporal_duration_balance_time(dsec, dns, chosen, out);
     return temporal_duration_new(ctx, out);
 }
@@ -81570,17 +87027,14 @@ static MBJSValue temporal_plaintime_to_string(MBJSContext *ctx, MBJSValueConst t
     if (MBJS_IsException(options))
         return options;
     if (temporal_get_fractional_digits(ctx, options, &fsd) ||
-        temporal_get_unit_option(ctx, options, "smallestUnit", false, &unit) ||
-        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_TRUNC, &mode)) {
+        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_TRUNC, &mode) ||
+        temporal_get_unit_option(ctx, options, "smallestUnit", false, &unit)) {
         MBJS_FreeValue(ctx, options);
         return MBJS_EXCEPTION;
     }
     MBJS_FreeValue(ctx, options);
     if (unit != -1 && unit < TD_MINUTES)
         return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for Temporal.PlainTime");
-    if (unit == TD_MINUTES && fsd != -2)
-        return MBJS_ThrowRangeError(ctx,
-            "smallestUnit minute cannot be combined with fractionalSecondDigits");
     if (unit == TD_MINUTES)
         precision = -3;
     else if (unit == TD_SECONDS)
@@ -82180,7 +87634,13 @@ static MBJSValue temporal_plaindate_from_value(MBJSContext *ctx, MBJSValueConst 
         return MBJS_UNDEFINED;
     }
     if (MBJS_IsObject(v)) {
+        TemporalPlainDateValue *slot =
+            MBJS_GetOpaque(v, temporal_plaindate_class_id);
         int64_t y, m, d;
+        if (slot) {
+            *pdays = slot->days;
+            return MBJS_UNDEFINED;
+        }
         if (temporal_resolve_date_fields(ctx, v, overflow, NULL, false, &y, &m, &d))
             return MBJS_EXCEPTION;
         if (temporal_date_days_from_fields(ctx, y, m, d, pdays))
@@ -82534,7 +87994,9 @@ static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
         return MBJS_ThrowRangeError(ctx, "smallestUnit must be smaller than largestUnit");
     if (largest == -2)
         largest = smallest != -1 && smallest < TD_DAYS ? smallest : TD_DAYS;
-    if (smallest != -1 && temporal_validate_increment(ctx, (int)smallest, inc))
+    if (smallest == -1)
+        smallest = TD_DAYS;
+    if (temporal_validate_increment(ctx, (int)smallest, inc))
         return MBJS_EXCEPTION;
     temporal_date_fields_from_days(d->days, &ay, &am, &ad);
     temporal_date_fields_from_days(other_days, &by, &bm, &bd);
@@ -82543,7 +88005,6 @@ static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
         t = ay; ay = by; by = t;
         t = am; am = bm; bm = t;
         t = ad; ad = bd; bd = t;
-        mode = temporal_negate_rounding_mode((int)mode);
     }
     {
         int64_t a_days = d->days, b_days = other_days;
@@ -82599,27 +88060,85 @@ static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
             days %= 7;
         }
         if (smallest != -1) {
-            int64_t unit_days = smallest == TD_WEEKS ? 7 :
-                               smallest == TD_DAYS ? 1 : 0;
-            if (unit_days > 0) {
-                int64_t inc_days = unit_days * inc;
-                if (years == 0 && months == 0) {
-                    int64_t total = weeks * 7 + days;
-                    total = temporal_round_scalar(total, inc_days, (int)mode);
-                    weeks = total / 7;
-                    days = total % 7;
-                } else {
-                    days = temporal_round_scalar(days, inc_days, (int)mode);
-                }
-            } else if (smallest == TD_MONTHS || smallest == TD_YEARS) {
+            /* Round the positive magnitude; dir carries the sign, so a
+               negative result needs the negated rounding mode. The
+               fraction is measured against the actual span of one
+               smallest unit from the truncated intermediate date
+               (spec RoundDuration), not by rounding the truncated
+               component alone. */
+            int eff_mode = dir < 0 ?
+                temporal_negate_rounding_mode((int)mode) : (int)mode;
+            if (smallest == TD_YEARS || smallest == TD_MONTHS) {
                 int64_t total_months = years * 12 + months;
-                int64_t inc_months = smallest == TD_YEARS ? 12 * inc : inc;
-                total_months = temporal_round_scalar(total_months, inc_months, (int)mode);
-                if (largest == TD_YEARS) {
-                    years = total_months / 12;
-                    months = total_months % 12;
+                int64_t base = smallest == TD_YEARS ? years : total_months;
+                int64_t inter_m = smallest == TD_YEARS ? years * 12
+                                                       : total_months;
+                int64_t step_m = smallest == TD_YEARS ? 12 : 1;
+                int64_t iy = ay, im, iday, inter_days, ny = ay, nm, next_days;
+                double q = 0, rounded;
+                im = temporal_balance_year_month(&iy, am + inter_m);
+                iday = ad;
+                if (iday > temporal_days_in_month((int)iy, (int)im))
+                    iday = temporal_days_in_month((int)iy, (int)im);
+                if (temporal_date_days_from_fields(ctx, iy, im, iday,
+                                                   &inter_days))
+                    return MBJS_EXCEPTION;
+                nm = temporal_balance_year_month(&ny, am + inter_m + step_m);
+                iday = ad;
+                if (iday > temporal_days_in_month((int)ny, (int)nm))
+                    iday = temporal_days_in_month((int)ny, (int)nm);
+                if (temporal_date_days_from_fields(ctx, ny, nm, iday,
+                                                   &next_days))
+                    return MBJS_EXCEPTION;
+                if (next_days > inter_days)
+                    q = (double)(b_days - inter_days) /
+                        (double)(next_days - inter_days);
+                rounded = temporal_round_number((double)base + q,
+                                                (double)inc, eff_mode);
+                if (smallest == TD_YEARS) {
+                    years = (int64_t)rounded;
+                    months = 0;
+                } else if (largest == TD_YEARS) {
+                    years = (int64_t)rounded / 12;
+                    months = (int64_t)rounded % 12;
                 } else {
-                    months = total_months;
+                    years = 0;
+                    months = (int64_t)rounded;
+                }
+                weeks = 0;
+                days = 0;
+            } else if (smallest == TD_WEEKS) {
+                double rounded;
+                if (largest == TD_WEEKS) {
+                    rounded = temporal_round_number(
+                        (double)(b_days - a_days) / 7.0, (double)inc,
+                        eff_mode);
+                    weeks = (int64_t)rounded;
+                } else {
+                    /* intermediate = a + years/months + weeks */
+                    int64_t iy = ay, im, iday, inter_days;
+                    im = temporal_balance_year_month(&iy,
+                                                     am + years * 12 + months);
+                    iday = ad;
+                    if (iday > temporal_days_in_month((int)iy, (int)im))
+                        iday = temporal_days_in_month((int)iy, (int)im);
+                    if (temporal_date_days_from_fields(ctx, iy, im, iday,
+                                                       &inter_days))
+                        return MBJS_EXCEPTION;
+                    inter_days += weeks * 7;
+                    rounded = temporal_round_number(
+                        (double)weeks +
+                            (double)(b_days - inter_days) / 7.0,
+                        (double)inc, eff_mode);
+                    weeks = (int64_t)rounded;
+                }
+                days = 0;
+            } else { /* TD_DAYS: remainder is exact, round to increment */
+                days = (int64_t)temporal_round_number((double)days,
+                                                      (double)inc, eff_mode);
+                if (largest == TD_WEEKS) {
+                    weeks += days / 7;
+                    days %= 7;
                 }
             }
         }
@@ -83127,7 +88646,15 @@ static MBJSValue temporal_plaindatetime_from_value(MBJSContext *ctx,
         return MBJS_UNDEFINED;
     }
     if (MBJS_IsObject(v)) {
+        TemporalPlainDateTimeValue *slot =
+            MBJS_GetOpaque(v, temporal_plaindatetime_class_id);
         int64_t y, m, d, tf[6];
+        if (slot) {
+            *pdays = slot->days;
+            *psec = slot->sec;
+            *pns = slot->ns;
+            return MBJS_UNDEFINED;
+        }
         if (temporal_resolve_date_fields(ctx, v, overflow, NULL, false, &y, &m, &d))
             return MBJS_EXCEPTION;
         if (temporal_resolve_time_fields(ctx, v, overflow, NULL, tf))
@@ -83191,24 +88718,34 @@ static int temporal_date_diff_parts(MBJSContext *ctx, int64_t a_days,
     if (largest == TD_DAYS || largest == TD_WEEKS) {
         days = b_days - a_days;
     } else {
-        int64_t cy, cm, cdays;
+        int64_t cy, cm, cdays, cd;
         years = by - ay;
         months = bm - am;
-        cy = ay + years;
-        cm = temporal_balance_year_month(&cy, am + months);
-        if (temporal_date_days_from_fields(ctx, cy, cm, ad, &cdays))
+        cy = ay;
+        cm = temporal_balance_year_month(&cy, am + years * 12 + months);
+        cd = ad;
+        if (cd > temporal_days_in_month((int)cy, (int)cm))
+            cd = temporal_days_in_month((int)cy, (int)cm);
+        if (temporal_date_days_from_fields(ctx, cy, cm, cd, &cdays))
             return -1;
         if (cdays > b_days) {
             months--;
-            cy = ay + years;
-            cm = temporal_balance_year_month(&cy, am + months);
-            if (temporal_date_days_from_fields(ctx, cy, cm, ad, &cdays))
+            cy = ay;
+            cm = temporal_balance_year_month(&cy, am + years * 12 + months);
+            cd = ad;
+            if (cd > temporal_days_in_month((int)cy, (int)cm))
+                cd = temporal_days_in_month((int)cy, (int)cm);
+            if (temporal_date_days_from_fields(ctx, cy, cm, cd, &cdays))
                 return -1;
         }
         days = b_days - cdays;
         if (months < 0) {
             years--;
             months += 12;
+        }
+        if (largest == TD_MONTHS) {
+            months += years * 12;
+            years = 0;
         }
     }
     if (largest == TD_WEEKS) {
@@ -83491,7 +89028,8 @@ static MBJSValue temporal_plaindatetime_subtract(MBJSContext *ctx,
 
 static MBJSValue temporal_plaindatetime_until_since(MBJSContext *ctx,
                                                     MBJSValueConst this_val,
-                                                    int argc, MBJSValueConst *argv,
+                                                    int argc,
+                                                    MBJSValueConst *argv,
                                                     bool since)
 {
     TemporalPlainDateTimeValue *t = temporal_plaindatetime_opaque(ctx, this_val);
@@ -83538,152 +89076,177 @@ static MBJSValue temporal_plaindatetime_until_since(MBJSContext *ctx,
         return MBJS_ThrowRangeError(ctx, "smallestUnit must be smaller than largestUnit");
     if (largest == -2)
         largest = smallest != -1 && smallest < TD_DAYS ? smallest : TD_DAYS;
-    if (smallest != -1 && temporal_validate_increment(ctx, (int)smallest, inc))
+    if (smallest == -1)
+        smallest = TD_NS;
+    if (temporal_validate_increment(ctx, (int)smallest, inc))
         return MBJS_EXCEPTION;
     {
-        int64_t a_days = t->days, a_sec = t->sec;
-        int32_t a_ns = t->ns;
+        /* Work on the positive magnitude from the earlier to the later
+           date-time; sign is applied at the end (with the rounding mode
+           negated for a negative result). */
+        int64_t s_days = t->days, s_sec = t->sec, e_days = b_days, e_sec = b_sec;
+        int32_t s_ns = t->ns, e_ns = b_ns;
+        int sign = 1, eff_mode;
+        int64_t time_ns, edays;
+        double out[10];
+        int i;
 
         if (since) {
-            int64_t ts = a_days;
-            a_days = b_days;
-            b_days = ts;
-            ts = a_sec;
-            a_sec = b_sec;
-            b_sec = ts;
-            {
-                int32_t tn = a_ns;
-                a_ns = b_ns;
-                b_ns = tn;
-            }
-            mode = temporal_negate_rounding_mode((int)mode);
+            int64_t ts = s_days; s_days = e_days; e_days = ts;
+            ts = s_sec; s_sec = e_sec; e_sec = ts;
+            { int32_t tn = s_ns; s_ns = e_ns; e_ns = tn; }
         }
-        {
-            int64_t time_ns = (b_sec - a_sec) * TEMPORAL_NS_PER_SEC + (b_ns - a_ns);
-            int64_t bdays = b_days;
-
-            while (time_ns < 0) {
+        if (e_days < s_days ||
+            (e_days == s_days && (e_sec < s_sec ||
+             (e_sec == s_sec && e_ns < s_ns)))) {
+            int64_t ts = s_days; s_days = e_days; e_days = ts;
+            ts = s_sec; s_sec = e_sec; e_sec = ts;
+            { int32_t tn = s_ns; s_ns = e_ns; e_ns = tn; }
+            sign = -1;
+        }
+        eff_mode = sign < 0 ? temporal_negate_rounding_mode((int)mode)
+                            : (int)mode;
+        for (i = 0; i < 10; i++)
+            out[i] = 0;
+        if (largest >= TD_HOURS) {
+            int64_t total_sec = (e_days - s_days) * TEMPORAL_DAY_SEC +
+                                (e_sec - s_sec);
+            int64_t total_ns = (int64_t)e_ns - s_ns;
+            int64_t carry = temporal_floor_div(total_ns, TEMPORAL_NS_PER_SEC);
+            total_sec += carry;
+            total_ns -= carry * TEMPORAL_NS_PER_SEC;
+            if (smallest != -1) {
+                int64_t inc_ns = (int64_t)temporal_unit_ns(smallest) * inc;
+                temporal_round_parts(&total_sec, &total_ns, inc_ns, eff_mode);
+            }
+            temporal_duration_balance_time(total_sec, total_ns,
+                                           (int)largest, out);
+        } else {
+            int64_t say, sam, sad;
+            time_ns = (e_sec - s_sec) * TEMPORAL_NS_PER_SEC + (e_ns - s_ns);
+            edays = e_days;
+            if (time_ns < 0) {
                 time_ns += TEMPORAL_NS_PER_DAY;
-                bdays--;
+                edays--;
             }
-            while (time_ns >= TEMPORAL_NS_PER_DAY) {
-                time_ns -= TEMPORAL_NS_PER_DAY;
-                bdays++;
-            }
-            if (largest >= TD_HOURS) {
-                int64_t total_sec = (bdays - a_days) * TEMPORAL_DAY_SEC +
-                                    time_ns / TEMPORAL_NS_PER_SEC;
-                int64_t total_ns = time_ns % TEMPORAL_NS_PER_SEC;
-                if (smallest != -1) {
-                    int64_t inc_ns = (int64_t)temporal_unit_ns(smallest) * inc;
-                    temporal_round_parts(&total_sec, &total_ns, inc_ns, (int)mode);
-                }
-                {
-                    int64_t h = total_sec / 3600;
-                    int64_t mi = total_sec % 3600 / 60;
-                    int64_t se = total_sec % 60;
-                    int64_t ms = total_ns / 1000000;
-                    int64_t us = total_ns % 1000000 / 1000;
-                    int64_t ns2 = total_ns % 1000;
-                    if (largest == TD_MINUTES) {
-                        mi += h * 60;
-                        h = 0;
-                    } else if (largest == TD_SECONDS) {
-                        se += (h * 60 + mi) * 60;
-                        h = 0;
-                        mi = 0;
-                    } else if (largest == TD_MS) {
-                        ms += se * 1000 + ((h * 60 + mi) * 60) * 1000;
-                        h = 0;
-                        mi = 0;
-                        se = 0;
-                    } else if (largest == TD_US) {
-                        us += ms * 1000 + (se + (h * 60 + mi) * 60) * 1000000;
-                        h = 0;
-                        mi = 0;
-                        se = 0;
-                        ms = 0;
-                    } else if (largest == TD_NS) {
-                        ns2 += us * 1000 + ms * 1000000 +
-                               (se + (h * 60 + mi) * 60) * TEMPORAL_NS_PER_SEC;
-                        h = 0;
-                        mi = 0;
-                        se = 0;
-                        ms = 0;
-                        us = 0;
-                    }
-                    {
-                        double out[10];
-                        int i;
-                        for (i = 0; i < 10; i++)
-                            out[i] = 0;
-                        out[TD_HOURS] = (double)h;
-                        out[TD_MINUTES] = (double)mi;
-                        out[TD_SECONDS] = (double)se;
-                        out[TD_MS] = (double)ms;
-                        out[TD_US] = (double)us;
-                        out[TD_NS] = (double)ns2;
-                        return temporal_duration_new(ctx, out);
-                    }
-                }
-            }
+            temporal_date_fields_from_days(s_days, &say, &sam, &sad);
             if (smallest != -1 && smallest >= TD_HOURS) {
                 int64_t inc_ns = (int64_t)temporal_unit_ns(smallest) * inc;
                 int64_t round_sec = time_ns / TEMPORAL_NS_PER_SEC;
                 int64_t round_ns = time_ns % TEMPORAL_NS_PER_SEC;
-                temporal_round_parts(&round_sec, &round_ns, inc_ns, (int)mode);
+                temporal_round_parts(&round_sec, &round_ns, inc_ns, eff_mode);
                 time_ns = round_sec * TEMPORAL_NS_PER_SEC + round_ns;
                 if (time_ns >= TEMPORAL_NS_PER_DAY) {
                     time_ns -= TEMPORAL_NS_PER_DAY;
-                    bdays++;
+                    edays++;
                 }
-            }
-            if (temporal_date_diff_parts(ctx, a_days, bdays, largest, &y, &mo,
-                                         &w, &d))
-                return MBJS_EXCEPTION;
-            if (smallest != -1 && smallest <= TD_DAYS) {
-                int64_t unit_days = smallest == TD_WEEKS ? 7 :
-                                    smallest == TD_DAYS ? 1 : 0;
-                if (unit_days > 0 && y == 0 && mo == 0) {
-                    int64_t total = w * 7 + d;
-                    total = temporal_round_scalar(total, unit_days * inc,
-                                                  (int)mode);
-                    w = total / 7;
-                    d = total % 7;
-                    if (largest == TD_DAYS) {
-                        d = w * 7 + d;
-                        w = 0;
+                if (temporal_date_diff_parts(ctx, s_days, edays, largest,
+                                             &y, &mo, &w, &d))
+                    return MBJS_EXCEPTION;
+            } else {
+                if (temporal_date_diff_parts(ctx, s_days, edays, largest,
+                                             &y, &mo, &w, &d))
+                    return MBJS_EXCEPTION;
+                if (smallest != -1) {
+                    /* smallest is a date unit: fraction includes the
+                       time-of-day remainder */
+                    double time_frac = (double)time_ns /
+                                       (double)TEMPORAL_NS_PER_DAY;
+                    double rounded;
+                    if (smallest == TD_YEARS || smallest == TD_MONTHS) {
+                        int64_t total_months = y * 12 + mo;
+                        int64_t base = smallest == TD_YEARS ? y : total_months;
+                        int64_t inter_m = smallest == TD_YEARS ? y * 12
+                                                               : total_months;
+                        int64_t step_m = smallest == TD_YEARS ? 12 : 1;
+                        int64_t iy = say, im, iday, inter_days;
+                        int64_t ny = say, nm, next_days;
+                        double q = 0;
+                        im = temporal_balance_year_month(&iy, sam + inter_m);
+                        iday = sad;
+                        if (iday > temporal_days_in_month((int)iy, (int)im))
+                            iday = temporal_days_in_month((int)iy, (int)im);
+                        if (temporal_date_days_from_fields(ctx, iy, im, iday,
+                                                           &inter_days))
+                            return MBJS_EXCEPTION;
+                        nm = temporal_balance_year_month(&ny,
+                                                         sam + inter_m + step_m);
+                        iday = sad;
+                        if (iday > temporal_days_in_month((int)ny, (int)nm))
+                            iday = temporal_days_in_month((int)ny, (int)nm);
+                        if (temporal_date_days_from_fields(ctx, ny, nm, iday,
+                                                           &next_days))
+                            return MBJS_EXCEPTION;
+                        if (next_days > inter_days)
+                            q = ((double)(edays - inter_days) + time_frac) /
+                                (double)(next_days - inter_days);
+                        rounded = temporal_round_number((double)base + q,
+                                                        (double)inc, eff_mode);
+                        if (smallest == TD_YEARS) {
+                            y = (int64_t)rounded; mo = 0;
+                        } else if (largest == TD_YEARS) {
+                            y = (int64_t)rounded / 12;
+                            mo = (int64_t)rounded % 12;
+                        } else {
+                            y = 0; mo = (int64_t)rounded;
+                        }
+                        w = 0; d = 0;
+                    } else if (smallest == TD_WEEKS) {
+                        if (largest == TD_WEEKS) {
+                            rounded = temporal_round_number(
+                                ((double)(edays - s_days) + time_frac) / 7.0,
+                                (double)inc, eff_mode);
+                            w = (int64_t)rounded;
+                        } else {
+                            int64_t iy = say, im, iday, inter_days;
+                            im = temporal_balance_year_month(&iy,
+                                                             sam + y * 12 + mo);
+                            iday = sad;
+                            if (iday > temporal_days_in_month((int)iy, (int)im))
+                                iday = temporal_days_in_month((int)iy, (int)im);
+                            if (temporal_date_days_from_fields(ctx, iy, im,
+                                                               iday,
+                                                               &inter_days))
+                                return MBJS_EXCEPTION;
+                            inter_days += w * 7;
+                            rounded = temporal_round_number(
+                                (double)w +
+                                    ((double)(edays - inter_days) +
+                                     time_frac) / 7.0,
+                                (double)inc, eff_mode);
+                            w = (int64_t)rounded;
+                        }
+                        d = 0;
+                    } else { /* TD_DAYS */
+                        d = (int64_t)temporal_round_number(
+                            (double)d + time_frac, (double)inc, eff_mode);
+                        if (largest == TD_WEEKS) {
+                            w += d / 7;
+                            d %= 7;
+                        }
                     }
-                } else if (unit_days == 0) {
-                    /* ponytail: month/year rounding of the day remainder is
-                       approximate; drop the remainder. */
-                    d = 0;
+                    time_ns = 0;
                 }
             }
-            {
-                int64_t h = time_ns / 3600000000000LL;
-                int64_t mi = time_ns % 3600000000000LL / 60000000000LL;
-                int64_t se = time_ns % 60000000000LL / 1000000000LL;
-                int64_t ms = time_ns % 1000000000LL / 1000000;
-                int64_t us = time_ns % 1000000 / 1000;
-                int64_t ns2 = time_ns % 1000;
-                double out[10];
-                int i;
-                for (i = 0; i < 10; i++)
-                    out[i] = 0;
-                out[TD_YEARS] = (double)y;
-                out[TD_MONTHS] = (double)mo;
-                out[TD_WEEKS] = (double)w;
-                out[TD_DAYS] = (double)d;
-                out[TD_HOURS] = (double)h;
-                out[TD_MINUTES] = (double)mi;
-                out[TD_SECONDS] = (double)se;
-                out[TD_MS] = (double)ms;
-                out[TD_US] = (double)us;
-                out[TD_NS] = (double)ns2;
-                return temporal_duration_new(ctx, out);
-            }
+            out[TD_YEARS] = (double)y;
+            out[TD_MONTHS] = (double)mo;
+            out[TD_WEEKS] = (double)w;
+            out[TD_DAYS] = (double)d;
+            out[TD_HOURS] = (double)(time_ns / 3600000000000LL);
+            out[TD_MINUTES] = (double)(time_ns % 3600000000000LL /
+                                       60000000000LL);
+            out[TD_SECONDS] = (double)(time_ns % 60000000000LL /
+                                       1000000000LL);
+            out[TD_MS] = (double)(time_ns % 1000000000LL / 1000000);
+            out[TD_US] = (double)(time_ns % 1000000 / 1000);
+            out[TD_NS] = (double)(time_ns % 1000);
         }
+        if (sign < 0) {
+            for (i = 0; i < 10; i++)
+                if (out[i] != 0)
+                    out[i] = -out[i];
+        }
+        return temporal_duration_new(ctx, out);
     }
 fail:
     MBJS_FreeValue(ctx, options);
@@ -83740,6 +89303,8 @@ static MBJSValue temporal_plaindatetime_round(MBJSContext *ctx,
         return MBJS_ThrowRangeError(ctx, "smallestUnit is required");
     if (smallest > TD_NS || smallest < TD_DAYS)
         return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for round");
+    if (temporal_validate_increment(ctx, (int)smallest, inc))
+        return MBJS_EXCEPTION;
     sec = t->days * TEMPORAL_DAY_SEC + t->sec;
     ns = t->ns;
     temporal_round_parts(&sec, &ns, (int64_t)temporal_unit_ns(smallest) * inc, mode);
@@ -83805,8 +89370,7 @@ static int temporal_get_fractional_second_digits(MBJSContext *ctx,
                                                  int *pval)
 {
     MBJSValue v;
-    const char *str;
-    int val = -1;
+    int val = -2;
 
     v = MBJS_GetPropertyStr(ctx, options, "fractionalSecondDigits");
     if (MBJS_IsException(v))
@@ -83816,27 +89380,33 @@ static int temporal_get_fractional_second_digits(MBJSContext *ctx,
         *pval = -1;
         return 0;
     }
-    if (MBJS_IsString(v)) {
-        str = MBJS_ToCString(ctx, v);
-        if (!str) {
-            MBJS_FreeValue(ctx, v);
-            return -1;
-        }
-        if (strcmp(str, "auto") == 0)
-            val = -1;
-        else
-            val = -2;
-        MBJS_FreeCString(ctx, str);
-    } else {
+    if (MBJS_IsNumber(v)) {
         double d;
         if (MBJS_ToFloat64(ctx, &d, v)) {
             MBJS_FreeValue(ctx, v);
             return -1;
         }
-        if (isfinite(d) && floor(d) == d && d >= 0 && d <= 9)
+        d = floor(d);
+        if (isfinite(d) && d >= 0 && d <= 9)
             val = (int)d;
-        else
-            val = -2;
+    } else {
+        /* only the string "auto" (after ToString) is accepted */
+        MBJSValue sv = MBJS_ToString(ctx, v);
+        if (MBJS_IsException(sv)) {
+            MBJS_FreeValue(ctx, v);
+            return -1;
+        }
+        {
+            size_t slen;
+            const char *str = MBJS_ToCStringLen(ctx, &slen, sv);
+            if (str && slen == 4 && strcmp(str, "auto") == 0)
+                val = -1;
+            else
+                val = -2;
+            if (str)
+                MBJS_FreeCString(ctx, str);
+        }
+        MBJS_FreeValue(ctx, sv);
     }
     MBJS_FreeValue(ctx, v);
     if (val == -2) {
@@ -83848,13 +89418,15 @@ static int temporal_get_fractional_second_digits(MBJSContext *ctx,
 }
 
 static MBJSValue temporal_plaindatetime_to_string(MBJSContext *ctx,
-                                                   MBJSValueConst this_val,
-                                                   int argc, MBJSValueConst *argv)
+                                                  MBJSValueConst this_val,
+                                                  int argc,
+                                                  MBJSValueConst *argv)
 {
     TemporalPlainDateTimeValue *t = temporal_plaindatetime_opaque(ctx, this_val);
     MBJSValue options;
-    int64_t y, m, dd;
-    int cal, digits;
+    int64_t y, m, dd, days, sec, ns;
+    int cal, digits, mode, smallest, precision;
+    int64_t inc;
     char buf[80];
     char frac[16];
 
@@ -83864,40 +89436,82 @@ static MBJSValue temporal_plaindatetime_to_string(MBJSContext *ctx,
     if (MBJS_IsException(options))
         return options;
     if (temporal_get_calendar_name_option(ctx, options, &cal) ||
-        temporal_get_fractional_second_digits(ctx, options, &digits)) {
+        temporal_get_fractional_second_digits(ctx, options, &digits) ||
+        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_TRUNC, &mode) ||
+        temporal_get_unit_option(ctx, options, "smallestUnit", false,
+                                 &smallest)) {
         MBJS_FreeValue(ctx, options);
         return MBJS_EXCEPTION;
     }
     MBJS_FreeValue(ctx, options);
-    temporal_date_fields_from_days(t->days, &y, &m, &dd);
-    if (digits == -1) {
-        if (t->ns == 0)
+    if (smallest != -1 && smallest < TD_MINUTES)
+        return MBJS_ThrowRangeError(ctx,
+            "invalid smallestUnit for Temporal.PlainDateTime");
+    /* smallestUnit overrides fractionalSecondDigits */
+    if (smallest == TD_MINUTES) {
+        precision = -1;
+        inc = 60000000000LL;
+    } else if (smallest == TD_SECONDS) {
+        precision = 0;
+        inc = TEMPORAL_NS_PER_SEC;
+    } else if (smallest == TD_MS) {
+        precision = 3;
+        inc = 1000000;
+    } else if (smallest == TD_US) {
+        precision = 6;
+        inc = 1000;
+    } else if (smallest == TD_NS) {
+        precision = 9;
+        inc = 1;
+    } else if (digits == -1) {
+        precision = -2;
+        inc = 1;
+    } else {
+        precision = digits;
+        inc = temporal_pow10(9 - digits);
+    }
+    days = t->days;
+    sec = days * TEMPORAL_DAY_SEC + t->sec;
+    ns = t->ns;
+    temporal_round_parts_positive(&sec, &ns, inc, mode);
+    days = temporal_floor_div(sec, TEMPORAL_DAY_SEC);
+    sec -= days * TEMPORAL_DAY_SEC;
+    temporal_date_fields_from_days(days, &y, &m, &dd);
+    if (precision == -2) {
+        if (ns == 0) {
             frac[0] = '\0';
-        else if (t->ns % 1000000 == 0)
-            snprintf(frac, sizeof(frac), ".%03d", (int)(t->ns / 1000000));
-        else if (t->ns % 1000 == 0)
-            snprintf(frac, sizeof(frac), ".%06d", (int)(t->ns / 1000));
-        else
-            snprintf(frac, sizeof(frac), ".%09d", (int)t->ns);
-    } else if (digits == 0) {
+        } else {
+            int fl;
+            snprintf(frac, sizeof(frac), ".%09lld", (long long)ns);
+            fl = (int)strlen(frac);
+            while (fl > 1 && frac[fl - 1] == '0')
+                frac[--fl] = '\0';
+        }
+    } else if (precision <= 0) {
         frac[0] = '\0';
     } else {
-        int64_t div = 1;
-        int i;
-        for (i = digits; i < 9; i++)
-            div *= 10;
-        snprintf(frac, sizeof(frac), ".%0*d", digits, (int)(t->ns / div));
+        snprintf(frac, sizeof(frac), ".%0*lld", precision,
+                 (long long)(ns / temporal_pow10(9 - precision)));
     }
-    if (y >= 0 && y <= 9999) {
+    if (precision == -1) {
+        if (y >= 0 && y <= 9999)
+            snprintf(buf, sizeof(buf), "%04lld-%02lld-%02lldT%02lld:%02lld",
+                     (long long)y, (long long)m, (long long)dd,
+                     (long long)(sec / 3600), (long long)(sec % 3600 / 60));
+        else
+            snprintf(buf, sizeof(buf), "%+07lld-%02lld-%02lldT%02lld:%02lld",
+                     (long long)y, (long long)m, (long long)dd,
+                     (long long)(sec / 3600), (long long)(sec % 3600 / 60));
+    } else if (y >= 0 && y <= 9999) {
         snprintf(buf, sizeof(buf), "%04lld-%02lld-%02lldT%02lld:%02lld:%02lld%s",
                  (long long)y, (long long)m, (long long)dd,
-                 (long long)(t->sec / 3600), (long long)(t->sec % 3600 / 60),
-                 (long long)(t->sec % 60), frac);
+                 (long long)(sec / 3600), (long long)(sec % 3600 / 60),
+                 (long long)(sec % 60), frac);
     } else {
         snprintf(buf, sizeof(buf), "%+07lld-%02lld-%02lldT%02lld:%02lld:%02lld%s",
                  (long long)y, (long long)m, (long long)dd,
-                 (long long)(t->sec / 3600), (long long)(t->sec % 3600 / 60),
-                 (long long)(t->sec % 60), frac);
+                 (long long)(sec / 3600), (long long)(sec % 3600 / 60),
+                 (long long)(sec % 60), frac);
     }
     if (cal == 1)
         strcat(buf, "[u-ca=iso8601]");
@@ -84686,14 +90300,14 @@ static MBJSValue temporal_plainyearmonth_until_since(MBJSContext *ctx,
         return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for Temporal.PlainYearMonth");
     if (smallest != -1 && largest != -2 && smallest < largest)
         return MBJS_ThrowRangeError(ctx, "smallestUnit must be smaller than largestUnit");
-    if (smallest != -1 && temporal_validate_increment(ctx, (int)smallest, inc))
+    if (smallest == -1)
+        smallest = TD_MONTHS;
+    if (temporal_validate_increment(ctx, (int)smallest, inc))
         return MBJS_EXCEPTION;
     total = (by - v->year) * 12 + (bm - v->month);
-    if (since) {
+    if (since)
         total = -total;
-        mode = temporal_negate_rounding_mode((int)mode);
-    }
-    if (smallest != -1) {
+    {
         int64_t inc_m = inc * (smallest == TD_YEARS ? 12 : 1);
         total = temporal_round_scalar(total, inc_m, (int)mode);
     }
@@ -86672,7 +92286,6 @@ static MBJSValue temporal_zdt_until_since(MBJSContext *ctx, MBJSValueConst this_
         TemporalZonedDateTimeValue *tmp = d;
         d = b;
         b = tmp;
-        mode = temporal_negate_rounding_mode(mode);
     }
     t_sec = b->sec;
     t_ns = b->ns;
@@ -86759,7 +92372,7 @@ static MBJSValue temporal_zdt_until_since(MBJSContext *ctx, MBJSValueConst this_
             for (k = 0; k < 10; k++)
                 f0[k] = k < smallest ? b[k] : 0;
             f0[smallest] = qr;
-            if (smallest == TD_MONTHS) {
+            if (smallest == TD_MONTHS && largest == TD_YEARS) {
                 int64_t total = (int64_t)f0[TD_YEARS] * 12 +
                                 (int64_t)f0[TD_MONTHS];
                 f0[TD_YEARS] = (double)(total / 12);
@@ -86843,8 +92456,8 @@ static MBJSValue temporal_zdt_round(MBJSContext *ctx, MBJSValueConst this_val,
             return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
         return temporal_zdt_create(ctx, mid, 0, &d->tz);
     }
-    if (smallest == TD_HOURS && inc > 24)
-        inc = 24;
+    if (temporal_validate_increment(ctx, smallest, inc))
+        return MBJS_EXCEPTION;
     inc = inc * unit_ns[smallest];
     sec = d->sec;
     ns64 = d->ns;
@@ -90053,7 +95666,18 @@ static MBJSValue mbjs_typed_array_join(MBJSContext *ctx, MBJSValueConst this_val
             if (MBJS_IsException(el))
                 goto fail;
             if (toLocaleString) {
-                el = MBJS_ToLocaleStringFree(ctx, el);
+                MBJSValue method = MBJS_GetPropertyStr(ctx, el,
+                                                      "toLocaleString");
+                MBJSValue args[2];
+                if (MBJS_IsException(method)) {
+                    MBJS_FreeValue(ctx, el);
+                    goto fail;
+                }
+                args[0] = argc > 0 ? argv[0] : MBJS_UNDEFINED;
+                args[1] = argc > 1 ? argv[1] : MBJS_UNDEFINED;
+                el = MBJS_CallFree(ctx, method, el, 2, args);
+                if (MBJS_IsException(el))
+                    goto fail;
             }
             if (string_buffer_concat_value_free(b, el))
                 goto fail;
