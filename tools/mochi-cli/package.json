@@ -1,0 +1,8 @@
+{
+  "name": "@mochi/cli",
+  "version": "0.0.5_beta",
+  "description": "Gabungan @mochi x alat: satu entry sekali perintah, ala npx opencode",
+  "bin": { "mochi": "./bin/mochi.js" },
+  "type": "module",
+  "exports": { ".": "./src/index.js" }
+}
