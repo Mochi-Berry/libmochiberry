@@ -1346,6 +1346,9 @@ enum {
     TOK_ELLIPSIS,
     TOK_DOUBLE_QUESTION_MARK,
     TOK_QUESTION_MARK_DOT,
+    TOK_PIPE,        /* |> pipeline operator */
+    TOK_HASH_LBRACE, /* #{ record literal */
+    TOK_HASH_LBRACKET, /* #[ tuple literal */
     TOK_ERROR,
     TOK_PRIVATE_NAME,
     TOK_EOF,
@@ -1640,6 +1643,10 @@ typedef struct MBJSParseState {
     bool is_module; /* parsing a module */
     bool allow_html_comments;
     int ecma_version; /* ECMA-262 edition selected for this parse */
+    /* stage-2 syntax state (ported from monolith mbjs.c) */
+    int pipe_topic;
+    int pipe_topic_used;
+    int pipe_props;
 } MBJSParseState;
 
 typedef struct MBJSOpCode {

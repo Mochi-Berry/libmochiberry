@@ -269,6 +269,7 @@ DEF(using_dispose_async, 3, 0, 1, loc)
 DEF(using_dispose_merge, 1, 2, 1, none)
 DEF(  using_dispose_end, 1, 1, 0, none)
 DEF(        using_check, 2, 1, 2, u8)
+DEF(   record_tuple, 2, 1, 1, u8) /* kind: 0=record #{}, 1=tuple #[]; freeze (+null proto for record) */
 /* must be the last non short and non temporary opcode */
 DEF(            nop, 1, 0, 0, none)
 

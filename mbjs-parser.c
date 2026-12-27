@@ -770,6 +770,12 @@ __exception int next_token(MBJSParseState *s)
         update_token_ident(s);
         break;
     case '#':
+        /* record / tuple literal */
+        if (p[1] == '{' || p[1] == '[') {
+            s->token.val = (p[1] == '{') ? TOK_HASH_LBRACE : TOK_HASH_LBRACKET;
+            p += 2;
+            break;
+        }
         /* private name */
         {
             p++;
@@ -1003,6 +1009,9 @@ __exception int next_token(MBJSParseState *s)
                 p += 2;
                 s->token.val = TOK_LOR;
             }
+        } else if (p[1] == '>') {
+            p += 2;
+            s->token.val = TOK_PIPE;
         } else {
             goto def_token;
         }
@@ -4722,6 +4731,37 @@ __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flags)
         emit_atom(s, MBJS_ATOM_this);
         emit_u16(s, 0);
         break;
+    case '%':
+        /* pipeline topic: piped value already on stack, emit nothing */
+        if (!s->pipe_topic)
+            return mbjs_parse_error(s, "unexpected '%%' (the pipeline topic is only valid in a '|>' right-hand side)");
+        if (s->pipe_topic_used)
+            return mbjs_parse_error(s, "'%%' topic can only be used once per pipeline step");
+        s->pipe_topic_used = 1;
+        s->pipe_topic = 0;
+        if (next_token(s))
+            return -1;
+        break;
+    case TOK_HASH_LBRACE:
+    case TOK_HASH_LBRACKET:
+        {
+            /* record / tuple literal (stage-2 prototype): literal +
+               OP_record_tuple (freeze; null proto for record).
+               BELUM: no Record/Tuple value type, so no structural
+               equality / typeof "record" yet. */
+            bool is_record = (s->token.val == TOK_HASH_LBRACE);
+            s->token.val = is_record ? '{' : '[';
+            if (is_record) {
+                if (mbjs_parse_object_literal(s))
+                    return -1;
+            } else {
+                if (mbjs_parse_array_literal(s))
+                    return -1;
+            }
+            emit_op(s, OP_record_tuple);
+            emit_u8(s, is_record ? 0 : 1);
+        }
+        break;
     case TOK_FALSE:
         if (next_token(s))
             return -1;
@@ -5221,6 +5261,7 @@ __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flags)
                     }
                     emit_op(s, OP_get_field);
                     emit_atom(s, s->token.u.ident.atom);
+                    s->pipe_props++;
                 }
             }
             if (next_token(s))
@@ -5243,6 +5284,7 @@ __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flags)
                 emit_op(s, OP_get_super_value);
             } else {
                 emit_op(s, OP_get_array_el);
+                s->pipe_props++;
             }
         } else {
             break;
@@ -5945,6 +5987,106 @@ __exception int mbjs_parse_assign_expr2(MBJSParseState *s, int parse_flags)
     }
     if (mbjs_parse_cond_expr(s, parse_flags))
         return -1;
+
+    /* pipeline operator |> (proposal-pipeline-operator, Hack style):
+       left-associative, desugared to a call.
+       x |> f      => f(x)
+       x |> f(a)   => f(x, a)
+       x |> o.m    => o.m(x)   (this = o)
+       x |> f(%)   => f(x)     (% topic)
+       x |> %.m(a) => x.m(a)
+       x |> (%+1)  => x + 1 */
+    while (s->token.val == TOK_PIPE) {
+        int arg_count;
+        bool topic_form = false, method_call;
+        if (next_token(s))
+            return -1;
+        if (s->token.val == '%') {
+            topic_form = true;
+        } else if (s->token.val == '(') {
+            /* look ahead for '(%' to support x |> (% + 1) */
+            MBJSParsePos pos;
+            mbjs_parse_get_pos(s, &pos);
+            if (next_token(s))
+                return -1;
+            topic_form = (s->token.val == '%');
+            if (mbjs_parse_seek_token(s, &pos))
+                return -1;
+        }
+        if (topic_form) {
+            s->pipe_topic = 1;
+            s->pipe_topic_used = 0;
+            if (mbjs_parse_cond_expr(s, parse_flags)) {
+                s->pipe_topic = 0;
+                return -1;
+            }
+            s->pipe_topic = 0;
+            if (!s->pipe_topic_used)
+                return mbjs_parse_error(s, "expected '%%' in pipeline right-hand side");
+            continue;
+        }
+        /* parse the pipeline target (callee) without its call parens */
+        s->pipe_props = 0;
+        s->pipe_topic_used = 0;
+        if (mbjs_parse_postfix_expr(s, 0))
+            return -1;
+        {
+            MBJSFunctionDef *fd = s->cur_func;
+            int prev = get_prev_opcode(fd);
+            method_call = (s->pipe_props == 1 &&
+                           (prev == OP_get_field || prev == OP_get_array_el));
+            if (method_call) {
+                /* keep the receiver for the method call: o.m(x) */
+                fd->byte_code.buf[fd->last_opcode_pos] =
+                    (prev == OP_get_field) ? OP_get_field2 : OP_get_array_el2;
+                emit_op(s, OP_rot3l); /* lhs callee -> callee lhs */
+            } else {
+                /* stack: lhs callee -> callee lhs */
+                emit_op(s, OP_swap);
+            }
+        }
+        arg_count = 1;
+        if (s->token.val == '(') {
+            if (next_token(s))
+                return -1;
+            while (s->token.val != ')') {
+                if (arg_count >= 65535)
+                    return mbjs_parse_error(s, "Too many arguments in function call (only %d allowed)", 65535 - 1);
+                if (s->token.val == '%') {
+                    if (s->pipe_topic_used)
+                        return mbjs_parse_error(s, "'%%' topic can only be used once per pipeline step");
+                    s->pipe_topic_used = 1;
+                    if (next_token(s))
+                        return -1;
+                    if (s->token.val != ',' && s->token.val != ')')
+                        return mbjs_parse_error(s, "'%%' topic must be a whole argument expression");
+                    if (arg_count == 2) {
+                        emit_op(s, OP_swap);
+                    } else if (arg_count > 2) {
+                        return mbjs_parse_error(s, "'%%' topic is only supported as the first or second argument");
+                    }
+                    /* '%' refers to the already-counted piped value */
+                } else {
+                    if (mbjs_parse_assign_expr(s))
+                        return -1;
+                    arg_count++;
+                }
+                if (s->token.val == ')')
+                    break;
+                if (mbjs_parse_expect(s, ','))
+                    return -1;
+            }
+            if (next_token(s))
+                return -1;
+        }
+        if (method_call) {
+            emit_op(s, OP_call_method);
+        } else {
+            emit_op(s, OP_call);
+        }
+        emit_u16(s, arg_count);
+    }
+
 
     op = s->token.val;
     if (op == '=' || (op >= TOK_MUL_ASSIGN && op <= TOK_POW_ASSIGN)) {
@@ -13445,6 +13587,9 @@ __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
                         break;
                     }
                     if (op2 == OP_return ||
+                        (op2 == OP_nip_catch &&
+                         scan + opcode_info[op2].size < bc_len &&
+                         bc_buf[scan + opcode_info[op2].size] == OP_return) ||
                         (op2 == OP_goto &&
                          (find_jump_target(s, get_u32(bc_buf + scan + 1),
                                            &op2), op2 == OP_return))) {

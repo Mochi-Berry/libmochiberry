@@ -19403,6 +19403,7 @@ static MBJSValue mbjs_decorator_apply(MBJSContext *ctx, MBJSValue this_val,
 }
 
 /* argv[] is modified if (flags & MBJS_CALL_FLAG_COPY_ARGV) = 0. */
+static MBJSValue mbjs_object_seal(MBJSContext *, MBJSValueConst, int, MBJSValueConst *, int);
 static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                                MBJSValueConst this_obj, MBJSValueConst new_target,
                                int argc, MBJSValueConst *argv, int flags)
@@ -21114,7 +21115,7 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
             {
                 MBJSValue ret;
                 sf->cur_pc = pc;
-                ret = MBJS_Call(ctx, sp[-3], sp[-4], 1, vc(sp - 1));
+                ret = MBJS_Call(ctx, sp[-3], sp[-4], 1, (MBJSValueConst *)(sp - 1));
                 if (MBJS_IsException(ret))
                     goto exception;
                 MBJS_FreeValue(ctx, sp[-1]);
@@ -21143,7 +21144,7 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                                           0, NULL);
                     } else {
                         ret = MBJS_CallFree(ctx, method, sp[-4],
-                                          1, vc(sp - 1));
+                                          1, (MBJSValueConst *)(sp - 1));
                     }
                     if (MBJS_IsException(ret))
                         goto exception;
@@ -22685,6 +22686,25 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
             ret_val = MBJS_UNDEFINED;
             goto done_generator;
 
+        CASE(OP_record_tuple):
+            {
+                /* kind 0=record: null proto + freeze; 1=tuple: freeze.
+                   Prototype only: result is a frozen plain object/array,
+                   BELUM structural equality (needs a value tag). */
+                int kind = pc[0];
+                MBJSValue ret;
+                pc += 1;
+                sf->cur_pc = pc;
+                if (kind == 0 &&
+                    MBJS_SetPrototype(ctx, sp[-1], MBJS_NULL) < 0)
+                    goto exception;
+                ret = mbjs_object_seal(ctx, MBJS_UNDEFINED, 1, (MBJSValueConst *)(sp - 1), 1);
+                if (MBJS_IsException(ret))
+                    goto exception;
+                MBJS_FreeValue(ctx, sp[-1]);
+                sp[-1] = ret;
+            }
+            BREAK;
         CASE(OP_nop):
             BREAK;
         CASE(OP_is_undefined_or_null):
@@ -30017,21 +30037,11 @@ static __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flag
     case TOK_HASH_LBRACE:
     case TOK_HASH_LBRACKET:
         {
-            /* record / tuple literal: desugar to Object.freeze(literal).
-               Limitation: no Record/Tuple value type, so no deep equality
-               and no #-based access; the result is a frozen plain
-               object/array. */
-            MBJSAtom freeze_atom;
+            /* record / tuple literal (stage-2 prototype): literal +
+               OP_record_tuple (freeze; null proto for record).
+               BELUM: no Record/Tuple value type, so no structural
+               equality / typeof "record" yet. */
             bool is_record = (s->token.val == TOK_HASH_LBRACE);
-            freeze_atom = MBJS_NewAtom(s->ctx, "freeze");
-            if (freeze_atom == MBJS_ATOM_NULL)
-                return -1;
-            emit_op(s, OP_scope_get_var);
-            emit_atom(s, MBJS_ATOM_Object);
-            emit_u16(s, s->cur_func->scope_level);
-            emit_op(s, OP_get_field);
-            emit_atom(s, freeze_atom);
-            MBJS_FreeAtom(s->ctx, freeze_atom);
             s->token.val = is_record ? '{' : '[';
             if (is_record) {
                 if (mbjs_parse_object_literal(s))
@@ -30040,8 +30050,8 @@ static __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flag
                 if (mbjs_parse_array_literal(s))
                     return -1;
             }
-            emit_op(s, OP_call);
-            emit_u16(s, 1);
+            emit_op(s, OP_record_tuple);
+            emit_u8(s, is_record ? 0 : 1);
         }
         break;
     case '{':
@@ -42820,7 +42830,7 @@ typedef enum BCTagEnum {
     BC_TAG_SYMBOL,
 } BCTagEnum;
 
-#define BC_VERSION 29
+#define BC_VERSION 30
 
 typedef struct BCWriterState {
     MBJSContext *ctx;

@@ -377,7 +377,7 @@ void mbjs_object_list_end(MBJSContext *ctx, MBJSObjectList *s)
 /* binary object writer & reader */
 
 
-#define BC_VERSION 29
+#define BC_VERSION 30
 
 
 #ifdef ENABLE_DUMPS // MBJS_DUMP_READ_OBJECT

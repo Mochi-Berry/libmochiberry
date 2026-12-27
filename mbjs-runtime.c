@@ -5527,7 +5527,7 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
             {
                 MBJSValue ret;
                 sf->cur_pc = pc;
-                ret = MBJS_Call(ctx, sp[-3], sp[-4], 1, vc(sp - 1));
+                ret = MBJS_Call(ctx, sp[-3], sp[-4], 1, (MBJSValueConst *)(sp - 1));
                 if (MBJS_IsException(ret))
                     goto exception;
                 MBJS_FreeValue(ctx, sp[-1]);
@@ -5556,7 +5556,7 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                                           0, NULL);
                     } else {
                         ret = MBJS_CallFree(ctx, method, sp[-4],
-                                          1, vc(sp - 1));
+                                          1, (MBJSValueConst *)(sp - 1));
                     }
                     if (MBJS_IsException(ret))
                         goto exception;
@@ -6919,6 +6919,25 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
             ret_val = MBJS_UNDEFINED;
             goto done_generator;
 
+        CASE(OP_record_tuple):
+            {
+                /* kind 0=record: null proto + freeze; 1=tuple: freeze.
+                   Prototype only: result is a frozen plain object/array,
+                   BELUM structural equality (needs a value tag). */
+                int kind = pc[0];
+                MBJSValue ret;
+                pc += 1;
+                sf->cur_pc = pc;
+                if (kind == 0 &&
+                    MBJS_SetPrototype(ctx, sp[-1], MBJS_NULL) < 0)
+                    goto exception;
+                ret = mbjs_object_seal(ctx, MBJS_UNDEFINED, 1, (MBJSValueConst *)(sp - 1), 1);
+                if (MBJS_IsException(ret))
+                    goto exception;
+                MBJS_FreeValue(ctx, sp[-1]);
+                sp[-1] = ret;
+            }
+            BREAK;
         CASE(OP_nop):
             BREAK;
         CASE(OP_is_undefined_or_null):
