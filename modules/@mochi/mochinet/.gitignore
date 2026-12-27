@@ -1,0 +1,9 @@
+*.o
+*.obj
+*.tmp
+Thumbs.db
+build/
+node_modules/lib/*.dll
+node_modules/lib/*.so
+node_modules/lib/*.o
+node_modules/lib/*.a

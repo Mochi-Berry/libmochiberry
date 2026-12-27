@@ -1,0 +1,12 @@
+{
+  "name": "@mochi/mochitimers",
+  "version": "0.1.0",
+  "description": "MochiBerry JavaScript module mochitimers",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./node_modules/src/index.js",
+    "./manifest": "./manifest.json"
+  },
+  "license": "MIT",
+  "private": false
+}

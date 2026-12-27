@@ -1,0 +1,12 @@
+{
+  "name": "@mochi/mochiprocess",
+  "version": "0.1.0",
+  "description": "node:process shim: env/argv/arch/hrtime/uptime + globalThis.process",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./node_modules/src/index.js",
+    "./manifest": "./manifest.json"
+  },
+  "license": "MIT",
+  "private": false
+}

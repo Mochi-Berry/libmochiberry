@@ -1,0 +1,18 @@
+{
+  "name": "mochihttps",
+  "version": "0.1.0",
+  "kind": "js-package",
+  "runtime": "mochiberry",
+  "description": "MochiBerry JavaScript module mochihttps",
+  "license": "MIT",
+  "private": false,
+  "lookup": [
+    "mochi_modules",
+    "node_modules"
+  ],
+  "modules": {
+    "mochihttps": "./mochi_modules"
+  },
+  "nodePolyfills": false,
+  "entry": "./node_modules/src/index.js"
+}

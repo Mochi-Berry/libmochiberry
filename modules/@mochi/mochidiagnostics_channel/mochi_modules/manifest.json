@@ -1,0 +1,11 @@
+{
+  "layer": "js_only",
+  "name": "mochidiagnostics_channel",
+  "version": "0.1.0",
+  "entry_point": null,
+  "status": "js-only",
+  "exports": [],
+  "sources": [],
+  "headers": [],
+  "note": "mochidiagnostics_channel ships no native core; this directory keeps the repo shape uniform across the org."
+}

@@ -1,0 +1,12 @@
+{
+  "name": "events",
+  "version": "0.1.0",
+  "description": "node:events-shaped EventEmitter for the SEVM stack",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./node_modules/src/index.js",
+    "./manifest": "./manifest.json"
+  },
+  "license": "MIT",
+  "private": false
+}

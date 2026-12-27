@@ -1,0 +1,6 @@
+{
+  "name": "mochihttps",
+  "version": "0.1.0",
+  "kind": "js_only",
+  "note": "this package ships no native core; the directory keeps the org repo shape uniform."
+}

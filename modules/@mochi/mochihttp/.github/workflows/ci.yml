@@ -1,0 +1,46 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  js:
+    name: JS face (mochihttp)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: the entry file exists and really exports something
+        shell: bash
+        run: |
+          test -s node_modules/src/index.js
+          grep -q 'export' node_modules/src/index.js && echo "exports present"
+      - name: the JS face parses on the engine when one is available
+        shell: bash
+        run: |
+          if [ -x engine/build_manual/mbjs.exe ]; then
+            engine/build_manual/mbjs.exe -m node_modules/src/index.js > /dev/null && echo "parses ok"
+          else
+            echo "engine not shipped in libmochiberry checkout; structural check only"
+          fi
+
+  manifests:
+    name: manifests (mochihttp)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: the three mochi.json levels parse as JSON
+        shell: bash
+        run: |
+          python -c "import json,sys; [json.load(open(p)) for p in ['mochi.json','mochi_modules/mochi.json','node_modules/mochi.json']]"
+      - name: every manifest names the package
+        shell: bash
+        run: |
+          grep -q '"name": "mochihttp"' mochi.json
+          grep -q '"name": "mochihttp"' mochi_modules/mochi.json
+          grep -q '"name": "mochihttp"' node_modules/mochi.json
+      - name: the js layer knows it has no native core
+        shell: bash
+        run: grep -q 'js_only' mochi_modules/mochi.json

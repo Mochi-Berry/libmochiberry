@@ -1,0 +1,12 @@
+{
+  "name": "@mochi/express",
+  "version": "0.1.0",
+  "description": "Minimal Express-shaped router for the SEVM stack (compatibility target)",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./node_modules/src/index.js",
+    "./manifest": "./manifest.json"
+  },
+  "license": "MIT",
+  "private": false
+}

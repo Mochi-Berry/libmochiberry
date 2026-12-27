@@ -1,0 +1,12 @@
+{
+  "name": "@mochi/mochiworker_threads",
+  "version": "0.1.0",
+  "description": "node:worker_threads shim: Worker throws unavailable, isMainThread=true",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./node_modules/src/index.js",
+    "./manifest": "./manifest.json"
+  },
+  "license": "MIT",
+  "private": false
+}

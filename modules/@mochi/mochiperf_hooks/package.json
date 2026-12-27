@@ -1,0 +1,12 @@
+{
+  "name": "@mochi/mochiperf_hooks",
+  "version": "0.1.0",
+  "description": "node:perf_hooks shim: performance passthrough + no-op PerformanceObserver",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./node_modules/src/index.js",
+    "./manifest": "./manifest.json"
+  },
+  "license": "MIT",
+  "private": false
+}

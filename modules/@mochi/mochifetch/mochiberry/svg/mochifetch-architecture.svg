@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 240" width="640" height="240">
+  <defs>
+    <linearGradient id="mb" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1d2330"/><stop offset="1" stop-color="#0d1017"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="240" rx="12" fill="url(#mb)"/>
+  <text x="24" y="34" fill="#e6e9ef" font-family="monospace" font-size="18">mochifetch — architecture</text>
+  <rect x="24" y="56" width="280" height="70" rx="8" fill="#243044" stroke="#4c6ef5"/>
+  <text x="40" y="86" fill="#e6e9ef" font-family="monospace" font-size="13">node_modules/src/index.js</text>
+  <text x="40" y="106" fill="#9aa4b8" font-family="monospace" font-size="11">JS face — pure JavaScript</text>
+  <rect x="386" y="56" width="230" height="70" rx="8" fill="#1b2430" stroke="#3a4658" stroke-dasharray="5 4"/>
+  <text x="402" y="86" fill="#9aa4b8" font-family="monospace" font-size="13">mochi_modules/</text>
+  <text x="402" y="106" fill="#7b8494" font-family="monospace" font-size="11">manifest-only stub</text>
+  <line x1="304" y1="91" x2="386" y2="91" stroke="#3a4658" stroke-width="2" stroke-dasharray="4 3"/>
+  <rect x="24" y="150" width="592" height="62" rx="8" fill="#182030" stroke="#3a4658"/>
+  <text x="40" y="176" fill="#9aa4b8" font-family="monospace" font-size="11">runs inside the MochiBerry JS runtime — no native boundary, no per-arch build</text>
+</svg>
