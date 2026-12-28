@@ -66,6 +66,15 @@ Object.assign(CGen.prototype, {
     return out;
   },
   emitExprStatement(node) {
+    // Discarded postfix ++/--: no __old temp needed (versi-berry36).
+    const ex = node.expression;
+    if (ex.type === 'UpdateExpression' && !ex.prefix &&
+        ex.argument.type === 'Identifier') {
+      const s = this.lookup(ex.argument.name);
+      const target = s ? s.cname : this.cName(ex.argument.name);
+      const op = ex.operator === '++' ? '+' : '-';
+      return ['    '.repeat(this.ind) + target + ' ' + op + '= 1;'];
+    }
     const e = this.emitExpr(node.expression);
     if (e.pre && e.pre.length) {
       const out = [];
@@ -177,9 +186,17 @@ Object.assign(CGen.prototype, {
       this.declare(c.name, c.outer);
     }
     if (node.update) {
-      const u = this.emitExpr(node.update);
-      for (const l of (u.pre || [])) out.push(ind2 + l);
-      out.push(ind2 + '(void)(' + u.code + ');');
+      const upd = node.update;
+      if (upd.type === 'UpdateExpression' && !upd.prefix &&
+          upd.argument.type === 'Identifier') {
+        const s = this.lookup(upd.argument.name);
+        const target = s ? s.cname : this.cName(upd.argument.name);
+        out.push(ind2 + target + ' ' + (upd.operator === '++' ? '+' : '-') + '= 1;');
+      } else {
+        const u = this.emitExpr(upd);
+        for (const l of (u.pre || [])) out.push(ind2 + l);
+        out.push(ind2 + '(void)(' + u.code + ');');
+      }
     }
     this.ind--;
     out.push(ind + '}');

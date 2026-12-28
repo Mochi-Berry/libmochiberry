@@ -482,7 +482,8 @@ Object.assign(CGen.prototype, {
         if (obj.elemType === 'string') return { code: `mochi_val_str(${get})`, type: 'string', pre };
         if (isObj(obj.elemType)) return { code: `((struct ${obj.elemType.slice(4)} *)(${get}).v.obj)`, type: obj.elemType, pre };
         if (obj.elemType === 'arr') return { code: `(${get}).v.arr`, type: 'arr', pre };
-        if (obj.elemType === 'int' || obj.elemType === 'double') return { code: `mochi_val_num(${get})`, type: 'double', pre };
+        if (obj.elemType === 'int') return { code: `mochi_array_get_int(${o}, ${this.toInt(idx.code, idx.type)})`, type: 'int', pre };
+        if (obj.elemType === 'double') return { code: `mochi_array_get_num(${o}, ${this.toInt(idx.code, idx.type)})`, type: 'double', pre };
         return { code: get, type: 'mochi_val', pre };
       }
       if (obj.type === 'string') {
@@ -1624,7 +1625,7 @@ Object.assign(CGen.prototype, {
       if (elemType === 'string') return 'const char *' + elem + ' = mochi_val_str(' + get + ');';
       if (isObj(elemType)) return 'struct ' + elemType.slice(4) + ' *' + elem + ' = (struct ' + elemType.slice(4) + ' *)(' + get + ').v.obj;';
       if (elemType === 'arr') return 'mochi_array *' + elem + ' = (' + get + ').v.arr;';
-      if (elemType === 'int' || elemType === 'double') return 'double ' + elem + ' = mochi_val_num(' + get + ');';
+      if (elemType === 'int' || elemType === 'double') return 'double ' + elem + ' = mochi_array_get_num(' + o + ', (int)' + idx + ');';
       return 'mochi_val ' + elem + ' = ' + get + ';';
     };
     const top = this.scopes[this.scopes.length - 1];

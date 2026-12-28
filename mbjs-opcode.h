@@ -372,6 +372,12 @@ DEF(        is_null, 1, 1, 1, none)
 DEF(typeof_is_undefined, 1, 1, 1, none)
 DEF( typeof_is_function, 1, 1, 1, none)
 
+/* MochiRountine escape prefix (versi-berry36): opcode 0xFC, operand u8
+   sub-op MR_SUBOP_* (mbjs-internal.h), stack-only arg -> result.
+   Appended last so every existing opcode value is unchanged and
+   BC_VERSION stays 29: old .mbc images keep loading. */
+DEF(      mr_escape, 2, 1, 1, u8)
+
 #undef DEF
 #undef def
 #endif  /* DEF */

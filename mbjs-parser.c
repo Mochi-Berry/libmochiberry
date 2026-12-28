@@ -4589,6 +4589,41 @@ int mbjs_parse_destructuring_element(MBJSParseState *s, int tok,
 }
 
 
+/* MochiRountine intrinsic names -> MR_SUBOP_*; -1 if not intrinsic or
+   shadowed by a user declaration in this function or any parent. */
+static int mbjs_mr_subop_for_name(MBJSContext *ctx, MBJSFunctionDef *fd,
+                                  MBJSAtom name)
+{
+    static const char *const names[MR_SUBOP_COUNT] = {
+        "mr_spawn", "mr_yield", "mr_resume", "mr_sleep",
+        "mr_chan_send", "mr_chan_recv", "mr_join", "mr_cancel"
+    };
+    const char *str;
+    int i;
+    MBJSFunctionDef *p;
+    str = MBJS_AtomToCString(ctx, name);
+    if (!str)
+        return -1;
+    for (i = 0; i < MR_SUBOP_COUNT; i++)
+        if (!strcmp(str, names[i]))
+            break;
+    MBJS_FreeCString(ctx, str);
+    if (i >= MR_SUBOP_COUNT)
+        return -1;
+    for (p = fd; p; p = p->parent) {
+        int j;
+        for (j = 0; j < p->var_count; j++)
+            if (p->vars[j].var_name == name)
+                return -1; /* user declaration shadows intrinsic */
+        for (j = 0; j < p->arg_count; j++)
+            if (p->args[j].var_name == name)
+                return -1;
+        if (find_global_var(p, name) || find_lexical_global_var(p, name))
+            return -1;
+    }
+    return i;
+}
+
 void optional_chain_test(MBJSParseState *s, int *poptional_chaining_label,
                                 int drop_count)
 {
@@ -4927,7 +4962,7 @@ __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flags)
             call_type = FUNC_CALL_TEMPLATE;
             goto parse_func_call2;
         } else if (s->token.val == '(' && accept_lparen) {
-            int opcode, arg_count, drop_count;
+            int opcode, arg_count, drop_count, mr_subop = -1;
 
             /* function call */
         parse_func_call:
@@ -5000,6 +5035,16 @@ __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flags)
                         if (name == MBJS_ATOM_eval && call_type == FUNC_CALL_NORMAL && !has_optional_chain) {
                             /* direct 'eval' */
                             opcode = OP_eval;
+                        } else if (call_type == FUNC_CALL_NORMAL && !has_optional_chain &&
+                                   !has_with_scope(fd, scope) &&
+                                   (mr_subop = mbjs_mr_subop_for_name(s->ctx, fd, name)) >= 0) {
+                            /* MochiRountine intrinsic mr_*(arg): escape
+                               prefix 0xFC + sub-op, stack-only arg->result.
+                               Only when the name is not declared by user
+                               code (shadow check in helper). Drop the
+                               function load; the arg stays on the stack. */
+                            fd->byte_code.size = fd->last_opcode_pos;
+                            opcode = OP_mr_escape;
                         } else {
                             /* verify if function name resolves to a simple
                                get_loc/get_arg: a function call inside a `with`
@@ -5116,6 +5161,8 @@ __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flags)
                     emit_op(s, OP_apply);
                     emit_u16(s, call_type == FUNC_CALL_NEW);
                     break;
+                case OP_mr_escape:
+                    return mbjs_parse_error(s, "mr_* intrinsic takes exactly 1 argument (no spread)");
                 case OP_eval:
                     emit_op(s, OP_apply_eval);
                     emit_u16(s, fd->scope_level);
@@ -5157,6 +5204,12 @@ __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flags)
                 case OP_scope_get_ref:
                     emit_op(s, OP_call_method);
                     emit_u16(s, arg_count);
+                    break;
+                case OP_mr_escape:
+                    if (arg_count != 1)
+                        return mbjs_parse_error(s, "mr_* intrinsic takes exactly 1 argument");
+                    emit_op(s, OP_mr_escape);
+                    emit_u8(s, mr_subop);
                     break;
                 case OP_eval:
                     emit_op(s, OP_eval);
@@ -10569,12 +10622,16 @@ void free_bytecode_atoms(MBJSRuntime *rt,
     pos = 0;
     while (pos < bc_len) {
         op = bc_buf[pos];
+        if (op >= OP_COUNT)
+            break; /* invalid opcode: stop, never hang/OOB */
         if (use_short_opcodes)
             oi = &short_opcode_info(op);
         else
-            oi = &opcode_info[op];
+            oi = &phase_opcode_info(op);
 
         len = oi->size;
+        if (len <= 0 || pos + len > bc_len)
+            break;
         switch(oi->fmt) {
         case OP_FMT_atom:
         case OP_FMT_atom_u8:
@@ -10705,11 +10762,15 @@ void dump_byte_code(MBJSContext *ctx, int pass,
     /* scan for jump targets */
     for (pos = 0; pos < len; pos = pos_next) {
         op = tab[pos];
+        if (op >= OP_COUNT) {
+            pos_next = pos + 1; /* invalid opcode: skip 1, never hang */
+            continue;
+        }
         if (use_short_opcodes)
             oi = &short_opcode_info(op);
         else
-            oi = &opcode_info[op];
-        pos_next = pos + oi->size;
+            oi = &phase_opcode_info(op);
+        pos_next = pos + (oi->size > 0 ? oi->size : 1);
         if (op < OP_COUNT) {
             switch (oi->fmt) {
             case OP_FMT_label8:
@@ -10780,7 +10841,7 @@ void dump_byte_code(MBJSContext *ctx, int pass,
         if (use_short_opcodes)
             oi = &short_opcode_info(op);
         else
-            oi = &opcode_info[op];
+            oi = &phase_opcode_info(op);
         size = oi->size;
         if (pos + size > len) {
             printf("truncated opcode (0x%02x)\n", op);
@@ -10975,7 +11036,8 @@ __maybe_unused void dump_single_byte_code(MBJSContext *ctx,
     if (vars)
         vars = &vars[b->arg_count];
 
-    dump_byte_code(ctx, /*pass*/3, pc, short_opcode_info(*pc).size,
+    dump_byte_code(ctx, /*pass*/3, pc,
+                   *pc < OP_COUNT ? short_opcode_info(*pc).size : 1,
                    args, b->arg_count, vars, b->var_count,
                    b->closure_var, b->closure_var_count,
                    b->cpool, b->cpool_count,
@@ -11127,7 +11189,8 @@ __maybe_unused void mbjs_dump_function_bytecode(MBJSContext *ctx, MBJSFunctionBy
     printf("  byte_code_len: %d\n", b->byte_code_len);
     op = b->byte_code_buf;
     for (i = 0; op < &b->byte_code_buf[b->byte_code_len]; i++)
-        op += short_opcode_info(*op).size;
+        op += (*op < OP_COUNT && short_opcode_info(*op).size > 0)
+              ? short_opcode_info(*op).size : 1;
     printf("  opcodes: %d\n", i);
     dump_byte_code(ctx, 3, b->byte_code_buf, b->byte_code_len,
                    b->vardefs, b->arg_count,
@@ -12325,7 +12388,7 @@ bool code_match(CodeContext *s, int pos, ...)
             if (pos >= s->bc_len)
                 goto done;
             op = tab[pos];
-            len = opcode_info[op].size;
+            len = phase_opcode_info(op).size;
             pos_next = pos + len;
             if (pos_next > s->bc_len)
                 goto done;
@@ -12350,7 +12413,7 @@ bool code_match(CodeContext *s, int pos, ...)
         }
 
         pos++;
-        switch(opcode_info[op].fmt) {
+        switch(phase_opcode_info(op).fmt) {
         case OP_FMT_loc8:
         case OP_FMT_u8:
             {
@@ -12573,7 +12636,7 @@ int skip_dead_code(MBJSFunctionDef *s, const uint8_t *bc_buf, int bc_len,
 
     for (; pos < bc_len; pos += len) {
         op = bc_buf[pos];
-        len = opcode_info[op].size;
+        len = phase_opcode_info(op).size;
         if (op == OP_source_loc) {
             *linep = get_u32(bc_buf + pos + 1);
             *colp = get_u32(bc_buf + pos + 5);
@@ -12585,7 +12648,7 @@ int skip_dead_code(MBJSFunctionDef *s, const uint8_t *bc_buf, int bc_len,
         } else {
             /* XXX: output a warning for unreachable code? */
             MBJSAtom atom;
-            switch(opcode_info[op].fmt) {
+            switch(phase_opcode_info(op).fmt) {
             case OP_FMT_label:
             case OP_FMT_label_u16:
                 label = get_u32(bc_buf + pos + 1);
@@ -12693,7 +12756,7 @@ __exception int resolve_variables(MBJSContext *ctx, MBJSFunctionDef *s)
     col_num = 0;
     for (pos = 0; pos < bc_len; pos = pos_next) {
         op = bc_buf[pos];
-        len = opcode_info[op].size;
+        len = phase_opcode_info(op).size;
         pos_next = pos + len;
         switch(op) {
         case OP_source_loc:
@@ -12842,7 +12905,7 @@ __exception int resolve_variables(MBJSContext *ctx, MBJSFunctionDef *s)
                 label = get_u32(bc_buf + pos + 1);
                 assert(label >= 0 && label < s->label_count);
                 ls = &s->label_slots[label];
-                ls->pos2 = bc_out.size + opcode_info[op].size;
+                ls->pos2 = bc_out.size + phase_opcode_info(op).size;
             }
             goto no_change;
 
@@ -13044,7 +13107,7 @@ __exception int resolve_variables(MBJSContext *ctx, MBJSFunctionDef *s)
     /* XXX: find a better solution ? */
     for (; pos < bc_len; pos = pos_next) {
         op = bc_buf[pos];
-        len = opcode_info[op].size;
+        len = phase_opcode_info(op).size;
         pos_next = pos + len;
         dbuf_put(&bc_out, bc_buf + pos, len);
     }
@@ -13175,7 +13238,7 @@ int find_jump_target(MBJSFunctionDef *s, int label, int *pop)
             switch(op = s->byte_code.buf[pos]) {
             case OP_source_loc:
             case OP_label:
-                pos += opcode_info[op].size;
+                pos += phase_opcode_info(op).size;
                 continue;
             case OP_goto:
                 label = get_u32(s->byte_code.buf + pos + 1);
@@ -13379,7 +13442,7 @@ __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
     for (pos = 0; pos < bc_len; pos = pos_next) {
         int val;
         op = bc_buf[pos];
-        len = opcode_info[op].size;
+        len = phase_opcode_info(op).size;
         pos_next = pos + len;
         switch(op) {
         case OP_source_loc:

@@ -6801,6 +6801,45 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
             MBJS_FreeValue(ctx, sp[-1]);
             sp[-1] = MBJS_FALSE;
             BREAK;
+        CASE(OP_mr_escape):
+            {
+                /* MochiRountine escape: sub-op byte, arg -> result.
+                   Dispatch to same-named global intrinsic; absent or
+                   non-function intrinsic is a clean TypeError, unknown
+                   sub-op a clean internal error -- never a hang. */
+                static const char *const mr_names[MR_SUBOP_COUNT] = {
+                    "mr_spawn", "mr_yield", "mr_resume", "mr_sleep",
+                    "mr_chan_send", "mr_chan_recv", "mr_join", "mr_cancel"
+                };
+                int subop = *pc++;
+                MBJSAtom atom;
+                MBJSValue fn, res;
+                if (subop >= MR_SUBOP_COUNT) {
+                    MBJS_ThrowInternalError(ctx, "invalid mr_escape sub-op %d", subop);
+                    goto exception;
+                }
+                atom = MBJS_NewAtom(ctx, mr_names[subop]);
+                if (atom == MBJS_ATOM_NULL) {
+                    MBJS_ThrowOutOfMemory(ctx);
+                    goto exception;
+                }
+                fn = MBJS_GetProperty(ctx, ctx->global_obj, atom);
+                MBJS_FreeAtom(ctx, atom);
+                if (MBJS_IsException(fn))
+                    goto exception;
+                if (!MBJS_IsFunction(ctx, fn)) {
+                    MBJS_FreeValue(ctx, fn);
+                    MBJS_ThrowTypeError(ctx, "%s intrinsic not installed (load @mochi/mochirountine)", mr_names[subop]);
+                    goto exception;
+                }
+                res = MBJS_Call(ctx, fn, MBJS_UNDEFINED, 1, vc(sp - 1));
+                MBJS_FreeValue(ctx, fn);
+                if (MBJS_IsException(res))
+                    goto exception;
+                MBJS_FreeValue(ctx, sp[-1]);
+                sp[-1] = res;
+            }
+            BREAK;
         CASE(OP_invalid):
         DEFAULT:
             MBJS_ThrowInternalError(ctx, "invalid opcode: pc=%u opcode=0x%02x",

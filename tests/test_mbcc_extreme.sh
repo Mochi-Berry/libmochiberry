@@ -77,5 +77,25 @@ fi
 "$MBJSC" -b -o "$tmp/evil.mbc" "$tmp/evil.js" || bad "mbjsc evil -b"
 out=$("$MBVM" "$tmp/evil.mbc" 2>&1)
 echo "$out" | grep -q "42 42" && ok "evil roundtrip mbvm" || bad "evil mbvm output: $out"
+# MochiRountine escape prefix 0xFC (versi-berry36): intrinsic mr_*(arg)
+# stack-only, shadow user tidak kena intrinsic, absen = TypeError bersih.
+cat >"$tmp/mr.js" <<'EOF'
+globalThis.mr_yield = function(v){ return v*10+1; };
+globalThis.mr_sleep = function(ms){ return ms+5; };
+print(mr_yield(4), mr_sleep(37));
+function shadow(){ let mr_yield = function(v){ return v+100; }; return mr_yield(1); }
+print(shadow());
+EOF
+"$MBJSC" -b -o "$tmp/mr.mbc" "$tmp/mr.js" || bad "mbjsc mr -b"
+out=$(timeout 5 "$MBVM" "$tmp/mr.mbc" 2>&1)
+echo "$out" | grep -q "41 42" && echo "$out" | grep -q "101" \
+  && ok "mr_escape 0xFC dispatch + shadow" || bad "mr_escape output: $out"
+cat >"$tmp/mr_absent.js" <<'EOF'
+print(mr_join(7));
+EOF
+"$MBJSC" -b -o "$tmp/mr_absent.mbc" "$tmp/mr_absent.js" || bad "mbjsc mr_absent -b"
+out=$(timeout 5 "$MBVM" "$tmp/mr_absent.mbc" 2>&1); rc=$?
+[ "$rc" = 1 ] && echo "$out" | grep -q "mr_join intrinsic not installed" \
+  && ok "mr_escape absent intrinsic clean TypeError" || bad "mr_absent rc=$rc out: $out"
 [ "$fail" = 0 ] && echo "ALL MBCC EXTREME TESTS PASSED" || echo "MBCC EXTREME TESTS FAILED"
 exit $fail

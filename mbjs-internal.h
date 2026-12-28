@@ -1165,6 +1165,7 @@ typedef enum OPCodeEnum {
 #undef DEF
 #undef FMT
     OP_COUNT, /* excluding temporary opcodes */
+
     /* temporary opcodes : overlap with the short opcodes */
     OP_TEMP_START = OP_nop + 1,
     OP___dummy = OP_TEMP_START - 1,
@@ -1177,6 +1178,22 @@ typedef enum OPCodeEnum {
 #undef FMT
     OP_TEMP_END,
 } OPCodeEnum;
+
+/* MochiRountine escape sub-ops: operand byte after OP_mr_escape (0xFC).
+   Each is stack-only: pop 1 arg, push 1 result, dispatched to the
+   same-named global intrinsic (installed by @mochi/mochirountine). */
+enum {
+    MR_SUBOP_SPAWN = 0, MR_SUBOP_YIELD, MR_SUBOP_RESUME, MR_SUBOP_SLEEP,
+    MR_SUBOP_CHAN_SEND, MR_SUBOP_CHAN_RECV, MR_SUBOP_JOIN, MR_SUBOP_CANCEL,
+    MR_SUBOP_COUNT
+};
+
+/* Phase-1/2 opcode_info lookup: OP_mr_escape (0xFC) sits after the short
+   opcodes, so its info entry is reached via the short-opcode offset,
+   not by raw index. Every other phase opcode indexes directly. */
+#define phase_opcode_info(op) \
+    opcode_info[(op) == OP_mr_escape ? \
+                (op) + (OP_TEMP_END - OP_TEMP_START) : (op)]
 
 typedef enum MBJSStrictEqModeEnum {
     MBJS_EQ_STRICT,

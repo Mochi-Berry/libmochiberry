@@ -550,6 +550,8 @@ int MBJS_WriteFunctionBytecode(BCWriterState *s,
     pos = 0;
     while (pos < bc_len) {
         op = bc_buf[pos];
+        if (op >= OP_COUNT || pos + short_opcode_info(op).size > bc_len)
+            goto fail; /* invalid/truncated opcode: reject, never hang */
         len = short_opcode_info(op).size;
         switch(short_opcode_info(op).fmt) {
         case OP_FMT_atom:
@@ -1438,6 +1440,10 @@ int MBJS_ReadFunctionBytecode(BCReaderState *s, MBJSFunctionBytecode *b,
     pos = 0;
     while (pos < bc_len) {
         op = bc_buf[pos];
+        if (op >= OP_COUNT || pos + short_opcode_info(op).size > bc_len) {
+            b->byte_code_len = pos; /* atoms freed up to here */
+            return -1; /* invalid/truncated opcode: reject, never hang */
+        }
         len = short_opcode_info(op).size;
         switch(short_opcode_info(op).fmt) {
         case OP_FMT_atom:

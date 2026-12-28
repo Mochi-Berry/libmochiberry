@@ -240,8 +240,23 @@ static inline size_t mochi_array_push(mochi_array *a, mochi_val v) {
 }
 
 static inline mochi_val mochi_array_get(const mochi_array *a, long i) {
-    if (i < 0 || (size_t)i >= a->len) return mochi_undef();
+    if ((unsigned long)i >= a->len) return mochi_undef();
     return a->items[i];
+}
+static inline double mochi_val_num(mochi_val x);
+/* Fast numeric element read (versi-berry36): no mochi_val copy, no
+   kind switch on the hot path; non-number falls back to coercion. */
+static inline double mochi_array_get_num(const mochi_array *a, long i) {
+    mochi_val v;
+    if ((unsigned long)i >= a->len) return 0.0;
+    v = a->items[i];
+    return v.kind == MOCHI_NUM ? v.v.num : mochi_val_num(v);
+}
+static inline int mochi_array_get_int(const mochi_array *a, long i) {
+    mochi_val v;
+    if ((unsigned long)i >= a->len) return 0;
+    v = a->items[i];
+    return v.kind == MOCHI_NUM ? (int)v.v.num : (int)mochi_val_num(v);
 }
 
 static inline int mochi_array_set(mochi_array *a, long i, mochi_val v) {

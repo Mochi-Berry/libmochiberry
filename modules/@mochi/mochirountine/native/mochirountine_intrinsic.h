@@ -17,16 +17,17 @@
  *     lewat intptr_t (bilangan bulat aman; pecahan terpotong — jujur).
  *     Link hasil emit: mochirountine.c + -pthread, include dir native/.
  *
- * (2) mbjsc bytecode OP_MR_* — RANCANGAN LAMA TABRAKAN, belum di-emit:
- *     Desain awal memakai opcode 0xD0-0xD7, padahal mbjs-opcode.h sudah
- *     berisi 252 DEF (ruang u8 nyaris penuh; 0xD0 = get_loc1 dst), jadi
- *     8 opcode baru tidak muat tanpa rework ruang opcode (escape prefix
- *     atau BC_VERSION naik + tabel dispatch). Enum MR_OP_* di bawah
- *     dipertahankan sebagai penanda desain, BUKAN opcode mbjs yang sah.
- *     Jalur bytecode yang sudah jalan hari ini: JS di .mbc/.mbcc memanggil
- *     modul @mochi/mochirountine (binding mochirountine_mbjs.c), closure
- *     jalan di fiber stack native. OP_MR_* asli = pekerjaan berikutnya
- *     dengan escape prefix, bukan klaim selesai.
+ * (2) mbjsc bytecode OP_MR_* — SUDAH JALAN (versi-berry36):
+ *     Escape prefix opcode 0xFC (OP_mr_escape, operand u8 sub-op
+ *     MR_SUBOP_* di mbjs-internal.h), stack-only arg -> result.
+ *     Parser emit untuk panggilan intrinsic mr_spawn/mr_yield/mr_resume/
+ *     mr_sleep/mr_chan_send/mr_chan_recv/mr_join/mr_cancel(arg) bila nama
+ *     tidak dideklarasi user; runtime dispatch ke global intrinsic
+ *     bernama sama (dipasang modul @mochi/mochirountine), absen =
+ *     TypeError bersih, sub-op tak dikenal = internal error bersih.
+ *     Opcode lama tidak bergeser, BC_VERSION tetap 29, .mbc lama jalan.
+ *     Byte bebas 0xFD-0xFF ditolak reader/writer/stack-checker, tidak hang.
+ *     Enum MR_OP_* di bawah = nilai sub-op escape, bukan opcode u8 utuh.
  *
  * (3) ABI: mr_abi_version() == MR_ABI_VERSION. Compiler/runtime wajib cek
  *     versi saat load; perubahan ABI menaikkan versi, tidak diam-diam.
@@ -36,9 +37,10 @@
 #include "mochirountine.h"
 #include <stdint.h>
 enum {
-    MR_OP_SPAWN = 0xD0, MR_OP_YIELD = 0xD1, MR_OP_RESUME = 0xD2,
-    MR_OP_SLEEP = 0xD3, MR_OP_CHAN_SEND = 0xD4, MR_OP_CHAN_RECV = 0xD5,
-    MR_OP_JOIN = 0xD6, MR_OP_CANCEL = 0xD7
+    MR_OP_ESCAPE = 0xFC,
+    MR_OP_SPAWN = 0, MR_OP_YIELD = 1, MR_OP_RESUME = 2,
+    MR_OP_SLEEP = 3, MR_OP_CHAN_SEND = 4, MR_OP_CHAN_RECV = 5,
+    MR_OP_JOIN = 6, MR_OP_CANCEL = 7
 };
 static inline int mr_abi_check(unsigned expected) {
     return mr_abi_version() == expected ? MR_OK : MR_ERR;
