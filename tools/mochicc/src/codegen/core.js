@@ -222,7 +222,7 @@ class CGen {
   /* ---------- type coercion ---------- */
   toNum(code, type) {
     if (type === 'int' || type === 'double') return code;
-    if (type === 'mochi_val' || type === 'closure' || type === 'set' || type === 'error') return `mochi_val_num(${code})`;
+    if (type === 'mochi_val' || type === 'closure' || type === 'set' || type === 'map' || type === 'gen' || type === 'iterres' || type === 'error') return `mochi_val_num(${code})`;
     if (type === 'null') return '0';
     return `((double)(${code}))`;
   }
@@ -238,7 +238,7 @@ class CGen {
     if (type === 'bool') return `((${code}) ? "true" : "false")`;
     if (type === 'mochi_val') return `mochi_val_str(${code})`;
     if (type === 'promise') return `mochi_promise_str(${code})`;
-    if (type === 'closure' || type === 'set' || type === 'error') return `mochi_val_str(${code})`;
+    if (type === 'closure' || type === 'set' || type === 'map' || type === 'gen' || type === 'iterres' || type === 'error') return `mochi_val_str(${code})`;
     if (type === 'null') return '"null"';
     return code;
   }
@@ -247,7 +247,7 @@ class CGen {
     if (type === 'string') return `((${code})[0] != 0)`;
     if (type === 'mochi_val') return `mochi_val_bool(${code})`;
     if (type === 'arr') return `((${code})->len > 0)`;
-    if (type === 'promise' || type === 'closure' || type === 'set' || type === 'error') return '1';
+    if (type === 'promise' || type === 'closure' || type === 'set' || type === 'map' || type === 'gen' || type === 'iterres' || type === 'error') return '1';
     return `((${code}) != 0)`;
   }
 
@@ -261,7 +261,7 @@ class CGen {
     if (target === 'bool') return this.toBool(code, type);
     if (target === 'mochi_val') return this.box(code, type);
     if (target === 'promise') return type === 'promise' ? code : `mochi_promise_resolved(${this.box(code, type)})`;
-    if (target === 'closure' || target === 'set' || target === 'error') return this.box(code, type);
+    if (target === 'closure' || target === 'set' || target === 'map' || target === 'gen' || target === 'iterres' || target === 'error') return this.box(code, type);
     return code;
   }
   box(code, type) {
@@ -272,7 +272,7 @@ class CGen {
     if (type === 'null') return 'mochi_null()';
     if (type === 'arr') return `mochi_arr_box(${code})`;
     if (type === 'promise') return `mochi_promise_box(${code})`;
-    if (type === 'closure' || type === 'set' || type === 'error') return code;
+    if (type === 'closure' || type === 'set' || type === 'map' || type === 'gen' || type === 'iterres' || type === 'error') return code;
     if (isObj(type)) return `mochi_obj_box(${code})`;
     if (type === 'undefined') return 'mochi_undef()';
     return `mochi_num(${this.toNum(code, type)})`;
@@ -287,7 +287,7 @@ class CGen {
       case 'arr': return 'mochi_array *';
       case 'mochi_val': return 'mochi_val';
       case 'promise': return 'mochi_promise *';
-      case 'closure': case 'set': case 'error': return 'mochi_val';
+      case 'closure': case 'set': case 'map': case 'gen': case 'iterres': case 'error': return 'mochi_val';
       case 'void': return 'void';
       default:
         if (isObj(type)) return 'struct ' + type.slice(4) + ' *';
@@ -342,6 +342,8 @@ class CGen {
       const cname = this.cName(name);
       const sym = this.analyzeFunction(fn, cname);
       this.declare(name, sym);
+      const pp = sym.params.map(q => this.cTypeName(q.type) + ' ' + this.cName(q.name)).join(', ');
+      this.structDefs.push(this.cTypeName(sym.type) + ' ' + cname + '(' + (pp || 'void') + ');');
     }
     // const f = async () => {} dipakai fungsi lain sebelum deklarasinya
     // dievaluasi di main: daftarkan sym-nya dulu (impl dibuat sekali).
@@ -372,6 +374,31 @@ class CGen {
             d.init.type === 'FunctionExpression')) continue;
         if (this.lookup(d.id.name)) continue;
         let t = d.init ? this.inferExprType(d.init) : 'double';
+        if (d.init && d.init.type === 'ObjectExpression') {
+          const fields = [];
+          for (const prop of d.init.properties) {
+            if (prop.type !== 'Property') continue;
+            let ft = this.inferExprType(prop.value);
+            if (ft === 'unknown') ft = 'double';
+            fields.push({ key: prop.key.name, type: ft });
+          }
+          const sig = fields.map(f => f.key + ':' + f.type).join(',');
+          this.structs = this.structs || {};
+          let sn = this.structs[sig];
+          if (!sn) {
+            sn = 'obj_' + (this.structCounter++);
+            this.structs[sig] = sn;
+            const def = ['struct ' + sn + ' {'];
+            for (const f of fields) def.push('    ' + this.cTypeName(f.type) + ' ' + f.key + ';');
+            def.push('};');
+            this.structDefs.push(def.join('\n'));
+            this.structFields = this.structFields || {};
+            this.structFields[sn] = {};
+            for (const f of fields) this.structFields[sn][f.key] = { type: f.type };
+            this.structFields['obj:' + sn] = this.structFields[sn];
+          }
+          t = 'obj:' + sn;
+        }
         if (t === 'unknown' || t === 'void') t = 'double';
         if (t === 'null') t = 'string';
         const sym = this.makeCellSym(d.id.name, t, null);

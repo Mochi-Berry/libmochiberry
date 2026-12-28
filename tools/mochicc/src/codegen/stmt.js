@@ -11,13 +11,23 @@ Object.assign(CGen.prototype, {
       case 'FunctionDeclaration': return [];
       case 'ClassDeclaration': return [];
       case 'ReturnStatement': {
+        const ind = '    '.repeat(this.ind);
+        if (this.inGenerator) {
+          if (node.argument) {
+            const e = this.emitExpr(node.argument);
+            const pre = (e.pre || []).map(p => ind + p);
+            return [...pre, ind + 'mochi_gen_finish(' + this.currentGen + ', ' + this.box(e.code, e.type) + ');', ind + 'return;'];
+          }
+          return [ind + 'mochi_gen_finish(' + this.currentGen + ', mochi_undef());', ind + 'return;'];
+        }
+        const pop = this.inFrameFn ? [ind + 'mochi_frame_pop();'] : [];
         if (node.argument) {
           const e = this.emitExpr(node.argument);
-          const pre = (e.pre || []).map(p => '    '.repeat(this.ind) + p);
+          const pre = (e.pre || []).map(p => ind + p);
           const code = this.returnBox ? this.box(e.code, e.type) : e.code;
-          return [...pre, '    '.repeat(this.ind) + 'return ' + code + ';'];
+          return [...pre, ...pop, ind + 'return ' + code + ';'];
         }
-        return ['    '.repeat(this.ind) + (this.returnBox ? 'return mochi_undef();' : 'return;')];
+        return [...pop, ind + (this.returnBox ? 'return mochi_undef();' : 'return;')];
       }
       case 'IfStatement': return this.emitIf(node);
       case 'WhileStatement': return this.emitWhile(node, false);
@@ -35,7 +45,8 @@ Object.assign(CGen.prototype, {
       case 'TryStatement': return this.emitTry(node);
       case 'ThrowStatement': {
         const e = this.emitExpr(node.argument);
-        return ['    '.repeat(this.ind) + 'fprintf(stderr, "Exception: %s\\n", ' + this.toStr(e.code, e.type) + ');'];
+        const pre = (e.pre || []).map(p => '    '.repeat(this.ind) + p);
+        return [...pre, '    '.repeat(this.ind) + 'mochi_throw_uncaught(' + this.box(e.code, e.type) + ');'];
       }
       case 'DebuggerStatement': return [];
       default:
@@ -177,17 +188,41 @@ Object.assign(CGen.prototype, {
   },
   emitForOf(node) {
     const right = this.emitExpr(node.right);
-    if (right.type !== 'arr') {
-      this.warnings.push('for-of over non-array; treating as array');
+    const ind0 = '    '.repeat(this.ind);
+    if (right.type === 'gen') {
+      const out = [];
+      for (const l of (right.pre || [])) out.push(ind0 + l);
+      const res = this.temp('gres');
+      let loopVar, kind = null;
+      if (node.left.type === 'VariableDeclaration') { loopVar = node.left.declarations[0].id.name; kind = node.left.kind; }
+      else loopVar = node.left.name;
+      out.push(ind0 + 'mochi_val __gen_src = ' + right.code + ';');
+      out.push(ind0 + 'for (;;) {');
+      this.ind++;
+      const ind2 = '    '.repeat(this.ind);
+      out.push(ind2 + 'mochi_val ' + res + ' = mochi_gen_next((mochi_gen *)(__gen_src).v.obj, mochi_undef());');
+      out.push(ind2 + 'if (((mochi_iter_result *)' + res + '.v.obj)->done) break;');
+      this.declare(loopVar, { cname: this.cName(loopVar), type: 'mochi_val' });
+      out.push(ind2 + 'mochi_val ' + this.cName(loopVar) + ' = ((mochi_iter_result *)' + res + '.v.obj)->value;');
+      out.push(...this.emitBlockStmts(node.body));
+      this.ind--;
+      out.push(ind0 + '}');
+      return out;
     }
-    const arr = right.type === 'mochi_val'
-      ? '(' + right.code + '.kind == MOCHI_ARR ? ' + right.code + '.v.arr : mochi_array_new())'
-      : right.code;
+    let arr = right.code;
+    const preArr = [];
+    if (right.type !== 'arr') {
+      const t = this.temp('iter');
+      preArr.push('mochi_array *' + t + ' = mochi_iterable_to_array(' + this.box(right.code, right.type) + ');');
+      preArr.push('if (!' + t + ') ' + t + ' = mochi_array_new();');
+      arr = t;
+    }
     const idx = this.temp('i');
     const val = this.temp('v');
     const ind = '    '.repeat(this.ind);
     const out = [];
     for (const l of (right.pre || [])) out.push(ind + l);
+    for (const l of preArr) out.push(ind + l);
     let loopVar, kind = null;
     if (node.left.type === 'VariableDeclaration') {
       loopVar = node.left.declarations[0].id.name;
@@ -779,7 +814,9 @@ Object.assign(CGen.prototype, {
       // queueMicrotask), tidak pernah jalan sinkron.
       const e = this.emitExpr(info.arg);
       for (const l of (e.pre || [])) lines.push('    ' + l);
-      const isPromise = e.type === 'promise' || e.type === 'mochi_val';
+      const thenableFields = isObj(e.type) ? this.structFields[e.type] : null;
+      const isThenable = !!(thenableFields && thenableFields.then && thenableFields.then.type === 'closure');
+      const isPromise = e.type === 'promise' || e.type === 'mochi_val' || isThenable;
       const awaitField = { name: '__await_' + (this.tmp++), cname: null,
         type: isPromise ? 'mochi_val' : this.asyncNormType(e.type),
         elemType: e.elemType, cell: null, field: null };
@@ -807,7 +844,9 @@ Object.assign(CGen.prototype, {
         { ...segOpts, returnMode: 'void', declareFromCtx: true });
       this.fnLines = this.fnLines || [];
       if (isPromise) {
-        const promCode = e.type === 'promise' ? e.code : 'mochi_promise_resolved(' + e.code + ')';
+        const promCode = e.type === 'promise' ? e.code
+          : isThenable ? 'mochi_promise_thenable(' + e.code + '->then)'
+          : 'mochi_promise_resolved(' + e.code + ')';
         this.structDefs.push('static void ' + thunkName + '(void *__arg, mochi_val __value, int __rejected);');
         lines.push('    mochi_promise_then(' + promCode + ', ' + thunkName + ', ' + ctxVar + ');');
         let catchLines;
@@ -1101,36 +1140,38 @@ Object.assign(CGen.prototype, {
     this.declare(name, sym);
     const params = sym.params.map((p, i) => `${this.cTypeName(p.type)} ${this.cName(p.name)}`).join(', ');
     if (fn.generator) {
-      /* Generator sederhana: yield berurutan dikumpulkan ke array
-         saat dipanggil (konsumen allSettled/for-of mengiterasi
-         segera). .next() lazy belum didukung. */
+      /* Generator lazy stackful: body jalan di fiber ucontext runtime,
+         tidak dieksekusi sampai next() pertama; yield suspend di titik
+         mana pun (nested/loop/try), local utuh, sent value diteruskan. */
+      const ctxName = '__gen_ctx_' + (this.tmp++);
+      const bodyName = cname + '_gen_body';
+      const fields = ['    mochi_gen *__gen;'];
+      for (const prm of sym.params) fields.push('    ' + this.cTypeName(prm.type) + ' ' + this.cName(prm.name) + ';');
+      this.structDefs.push('struct ' + ctxName + ' {\n' + fields.join('\n') + '\n};');
+      this.structDefs.push('static void ' + bodyName + '(void *__ctx_);');
       this.pushScope(); this.fnDepth++; this.fnNameStack.push(name);
-      const body = ['    mochi_array *__gen = mochi_array_new();'];
-      sym.params.forEach((prm) => {
-        if (this.isCellName(prm.name)) {
-          const decl = this.declareVarLines(prm.name, prm.type, null, this.cName(prm.name), prm.type);
-          for (const l of decl.lines) body.push('    ' + l);
-        } else this.declare(prm.name, { cname: this.cName(prm.name), type: prm.type });
-      });
+      const savedGen = this.inGenerator; const savedCurrent = this.currentGen;
+      const savedFrame = this.inFrameFn; this.inFrameFn = 0;
+      this.inGenerator = true; this.currentGen = '__gctx->__gen';
+      const body = ['    struct ' + ctxName + ' *__gctx = (struct ' + ctxName + ' *)__ctx_;'];
+      for (const prm of sym.params) {
+        this.declare(prm.name, { cname: this.cName(prm.name), type: prm.type });
+        body.push('    ' + this.cTypeName(prm.type) + ' ' + this.cName(prm.name) + ' = __gctx->' + this.cName(prm.name) + ';');
+      }
       this.ind++;
-      const emitGen = (stmts) => {
-        for (const st of stmts) {
-          if (st.type === 'ExpressionStatement' && st.expression.type === 'YieldExpression') {
-            const e = st.expression.argument ? this.emitExpr(st.expression.argument)
-              : { code: '0', type: 'undefined', pre: [] };
-            for (const l of (e.pre || [])) body.push('    ' + l);
-            body.push('    mochi_array_push(__gen, ' + this.box(e.code, e.type) + ');');
-          } else if (st.type === 'ReturnStatement') {
-            body.push('    return __gen;');
-          } else if (st.type === 'BlockStatement') emitGen(st.body);
-          else body.push(...this.emitStmt(st));
-        }
-      };
-      emitGen(fn.body.body);
-      this.ind--; this.fnDepth--; this.fnNameStack.pop(); this.popScope();
-      body.push('    return __gen;');
-      this.ind = 0;
-      const out = [`mochi_array *${cname}(${params || 'void'}) {`, ...body, '}'];
+      for (const st of fn.body.body) body.push(...this.emitStmt(st));
+      this.ind--;
+      body.push('    mochi_gen_finish(__gctx->__gen, mochi_undef());');
+      this.inGenerator = savedGen; this.currentGen = savedCurrent; this.inFrameFn = savedFrame;
+      this.fnDepth--; this.fnNameStack.pop(); this.popScope();
+      const out = ['static void ' + bodyName + '(void *__ctx_) {', ...body, '}'];
+      out.push('mochi_val ' + cname + '(' + (params || 'void') + ') {');
+      out.push('    struct ' + ctxName + ' *__gctx = (struct ' + ctxName + ' *)mochi_alloc(sizeof(struct ' + ctxName + '));');
+      for (const prm of sym.params) out.push('    __gctx->' + this.cName(prm.name) + ' = ' + this.cName(prm.name) + ';');
+      out.push('    mochi_val __gen = mochi_gen_new(' + bodyName + ', __gctx);');
+      out.push('    __gctx->__gen = (mochi_gen *)__gen.v.obj;');
+      out.push('    return __gen;');
+      out.push('}');
       this.ind = 1;
       return out;
     }

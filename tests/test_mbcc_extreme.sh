@@ -57,5 +57,25 @@ for i in range(300):
 sys.exit(1 if crash else 0)
 PY
 fi
+
+# string penutup komentar + tabrakan nama fungsi + INT_MIN%-1 + unicode:
+# .mbcc hasil generate harus tetap C valid dan runner-nya jalan benar.
+cat >"$tmp/evil.js" <<'EOF'
+function a_2(x){return x+2}
+function a(x){return x+1}
+let s="*/ int evil; /*";
+let u="emoji \u{1F600} akhir";
+print(s, u, a_2(40), a(41), (-2147483648) % -1);
+EOF
+"$MBJSC" --mbcc -o "$tmp/evil.mbcc" "$tmp/evil.js" || bad "mbjsc evil --mbcc"
+if command -v gcc >/dev/null 2>&1; then
+  if gcc -x c -DMBCC_MAIN -O2 "$tmp/evil.mbcc" -o "$tmp/evil_runner" 2>"$tmp/evil_gcc.err"; then
+    out=$("$tmp/evil_runner" 2>&1)
+    echo "$out" | grep -q "evil" && ok ".mbcc comment-break string safe" || bad "evil runner output: $out"
+  else bad "gcc evil .mbcc"; head -5 "$tmp/evil_gcc.err"; fi
+fi
+"$MBJSC" -b -o "$tmp/evil.mbc" "$tmp/evil.js" || bad "mbjsc evil -b"
+out=$("$MBVM" "$tmp/evil.mbc" 2>&1)
+echo "$out" | grep -q "42 42" && ok "evil roundtrip mbvm" || bad "evil mbvm output: $out"
 [ "$fail" = 0 ] && echo "ALL MBCC EXTREME TESTS PASSED" || echo "MBCC EXTREME TESTS FAILED"
 exit $fail

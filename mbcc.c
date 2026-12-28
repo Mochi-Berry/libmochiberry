@@ -165,6 +165,28 @@ static void mbcc_sanitize_name(char *dst, size_t cap, const char *src)
     dst[o] = 0;
 }
 
+/* Cetak teks aman di dalam komentar C: urutan penutup komentar dan
+   newline tidak boleh menembus blok komentar .mbcc. */
+static void mbcc_fprint_comment_safe(FILE *fo, const char *src)
+{
+    if (!src) src = "";
+    for (; *src; src++) {
+        unsigned char c = (unsigned char)*src;
+        if (c == '*') fputs("\\x2a", fo);
+        else if (c < 0x20 || c == 0x7f) fprintf(fo, "\\x%02x", c);
+        else fputc(c, fo);
+    }
+}
+static void mbcc_fprint_cstring_safe(FILE *fo, const char *src)
+{
+    if (!src) src = "";
+    for (; *src; src++) {
+        unsigned char c = (unsigned char)*src;
+        if (c == '"' || c == '\\') fprintf(fo, "\\%c", c);
+        else if (c < 0x20 || c >= 0x7f) fprintf(fo, "\\x%02x", c);
+        else fputc(c, fo);
+    }
+}
 static int mbcc_list_add(MBJSContext *ctx, MbccList *ls, MBJSValue v)
 {
     const uint8_t *bc;
@@ -206,16 +228,21 @@ static int mbcc_list_add(MBJSContext *ctx, MbccList *ls, MBJSValue v)
             mbcc_sanitize_name(f->jsname, sizeof(f->jsname), nm);
         MBJS_FreeCString(ctx, nm);
     }
-    if (f->jsname[0]) {
-        int j, dup = 0;
-        snprintf(f->name, sizeof(f->name), "mbcc_fn_%s", f->jsname);
-        for (j = 0; j < ls->count; j++) {
-            if (strcmp(ls->fn[j].name, f->name) == 0) { dup = 1; break; }
+    {
+        int suffix = -1;
+        for (;;) {
+            int j, dup = 0;
+            if (f->jsname[0] && suffix < 0)
+                snprintf(f->name, sizeof(f->name), "mbcc_fn_%s", f->jsname);
+            else if (f->jsname[0])
+                snprintf(f->name, sizeof(f->name), "mbcc_fn_%s_%d", f->jsname, suffix);
+            else
+                snprintf(f->name, sizeof(f->name), "mbcc_fn_%d", suffix < 0 ? ls->count : suffix);
+            for (j = 0; j < ls->count; j++)
+                if (strcmp(ls->fn[j].name, f->name) == 0) { dup = 1; break; }
+            if (!dup) break;
+            suffix = (suffix < 0 ? ls->count : suffix + 1);
         }
-        if (dup)
-            snprintf(f->name, sizeof(f->name), "mbcc_fn_%s_%d", f->jsname, ls->count);
-    } else {
-        snprintf(f->name, sizeof(f->name), "mbcc_fn_%d", ls->count);
     }
     {
         size_t cap = len * 8 + 64;
@@ -334,13 +361,17 @@ static void mbcc_emit_preamble(FILE *fo, const char *filename,
     fprintf(fo,
 "/*===--------------------------------------------------------------------===*/\n"
 "/*  .mbcc - MochiBerry Compiled Code (MBCC1)                               */\n"
-"/*  module : %s\n", cname);
+"/*  module : ");
+    mbcc_fprint_comment_safe(fo, cname);
+    fprintf(fo, "\n    source : ");
+    mbcc_fprint_comment_safe(fo, filename ? filename : "<script>");
     fprintf(fo,
-"    source : %s\n"
-"    layout : mbcc.image -> MBC1 bytecode + per-function MochiLLI lowering\n"
+"\n    layout : mbcc.image -> MBC1 bytecode + per-function MochiLLI lowering\n"
 "    style  : MLIR-ish module/type records + C--/LLVM basic blocks          */\n"
 "/*-------------------------------------------------------------------------*/\n"
-"/*   mbcc.module @%s {\n", filename ? filename : "<script>", cname);
+"/*   mbcc.module @");
+    mbcc_fprint_comment_safe(fo, cname);
+    fprintf(fo, " {\n");
     fprintf(fo,
 "       mbcc.image  : %lu bytes (MBC1 bytecode, embedded below), fnv1a32 0x%08lx\n"
 "       mbcc.arch   : %d-bit %s\n"
@@ -739,6 +770,7 @@ static void mbcc_emit_preamble(FILE *fo, const char *filename,
 "    b = mbcc_l_i32(mbcc_pop(vm));\n"
 "    a = mbcc_l_i32(mbcc_pop(vm));\n"
 "    if (b == 0) mbcc_push(vm, mbcc_tagged(MBCC_TAG_UNDEFINED, 0));\n"
+"    else if (a == (-2147483647 - 1) && b == -1) mbcc_push(vm, mbcc_i32(0));\n"
 "    else mbcc_push(vm, mbcc_i32(a % b));\n"
 "}\n"
 "static void mbcc_op_lt(mbcc_vm *vm)\n"
@@ -832,6 +864,41 @@ static int mbcc_lli_lowerable(const MbccFn *f, unsigned char *is_target)
     if (!f->lli || f->lli_len == 0)
         return 0;
     memset(is_target, 0, f->lli_len + 1);
+    /* Pass 1: batas instruksi sah untuk target jump. */
+    {
+        unsigned char *boundary = (unsigned char *)calloc(f->lli_len + 1, 1);
+        size_t o2 = 0;
+        if (!boundary) return 0;
+        while (o2 < f->lli_len) {
+            uint8_t op2 = f->lli[o2];
+            if (op2 == 0 || op2 >= MB_LLI_OP_COUNT || mbcc_lli_ops[op2].size == 0 ||
+                o2 + mbcc_lli_ops[op2].size > f->lli_len) { free(boundary); return 0; }
+            boundary[o2] = 1;
+            o2 += mbcc_lli_ops[op2].size;
+        }
+        while (off < f->lli_len) {
+            uint8_t op = f->lli[off];
+            const MbccLliOpInfo *oi = &mbcc_lli_ops[op];
+            if (oi->fmt == MBCC_FMT_U16) {
+                unsigned idx = (unsigned)mbcc_rd_u16(f->lli + off + 1);
+                /* Operand lokal/argumen tidak boleh keluar loc[64]. */
+                if ((op == MB_LLI_OP_get_loc || op == MB_LLI_OP_put_loc ||
+                     op == MB_LLI_OP_get_loc_check || op == MB_LLI_OP_put_loc_check ||
+                     op == MB_LLI_OP_put_loc_check_init) && idx >= 64) {
+                    free(boundary); return 0;
+                }
+            }
+            if (oi->fmt == MBCC_FMT_I32REL && op != MB_LLI_OP_push_i32) {
+                int64_t target = (int64_t)off + 5 + mbcc_rd_i32(f->lli + off + 1);
+                if (target < 0 || (size_t)target >= f->lli_len || !boundary[target]) {
+                    free(boundary); return 0;
+                }
+            }
+            off += oi->size;
+        }
+        free(boundary);
+        off = 0;
+    }
     while (off < f->lli_len) {
         uint8_t op = f->lli[off];
         const MbccLliOpInfo *oi;
@@ -952,6 +1019,7 @@ static void mbcc_print_const(FILE *fo, MBJSContext *ctx, const MbccFn *f,
             else if (c == '\t') fputs("\\t", fo);
             else if (c == '"') fputs("\\\"", fo);
             else if (c == '\\') fputs("\\\\", fo);
+            else if (c == '*') fputs("\\x2a", fo);
             else if (c < 0x20 || c >= 0x7f) fprintf(fo, "\\x%02x", c);
             else fputc(c, fo);
         }
@@ -1120,12 +1188,15 @@ static void mbcc_emit_descriptor(FILE *fo, const char *cname,
     }
     fprintf(fo,
 "};\n"
-"const char *const mbcc_module_name = \"%s\";\n"
+"const char *const mbcc_module_name = \"");
+    mbcc_fprint_cstring_safe(fo, cname);
+    fprintf(fo,
+"\";\n"
 "const char *const mbcc_abi = MBCC_ABI;\n"
 "const int mbcc_func_count = %d;\n"
 "const int mbcc_lowered_count = %d;\n"
 "const unsigned long mbcc_entry_count = %lu;\n",
-            cname, ls->count, lowered,
+            ls->count, lowered,
             (unsigned long)(ls->count ? ls->count : 1));
 }
 

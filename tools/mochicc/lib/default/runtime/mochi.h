@@ -57,7 +57,7 @@
 typedef enum {
     MOCHI_NUM, MOCHI_STR, MOCHI_OBJ, MOCHI_ARR,
     MOCHI_BOOL, MOCHI_NULL, MOCHI_UNDEF, MOCHI_PROMISE, MOCHI_SETTLED,
-    MOCHI_FN, MOCHI_ERROR, MOCHI_SET
+    MOCHI_FN, MOCHI_ERROR, MOCHI_SET, MOCHI_MAP, MOCHI_GEN, MOCHI_ITERRES
 } mochi_kind;
 
 typedef struct mochi_array mochi_array;
@@ -104,6 +104,28 @@ static inline mochi_val mochi_error_new(const char *name, const char *message, c
     if (e) { e->name = name; e->message = message ? message : ""; e->stack = stack; }
     mochi_val x; x.kind = MOCHI_ERROR; x.v.obj = e; return x;
 }
+
+/* Stack frame runtime: codegen push nama fungsi saat masuk, pop saat
+   return. Throw tak tertangkap mencetak semua frame (bukan 1 frame). */
+static const char *mochi_frame_names[256];
+static int mochi_frame_depth = 0;
+static inline void mochi_frame_push(const char *name) {
+    if (mochi_frame_depth < 256) mochi_frame_names[mochi_frame_depth++] = name;
+}
+static inline void mochi_frame_pop(void) { if (mochi_frame_depth > 0) mochi_frame_depth--; }
+static inline const char *mochi_val_str(mochi_val x);
+static inline void mochi_throw_uncaught(mochi_val v) {
+    if (v.kind == MOCHI_ERROR && v.v.obj) {
+        mochi_error *e = (mochi_error *)v.v.obj;
+        fprintf(stderr, "%s: %s\n", e->name, e->message);
+    } else {
+        fprintf(stderr, "Exception: %s\n", mochi_val_str(v));
+    }
+    for (int i = mochi_frame_depth - 1; i >= 0; i--)
+        fprintf(stderr, "    at %s\n", mochi_frame_names[i]);
+    exit(1);
+}
+
 /* Set: array unik SameValueZero, urutan insertion. */
 typedef struct mochi_set { mochi_array *items; } mochi_set;
 
@@ -496,9 +518,128 @@ static inline mochi_val mochi_set_new(mochi_array *inputs) {
         if (!mochi_set_has(set, inputs->items[i])) mochi_array_push(set->items, inputs->items[i]);
     mochi_val x; x.kind = MOCHI_SET; x.v.obj = set; return x;
 }
+
+static inline int mochi_set_delete(mochi_set *set, mochi_val v) {
+    for (size_t i = 0; i < set->items->len; i++) if (mochi_val_eq(set->items->items[i], v)) {
+        for (size_t j = i + 1; j < set->items->len; j++) set->items->items[j-1] = set->items->items[j];
+        set->items->len--; return 1;
+    }
+    return 0;
+}
+/* Map: pasangan key/value SameValueZero, urutan insertion. */
+typedef struct mochi_map { mochi_array *keys; mochi_array *vals; } mochi_map;
+static inline int mochi_map_index(mochi_map *m, mochi_val k) {
+    for (size_t i = 0; i < m->keys->len; i++) if (mochi_val_eq(m->keys->items[i], k)) return (int)i;
+    return -1;
+}
+static inline mochi_val mochi_map_new(mochi_array *entries) {
+    mochi_map *m = (mochi_map *)mochi_alloc(sizeof(mochi_map));
+    m->keys = mochi_array_new(); m->vals = mochi_array_new();
+    if (entries) for (size_t i = 0; i < entries->len; i++) {
+        mochi_val e = entries->items[i];
+        if (e.kind != MOCHI_ARR || !e.v.arr || e.v.arr->len < 2) continue;
+        int idx = mochi_map_index(m, e.v.arr->items[0]);
+        if (idx >= 0) m->vals->items[idx] = e.v.arr->items[1];
+        else { mochi_array_push(m->keys, e.v.arr->items[0]); mochi_array_push(m->vals, e.v.arr->items[1]); }
+    }
+    mochi_val x; x.kind = MOCHI_MAP; x.v.obj = m; return x;
+}
+static inline mochi_val mochi_map_get(mochi_map *m, mochi_val k) {
+    int i = mochi_map_index(m, k); return i >= 0 ? m->vals->items[i] : mochi_undef();
+}
+static inline int mochi_map_has(mochi_map *m, mochi_val k) { return mochi_map_index(m, k) >= 0; }
+static inline void mochi_map_set(mochi_map *m, mochi_val k, mochi_val v) {
+    int i = mochi_map_index(m, k);
+    if (i >= 0) m->vals->items[i] = v;
+    else { mochi_array_push(m->keys, k); mochi_array_push(m->vals, v); }
+}
+static inline int mochi_map_delete(mochi_map *m, mochi_val k) {
+    int i = mochi_map_index(m, k); if (i < 0) return 0;
+    for (size_t j = (size_t)i + 1; j < m->keys->len; j++) {
+        m->keys->items[j-1] = m->keys->items[j]; m->vals->items[j-1] = m->vals->items[j];
+    }
+    m->keys->len--; m->vals->len--; return 1;
+}
+/* IteratorResult {value, done} */
+typedef struct mochi_iter_result { mochi_val value; int done; } mochi_iter_result;
+static inline mochi_val mochi_iterres_new(mochi_val value, int done) {
+    mochi_iter_result *r = (mochi_iter_result *)mochi_alloc(sizeof(mochi_iter_result));
+    r->value = value; r->done = done;
+    mochi_val x; x.kind = MOCHI_ITERRES; x.v.obj = r; return x;
+}
+/* Generator lazy stackful (POSIX ucontext): body tidak jalan sampai
+   next() pertama; yield suspend di titik mana pun, local utuh. */
+#if defined(__unix__) || defined(__APPLE__)
+#include <ucontext.h>
+typedef struct mochi_gen mochi_gen;
+struct mochi_gen {
+    ucontext_t caller; ucontext_t self; void *stack;
+    int started; int done; mochi_val sent; mochi_val yielded;
+    void (*body)(void *ctx); void *ctx;
+};
+static mochi_gen *mochi_gen_current = NULL;
+static inline void mochi_gen_trampoline(void) {
+    mochi_gen *g = mochi_gen_current;
+    g->body(g->ctx);
+    g->done = 1;
+    swapcontext(&g->self, &g->caller);
+}
+static inline mochi_val mochi_gen_new(void (*body)(void *), void *ctx) {
+    mochi_gen *g = (mochi_gen *)mochi_alloc(sizeof(mochi_gen));
+    memset(g, 0, sizeof(*g)); g->body = body; g->ctx = ctx;
+    g->sent = mochi_undef(); g->yielded = mochi_undef();
+    mochi_val x; x.kind = MOCHI_GEN; x.v.obj = g; return x;
+}
+static inline mochi_val mochi_gen_yield(mochi_gen *g, mochi_val v) {
+    g->yielded = v;
+    swapcontext(&g->self, &g->caller);
+    return g->sent;
+}
+static inline void mochi_gen_finish(mochi_gen *g, mochi_val v) { g->yielded = v; g->done = 1; }
+static inline mochi_val mochi_gen_next(mochi_gen *g, mochi_val sent) {
+    if (g->done) return mochi_iterres_new(mochi_undef(), 1);
+    g->sent = sent;
+    if (!g->started) {
+        g->started = 1;
+        g->stack = mochi_alloc(1024 * 1024);
+        getcontext(&g->self);
+        g->self.uc_stack.ss_sp = g->stack;
+        g->self.uc_stack.ss_size = 1024 * 1024;
+        g->self.uc_link = NULL;
+        mochi_gen_current = g;
+        makecontext(&g->self, mochi_gen_trampoline, 0);
+    }
+    swapcontext(&g->caller, &g->self);
+    if (g->done) return mochi_iterres_new(g->yielded, 1);
+    return mochi_iterres_new(g->yielded, 0);
+}
+#else
+typedef struct mochi_gen { int done; mochi_val yielded; } mochi_gen;
+static inline mochi_val mochi_gen_new(void (*body)(void *), void *ctx) { (void)body; (void)ctx; return mochi_undef(); }
+static inline mochi_val mochi_gen_yield(mochi_gen *g, mochi_val v) { (void)g; return v; }
+static inline void mochi_gen_finish(mochi_gen *g, mochi_val v) { g->yielded = v; g->done = 1; }
+static inline mochi_val mochi_gen_next(mochi_gen *g, mochi_val sent) { (void)sent; return mochi_iterres_new(mochi_undef(), 1); }
+#endif
+
 static inline mochi_array *mochi_iterable_to_array(mochi_val v) {
     if (v.kind == MOCHI_ARR) return v.v.arr;
     if (v.kind == MOCHI_SET) return ((mochi_set *)v.v.obj)->items;
+    if (v.kind == MOCHI_MAP) {
+        mochi_map *m = (mochi_map *)v.v.obj; mochi_array *out = mochi_array_new();
+        for (size_t i = 0; i < m->keys->len; i++) {
+            mochi_array *e = mochi_array_new();
+            mochi_array_push(e, m->keys->items[i]); mochi_array_push(e, m->vals->items[i]);
+            mochi_array_push(out, mochi_arr_box(e));
+        }
+        return out;
+    }
+    if (v.kind == MOCHI_GEN) {
+        mochi_array *out = mochi_array_new();
+        for (;;) { mochi_val r = mochi_gen_next((mochi_gen *)v.v.obj, mochi_undef());
+            mochi_iter_result *ir = (mochi_iter_result *)r.v.obj;
+            if (ir->done) break; mochi_array_push(out, ir->value); }
+        return out;
+    }
     if (v.kind == MOCHI_STR && v.v.str) {
         mochi_array *out = mochi_array_new();
         const unsigned char *p = (const unsigned char *)v.v.str;
@@ -627,6 +768,38 @@ static inline mochi_promise *mochi_promise_rejected(mochi_val value) {
     mochi_promise_settle(p, value, 1);
     return p;
 }
+
+/* Foreign thenable: objek {then(res, rej)} bukan Promise kita.
+   Dipanggil sebagai microtask job (spec PromiseResolveThenableJob),
+   res/rej closure sekali pakai; throw di then -> reject. */
+typedef struct mochi_thenable_job { mochi_promise *out; mochi_val then_fn; int called; } mochi_thenable_job;
+static inline mochi_val mochi_then_resolve_impl(void *env, mochi_array *args) {
+    mochi_thenable_job *job = (mochi_thenable_job *)env;
+    if (!job->called) { job->called = 1;
+        mochi_promise_resolve(job->out, args && args->len ? args->items[0] : mochi_undef()); }
+    return mochi_undef();
+}
+static inline mochi_val mochi_then_reject_impl(void *env, mochi_array *args) {
+    mochi_thenable_job *job = (mochi_thenable_job *)env;
+    if (!job->called) { job->called = 1;
+        mochi_promise_reject(job->out, args && args->len ? args->items[0] : mochi_undef()); }
+    return mochi_undef();
+}
+static inline void mochi_thenable_run(void *ctx, mochi_val value, int rejected) {
+    mochi_thenable_job *job = (mochi_thenable_job *)ctx; (void)value; (void)rejected;
+    mochi_array *args = mochi_array_new();
+    mochi_array_push(args, mochi_closure_box(mochi_then_resolve_impl, job, "resolve"));
+    mochi_array_push(args, mochi_closure_box(mochi_then_reject_impl, job, "reject"));
+    mochi_closure_call(job->then_fn, args);
+}
+static inline mochi_promise *mochi_promise_thenable(mochi_val then_fn) {
+    mochi_promise *p = mochi_promise_new();
+    mochi_thenable_job *job = (mochi_thenable_job *)mochi_alloc(sizeof(mochi_thenable_job));
+    job->out = p; job->then_fn = then_fn; job->called = 0;
+    mochi_promise_queue(mochi_thenable_run, job, mochi_undef(), 0);
+    return p;
+}
+
 static inline mochi_val mochi_promise_box(mochi_promise *p) {
     mochi_val x; x.kind = MOCHI_PROMISE; x.v.prom = p; return x;
 }

@@ -106,10 +106,17 @@ typedef struct {
 static void buf_init(buf_t *b) { b->data = 0; b->len = 0; b->cap = 0; }
 static void buf_free(buf_t *b) { free(b->data); b->data = 0; b->len = b->cap = 0; }
 static void buf_reserve(buf_t *b, uint32_t extra) {
-    if (b->len + extra <= b->cap) return;
+    if (extra > UINT32_MAX - b->len) { fprintf(stderr, "beasm: buffer overflow\n"); exit(1); }
+    uint32_t need = b->len + extra;
+    if (need <= b->cap) return;
     uint32_t nc = b->cap ? b->cap : 64;
-    while (nc < b->len + extra) nc *= 2;
-    b->data = (uint8_t*)realloc(b->data, nc);
+    while (nc < need) {
+        if (nc > UINT32_MAX / 2) { nc = need; break; }
+        nc *= 2;
+    }
+    uint8_t *nd = (uint8_t*)realloc(b->data, nc);
+    if (!nd) { fprintf(stderr, "beasm: out of memory\n"); exit(1); }
+    b->data = nd;
     b->cap = nc;
 }
 static void buf_byte(buf_t *b, uint8_t v) { buf_reserve(b, 1); b->data[b->len++] = v; }
@@ -124,7 +131,7 @@ static void buf_bytes(buf_t *b, const uint8_t *p, uint32_t n) {
     memcpy(b->data + b->len, p, n);
     b->len += n;
 }
-static void buf_pad(buf_t *b, uint32_t align) { while (b->len % align) buf_byte(b, 0); }
+static void buf_pad(buf_t *b, uint32_t align) { if (!align) return; while (b->len % align) buf_byte(b, 0); }
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * Symbols & sections
@@ -256,7 +263,7 @@ static int bcm_load_file(const char *path) {
     if (!f) return -1;
     uint8_t hdr[36];
     if (fread(hdr, 1, 36, f) != 36) { fclose(f); return -2; }
-    uint32_t magic = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16);
+    uint32_t magic = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
     uint32_t ver  = (uint32_t)hdr[4] | ((uint32_t)hdr[5] << 8) | ((uint32_t)hdr[6] << 16) | ((uint32_t)hdr[7] << 24);
     if (magic != BCM_MAGIC || ver != BCM_VERSION) { fclose(f); return -3; }
     uint32_t arch_id  = (uint32_t)hdr[8] | ((uint32_t)hdr[9] << 8) | ((uint32_t)hdr[10] << 16) | ((uint32_t)hdr[11] << 24);
@@ -266,12 +273,20 @@ static int bcm_load_file(const char *path) {
     uint32_t flags    = (uint32_t)hdr[32] | ((uint32_t)hdr[33] << 8) | ((uint32_t)hdr[34] << 16) | ((uint32_t)hdr[35] << 24);
     int wsize = (flags & 2) ? 2 : 1;
     if (n > BCM_MAX_PATTERNS) { fclose(f); return -4; }
+    {
+        long fsize;
+        if (fseek(f, 0, SEEK_END) != 0 || (fsize = ftell(f)) < 36) { fclose(f); return -5; }
+        if ((uint64_t)pat_off + (uint64_t)n * 8 > (uint64_t)fsize ||
+            (uint64_t)w_off + (uint64_t)n * (uint64_t)wsize > (uint64_t)fsize) {
+            fclose(f); return -6;
+        }
+    }
     if (fseek(f, (long)pat_off, SEEK_SET) != 0) { fclose(f); return -5; }
     g_bcm.arch_id = arch_id;
     g_bcm.count = 0;
     for (uint32_t i = 0; i < n; i++) {
         uint8_t e[8];
-        if (fread(e, 1, 8, f) != 8) break;
+        if (fread(e, 1, 8, f) != 8) { fclose(f); g_bcm.count = 0; return -7; }
         g_bcm.pats[g_bcm.count].ir_hash    = (uint32_t)e[0] | ((uint32_t)e[1] << 8) | ((uint32_t)e[2] << 16) | ((uint32_t)e[3] << 24);
         g_bcm.pats[g_bcm.count].transform_id = (uint16_t)(e[4] | (e[5] << 8));
         g_bcm.pats[g_bcm.count].confidence  = e[6];
