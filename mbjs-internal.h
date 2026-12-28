@@ -1266,6 +1266,10 @@ typedef enum {
     OP_SPECIAL_OBJECT_VAR_OBJECT,
     OP_SPECIAL_OBJECT_IMPORT_META,
     OP_SPECIAL_OBJECT_NULL_PROTO,
+    OP_SPECIAL_OBJECT_IMPORT_DEFER,
+    OP_SPECIAL_OBJECT_IMPORT_SOURCE,
+    OP_SPECIAL_OBJECT_DECORATOR_APPLY,
+    OP_SPECIAL_OBJECT_AUTO_ACCESSOR,
 } OPSpecialObjectEnum;
 
 typedef enum MBJSGeneratorStateEnum {
@@ -1411,6 +1415,8 @@ enum {
 typedef struct BlockEnv {
     struct BlockEnv *prev;
     MBJSAtom label_name; /* MBJS_ATOM_NULL if none */
+    MBJSAtom extra_labels[7]; /* additional labels on same loop */
+    int extra_label_count;
     int label_break; /* -1 if none */
     int label_cont; /* -1 if none */
     int drop_count; /* number of stack elements to drop */
@@ -1564,6 +1570,8 @@ typedef struct MBJSFunctionDef {
     int label_size; /* allocated size for label_slots[] */
     int label_count;
     BlockEnv *top_break; /* break/continue label stack */
+    MBJSAtom pending_extra_labels[7];
+    int pending_extra_label_count;
 
     /* constant pool (strings, functions, numbers) */
     MBJSValue *cpool;

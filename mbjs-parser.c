@@ -2673,7 +2673,10 @@ int mbjs_parse_skip_parens_token(MBJSParseState *s, int *pbits, bool no_line_ter
             break;
         }
         /* last_tok is only used to recognize regexps */
-        if (s->token.val == TOK_IDENT &&
+        if (s->token.val == TOK_TEMPLATE && s->token.u.str.sep != '`') {
+            /* '${' opens an expression: a regexp may follow */
+            last_tok = '(';
+        } else if (s->token.val == TOK_IDENT &&
             (token_is_pseudo_keyword(s, MBJS_ATOM_of) ||
              token_is_pseudo_keyword(s, MBJS_ATOM_yield))) {
             last_tok = TOK_OF;
@@ -3058,6 +3061,20 @@ __exception int mbjs_parse_class_default_ctor(MBJSParseState *s,
 }
 
 
+bool mbjs_ident_is(MBJSParseState *s, const char *name)
+{
+    MBJSAtom a;
+    bool r;
+    if (s->token.val != TOK_IDENT || s->token.u.ident.is_reserved)
+        return false;
+    a = MBJS_NewAtom(s->ctx, name);
+    if (a == MBJS_ATOM_NULL)
+        return false;
+    r = (s->token.u.ident.atom == a);
+    MBJS_FreeAtom(s->ctx, a);
+    return r;
+}
+
 __exception int mbjs_parse_class(MBJSParseState *s, bool is_class_expr,
                                       MBJSParseExportEnum export_flag)
 {
@@ -3068,7 +3085,8 @@ __exception int mbjs_parse_class(MBJSParseState *s, bool is_class_expr,
     MBJSFunctionDef *method_fd, *ctor_fd;
     int class_name_var_idx, prop_type, ctor_cpool_offset;
     int class_flags = 0, i, define_class_offset;
-    bool is_static, is_private, is_strict_mode;
+    int wrap_var_count = 0;
+    bool is_static, is_private, is_strict_mode, is_accessor;
     const uint8_t *class_start_ptr = s->token.ptr;
     const uint8_t *start_ptr;
     ClassFieldsDef class_fields[2];
@@ -3215,6 +3233,23 @@ __exception int mbjs_parse_class(MBJSParseState *s, bool is_class_expr,
         }
         if (is_static)
             emit_op(s, OP_swap);
+        is_accessor = false;
+        if (prop_type < 0 && mbjs_ident_is(s, "accessor") &&
+            s->token.ptr[0] == 'a') {
+            /* unescaped 'accessor' with no line terminator before name */
+            const uint8_t *p = s->token.ptr + 8;
+            int next;
+            while (*p == ' ' || *p == '\t')
+                p++;
+            next = peek_token(s, true);
+            if (*p != '\n' && *p != '\r' &&
+                !(next == ';' || next == '}' || next == '(' || next == '='))
+                is_accessor = true;
+        }
+        if (is_accessor) {
+            if (next_token(s))
+                goto fail;
+        }
         start_ptr = s->token.ptr;
         if (prop_type < 0) {
             prop_type = mbjs_parse_property_name(s, &name, true, false, true);
@@ -3299,6 +3334,7 @@ __exception int mbjs_parse_class(MBJSParseState *s, bool is_class_expr,
         } else if (prop_type == PROP_TYPE_IDENT && s->token.val != '(') {
             ClassFieldsDef *cf = &class_fields[is_static];
             MBJSAtom field_var_name = MBJS_ATOM_NULL;
+            MBJSAtom backing_name = MBJS_ATOM_NULL;
 
             /* class field */
 
@@ -3308,7 +3344,42 @@ __exception int mbjs_parse_class(MBJSParseState *s, bool is_class_expr,
                 goto fail;
             }
 
-            if (is_private) {
+            if (is_accessor) {
+                backing_name = mbjs_new_hidden_atom(ctx, "#mbjs_accessor",
+                                                    wrap_var_count++);
+                if (backing_name == MBJS_ATOM_NULL)
+                    goto fail;
+                if (add_private_class_field(s, fd, backing_name,
+                                            MBJS_VAR_PRIVATE_FIELD, is_static) < 0)
+                    goto fail;
+                emit_op(s, OP_private_symbol);
+                emit_atom(s, backing_name);
+                emit_op(s, OP_scope_put_var_init);
+                emit_atom(s, backing_name);
+                emit_u16(s, s->cur_func->scope_level);
+                if (is_private) {
+                    MBJSAtom setter_name;
+                    if (find_private_class_field(ctx, fd, name,
+                                                 fd->scope_level) >= 0) {
+                        goto private_field_already_defined;
+                    }
+                    if (add_private_class_field(s, fd, name,
+                                                MBJS_VAR_PRIVATE_GETTER_SETTER,
+                                                is_static) < 0)
+                        goto fail;
+                    setter_name = get_private_setter_name(ctx, name);
+                    if (setter_name == MBJS_ATOM_NULL)
+                        goto fail;
+                    if (add_private_class_field(s, fd, setter_name,
+                                                MBJS_VAR_PRIVATE_SETTER,
+                                                is_static) < 0) {
+                        MBJS_FreeAtom(ctx, setter_name);
+                        goto fail;
+                    }
+                    MBJS_FreeAtom(ctx, setter_name);
+                    class_fields[is_static].need_brand = true;
+                }
+            } else if (is_private) {
                 if (find_private_class_field(ctx, fd, name,
                                              fd->scope_level) >= 0) {
                     goto private_field_already_defined;
@@ -3354,12 +3425,22 @@ __exception int mbjs_parse_class(MBJSParseState *s, bool is_class_expr,
                 emit_u16(s, s->cur_func->scope_level);
             }
 
-            if (name == MBJS_ATOM_NULL) {
+            if (is_accessor) {
+                emit_op(s, OP_scope_get_var);
+                emit_atom(s, backing_name);
+                emit_u16(s, s->cur_func->scope_level);
+                if (name == MBJS_ATOM_NULL)
+                    cf->computed_fields_count++;
+            } else if (name == MBJS_ATOM_NULL) {
                 emit_op(s, OP_scope_get_var);
                 emit_atom(s, field_var_name);
                 emit_u16(s, s->cur_func->scope_level);
                 cf->computed_fields_count++;
                 MBJS_FreeAtom(ctx, field_var_name);
+            } else if (false) {
+                emit_op(s, OP_scope_get_var);
+                emit_atom(s, name);
+                emit_u16(s, s->cur_func->scope_level);
             } else if (is_private) {
                 emit_op(s, OP_scope_get_var);
                 emit_atom(s, name);
@@ -3374,7 +3455,7 @@ __exception int mbjs_parse_class(MBJSParseState *s, bool is_class_expr,
             } else {
                 emit_op(s, OP_undefined);
             }
-            if (is_private) {
+            if (is_accessor || is_private) {
                 set_object_name_computed(s);
                 emit_op(s, OP_define_private_field);
             } else if (name == MBJS_ATOM_NULL) {
@@ -3387,6 +3468,49 @@ __exception int mbjs_parse_class(MBJSParseState *s, bool is_class_expr,
                 emit_atom(s, name);
             }
             s->cur_func = s->cur_func->parent;
+            if (is_accessor) {
+                int is_set;
+                for (is_set = 0; is_set <= 1; is_set++) {
+                    if (name == MBJS_ATOM_NULL) {
+                        emit_op(s, OP_scope_get_var);
+                        emit_atom(s, field_var_name);
+                        emit_u16(s, s->cur_func->scope_level);
+                    }
+                    emit_op(s, OP_special_object);
+                    emit_u8(s, OP_SPECIAL_OBJECT_AUTO_ACCESSOR);
+                    emit_op(s, OP_scope_get_var);
+                    emit_atom(s, backing_name);
+                    emit_u16(s, s->cur_func->scope_level);
+                    emit_op(s, is_set ? OP_push_true : OP_push_false);
+                    emit_op(s, OP_call);
+                    emit_u16(s, 2);
+                    if (is_private) {
+                        emit_op(s, OP_set_home_object);
+                        emit_op(s, OP_scope_put_var_init);
+                        if (is_set) {
+                            MBJSAtom setter_name =
+                                get_private_setter_name(ctx, name);
+                            if (setter_name == MBJS_ATOM_NULL)
+                                goto fail;
+                            emit_atom(s, setter_name);
+                            MBJS_FreeAtom(ctx, setter_name);
+                        } else {
+                            emit_atom(s, name);
+                        }
+                        emit_u16(s, s->cur_func->scope_level);
+                    } else if (name == MBJS_ATOM_NULL) {
+                        emit_op(s, OP_define_method_computed);
+                        emit_u8(s, OP_DEFINE_METHOD_GETTER + is_set);
+                    } else {
+                        emit_op(s, OP_define_method);
+                        emit_atom(s, name);
+                        emit_u8(s, OP_DEFINE_METHOD_GETTER + is_set);
+                    }
+                }
+                MBJS_FreeAtom(ctx, backing_name);
+                if (field_var_name != MBJS_ATOM_NULL)
+                    MBJS_FreeAtom(ctx, field_var_name);
+            }
             if (mbjs_parse_expect_semi(s))
                 goto fail;
         } else {
@@ -6213,6 +6337,14 @@ void push_break_entry(MBJSFunctionDef *fd, BlockEnv *be,
     be->prev = fd->top_break;
     fd->top_break = be;
     be->label_name = label_name;
+    be->extra_label_count = 0;
+    if (label_cont != -1 && fd->pending_extra_label_count > 0) {
+        int i;
+        for (i = 0; i < fd->pending_extra_label_count; i++)
+            be->extra_labels[i] = fd->pending_extra_labels[i];
+        be->extra_label_count = fd->pending_extra_label_count;
+        fd->pending_extra_label_count = 0;
+    }
     be->label_break = label_break;
     be->label_cont = label_cont;
     be->drop_count = drop_count;
@@ -6271,6 +6403,17 @@ void emit_iterator_close(MBJSParseState *s, bool is_async,
     emit_op(s, OP_drop);
 }
 
+bool block_env_has_label(BlockEnv *be, MBJSAtom name)
+{
+    int i;
+    if (be->label_name == name)
+        return true;
+    for (i = 0; i < be->extra_label_count; i++)
+        if (be->extra_labels[i] == name)
+            return true;
+    return false;
+}
+
 __exception int emit_break(MBJSParseState *s, MBJSAtom name, int is_cont)
 {
     BlockEnv *top;
@@ -6283,13 +6426,13 @@ __exception int emit_break(MBJSParseState *s, MBJSAtom name, int is_cont)
         scope_level = top->scope_level;
         if (is_cont &&
             top->label_cont != -1 &&
-            (name == MBJS_ATOM_NULL || top->label_name == name)) {
+            (name == MBJS_ATOM_NULL || block_env_has_label(top, name))) {
             /* continue stays inside the same block */
             emit_goto(s, OP_goto, top->label_cont);
             return 0;
         }
         if (!is_cont && top->label_break != -1) {
-            if (top->label_name == name ||
+            if (block_env_has_label(top, name) ||
                 (name == MBJS_ATOM_NULL && !top->is_regular_stmt)) {
                 emit_goto(s, OP_goto, top->label_break);
                 return 0;
@@ -7042,36 +7185,54 @@ __exception int mbjs_parse_statement_or_decl(MBJSParseState *s,
     MBJSAtom label_name;
     int tok;
 
-    /* specific label handling */
-    /* XXX: support multiple labels on loop statements */
+    /* label handling, including a label set on a loop (a: b: while ...) */
     label_name = MBJS_ATOM_NULL;
     if (is_label(s)) {
-        BlockEnv *be;
-
-        label_name = MBJS_DupAtom(ctx, s->token.u.ident.atom);
-
-        for (be = s->cur_func->top_break; be; be = be->prev) {
-            if (be->label_name == label_name) {
-                mbjs_parse_error(s, "duplicate label name");
-                goto fail;
+        MBJSAtom labels[8];
+        int nlabels = 0, li;
+        while (is_label(s) && nlabels < 8) {
+            BlockEnv *be;
+            MBJSAtom ln = MBJS_DupAtom(ctx, s->token.u.ident.atom);
+            for (be = s->cur_func->top_break; be; be = be->prev) {
+                if (block_env_has_label(be, ln)) {
+                    MBJS_FreeAtom(ctx, ln);
+                    mbjs_parse_error(s, "duplicate label name");
+                    goto fail;
+                }
             }
+            for (li = 0; li < nlabels; li++) {
+                if (labels[li] == ln) {
+                    MBJS_FreeAtom(ctx, ln);
+                    mbjs_parse_error(s, "duplicate label name");
+                    goto fail;
+                }
+            }
+            labels[nlabels++] = ln;
+            if (next_token(s))
+                goto fail;
+            if (mbjs_parse_expect(s, ':'))
+                goto fail;
         }
-
-        if (next_token(s))
-            goto fail;
-        if (mbjs_parse_expect(s, ':'))
-            goto fail;
-        if (s->token.val != TOK_FOR
-        &&  s->token.val != TOK_DO
-        &&  s->token.val != TOK_WHILE) {
-            /* labelled regular statement */
+        label_name = labels[0];
+        if (s->token.val == TOK_FOR
+        ||  s->token.val == TOK_DO
+        ||  s->token.val == TOK_WHILE) {
             MBJSFunctionDef *fd = s->cur_func;
-            int label_break, mask;
-            BlockEnv break_entry;
-
-            label_break = new_label(s);
-            push_break_entry(fd, &break_entry, label_name, label_break, -1, 0);
-            fd->top_break->is_regular_stmt = 1;
+            for (li = 1; li < nlabels; li++)
+                fd->pending_extra_labels[li - 1] = labels[li];
+            fd->pending_extra_label_count = nlabels - 1;
+        } else {
+            /* labelled regular statement(s): break target per label */
+            MBJSFunctionDef *fd = s->cur_func;
+            int mask;
+            BlockEnv break_entries[8];
+            int label_breaks[8];
+            for (li = 0; li < nlabels; li++) {
+                label_breaks[li] = new_label(s);
+                push_break_entry(fd, &break_entries[li], labels[li],
+                                 label_breaks[li], -1, 0);
+                fd->top_break->is_regular_stmt = 1;
+            }
             if (!fd->is_strict_mode &&
                 (decl_mask & DECL_MASK_FUNC_WITH_LABEL)) {
                 mask = DECL_MASK_FUNC | DECL_MASK_FUNC_WITH_LABEL;
@@ -7080,8 +7241,10 @@ __exception int mbjs_parse_statement_or_decl(MBJSParseState *s,
             }
             if (mbjs_parse_statement_or_decl(s, mask))
                 goto fail;
-            emit_label(s, label_break);
-            pop_break_entry(fd);
+            for (li = nlabels - 1; li >= 0; li--) {
+                emit_label(s, label_breaks[li]);
+                pop_break_entry(fd);
+            }
             goto done;
         }
     }
