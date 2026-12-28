@@ -622,12 +622,15 @@
             throw new TypeError('options must be an object');
         }
     }
-    function delegateFrom(nativeFn, value, options) {
+    function delegateFrom(nativeFn, value, options, probeOptions) {
         if (typeof value !== 'string' &&
             (value === null || typeof value !== 'object'))
             throw new TypeError('invalid Temporal value');
-        if (typeof value === 'string') nativeFn(value);
-        checkOptionsAfter(options, function () { nativeFn(value); });
+        /* Probe with permissive options when given: the probe only
+           validates the item before options are read, so an offset that
+           the caller's offset option would accept must not throw here. */
+        if (typeof value === 'string') nativeFn(value, probeOptions);
+        checkOptionsAfter(options, function () { nativeFn(value, probeOptions); });
         return nativeFn(value, options);
     }
     function validateZdtOptions(options) {
@@ -1095,6 +1098,49 @@
         }
         return bagWithTz(other);
     }
+    /* Calendar id of a property bag, or null when it carries none.
+       The calendar is cached so parseDateLike does not re-read it. */
+    function bagCalendarId(other) {
+        if (other === null || typeof other !== 'object' ||
+            isTemporalDate(other))
+            return null;
+        var calProp = other.calendar;
+        if (calProp === undefined) return null;
+        var cal = calendarIdFromProp(calProp);
+        if (cal !== 'iso8601') calReadCache.set(other, cal);
+        return cal;
+    }
+    function parseOffsetSeconds(str) {
+        var m = /^([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2})(?:[.,](\d+))?)?$/
+            .exec(String(str).trim());
+        if (!m) return null;
+        var sec = (+m[2]) * 3600 + (+(m[3] || 0)) * 60 + (+(m[4] || 0));
+        if (m[5]) sec += (+('0.' + m[5]));
+        return (m[1] === '-' ? -1 : 1) * sec;
+    }
+    /* Build a ZonedDateTime from a parsed non-iso bag: the ISO wall
+       date/time plus the bag's timeZone/offset, tagged with its calendar.
+       A bag offset must match exactly (no minute-rounding fuzz). */
+    function zonedFromBag(other, parsed) {
+        var tz = tzFromValue(other.timeZone);
+        if (tz === undefined) throw new TypeError('timeZone is required');
+        var offset = other.offset;
+        var str = isoDateString(parsed.days) + 'T' + isoTimeString(parsed.time);
+        if (offset !== undefined) {
+            if (parseOffsetSeconds(offset) === null && offset !== 'Z' && offset !== 'z')
+                throw new RangeError('invalid offset string: ' + offset);
+            str += offset;
+        }
+        str += '[' + tz + ']';
+        var result = NZDT.from(str);
+        if (offset !== undefined) {
+            var want = (offset === 'Z' || offset === 'z') ? 0
+                : parseOffsetSeconds(offset);
+            if (parseOffsetSeconds(result.offset) !== want)
+                throw new RangeError('offset does not match time zone');
+        }
+        return tag(result, parsed.cal);
+    }
     /* with() iso path: read fields once alphabetically into a plain bag
        (calendar/timeZone rejected first), so native code reads options
        after fields and validates algorithmically after options. */
@@ -1220,6 +1266,10 @@
             throw new TypeError('calendar must be a string or date-like object');
         try { return calendarFromValue(calProp); }
         catch (e) {
+            if (typeof Intl !== 'undefined' &&
+                ((Intl.Locale && calProp instanceof Intl.Locale) ||
+                 (Intl.DateTimeFormat && calProp instanceof Intl.DateTimeFormat)))
+                throw e;
             if (calProp !== null && typeof calProp === 'object' &&
                 typeof calProp.toString === 'function' &&
                 calProp.toString !== Object.prototype.toString)
@@ -1691,7 +1741,10 @@
         defineMethod(proto, 'since', function (o, opt) { return untilImpl.call(this, o, opt, -1); }, 1);
         defineMethod(proto, 'equals', function (other) {
             var cal = calOf(this);
-            if (cal === 'iso8601' && !otherIsNonIso(other))
+            var bagCal = cal === 'iso8601' && !otherIsNonIso(other)
+                ? bagCalendarId(other) : null;
+            if (cal === 'iso8601' && !otherIsNonIso(other) &&
+                (bagCal === null || bagCal === 'iso8601'))
                 return nativeMethod(kind, 'equals').call(this, isoOtherArg(other, isDateTime ? DATETIME_NAMES : DATE_NAMES));
             var parsed = parseDateLike(other, 'constrain');
             if (cal !== parsed.cal) return false;
@@ -1885,6 +1938,9 @@
             var overflow = getOverflow(options);
             if (fields === null || typeof fields !== 'object')
                 throw new TypeError('fields must be an object');
+            if (fields.month !== undefined && fields.monthCode === undefined)
+                throw new TypeError(
+                    'monthCode is required when month is present for a non-iso8601 PlainMonthDay');
             var cur = calFields(cal, isoDaysOf(this));
             var monthCode = fields.monthCode !== undefined ? readField(fields, 'monthCode') : cur.monthCode;
             var day = fields.day !== undefined ? readField(fields, 'day') : cur.day;
@@ -1996,7 +2052,7 @@
             /* fall through to generic search */
         }
         var approxYear = calFields(cal, isoToDays(1972, 6, 1)).year;
-        var best = null, bestScore = Infinity;
+        var best = null, bestCat = Infinity;
         for (var dy2 = -120; dy2 <= 80; dy2++) {
             var y = approxYear + dy2;
             var months = CAL[cal].months(y), idx = -1;
@@ -2005,8 +2061,15 @@
             if (day > months[idx][1]) continue;
             var days = calDaysFromFields(cal, { year: y, monthCode: monthCode, day: day }, 'constrain');
             var isoYear = daysToIso(days).year;
-            var score = isoYear > 1972 ? 10000 + (isoYear - 1972) : (1972 - isoYear);
-            if (score < bestScore) { bestScore = score; best = days; }
+            /* Prefer a date in ISO 1972 (the latest one if the month-day
+               occurs twice that year), then the latest before 1972,
+               then the earliest after. */
+            var cat = isoYear === 1972 ? 0 : (isoYear < 1972 ? 1 : 2);
+            if (cat < bestCat ||
+                (cat === bestCat && cat < 2 && days > best) ||
+                (cat === bestCat && cat === 2 && days < best)) {
+                bestCat = cat; best = days;
+            }
         }
         if (best === null) {
             if (overflow === 'reject')
@@ -2150,20 +2213,42 @@
         defineMethod(proto, 'subtract', function (d, o) { return addImpl.call(this, d, o, -1); }, 1);
         var untilImpl = function (other, options, sign) {
             var cal = calOf(this);
-            if (cal === 'iso8601' && !otherIsNonIso(other))
+            if (cal === 'iso8601' && other !== null &&
+                typeof other === 'object' && !isTemporalDate(other)) {
+                var zbag = sanitizeBagNames(other, ZONED_NAMES);
+                if (zbag)
+                    return nativeMethod('ZonedDateTime',
+                        sign > 0 ? 'until' : 'since').call(this, zbag, options);
+            } else if (cal === 'iso8601' && !otherIsNonIso(other)) {
                 return nativeMethod('ZonedDateTime', sign > 0 ? 'until' : 'since')
                     .call(this, isoOtherArg(other, ZONED_NAMES), options);
-            var parsed = parseDateLike(other, 'constrain');
+            }
+            var parsed = parseDateLike(other, 'constrain', true);
             checkCalendarMatch(cal, parsed.cal);
             var largest = getLargestUnit(options, 'hour',
                 ['year','month','week','day','hour','minute','second',
                  'millisecond','microsecond','nanosecond']);
             if (cal === 'iso8601' ||
                 ['hour','minute','second','millisecond','microsecond','nanosecond'].indexOf(largest) >= 0) {
-                var otherObj = other instanceof NZDT ? other : NZDT.from(other);
+                var otherObj = other instanceof NZDT ? other
+                    : typeof other === 'string'
+                        ? NZDT.from(extractCalendarAnnotation(other).stripped)
+                        : zonedFromBag(other, parsed);
                 return nativeMethod('ZonedDateTime', sign > 0 ? 'until' : 'since')
                     .call(this, otherObj, options);
             }
+            /* date-unit difference requires equal time zones */
+            var otherTz = other instanceof NZDT ? other.timeZoneId
+                : typeof other === 'string'
+                    ? (extractCalendarAnnotation(other).stripped
+                        .match(/\[([^\]]+)\]/) || [])[1]
+                    : tzFromValue(other.timeZone);
+            if (otherTz !== undefined &&
+                !nativeMethod('ZonedDateTime', 'equals').call(
+                    nativeMethod('ZonedDateTime', 'withTimeZone')
+                        .call(this, otherTz), this))
+                throw new RangeError(
+                    'time zones must be equal for date-unit difference');
             var dur = dateTimeUntil(cal, isoDaysOf(this), timeFieldsOf(this), parsed.days, parsed.time, largest);
             if (sign < 0) dur = negateDur(dur);
             return durToTemporal(dur);
@@ -2172,6 +2257,10 @@
         defineMethod(proto, 'since', function (o, opt) { return untilImpl.call(this, o, opt, -1); }, 1);
         defineMethod(proto, 'equals', function (other) {
             if (other instanceof NZDT) {
+                /* fast path: non-iso calendars are tagged in the store */
+                var sa = store.get(this), sb = store.get(other);
+                if (!sa && !sb)
+                    return nativeMethod('ZonedDateTime', 'equals').call(this, other);
                 if (calOf(this) !== calOf(other)) return false;
                 return nativeMethod('ZonedDateTime', 'equals').call(this, other);
             }
@@ -2187,16 +2276,16 @@
                 return nativeMethod('ZonedDateTime', 'equals')
                     .call(this, NZDT.from(zbag));
             }
-            var parsed = parseDateLike(other, 'constrain');
+            var parsed = parseDateLike(other, 'constrain', true);
             if (calOf(this) !== parsed.cal) return false;
-            var otherObj = NZDT.from(bagWithTz(other));
+            var otherObj = zonedFromBag(other, parsed);
             return nativeMethod('ZonedDateTime', 'equals').call(this, otherObj);
         }, 1);
         defineMethod(proto, 'toString', function (options) {
             var cal = calOf(this);
             if (cal === 'iso8601') {
                 if (options !== undefined && options !== null &&
-                    typeof options === 'object')
+                    typeof options === 'object') {
                     options = readOptionsInOrder(options,
                         [['calendarName','string'],['fractionalSecondDigits','frac'],
                          ['offset','string'],['roundingMode','string'],
@@ -2210,6 +2299,7 @@
                     if (options.offset !== undefined &&
                         ['auto','never'].indexOf(options.offset) < 0)
                         throw new RangeError('invalid offset option');
+                }
                 return nativeMethod('ZonedDateTime', 'toString').call(this, options);
             }
             var opt = calendarNameOption(options);
@@ -2431,8 +2521,31 @@
             } else {
                 parsed.bag = bagWithTz(relBag);
             }
+            /* A zoned relativeTo (ZonedDateTime, string with a time-zone
+               annotation, or bag with timeZone) drives DST-aware
+               balancing; converting it here also validates the offset. */
+            parsed.zoned = null;
+            if (relValue instanceof NZDT) {
+                parsed.zoned = relValue;
+            } else if (typeof relValue === 'string') {
+                var anns = relValue.match(/\[([^\]]+)\]/g) || [];
+                var hasTzAnn = anns.some(function (a) {
+                    return !/^\[!?u-ca=/i.test(a);
+                });
+                if (hasTzAnn) parsed.zoned = T.ZonedDateTime.from(relValue);
+            } else if (relBag !== null && typeof relBag === 'object' &&
+                       relBag.timeZone !== undefined) {
+                parsed.zoned = T.ZonedDateTime.from(relBag);
+            }
             return parsed;
         }
+        function singularUnit(u) {
+            if (u === undefined) return undefined;
+            return u.charAt(u.length - 1) === 's' ? u.slice(0, -1) : u;
+        }
+        var UNIT_RANK = { year: 0, month: 1, week: 2, day: 3, hour: 4,
+            minute: 5, second: 6, millisecond: 7, microsecond: 8,
+            nanosecond: 9 };
         function readDurationOptions(options, names) {
             if (!options || typeof options !== 'object') return null;
             var values = {}, rel = null;
@@ -2481,12 +2594,64 @@
             if (mant >= (1n << 53n)) { mant >>= 1n; exp += 1; }
             return sign * Number(mant) * Math.pow(2, exp);
         }
+        /* Zoned relativeTo: target = relativeTo + duration, then the
+           difference back from relativeTo is DST-aware by construction. */
+        function zonedTotal(durObj, rel, unitRaw) {
+            var unit = singularUnit(unitRaw);
+            if (unit === undefined) throw new TypeError('unit is required');
+            if (UNIT_RANK[unit] === undefined)
+                throw new RangeError('invalid unit: ' + unitRaw);
+            var target = rel.zoned.add(durObj);
+            var diffNs = target.epochNanoseconds - rel.zoned.epochNanoseconds;
+            if (UNIT_RANK[unit] >= UNIT_RANK.hour) {
+                var per = { hour: 3600000000000n, minute: 60000000000n,
+                    second: 1000000000n, millisecond: 1000000n,
+                    microsecond: 1000n, nanosecond: 1n }[unit];
+                return rationalToNumber(diffNs, per);
+            }
+            if (diffNs === 0n) return 0;
+            var sign = diffNs > 0n ? 1 : -1;
+            var diff = rel.zoned.until(target, { largestUnit: unit });
+            var r1 = diff[unit + 's'];
+            var startDur = {}, endDur = {};
+            startDur[unit + 's'] = r1;
+            endDur[unit + 's'] = r1 + sign;
+            var start = rel.zoned.add(startDur);
+            var end = rel.zoned.add(endDur);
+            var num = target.epochNanoseconds - start.epochNanoseconds;
+            var den = end.epochNanoseconds - start.epochNanoseconds;
+            if (den < 0n) { den = -den; num = -num; }
+            return r1 + sign * rationalToNumber(num, den);
+        }
+        function zonedRound(durObj, rel, values) {
+            var smallest = singularUnit(values.smallestUnit);
+            var largest = singularUnit(values.largestUnit);
+            if (smallest === undefined && largest === undefined)
+                throw new RangeError(
+                    'at least one of smallestUnit or largestUnit is required');
+            if (smallest === undefined) smallest = 'nanosecond';
+            if (largest === undefined || largest === 'auto') {
+                var dur = parseDuration(durObj);
+                var existing = dur.years ? 'year' : dur.months ? 'month'
+                    : dur.weeks ? 'week' : dur.days ? 'day' : 'hour';
+                largest = UNIT_RANK[existing] <= UNIT_RANK[smallest]
+                    ? existing : smallest;
+            }
+            var target = rel.zoned.add(durObj);
+            return rel.zoned.until(target, {
+                largestUnit: largest, smallestUnit: smallest,
+                roundingIncrement: values.roundingIncrement,
+                roundingMode: values.roundingMode || 'halfExpand'
+            });
+        }
         defineMethod(proto, 'total', function (options) {
             if (!(this instanceof NDUR))
                 throw new TypeError('Duration.prototype.total called on incompatible receiver');
             if (typeof options === 'string') options = { unit: options };
             var read = readDurationOptions(options, ['relativeTo', 'unit']);
             var rel = read && read.rel;
+            if (rel && rel.zoned)
+                return zonedTotal(this, rel, read.values.unit);
             if (!rel || rel.cal === 'iso8601') {
                 var unit0 = read ? read.values.unit : undefined;
                 var dur0 = parseDuration(this);
@@ -2573,6 +2738,8 @@
             var read = readDurationOptions(options,
                 ['largestUnit','relativeTo','roundingIncrement','roundingMode','smallestUnit']);
             var rel = read && read.rel;
+            if (rel && rel.zoned)
+                return zonedRound(this, rel, read.values);
             if (!rel || rel.cal === 'iso8601')
                 return nativeMethod('Duration', 'round').call(this, read ? read.values : options);
             var largest = getLargestUnit(read.values, 'day',
@@ -2839,6 +3006,19 @@
                         { year: f0.year, month: f0.month, day: 1 }, 'constrain');
                     return makeYearMonth(d0, calOf(value));
                 }
+                if (value !== null && typeof value === 'object') {
+                    /* PlainYearMonth fields: day is not read at all */
+                    var calYM = calendarFromValue(value.calendar) || 'iso8601';
+                    var fieldsYM = {
+                        era: readField(value, 'era'),
+                        eraYear: readField(value, 'eraYear'),
+                        month: readField(value, 'month'),
+                        monthCode: readField(value, 'monthCode'),
+                        year: readField(value, 'year'), day: 1
+                    };
+                    return makeYearMonth(
+                        calDaysFromFields(calYM, fieldsYM, overflow), calYM);
+                }
                 var parsed = parseDateLike(value, overflow);
                 var f = calFields(parsed.cal, parsed.days);
                 var days = calDaysFromFields(parsed.cal,
@@ -2916,8 +3096,11 @@
                     var monthCode = readField(value, 'monthCode');
                     var day = readField(value, 'day');
                     if (day === undefined) throw new TypeError('day is required');
-                    if (value.year !== undefined || value.era !== undefined ||
-                        value.eraYear !== undefined || value.month !== undefined) {
+                    var hasEras = CAL[cal] && CAL[cal].eras &&
+                        CAL[cal].eras.length > 0;
+                    if (value.year !== undefined || value.month !== undefined ||
+                        (hasEras && (value.era !== undefined ||
+                                     value.eraYear !== undefined))) {
                         /* validate conflicts and range via full field resolution */
                         var full = parseDateLike(value, overflow);
                         var isoY = daysToIso(full.days).year;
@@ -2933,7 +3116,8 @@
                             monthDayReferenceDays(cal, f2.monthCode, f2.day, overflow), cal);
                     }
                     if (monthCode !== undefined && value.month === undefined &&
-                        value.year === undefined && value.era === undefined) {
+                        value.year === undefined &&
+                        (!hasEras || value.era === undefined)) {
                         if (cal === 'iso8601') {
                             var pc = parseMonthCode(monthCode);
                             return new NPMD(pc.num, day);
@@ -2964,7 +3148,8 @@
                     options = optsZ;
                 }
                 if (isIsoLikeValue(value)) {
-                    return delegateFrom(nativeStatics.ZonedDateTime.from, bagWithTz(value), options);
+                    return delegateFrom(nativeStatics.ZonedDateTime.from, bagWithTz(value), options,
+                        { offset: 'prefer', disambiguation: 'compatible' });
                 }
                 if (value instanceof NZDT) {
                     var copy = nativeMethod('ZonedDateTime', 'withCalendar').call(value, 'iso8601');
@@ -2981,25 +3166,37 @@
                     var tz = tzFromValue(value.timeZone);
                     if (tz === undefined) throw new TypeError('timeZone is required');
                     var parsed = parseDateLike(value, getOverflow(options), true);
-                    var time = parsed.time;
-                    var str = isoDateString(parsed.days) + 'T' + pad2(time.hour) + ':' +
-                        pad2(time.minute) + ':' + pad2(time.second) + '[' + tz + ']';
                     validateZdtOptions(options);
-                    var result = NZDT.from(str);
-                    if (time.millisecond || time.microsecond || time.nanosecond) {
-                        result = nativeMethod('ZonedDateTime', 'with').call(result, {
-                            millisecond: time.millisecond, microsecond: time.microsecond,
-                            nanosecond: time.nanosecond
-                        }, options);
+                    if (options === undefined)
+                        return zonedFromBag(value, parsed);
+                    var time = parsed.time;
+                    var str = isoDateString(parsed.days) + 'T' +
+                        isoTimeString(time);
+                    if (value.offset !== undefined) str += value.offset;
+                    str += '[' + tz + ']';
+                    var result = NZDT.from(str, options);
+                    if (value.offset !== undefined &&
+                        (options.offset === undefined ||
+                         options.offset === 'reject')) {
+                        var want = (value.offset === 'Z' || value.offset === 'z')
+                            ? 0 : parseOffsetSeconds(value.offset);
+                        if (want === null ||
+                            parseOffsetSeconds(result.offset) !== want)
+                            throw new RangeError('offset does not match time zone');
                     }
                     return tag(result, cal2);
                 }
                 throw new TypeError('invalid ZonedDateTime value');
             },
             compare: function compare(a, b) {
-                var za2 = typeof a === 'string' ? stripCalendarAnnotation(a)
+                var stripCal = function (v) {
+                    var ex = extractCalendarAnnotation(v);
+                    if (ex.calendar) canonicalizeCalendar(ex.calendar, true);
+                    return ex.stripped;
+                };
+                var za2 = typeof a === 'string' ? stripCal(a)
                     : isTemporalDate(a) ? a : sanitizeBagNames(a, ZONED_NAMES);
-                var zb2 = typeof b === 'string' ? stripCalendarAnnotation(b)
+                var zb2 = typeof b === 'string' ? stripCal(b)
                     : isTemporalDate(b) ? b : sanitizeBagNames(b, ZONED_NAMES);
                 if (za2 && zb2 &&
                     !(a instanceof NZDT && calOf(a) !== 'iso8601') &&
@@ -3022,7 +3219,7 @@
                 var relValue = options ? options.relativeTo : undefined;
                 if (relValue === undefined)
                     return nativeCompare(d1obj, d2obj, {});
-                var rel = null, nativeRel = relValue;
+                var rel = null, nativeRel = relValue, relBagTz = undefined;
                 if (typeof relValue === 'string') {
                     rel = parseDateLike(relValue, 'constrain');
                 } else if (isTemporalDate(relValue)) {
@@ -3053,9 +3250,40 @@
                         if (v !== undefined) relBag[n] = v;
                     });
                     rel = parseDateLike(relBag, 'constrain');
+                    relBagTz = relBag.timeZone;
                     nativeRel = bagWithTz(relBag);
                 } else {
                     throw new TypeError('relativeTo must be a string or object');
+                }
+                var relZoned = null;
+                if (relValue instanceof NZDT) relZoned = relValue;
+                else if (typeof relValue === 'string' &&
+                         (relValue.match(/\[([^\]]+)\]/g) || []).some(
+                             function (a) { return !/^\[!?u-ca=/i.test(a); }))
+                    relZoned = T.ZonedDateTime.from(relValue);
+                else if (relBagTz !== undefined)
+                    relZoned = T.ZonedDateTime.from(nativeRel);
+                if (relZoned) {
+                    var tryAdd = function (dur) {
+                        try {
+                            return { epoch: relZoned.add(dur).epochNanoseconds };
+                        } catch (e) {
+                            if (e instanceof RangeError)
+                                return { overflow: dur.sign };
+                            throw e;
+                        }
+                    };
+                    var a1 = tryAdd(d1obj), a2 = tryAdd(d2obj);
+                    if (a1.epoch !== undefined && a2.epoch !== undefined)
+                        return a1.epoch < a2.epoch ? -1 :
+                            (a1.epoch > a2.epoch ? 1 : 0);
+                    if (a1.overflow !== undefined && a2.epoch !== undefined)
+                        return a1.overflow > 0 ? 1 : -1;
+                    if (a2.overflow !== undefined && a1.epoch !== undefined)
+                        return a2.overflow > 0 ? -1 : 1;
+                    if (a1.overflow !== a2.overflow)
+                        return a1.overflow > a2.overflow ? 1 : -1;
+                    return nativeCompare(d1obj, d2obj, { relativeTo: nativeRel });
                 }
                 if (!rel || rel.cal === 'iso8601')
                     return nativeCompare(d1obj, d2obj, { relativeTo: nativeRel });
@@ -3421,8 +3649,12 @@
         var parts = nativeDTF.formatToParts.call(template, ms);
         var tro = nativeDTF.resolvedOptions.call(template);
         var eraStyle = opts.era;
-        var yearStyle = tro.year || opts.year;
-        var monthStyle = tro.month || opts.month;
+        var yearStyle = tro.year || opts.year ||
+            (opts.dateStyle === 'short' ? '2-digit' : undefined);
+        var monthStyle = tro.month || opts.month ||
+            (opts.dateStyle === 'full' || opts.dateStyle === 'long' ? 'long'
+             : opts.dateStyle === 'medium' ? 'short'
+             : opts.dateStyle === 'short' ? 'numeric' : undefined);
         var dayStyle = tro.day || opts.day;
         var isLunisolar = cal === 'chinese' || cal === 'dangi';
         var eraYearValue = f.eraYear !== undefined ? f.eraYear : f.year;
@@ -3687,6 +3919,10 @@
                 throw new TypeError('options must be an object');
             Object.keys(options).forEach(function (k) { opts[k] = options[k]; });
         }
+        if (kind === 'PlainMonthDay' && !(obj instanceof NPMD))
+            throw new TypeError('incompatible receiver');
+        if (kind === 'PlainYearMonth' && !(obj instanceof NPYM))
+            throw new TypeError('incompatible receiver');
         var objCal = kind === 'Instant' ? null : calOf(obj);
         if (objCal && objCal !== 'iso8601') {
             if (opts.calendar !== undefined) {
@@ -3715,6 +3951,34 @@
                 opts.calendar = objCal;
             }
         }
+        if ((kind === 'PlainMonthDay' || kind === 'PlainYearMonth')) {
+            if (opts.dateStyle !== undefined && opts.timeStyle !== undefined)
+                throw new TypeError(
+                    'dateStyle and timeStyle cannot both be used for ' + kind);
+            /* The instance calendar must match the formatting calendar
+               exactly, including iso8601 vs the locale default. */
+            var effCal;
+            if (opts.calendar !== undefined)
+                effCal = canonicalizeCalendar(String(opts.calendar), false);
+            else {
+                var list0 = Array.isArray(locales) ? locales : [locales];
+                var tagCal0 = undefined;
+                for (var i0 = 0; i0 < list0.length; i0++) {
+                    if (list0[i0] === undefined) continue;
+                    tagCal0 = localeCalendarFromTag(String(list0[i0]));
+                    if (tagCal0) break;
+                }
+                effCal = tagCal0 ? canonicalizeCalendar(tagCal0, false)
+                    : defaultCalendarForLocale(locales);
+            }
+            if (effCal !== objCal)
+                throw new RangeError(
+                    'calendar mismatch: ' + objCal + ' vs ' + effCal);
+            opts.calendar = objCal;
+        }
+        if (kind === 'ZonedDateTime' && opts.timeZone !== undefined)
+            throw new TypeError(
+                'timeZone option is not allowed for ZonedDateTime');
         var hasCalOverride = opts.calendar !== undefined;
         if (!hasCalOverride && locales !== undefined) {
             var list2 = Array.isArray(locales) ? locales : [locales];
@@ -3727,9 +3991,10 @@
             var nativeTLS = nativeMethod(kind === 'Instant' ? 'Instant' : kind, 'toLocaleString');
             if (nativeTLS) return nativeTLS.call(obj, locales, options);
         }
-        /* default fields per kind when no style/components given */
-        var hasComponents = ['weekday','era','year','month','day','dayPeriod','hour',
-            'minute','second','fractionalSecondDigits','timeZoneName']
+        /* Default fields when no date/time components or styles are
+           given; era/timeZoneName alone still get the defaults. */
+        var hasComponents = ['weekday','year','month','day','dayPeriod','hour',
+            'minute','second','fractionalSecondDigits']
             .some(function (k) { return opts[k] !== undefined; });
         if (!hasComponents && opts.dateStyle === undefined && opts.timeStyle === undefined) {
             if (kind === 'PlainDate') { opts.year = 'numeric'; opts.month = 'numeric'; opts.day = 'numeric'; }
@@ -3739,15 +4004,15 @@
                 opts.year = 'numeric'; opts.month = 'numeric'; opts.day = 'numeric';
                 opts.hour = 'numeric'; opts.minute = 'numeric'; opts.second = 'numeric';
             }
-        } else if (opts.era !== undefined && !hasComponents) {
-            opts.year = 'numeric'; opts.month = 'numeric'; opts.day = 'numeric';
+            if (kind === 'ZonedDateTime' && opts.timeZoneName === undefined)
+                opts.timeZoneName = 'short';
         }
+        if (kind === 'ZonedDateTime')
+            opts.timeZone = obj.timeZoneId;
         var dtf = new DTFConstructor(locales, opts);
-        if (kind === 'ZonedDateTime') {
-            var pdt = obj.toPlainDateTime ? obj.toPlainDateTime() : obj;
-            return dtf.format(pdt);
-        }
-        return dtf.format(obj);
+        /* DTF.format rejects ZonedDateTime; formatting its epoch in
+           the instance zone (set above) is equivalent. */
+        return dtf.format(kind === 'ZonedDateTime' ? obj.epochMilliseconds : obj);
     }
 
     /* Intl.supportedValuesOf('calendar') */
