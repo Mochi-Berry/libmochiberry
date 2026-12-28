@@ -1275,7 +1275,8 @@
             var nativeRefDay = nativeGetter(ctor, 'referenceISODay');
             defineGetter(proto, 'referenceISODay', function () {
                 var st = store.get(this);
-                if (st && st.refDays !== undefined) return daysToIso(st.refDays).day;
+                if (st && st.refDays !== undefined)
+                    return daysToIso(st.refDays).day;
                 return nativeRefDay ? nativeRefDay.call(this) : 1;
             });
         }
@@ -1283,7 +1284,8 @@
             var nativeRefYear = nativeGetter(ctor, 'referenceISOYear');
             defineGetter(proto, 'referenceISOYear', function () {
                 var st = store.get(this);
-                if (st && st.refDays !== undefined) return daysToIso(st.refDays).year;
+                if (st && st.refDays !== undefined)
+                    return daysToIso(st.refDays).year;
                 return nativeRefYear ? nativeRefYear.call(this) : 1972;
             });
             /* era/eraYear are undefined for PlainMonthDay */
@@ -2271,15 +2273,9 @@
             from: function from(value, options) {
                 if (isIsoLikeValue(value)) {
                     var nativeYM = delegateFrom(nativeStatics.PlainYearMonth.from, value, options);
-                    var refDays = undefined;
-                    if (typeof value === 'string') {
-                        var p = parseDateLike(value, 'constrain');
-                        refDays = p.days;
-                    } else if (value !== null && typeof value === 'object' &&
-                               !(value instanceof NPYM) && value.year !== undefined) {
-                        refDays = isoToDays(readField(value, 'year'),
-                            readField(value, 'month') || 1, 1);
-                    }
+                    /* referenceISODay is 1 for iso8601 from() except when
+                       copying an instance with an explicit reference day */
+                    var refDays = (value instanceof NPYM) ? isoDaysOf(value) : undefined;
                     return tag(nativeYM, 'iso8601', refDays);
                 }
                 var overflow = getOverflow(options);
@@ -2337,17 +2333,9 @@
             from: function from(value, options) {
                 if (isIsoLikeValue(value)) {
                     var nativeMD = delegateFrom(nativeStatics.PlainMonthDay.from, value, options);
-                    var refDays = undefined;
-                    if (typeof value === 'string') {
-                        var p = parseDateLike(value, 'constrain');
-                        if (p.kind === 'PlainDate') refDays = p.days;
-                    } else if (value !== null && typeof value === 'object' &&
-                               !(value instanceof NPMD) && value.year !== undefined) {
-                        var pp = parseDateLike(value, 'constrain');
-                        refDays = pp.days;
-                    }
-                    if (refDays === undefined && value instanceof NPMD)
-                        refDays = isoDaysOf(value);
+                    /* referenceISOYear is 1972 for iso8601 from() except
+                       when copying an instance with explicit reference */
+                    var refDays = (value instanceof NPMD) ? isoDaysOf(value) : undefined;
                     return tag(nativeMD, 'iso8601', refDays);
                 }
                 var overflow = getOverflow(options);
