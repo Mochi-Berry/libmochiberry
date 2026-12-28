@@ -440,14 +440,14 @@
                 if (idx < 0) idx = clamp(pc.num - 1, 0, months.length - 1);
             }
         } else if (f.month !== undefined) {
-            if (overflow === 'reject' && (f.month < 1 || f.month > months.length))
+            if (f.month < 1 || (overflow === 'reject' && f.month > months.length))
                 throw new RangeError('month value out of range');
             idx = clamp(f.month, 1, months.length) - 1;
         } else {
             throw new TypeError('month or monthCode is required');
         }
         var day = f.day === undefined ? 1 : f.day;
-        if (overflow === 'reject' && (day < 1 || day > months[idx][1]))
+        if (day < 1 || (overflow === 'reject' && day > months[idx][1]))
             throw new RangeError('day value out of range');
         day = clamp(day, 1, months[idx][1]);
         var days = cal.start(year) + day - 1;
@@ -1485,7 +1485,10 @@
         return makeYearMonth(first, cal);
     }, 0);
     defineMethod(NPD.prototype, 'toPlainMonthDay', function () {
-        return makeMonthDay(isoDaysOf(this), calOf(this));
+        var cal = calOf(this);
+        var f = calFields(cal, isoDaysOf(this));
+        return makeMonthDay(monthDayReferenceDays(cal, f.monthCode, f.day,
+            'constrain'), cal);
     }, 0);
     defineMethod(NPD.prototype, 'toZonedDateTime', function (arg) {
         var cal = calOf(this);

@@ -88654,6 +88654,7 @@ static int temporal_resolve_date_fields(MBJSContext *ctx, MBJSValueConst v,
     double d;
     int64_t year, month, day;
     bool has_month = false, has_month_code = false, any = false;
+    bool has_year = false, has_day = false;
 
     year = defaults ? defaults[0] : 0;
     month = defaults ? defaults[1] : 0;
@@ -88664,6 +88665,7 @@ static int temporal_resolve_date_fields(MBJSContext *ctx, MBJSValueConst v,
         return -1;
     if (!MBJS_IsUndefined(fv)) {
         any = true;
+        has_year = true;
         if (temporal_to_field_number_int(ctx, fv, &year)) {
             MBJS_FreeValue(ctx, fv);
             return -1;
@@ -88681,12 +88683,15 @@ static int temporal_resolve_date_fields(MBJSContext *ctx, MBJSValueConst v,
             MBJS_FreeValue(ctx, fv);
             return -1;
         }
+        if (month < 1) {
+            MBJS_FreeValue(ctx, fv);
+            MBJS_ThrowRangeError(ctx, "month value out of range");
+            return -1;
+        }
         if (overflow == TEMPORAL_OVERFLOW_CONSTRAIN) {
-            if (month < 1)
-                month = 1;
             if (month > 12)
                 month = 12;
-        } else if (month < 1 || month > 12) {
+        } else if (month > 12) {
             MBJS_FreeValue(ctx, fv);
             MBJS_ThrowRangeError(ctx, "month value out of range");
             return -1;
@@ -88727,8 +88732,14 @@ static int temporal_resolve_date_fields(MBJSContext *ctx, MBJSValueConst v,
         return -1;
     if (!MBJS_IsUndefined(fv)) {
         any = true;
+        has_day = true;
         if (temporal_to_field_number_int(ctx, fv, &day)) {
             MBJS_FreeValue(ctx, fv);
+            return -1;
+        }
+        if (day < 1) {
+            MBJS_FreeValue(ctx, fv);
+            MBJS_ThrowRangeError(ctx, "day value out of range");
             return -1;
         }
     }
@@ -88749,15 +88760,15 @@ static int temporal_resolve_date_fields(MBJSContext *ctx, MBJSValueConst v,
             return -1;
         }
     } else {
-        if (year == 0 && month == 0 && day == 0) {
-            MBJS_ThrowTypeError(ctx, "Required year, month, day properties missing");
+        if (!has_year) {
+            MBJS_ThrowTypeError(ctx, "Required year property missing");
             return -1;
         }
-        if (month == 0) {
+        if (!has_month && !has_month_code) {
             MBJS_ThrowTypeError(ctx, "Required month or monthCode property missing");
             return -1;
         }
-        if (day == 0) {
+        if (!has_day) {
             MBJS_ThrowTypeError(ctx, "Required day property missing");
             return -1;
         }
@@ -88765,11 +88776,9 @@ static int temporal_resolve_date_fields(MBJSContext *ctx, MBJSValueConst v,
     {
         int64_t maxday = temporal_days_in_month((int)year, (int)month);
         if (overflow == TEMPORAL_OVERFLOW_CONSTRAIN) {
-            if (day < 1)
-                day = 1;
             if (day > maxday)
                 day = maxday;
-        } else if (day < 1 || day > maxday) {
+        } else if (day > maxday) {
             MBJS_ThrowRangeError(ctx, "day value out of range");
             return -1;
         }
@@ -89456,10 +89465,18 @@ static int temporal_get_calendar_name_option(MBJSContext *ctx, MBJSValueConst op
     MBJS_FreeValue(ctx, v);
     if (MBJS_IsException(s))
         return -1;
-    str = MBJS_ToCString(ctx, s);
-    MBJS_FreeValue(ctx, s);
-    if (!str)
-        return -1;
+    {
+        size_t slen;
+        str = MBJS_ToCStringLen(ctx, &slen, s);
+        MBJS_FreeValue(ctx, s);
+        if (!str)
+            return -1;
+        if (slen != strlen(str)) {
+            MBJS_FreeCString(ctx, str);
+            MBJS_ThrowRangeError(ctx, "invalid calendarName");
+            return -1;
+        }
+    }
     if (strcmp(str, "auto") == 0)
         val = 0;
     else if (strcmp(str, "always") == 0)
