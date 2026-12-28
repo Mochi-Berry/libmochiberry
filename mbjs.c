@@ -49584,13 +49584,9 @@ static MBJSValue mbjs_array_sort(MBJSContext *ctx, MBJSValueConst this_val,
     while (n < pos) {
         if (array[n].str)
             MBJS_FreeValue(ctx, MBJS_MKPTR(MBJS_TAG_STRING, array[n].str));
-        if (array[n].pos == n) {
-            MBJS_FreeValue(ctx, array[n].val);
-        } else {
-            if (MBJS_SetPropertyInt64(ctx, obj, n, array[n].val) < 0) {
-                n++;
-                goto exception;
-            }
+        if (MBJS_SetPropertyInt64(ctx, obj, n, array[n].val) < 0) {
+            n++;
+            goto exception;
         }
         n++;
     }
@@ -58252,7 +58248,8 @@ static int mbjs_proxy_define_own_property(MBJSContext *ctx, MBJSValueConst obj,
             }
         } else if (flags & MBJS_PROP_HAS_VALUE) {
             if ((desc.flags & (MBJS_PROP_CONFIGURABLE | MBJS_PROP_WRITABLE)) ==
-                MBJS_PROP_WRITABLE && !(flags & MBJS_PROP_WRITABLE)) {
+                MBJS_PROP_WRITABLE && (flags & MBJS_PROP_HAS_WRITABLE) &&
+                !(flags & MBJS_PROP_WRITABLE)) {
                 /* missing-proxy-check feature */
                 goto fail1;
             } else if ((desc.flags & (MBJS_PROP_CONFIGURABLE | MBJS_PROP_WRITABLE)) == 0 &&
