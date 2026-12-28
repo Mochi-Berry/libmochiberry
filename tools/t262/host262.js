@@ -137,6 +137,7 @@
     global: g,
     gc: function () { gcFn(); },
     evalScript: function (code) {
+      if (typeof g.__mbjsEvalScript === 'function') return g.__mbjsEvalScript(code);
       if (!evalFn) throw new Error('eval is not available in this context');
       return (0, evalFn)(code);
     },

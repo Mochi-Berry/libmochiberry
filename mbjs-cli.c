@@ -374,10 +374,27 @@ static MBJSValue mbjs_make_htmldda(MBJSContext *ctx, MBJSValueConst this_val,
     return obj;
 }
 
+static MBJSValue mbjs_eval_script(MBJSContext *ctx, MBJSValueConst this_val,
+                                  int argc, MBJSValueConst *argv)
+{
+    const char *str;
+    size_t len;
+    MBJSValue ret;
+    if (!argc || !MBJS_IsString(argv[0]))
+        return MBJS_ThrowTypeError(ctx, "evalScript: string expected");
+    str = MBJS_ToCStringLen(ctx, &len, argv[0]);
+    if (!str)
+        return MBJS_EXCEPTION;
+    ret = MBJS_Eval(ctx, str, len, "<evalScript>", MBJS_EVAL_TYPE_GLOBAL);
+    MBJS_FreeCString(ctx, str);
+    return ret;
+}
+
 static const MBJSCFunctionListEntry global_obj[] = {
     MBJS_CFUNC_DEF("gc", 0, mbjs_gc),
     MBJS_CFUNC_DEF("__mbjsCreateRealm", 0, mbjs_create_realm),
     MBJS_CFUNC_DEF("__mbjsIsHTMLDDA", 0, mbjs_make_htmldda),
+    MBJS_CFUNC_DEF("__mbjsEvalScript", 1, mbjs_eval_script),
 };
 
 /* also used to initialize the worker context */
