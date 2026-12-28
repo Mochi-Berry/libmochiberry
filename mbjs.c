@@ -54725,9 +54725,22 @@ static MBJSValue mbjs_regexp_get_source(MBJSContext *ctx, MBJSValueConst this_va
         c2 = -1;
         switch (c = string_get(p, i++)) {
         case '\\':
-            if (i < n)
+            if (i < n) {
                 c2 = string_get(p, i++);
+                if (c2 == '\n')
+                    c2 = 'n';
+                else if (c2 == '\r')
+                    c2 = 'r';
+                else if (c2 == 0x2028 || c2 == 0x2029) {
+                    string_buffer_puts8(b, c2 == 0x2028 ? "\\u2028" : "\\u2029");
+                    continue;
+                }
+            }
             break;
+        case 0x2028:
+        case 0x2029:
+            string_buffer_puts8(b, c == 0x2028 ? "\\u2028" : "\\u2029");
+            continue;
         case ']':
             bra = 0;
             break;
@@ -90891,7 +90904,6 @@ static const MBJSCFunctionListEntry temporal_plaindatetime_proto_funcs[] = {
     MBJS_CGETSET_MAGIC_DEF("inLeapYear", temporal_plaindatetime_get_field, NULL, 20),
     MBJS_CFUNC_DEF("with", 1, temporal_plaindatetime_with),
     MBJS_CFUNC_DEF("withPlainTime", 0, temporal_plaindatetime_with_plain_time),
-    MBJS_CFUNC_DEF("withPlainDate", 1, temporal_plaindatetime_with_plain_date),
     MBJS_CFUNC_DEF("withCalendar", 1, temporal_plaindatetime_with_calendar),
     MBJS_CFUNC_DEF("toZonedDateTime", 1, temporal_plaindatetime_to_zoned),
     MBJS_CFUNC_DEF("toPlainDate", 0, temporal_plaindatetime_to_plain_date),

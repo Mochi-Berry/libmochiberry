@@ -1518,11 +1518,6 @@
                    millisecond: t.millisecond, microsecond: t.microsecond, nanosecond: t.nanosecond };
         return makePlainDateTime(isoDaysOf(this), tf, calOf(this));
     }, 0);
-    defineMethod(NPDT.prototype, 'withPlainDate', function (date) {
-        var parsed = parseDateLike(date, 'constrain');
-        checkCalendarMatch(calOf(this), parsed.cal);
-        return makePlainDateTime(parsed.days, timeFieldsOf(this), calOf(this));
-    }, 1);
     defineMethod(NPDT.prototype, 'toZonedDateTime', function (tz, options) {
         var result = nativeMethod('PlainDateTime', 'toZonedDateTime').call(this, tzFromValue(tz), options);
         return tag(result, calOf(this));
@@ -2509,23 +2504,6 @@
                 } };
                 def(name, holder.m, 0);
             });
-        def('plainDate', function plainDate(calendar) {
-            var cal = calendar === undefined ? 'iso8601' : calendarFromValue(calendar);
-            var iso = Now.plainDateISO();
-            return tag(makePlainDate(isoDaysOf(iso), 'iso8601'), cal);
-        }, 0);
-        def('plainDateTime', function plainDateTime(calendar) {
-            var cal = calendar === undefined ? 'iso8601' : calendarFromValue(calendar);
-            var iso = Now.plainDateTimeISO();
-            return tag(makePlainDateTime(isoDaysOf(iso), timeFieldsOf(iso), 'iso8601'), cal);
-        }, 0);
-        def('zonedDateTime', function zonedDateTime(timeZone, calendar) {
-            var cal = calendar === undefined ? 'iso8601' : calendarFromValue(calendar);
-            var iso = timeZone === undefined ? Now.zonedDateTimeISO()
-                                             : Now.zonedDateTimeISO(timeZone);
-            var copy = nativeMethod('ZonedDateTime', 'withCalendar').call(iso, 'iso8601');
-            return tag(copy, cal);
-        }, 0);
     })();
 
     /* ================= Intl overlay ================= */

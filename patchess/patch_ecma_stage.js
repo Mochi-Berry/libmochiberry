@@ -850,24 +850,24 @@
             return n;
         }
         if (typeof Math.popcount32 !== "function")
-            try { js_def(Math, "popcount32", function popcount32(x) { return js_popcount32(Number(x)); }); } catch (e) {}
+            try { js_def(Math, "popcount32", ({ popcount32(x) { return js_popcount32(Number(x)); } }).popcount32); } catch (e) {}
         if (typeof Math.popcount !== "function")
-            try { js_def(Math, "popcount", function popcount(x) { return js_popcount32(Number(x)); }); } catch (e) {}
+            try { js_def(Math, "popcount", ({ popcount(x) { return js_popcount32(Number(x)); } }).popcount); } catch (e) {}
         if (typeof Math.popCount !== "function")
             try { js_def(Math, "popCount", Math.popcount); } catch (e) {}
         if (typeof Math.ctz32 !== "function")
-            try { js_def(Math, "ctz32", function ctz32(x) { return js_ctz32(Number(x)); }); } catch (e) {}
+            try { js_def(Math, "ctz32", ({ ctz32(x) { return js_ctz32(Number(x)); } }).ctz32); } catch (e) {}
         if (typeof Math.countTrailingZeros !== "function")
-            try { js_def(Math, "countTrailingZeros", function countTrailingZeros(x) { return js_ctz32(Number(x)); }); } catch (e) {}
+            try { js_def(Math, "countTrailingZeros", ({ countTrailingZeros(x) { return js_ctz32(Number(x)); } }).countTrailingZeros); } catch (e) {}
         if (typeof Math.countLeadingZeros !== "function")
-            try { js_def(Math, "countLeadingZeros", function countLeadingZeros(x) {
+            try { js_def(Math, "countLeadingZeros", ({ countLeadingZeros(x) {
                 x = Number(x) >>> 0;
                 return x === 0 ? 32 : Math.clz32(x);
-            }); } catch (e) {}
+            } }).countLeadingZeros); } catch (e) {}
         if (typeof Math.clz32 !== "function")
-            try { js_def(Math, "clz32", function clz32(x) { x = Number(x) >>> 0; return x === 0 ? 32 : 32 - x.toString(2).length; }); } catch (e) {}
+            try { js_def(Math, "clz32", ({ clz32(x) { x = Number(x) >>> 0; return x === 0 ? 32 : 32 - x.toString(2).length; } }).clz32); } catch (e) {}
         if (typeof Number.prototype.bitCount !== "function")
-            try { js_def(Number.prototype, "bitCount", function bitCount() { return js_popcount32(Number(this)); }); } catch (e) {}
+            try { js_def(Number.prototype, "bitCount", ({ bitCount() { return js_popcount32(Number(this)); } }).bitCount); } catch (e) {}
         js_record("Bitwise counting (popcount/ctz32)", "shim");
     } catch (e) { js_fail("Bitwise counting", e); }
 
