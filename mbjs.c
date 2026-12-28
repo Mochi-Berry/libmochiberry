@@ -729,6 +729,9 @@ struct MBJSContext {
     MBJSValue regexp_right_context;
     MBJSValue regexp_paren[10]; /* [[RegExpParen1]] .. [[RegExpParen9]] at 1..9 */
     MBJSValue promise_ctor;
+    /* %Intl%.[[FallbackSymbol]]: one symbol per realm (context), shared
+       by the legacy Intl constructors; MBJS_NULL until first use. */
+    MBJSValue intl_fallback_symbol;
     MBJSValue native_error_proto[MBJS_NATIVE_ERROR_COUNT];
     MBJSValue error_ctor;
     MBJSValue error_back_trace;
@@ -3965,6 +3968,7 @@ MBJSContext *MBJS_NewContextRaw(MBJSRuntime *rt)
     for (i = 0; i < 10; i++)
         ctx->regexp_paren[i] = mbjs_empty_string(rt);
     ctx->promise_ctor = MBJS_NULL;
+    ctx->intl_fallback_symbol = MBJS_NULL;
     ctx->error_ctor = MBJS_NULL;
     ctx->error_back_trace = MBJS_UNDEFINED;
     ctx->error_prepare_stack = MBJS_UNDEFINED;
@@ -4151,6 +4155,7 @@ static void MBJS_MarkContext(MBJSRuntime *rt, MBJSContext *ctx,
     MBJS_MarkValue(rt, ctx->iterator_ctor_getset, mark_func);
     MBJS_MarkValue(rt, ctx->async_iterator_proto, mark_func);
     MBJS_MarkValue(rt, ctx->promise_ctor, mark_func);
+    MBJS_MarkValue(rt, ctx->intl_fallback_symbol, mark_func);
     MBJS_MarkValue(rt, ctx->array_ctor, mark_func);
     MBJS_MarkValue(rt, ctx->regexp_ctor, mark_func);
     MBJS_MarkValue(rt, ctx->regexp_input, mark_func);
@@ -4243,6 +4248,7 @@ void MBJS_FreeContext(MBJSContext *ctx)
     MBJS_FreeValue(ctx, ctx->iterator_ctor_getset);
     MBJS_FreeValue(ctx, ctx->async_iterator_proto);
     MBJS_FreeValue(ctx, ctx->promise_ctor);
+    MBJS_FreeValue(ctx, ctx->intl_fallback_symbol);
     MBJS_FreeValue(ctx, ctx->array_ctor);
     MBJS_FreeValue(ctx, ctx->regexp_ctor);
     MBJS_FreeValue(ctx, ctx->regexp_input);
@@ -29261,6 +29267,14 @@ static int mbjs_parse_destructuring_element(MBJSParseState *s, int tok,
             label_lvalue = -1;
             depth_lvalue = 0;
             if (prop_type == PROP_TYPE_IDENT) {
+                /* Only an IdentifierReference may be shorthand; a string,
+                   number or reserved-word property name must be followed
+                   by ':' and a target ({"bad", a} is a SyntaxError, not
+                   {"bad": a}). */
+                if (s->token.val != ':') {
+                    mbjs_parse_error(s, "invalid destructuring target");
+                    goto prop_error;
+                }
                 if (next_token(s))
                     goto prop_error;
                 if ((s->token.val == '[' || s->token.val == '{')
@@ -47031,7 +47045,10 @@ static MBJSValue mbjs_object_seal(MBJSContext *ctx, MBJSValueConst this_val,
     if (freeze_flag && is_typed_array(p->class_id)) {
         ta = p->u.typed_array;
         abuf = ta->buffer->u.array_buffer;
-        if (array_buffer_is_resizable(abuf) || typed_array_is_oob(p))
+        /* A detached (out-of-bounds) typed array has no element keys, so
+           SetIntegrityLevel succeeds on it; only resizable buffers are
+           rejected (PreventExtensions above already throws for those). */
+        if (array_buffer_is_resizable(abuf) && !abuf->detached)
             return MBJS_ThrowTypeError(ctx, "cannot freeze resizable typed array");
     }
 
@@ -47582,13 +47599,18 @@ static MBJSValue *build_arg_list(MBJSContext *ctx, uint32_t *plen,
         MBJS_ThrowTypeError(ctx, "not a object");
         return NULL;
     }
-    if (mbjs_get_length32(ctx, &len, array_arg))
-        return NULL;
-    if (len > MBJS_MAX_LOCAL_VARS) {
-        // XXX: check for stack overflow?
-        MBJS_ThrowRangeError(ctx, "too many arguments in function call (only %d allowed)",
-                           MBJS_MAX_LOCAL_VARS);
-        return NULL;
+    {
+        /* CreateListFromArrayLike: LengthOfArrayLike is ToLength, so a
+           negative or NaN length means no arguments (not ToUint32 wrap) */
+        int64_t len64;
+        if (mbjs_get_length64(ctx, &len64, array_arg))
+            return NULL;
+        if (len64 > MBJS_MAX_LOCAL_VARS) {
+            MBJS_ThrowRangeError(ctx, "too many arguments in function call (only %d allowed)",
+                               MBJS_MAX_LOCAL_VARS);
+            return NULL;
+        }
+        len = (uint32_t)len64;
     }
     /* avoid allocating 0 bytes */
     tab = mbjs_mallocz(ctx, sizeof(tab[0]) * max_uint32(1, len));
@@ -53774,6 +53796,7 @@ static MBJSValue mbjs_string_toLowerCase(MBJSContext *ctx, MBJSValueConst this_v
         goto fail;
     for(i = 0; i < p->len;) {
         int peek_i = i, peek = 0, peek2_i, peek2 = 0;
+        int c_start = i;
         c = string_getc(p, &i);
         peek_i = i;
         if (peek_i < p->len)
@@ -53797,15 +53820,59 @@ static MBJSValue mbjs_string_toLowerCase(MBJSContext *ctx, MBJSValueConst this_v
         } else if (lang == 1 && !to_lower && c == 0x131) {
             res[0] = 'I'; l = 1;
         } else if (lang == 2 && to_lower &&
-                   (c == 'I' || c == 'J' || c == 0x12E) &&
-                   (peek == 0x300 || peek == 0x301 || peek == 0x303 ||
-                    peek == 0x1D185 ||
-                    ((peek == 0x325 || peek == 0x323) &&
-                     (peek2 == 0x300 || peek2 == 0x301 ||
-                      peek2 == 0x303 || peek2 == 0x1D185)))) {
-            res[0] = c == 'I' ? 'i' : c == 'J' ? 'j' : 0x12F;
+                   (c == 0xCC || c == 0xCD || c == 0x128)) {
+            /* Lithuanian: precomposed I with grave/acute/tilde lowercases
+               to i + combining dot above + the accent */
+            res[0] = 'i';
             res[1] = 0x307;
-            l = 2;
+            res[2] = c == 0xCC ? 0x300 : c == 0xCD ? 0x301 : 0x303;
+            l = 3;
+        } else if (lang == 2 && to_lower &&
+                   (c == 'I' || c == 'J' || c == 0x12E)) {
+            /* More_Above: a combining class 230 character follows, with
+               only characters of other combining classes intervening */
+            int scan_i = i, more_above = 0;
+            while (scan_i < p->len) {
+                int sc = string_getc(p, &scan_i);
+                int cc = lre_combining_class(sc);
+                if (cc == 230) {
+                    more_above = 1;
+                    break;
+                }
+                if (cc == 0)
+                    break;
+            }
+            if (more_above) {
+                res[0] = c == 'I' ? 'i' : c == 'J' ? 'j' : 0x12F;
+                res[1] = 0x307;
+                l = 2;
+            } else {
+                l = lre_case_conv(res, c, to_lower);
+            }
+        } else if (lang == 2 && !to_lower && c == 0x307) {
+            /* After_Soft_Dotted: combining dot above is removed when a
+               Soft_Dotted character precedes it, with only characters of
+               combining class other than 0 and 230 intervening */
+            int scan_i = c_start, after_soft_dotted = 0;
+            for (;;) {
+                int sc = string_prevc(p, &scan_i);
+                int cc;
+                if (!sc)
+                    break;
+                cc = lre_combining_class(sc);
+                if (cc == 230)
+                    break;
+                if (cc == 0) {
+                    after_soft_dotted = lre_is_soft_dotted(sc);
+                    break;
+                }
+            }
+            if (after_soft_dotted) {
+                l = 0;
+            } else {
+                res[0] = c;
+                l = 1;
+            }
         } else if (c == 0x3a3 && to_lower && test_final_sigma(p, i - 1)) {
             res[0] = 0x3c2; /* final sigma */
             l = 1;
@@ -55018,7 +55085,8 @@ static int mbjs_is_regexp(MBJSContext *ctx, MBJSValueConst obj)
 static MBJSValue mbjs_regexp_constructor(MBJSContext *ctx, MBJSValueConst new_target,
                                      int argc, MBJSValueConst *argv)
 {
-    MBJSValue pattern, flags, bc, val;
+    MBJSValue pattern = MBJS_UNDEFINED, flags = MBJS_UNDEFINED;
+    MBJSValue bc = MBJS_UNDEFINED, val, obj;
     MBJSValueConst pat, flags1;
     MBJSRegExp *re;
     int pat_is_regexp;
@@ -55043,34 +55111,49 @@ static MBJSValue mbjs_regexp_constructor(MBJSContext *ctx, MBJSValueConst new_ta
                 return mbjs_dup(pat);
         }
     }
+    /* Spec order: first read the pattern/flags (internal slots for a
+       RegExp argument, Get(source)/Get(flags) for a RegExp-like one),
+       then OrdinaryCreateFromConstructor(newTarget) -- the prototype
+       lookup -- and only then ToString(pattern)/ToString(flags) inside
+       RegExpInitialize. So a prototype getter that recompiles the
+       argument cannot change the captured source, and a flags object
+       is not stringified until after the lookup. */
     re = mbjs_get_regexp(ctx, pat, false);
     if (re) {
         pattern = mbjs_dup(MBJS_MKPTR(MBJS_TAG_STRING, re->pattern));
-        if (MBJS_IsUndefined(flags1)) {
+        if (MBJS_IsUndefined(flags1))
             bc = mbjs_dup(MBJS_MKPTR(MBJS_TAG_STRING, re->bytecode));
-            goto no_compilation;
-        } else {
-            flags = MBJS_ToString(ctx, flags1);
-            if (MBJS_IsException(flags))
-                goto fail;
-        }
-    } else {
-        flags = MBJS_UNDEFINED;
-        if (pat_is_regexp) {
-            pattern = MBJS_GetProperty(ctx, pat, MBJS_ATOM_source);
-            if (MBJS_IsException(pattern))
-                goto fail;
-            if (MBJS_IsUndefined(flags1)) {
-                flags = MBJS_GetProperty(ctx, pat, MBJS_ATOM_flags);
-                if (MBJS_IsException(flags))
-                    goto fail;
-            } else {
-                flags = mbjs_dup(flags1);
+        else
+            flags = mbjs_dup(flags1);
+    } else if (pat_is_regexp) {
+        pattern = MBJS_GetProperty(ctx, pat, MBJS_ATOM_source);
+        if (MBJS_IsException(pattern))
+            return MBJS_EXCEPTION;
+        if (MBJS_IsUndefined(flags1)) {
+            flags = MBJS_GetProperty(ctx, pat, MBJS_ATOM_flags);
+            if (MBJS_IsException(flags)) {
+                MBJS_FreeValue(ctx, pattern);
+                return MBJS_EXCEPTION;
             }
         } else {
-            pattern = mbjs_dup(pat);
             flags = mbjs_dup(flags1);
         }
+    } else {
+        pattern = mbjs_dup(pat);
+        flags = mbjs_dup(flags1);
+    }
+    obj = mbjs_create_from_ctor(ctx, new_target, MBJS_CLASS_REGEXP);
+    if (MBJS_IsException(obj))
+        goto fail;
+    {
+        /* Preset the slots so the finalizer is safe if initialization
+           below throws (bad pattern/flags). */
+        MBJSObject *p = MBJS_VALUE_GET_OBJ(obj);
+        MBJSRegExp *new_re = &p->u.regexp;
+        new_re->pattern = MBJS_VALUE_GET_STRING(mbjs_empty_string(ctx->rt));
+        new_re->bytecode = MBJS_VALUE_GET_STRING(mbjs_empty_string(ctx->rt));
+    }
+    if (MBJS_IsUndefined(bc)) {
         if (MBJS_IsUndefined(pattern)) {
             pattern = mbjs_empty_string(ctx->rt);
         } else {
@@ -55078,18 +55161,30 @@ static MBJSValue mbjs_regexp_constructor(MBJSContext *ctx, MBJSValueConst new_ta
             pattern = MBJS_ToString(ctx, val);
             MBJS_FreeValue(ctx, val);
             if (MBJS_IsException(pattern))
-                goto fail;
+                goto fail_obj;
         }
+        bc = mbjs_compile_regexp(ctx, pattern, flags);
+        if (MBJS_IsException(bc))
+            goto fail_obj;
     }
-    bc = mbjs_compile_regexp(ctx, pattern, flags);
-    if (MBJS_IsException(bc))
-        goto fail;
     MBJS_FreeValue(ctx, flags);
- no_compilation:
-    return mbjs_regexp_constructor_internal(ctx, new_target, pattern, bc);
+    {
+        MBJSObject *p = MBJS_VALUE_GET_OBJ(obj);
+        MBJSRegExp *new_re = &p->u.regexp;
+        MBJS_FreeValue(ctx, MBJS_MKPTR(MBJS_TAG_STRING, new_re->pattern));
+        MBJS_FreeValue(ctx, MBJS_MKPTR(MBJS_TAG_STRING, new_re->bytecode));
+        new_re->pattern = MBJS_VALUE_GET_STRING(pattern);
+        new_re->bytecode = MBJS_VALUE_GET_STRING(bc);
+        MBJS_DefinePropertyValue(ctx, obj, MBJS_ATOM_lastIndex,
+                                 mbjs_int32(0), MBJS_PROP_WRITABLE);
+    }
+    return obj;
+ fail_obj:
+    MBJS_FreeValue(ctx, obj);
  fail:
     MBJS_FreeValue(ctx, pattern);
     MBJS_FreeValue(ctx, flags);
+    MBJS_FreeValue(ctx, bc);
     return MBJS_EXCEPTION;
 }
 
@@ -58542,47 +58637,81 @@ static int mbjs_proxy_get_own_property(MBJSContext *ctx, MBJSPropertyDescriptor 
         return -1;
     if (!MBJS_IsObject(trap_result_obj) && !MBJS_IsUndefined(trap_result_obj)) {
         MBJS_FreeValue(ctx, trap_result_obj);
-        goto fail;
+        MBJS_ThrowTypeError(ctx, "proxy: inconsistent getOwnPropertyDescriptor");
+        return -1;
     }
     target_desc_ret = MBJS_GetOwnPropertyInternal(ctx, &target_desc, p, prop);
     if (target_desc_ret < 0) {
         MBJS_FreeValue(ctx, trap_result_obj);
         return -1;
     }
-    if (target_desc_ret)
-        mbjs_free_desc(ctx, &target_desc);
     if (MBJS_IsUndefined(trap_result_obj)) {
+        ret = false;
         if (target_desc_ret) {
             int ext = MBJS_IsExtensible(ctx, s->target);
-            if (ext < 0)
+            if (ext < 0) {
+                mbjs_free_desc(ctx, &target_desc);
                 return -1;
+            }
             if (!(target_desc.flags & MBJS_PROP_CONFIGURABLE) || !ext)
-                goto fail;
+                ret = -1;
+            mbjs_free_desc(ctx, &target_desc);
+            if (ret < 0) {
+                MBJS_ThrowTypeError(ctx,
+                    "proxy: inconsistent getOwnPropertyDescriptor");
+                return -1;
+            }
         }
-        ret = false;
-    } else {
+        return ret;
+    }
+    {
         int flags1, extensible_target;
         extensible_target = MBJS_IsExtensible(ctx, s->target);
         if (extensible_target < 0) {
             MBJS_FreeValue(ctx, trap_result_obj);
+            if (target_desc_ret)
+                mbjs_free_desc(ctx, &target_desc);
             return -1;
         }
         res = mbjs_obj_to_desc(ctx, &result_desc, trap_result_obj);
         MBJS_FreeValue(ctx, trap_result_obj);
-        if (res < 0)
+        if (res < 0) {
+            if (target_desc_ret)
+                mbjs_free_desc(ctx, &target_desc);
             return -1;
+        }
 
         if (target_desc_ret) {
             /* convert result_desc.flags to defineProperty flags */
             flags1 = result_desc.flags | MBJS_PROP_HAS_CONFIGURABLE | MBJS_PROP_HAS_ENUMERABLE;
-            if (result_desc.flags & MBJS_PROP_GETSET)
+            if (result_desc.flags & (MBJS_PROP_HAS_GET | MBJS_PROP_HAS_SET))
                 flags1 |= MBJS_PROP_HAS_GET | MBJS_PROP_HAS_SET;
             else
                 flags1 |= MBJS_PROP_HAS_VALUE | MBJS_PROP_HAS_WRITABLE;
-            /* XXX: not complete check: need to compare value &
-               getter/setter as in defineproperty */
             if (!check_define_prop_flags(target_desc.flags, flags1))
                 goto fail1;
+            /* IsCompatiblePropertyDescriptor: against a non-configurable
+               target property the reported descriptor must keep the same
+               value (when also non-writable) and the same getter/setter. */
+            if (!(target_desc.flags & MBJS_PROP_CONFIGURABLE)) {
+                bool target_accessor =
+                    (target_desc.flags & MBJS_PROP_TMASK) == MBJS_PROP_GETSET;
+                bool result_accessor =
+                    (result_desc.flags &
+                     (MBJS_PROP_HAS_GET | MBJS_PROP_HAS_SET)) != 0;
+                if (target_accessor && result_accessor) {
+                    if (!mbjs_same_value(ctx, result_desc.getter,
+                                         target_desc.getter) ||
+                        !mbjs_same_value(ctx, result_desc.setter,
+                                         target_desc.setter))
+                        goto fail1;
+                } else if (!target_accessor && !result_accessor &&
+                           !(target_desc.flags & MBJS_PROP_WRITABLE)) {
+                    if (!mbjs_same_value(ctx, result_desc.value,
+                                         target_desc.value))
+                        goto fail1;
+                }
+            }
         } else {
             if (!extensible_target)
                 goto fail1;
@@ -58591,25 +58720,30 @@ static int mbjs_proxy_get_own_property(MBJSContext *ctx, MBJSPropertyDescriptor 
             if (!target_desc_ret || (target_desc.flags & MBJS_PROP_CONFIGURABLE))
                 goto fail1;
             if ((result_desc.flags &
-                 (MBJS_PROP_GETSET | MBJS_PROP_WRITABLE)) == 0 &&
-                target_desc_ret &&
+                 (MBJS_PROP_HAS_GET | MBJS_PROP_HAS_SET |
+                  MBJS_PROP_WRITABLE)) == 0 &&
                 (target_desc.flags & MBJS_PROP_WRITABLE) != 0) {
-                /* proxy-missing-checks */
-            fail1:
-                mbjs_free_desc(ctx, &result_desc);
-            fail:
-                MBJS_ThrowTypeError(ctx, "proxy: inconsistent getOwnPropertyDescriptor");
-                return -1;
+                /* cannot report a writable property as non-configurable
+                   and non-writable */
+                goto fail1;
             }
         }
+        if (target_desc_ret)
+            mbjs_free_desc(ctx, &target_desc);
         ret = true;
         if (pdesc) {
             *pdesc = result_desc;
         } else {
             mbjs_free_desc(ctx, &result_desc);
         }
+        return ret;
+    fail1:
+        mbjs_free_desc(ctx, &result_desc);
+        if (target_desc_ret)
+            mbjs_free_desc(ctx, &target_desc);
+        MBJS_ThrowTypeError(ctx, "proxy: inconsistent getOwnPropertyDescriptor");
+        return -1;
     }
-    return ret;
 }
 
 static int mbjs_proxy_define_own_property(MBJSContext *ctx, MBJSValueConst obj,
@@ -64136,6 +64270,8 @@ static bool string_get_tzoffset(const uint8_t *sp, int *pp, int *tzp, bool stric
         n = p - n;
         if (strict && n != 2 && n != 4)
             return false;
+        if (strict && n == 2 && sp[p] != ':')
+            return false; /* ISO offset needs minutes: +-HH:mm or +-HHmm */
         while (n > 4) {
             n -= 2;
             hh /= 100;
@@ -64347,9 +64483,18 @@ static bool mbjs_date_parse_otherstring(const uint8_t *sp,
                     if (!string_get_digits(sp, &p, &fields[5], 1, 2))
                         return false;
                     string_get_milliseconds(sp, &p, &fields[6]);
-                } else
-                if (sp[p] != '\0' && sp[p] != ' ')
+                } else if (sp[p] != '\0' && sp[p] != ' ' &&
+                           !((sp[p] == '+' || sp[p] == '-') &&
+                             sp[p + 1] >= '0' && sp[p + 1] <= '9'))
                     return false;
+                if ((sp[p] == '+' || sp[p] == '-') &&
+                    sp[p + 1] >= '0' && sp[p + 1] <= '9') {
+                    /* attached offset, e.g. "1997-03-08 11:19:10-07" or
+                       "-0700"; the '-' is not a field separator here */
+                    if (!string_get_tzoffset(sp, &p, &fields[8], false))
+                        return false;
+                    *is_local = false;
+                }
                 has_time = true;
             } else {
                 if (p - p_start > 2) {
@@ -71947,6 +72092,21 @@ static int intl_has_class_proto(MBJSContext *ctx, MBJSValueConst v,
     return found;
 }
 
+/* The realm's %Intl%.[[FallbackSymbol]], created lazily. It is a plain
+   (non-registry) symbol, distinct in every realm. Returns an atom with
+   a reference owned by the caller, or MBJS_ATOM_NULL on exception. */
+static MBJSAtom intl_fallback_symbol_atom(MBJSContext *ctx)
+{
+    if (MBJS_IsNull(ctx->intl_fallback_symbol)) {
+        MBJSValue sym = MBJS_NewSymbol(ctx,
+            "IntlLegacyConstructedSymbol", false);
+        if (MBJS_IsException(sym))
+            return MBJS_ATOM_NULL;
+        ctx->intl_fallback_symbol = sym;
+    }
+    return MBJS_ValueToAtom(ctx, ctx->intl_fallback_symbol);
+}
+
 /* IntlLegacyConstructedSymbol fallback unwrap. Returns an owned value
    (the instance to use) or MBJS_EXCEPTION with TypeError thrown. */
 static MBJSValue intl_unwrap(MBJSContext *ctx, MBJSValueConst this_val,
@@ -71967,16 +72127,11 @@ static MBJSValue intl_unwrap(MBJSContext *ctx, MBJSValueConst this_val,
     for (depth = 0; depth < 100 && MBJS_IsObject(cur); depth++) {
         MBJSValue next;
         if (MBJS_IsStrictEqual(ctx, cur, proto)) {
-            MBJSValue sym = MBJS_NewSymbol(ctx,
-                "IntlLegacyConstructedSymbol", 1);
             MBJSValue fb;
             MBJSAtom atom;
             MBJS_FreeValue(ctx, cur);
             MBJS_FreeValue(ctx, proto);
-            if (MBJS_IsException(sym))
-                return sym;
-            atom = MBJS_ValueToAtom(ctx, sym);
-            MBJS_FreeValue(ctx, sym);
+            atom = intl_fallback_symbol_atom(ctx);
             if (atom == MBJS_ATOM_NULL)
                 return MBJS_EXCEPTION;
             fb = MBJS_GetProperty(ctx, this_val, atom);
@@ -72007,13 +72162,9 @@ static MBJSValue intl_unwrap(MBJSContext *ctx, MBJSValueConst this_val,
 static int intl_legacy_define(MBJSContext *ctx, MBJSValueConst this_val,
                               MBJSValueConst instance)
 {
-    MBJSValue sym = MBJS_NewSymbol(ctx, "IntlLegacyConstructedSymbol", 1);
     MBJSAtom atom;
     int r;
-    if (MBJS_IsException(sym))
-        return -1;
-    atom = MBJS_ValueToAtom(ctx, sym);
-    MBJS_FreeValue(ctx, sym);
+    atom = intl_fallback_symbol_atom(ctx);
     if (atom == MBJS_ATOM_NULL)
         return -1;
     r = MBJS_DefinePropertyValue(ctx, this_val, atom,
@@ -73681,10 +73832,11 @@ static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
     if (MBJS_IsException(nuv))
         goto fail;
     if (!MBJS_IsUndefined(nuv)) {
-        const char *ns = MBJS_ToCString(ctx, nuv);
+        size_t nslen = 0;
+        const char *ns = MBJS_ToCStringLen(ctx, &nslen, nuv);
         if (!ns)
             goto fail;
-        if (!intl_is_unicode_type(ns)) {
+        if (nslen != strlen(ns) || !intl_is_unicode_type(ns)) {
             MBJS_FreeCString(ctx, ns);
             MBJS_ThrowRangeError(ctx,
                 "Intl.NumberFormat: invalid numberingSystem");
@@ -73718,11 +73870,12 @@ static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
     if (MBJS_IsException(ccyv))
         goto fail;
     if (!MBJS_IsUndefined(ccyv)) {
-        const char *cs = MBJS_ToCString(ctx, ccyv);
+        size_t cslen = 0;
+        const char *cs = MBJS_ToCStringLen(ctx, &cslen, ccyv);
         int i, ok;
         if (!cs)
             goto fail;
-        ok = strlen(cs) == 3;
+        ok = cslen == 3 && strlen(cs) == 3;
         for (i = 0; ok && i < 3; i++) {
             char c = cs[i];
             if (c >= 'a' && c <= 'z')
@@ -73753,10 +73906,11 @@ static MBJSValue intl_numberformat_ctor(MBJSContext *ctx,
     if (MBJS_IsException(unitv))
         goto fail;
     if (!MBJS_IsUndefined(unitv)) {
-        unit = (char *)MBJS_ToCString(ctx, unitv);
+        size_t unitlen = 0;
+        unit = (char *)MBJS_ToCStringLen(ctx, &unitlen, unitv);
         if (!unit)
             goto fail;
-        if (!intl_unit_valid(unit)) {
+        if (unitlen != strlen(unit) || !intl_unit_valid(unit)) {
             MBJS_ThrowRangeError(ctx,
                 "Invalid unit argument for Intl.NumberFormat() '%s'", unit);
             goto fail;
@@ -75735,10 +75889,11 @@ static MBJSValue intl_collator_ctor(MBJSContext *ctx,
     if (MBJS_IsException(cov))
         goto fail;
     if (!MBJS_IsUndefined(cov)) {
-        const char *cs = MBJS_ToCString(ctx, cov);
+        size_t cslen = 0;
+        const char *cs = MBJS_ToCStringLen(ctx, &cslen, cov);
         if (!cs)
             goto fail;
-        if (!intl_is_unicode_type(cs)) {
+        if (cslen != strlen(cs) || !intl_is_unicode_type(cs)) {
             MBJS_FreeCString(ctx, cs);
             MBJS_ThrowRangeError(ctx, "Intl.Collator: invalid collation");
             goto fail;
@@ -75774,17 +75929,20 @@ static MBJSValue intl_collator_ctor(MBJSContext *ctx,
     if (MBJS_IsException(cfv))
         goto fail;
     if (!MBJS_IsUndefined(cfv)) {
-        const char *cs = MBJS_ToCString(ctx, cfv);
+        size_t cslen = 0;
+        const char *cs = MBJS_ToCStringLen(ctx, &cslen, cfv);
         int i, ok = 0;
         if (!cs)
             goto fail;
-        for (i = 0; i < 3; i++)
+        if (cslen != strlen(cs))
+            ok = -1;
+        for (i = 0; ok >= 0 && i < 3; i++)
             if (!strcmp(cs, casefirsts[i])) {
                 case_first_opt = casefirsts[i];
                 ok = 1;
             }
         MBJS_FreeCString(ctx, cs);
-        if (!ok) {
+        if (ok <= 0) {
             MBJS_ThrowRangeError(ctx, "Intl.Collator: invalid caseFirst");
             goto fail;
         }
@@ -76587,10 +76745,19 @@ static MBJSValue intl_rtf_format_parts(MBJSContext *ctx,
     uv = MBJS_ToString(ctx, unitv);
     if (MBJS_IsException(uv))
         return uv;
-    unitstr = (char *)MBJS_ToCString(ctx, uv);
-    MBJS_FreeValue(ctx, uv);
-    if (!unitstr)
-        return MBJS_EXCEPTION;
+    {
+        size_t unitlen = 0;
+        unitstr = (char *)MBJS_ToCStringLen(ctx, &unitlen, uv);
+        MBJS_FreeValue(ctx, uv);
+        if (!unitstr)
+            return MBJS_EXCEPTION;
+        if (unitlen != strlen(unitstr)) {
+            MBJS_ThrowRangeError(ctx,
+                "Intl.RelativeTimeFormat: invalid unit %s", unitstr);
+            MBJS_FreeCString(ctx, unitstr);
+            return MBJS_EXCEPTION;
+        }
+    }
     unit = intl_rtf_unit_idx(unitstr);
     if (unit < 0) {
         MBJS_ThrowRangeError(ctx,
@@ -76915,11 +77082,18 @@ static MBJSValue intl_relativetimeformat_ctor(MBJSContext *ctx,
     if (MBJS_IsException(nuv))
         goto fail;
     if (!MBJS_IsUndefined(nuv)) {
-        char *s = (char *)MBJS_ToCString(ctx, nuv);
+        size_t slen = 0;
+        char *s = (char *)MBJS_ToCStringLen(ctx, &slen, nuv);
         int bad;
         if (!s)
             goto fail;
-        bad = intl_check_unicode_type(ctx, "numberingSystem", s);
+        if (slen != strlen(s)) {
+            MBJS_ThrowRangeError(ctx,
+                "Intl.RelativeTimeFormat: invalid numberingSystem");
+            bad = -1;
+        } else {
+            bad = intl_check_unicode_type(ctx, "numberingSystem", s);
+        }
         MBJS_FreeCString(ctx, s);
         if (bad)
             goto fail;
@@ -78047,12 +78221,13 @@ static MBJSValue intl_durationformat_ctor(MBJSContext *ctx,
     if (MBJS_IsException(nuv))
         return MBJS_EXCEPTION;
     if (!MBJS_IsUndefined(nuv)) {
-        const char *s = MBJS_ToCString(ctx, nuv);
+        size_t slen = 0;
+        const char *s = MBJS_ToCStringLen(ctx, &slen, nuv);
         if (!s) {
             MBJS_FreeValue(ctx, nuv);
             return MBJS_EXCEPTION;
         }
-        if (!intl_is_unicode_type(s)) {
+        if (slen != strlen(s) || !intl_is_unicode_type(s)) {
             MBJS_FreeCString(ctx, s);
             MBJS_FreeValue(ctx, nuv);
             return MBJS_ThrowRangeError(ctx,
@@ -81469,10 +81644,11 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
     if (MBJS_IsException(calv))
         goto fail;
     if (!MBJS_IsUndefined(calv)) {
-        const char *cs = MBJS_ToCString(ctx, calv);
+        size_t cslen = 0;
+        const char *cs = MBJS_ToCStringLen(ctx, &cslen, calv);
         int ci;
         if (!cs) goto fail;
-        if (!intl_is_unicode_type(cs)) {
+        if (cslen != strlen(cs) || !intl_is_unicode_type(cs)) {
             MBJS_FreeCString(ctx, cs);
             MBJS_ThrowRangeError(ctx, "Intl.DateTimeFormat: invalid calendar");
             goto fail;
@@ -81493,10 +81669,11 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
     if (MBJS_IsException(nuv))
         goto fail;
     if (!MBJS_IsUndefined(nuv)) {
-        const char *cs = MBJS_ToCString(ctx, nuv);
+        size_t cslen = 0;
+        const char *cs = MBJS_ToCStringLen(ctx, &cslen, nuv);
         if (!cs)
             goto fail;
-        if (!intl_is_unicode_type(cs)) {
+        if (cslen != strlen(cs) || !intl_is_unicode_type(cs)) {
             MBJS_FreeCString(ctx, cs);
             MBJS_ThrowRangeError(ctx,
                 "Intl.DateTimeFormat: invalid numberingSystem");
@@ -81521,11 +81698,17 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
     if (MBJS_IsException(tzv))
         goto fail;
     if (!MBJS_IsUndefined(tzv)) {
-        char *tzs = (char *)MBJS_ToCString(ctx, tzv);
+        size_t tzlen = 0;
+        char *tzs = (char *)MBJS_ToCStringLen(ctx, &tzlen, tzv);
         char lower[128];
         const IntlDtfZone *zone;
         if (!tzs)
             goto fail;
+        if (tzlen != strlen(tzs)) {
+            MBJS_ThrowRangeError(ctx, "Invalid time zone specified: %s", tzs);
+            MBJS_FreeCString(ctx, tzs);
+            goto fail;
+        }
         use_local = 0;
         intl_dtf_lower(tzs, lower, sizeof(lower));
         zone = intl_dtf_zone_find(lower);
@@ -98741,8 +98924,20 @@ static MBJSValue mbjs_typed_array_set_internal(MBJSContext *ctx,
         // Per spec: detaching the TA mid-iteration is allowed and should
         // not throw an exception. Because iteration over the source array is
         // observable, we cannot bail out early when the TA is first detached.
+        // TypedArraySetElement still converts the value (ToNumber/ToBigInt)
+        // before the validity check, so conversion errors propagate even
+        // when the element can no longer be stored.
         if (typed_array_is_oob(p)) {
+            MBJSValue converted;
+            if (p->class_id == MBJS_CLASS_BIG_INT64_ARRAY ||
+                p->class_id == MBJS_CLASS_BIG_UINT64_ARRAY)
+                converted = MBJS_ToBigInt(ctx, val);
+            else
+                converted = MBJS_ToNumber(ctx, val);
             MBJS_FreeValue(ctx, val);
+            if (MBJS_IsException(converted))
+                goto fail;
+            MBJS_FreeValue(ctx, converted);
         } else if (MBJS_SetPropertyUint32(ctx, dst, offset + i, val) < 0) {
             goto fail;
         }
@@ -100021,6 +100216,10 @@ struct TA_sort_context {
     MBJSValueConst cmp;
     MBJSValue (*getfun)(MBJSContext *ctx, const void *a);
     int elt_size;
+    /* Snapshot of the elements taken before any comparator call
+       (SortIndexedProperties reads all values first); comparator
+       mutations of the typed array do not affect the sorted list. */
+    const void *snapshot;
 };
 
 static int mbjs_TA_cmp_generic(const void *a, const void *b, void *opaque) {
@@ -100029,22 +100228,15 @@ static int mbjs_TA_cmp_generic(const void *a, const void *b, void *opaque) {
     uint32_t a_idx, b_idx;
     MBJSValue argv[2];
     MBJSValue res;
-    MBJSObject *p;
     int cmp;
-
-    p = MBJS_VALUE_GET_OBJ(psc->arr);
-    if (typed_array_is_oob(p))
-        return 0;
 
     cmp = 0;
     if (!psc->exception) {
         a_idx = *(uint32_t *)a;
         b_idx = *(uint32_t *)b;
-        if (a_idx >= p->u.array.count || b_idx >= p->u.array.count)
-            return 0;
-        argv[0] = psc->getfun(ctx, (char *)p->u.array.u.ptr +
+        argv[0] = psc->getfun(ctx, (const char *)psc->snapshot +
                               a_idx * (size_t)psc->elt_size);
-        argv[1] = psc->getfun(ctx, (char *)p->u.array.u.ptr +
+        argv[1] = psc->getfun(ctx, (const char *)psc->snapshot +
                               b_idx * (size_t)(psc->elt_size));
         res = MBJS_Call(ctx, psc->cmp, MBJS_UNDEFINED, 2, vc(argv));
         if (MBJS_IsException(res)) {
@@ -100095,6 +100287,7 @@ static MBJSValue mbjs_typed_array_sort(MBJSContext *ctx, MBJSValueConst this_val
     tsc.exception = 0;
     tsc.arr = this_val;
     tsc.cmp = argv[0];
+    tsc.snapshot = NULL;
 
     if (!MBJS_IsUndefined(tsc.cmp) && check_function(ctx, tsc.cmp))
         return MBJS_EXCEPTION;
@@ -100160,61 +100353,67 @@ static MBJSValue mbjs_typed_array_sort(MBJSContext *ctx, MBJSValueConst this_val
             array_idx = mbjs_calloc(ctx, len, sizeof(array_idx[0]));
             if (!array_idx)
                 return MBJS_EXCEPTION;
+            array_tmp = mbjs_malloc(ctx, len * elt_size);
+            if (!array_tmp) {
+                mbjs_free(ctx, array_idx);
+                return MBJS_EXCEPTION;
+            }
+            /* Read all elements before sorting: the comparator may
+               mutate, resize or detach the typed array, but the sorted
+               list is the one read here. */
+            memcpy(array_tmp, p->u.array.u.ptr, len * elt_size);
             for(i = 0; i < len; i++)
                 array_idx[i] = i;
             tsc.elt_size = elt_size;
+            tsc.snapshot = array_tmp;
             rqsort(array_idx, len, sizeof(array_idx[0]),
                    mbjs_TA_cmp_generic, &tsc);
             if (tsc.exception)
                 goto fail;
-            // per spec: typed array can be detached mid-iteration
+            // per spec: typed array can be detached mid-iteration;
+            // the writeback Sets then simply do not store.
             if (typed_array_is_oob(p))
                 goto done;
             len = min_int(len, p->u.array.count);
             if (len == 0)
                 goto done;
-            array_tmp = mbjs_malloc(ctx, len * elt_size);
-            if (!array_tmp) {
-            fail:
-                mbjs_free(ctx, array_idx);
-                return MBJS_EXCEPTION;
-            }
-            memcpy(array_tmp, p->u.array.u.ptr, len * elt_size);
             switch(elt_size) {
             case 1:
                 for(i = 0; i < len; i++) {
                     j = array_idx[i];
-                    if (j < len)
-                        p->u.array.u.uint8_ptr[i] = ((uint8_t *)array_tmp)[j];
+                    p->u.array.u.uint8_ptr[i] = ((uint8_t *)array_tmp)[j];
                 }
                 break;
             case 2:
                 for(i = 0; i < len; i++) {
                     j = array_idx[i];
-                    if (j < len)
-                        p->u.array.u.uint16_ptr[i] = ((uint16_t *)array_tmp)[j];
+                    p->u.array.u.uint16_ptr[i] = ((uint16_t *)array_tmp)[j];
                 }
                 break;
             case 4:
                 for(i = 0; i < len; i++) {
                     j = array_idx[i];
-                    if (j < len)
-                        p->u.array.u.uint32_ptr[i] = ((uint32_t *)array_tmp)[j];
+                    p->u.array.u.uint32_ptr[i] = ((uint32_t *)array_tmp)[j];
                 }
                 break;
             case 8:
                 for(i = 0; i < len; i++) {
                     j = array_idx[i];
-                    if (j < len)
-                        p->u.array.u.uint64_ptr[i] = ((uint64_t *)array_tmp)[j];
+                    p->u.array.u.uint64_ptr[i] = ((uint64_t *)array_tmp)[j];
                 }
                 break;
             default:
                 abort();
             }
-            mbjs_free(ctx, array_tmp);
         done:
+            mbjs_free(ctx, array_tmp);
             mbjs_free(ctx, array_idx);
+            goto sort_done;
+        fail:
+            mbjs_free(ctx, array_tmp);
+            mbjs_free(ctx, array_idx);
+            return MBJS_EXCEPTION;
+        sort_done:;
         } else {
             rqsort(p->u.array.u.ptr, len, elt_size, cmpfun, &tsc);
             if (tsc.exception)
@@ -100510,6 +100709,8 @@ static MBJSValue mbjs_typed_array_constructor(MBJSContext *ctx,
     if (MBJS_VALUE_GET_TAG(argv[0]) != MBJS_TAG_OBJECT) {
         if (MBJS_ToIndex(ctx, &len, argv[0]))
             return MBJS_EXCEPTION;
+        if (len > (uint64_t)INT64_MAX >> size_log2)
+            return MBJS_ThrowRangeError(ctx, "invalid length");
         buffer = mbjs_array_buffer_constructor1(ctx, MBJS_UNDEFINED,
                                               len << size_log2,
                                               NULL);
@@ -100520,31 +100721,54 @@ static MBJSValue mbjs_typed_array_constructor(MBJSContext *ctx,
         MBJSObject *p = MBJS_VALUE_GET_OBJ(argv[0]);
         if (p->class_id == MBJS_CLASS_ARRAY_BUFFER ||
             p->class_id == MBJS_CLASS_SHARED_ARRAY_BUFFER) {
+            /* Spec order (TypedArray buffer constructor):
+               AllocateTypedArray (newTarget.prototype lookup) first, then
+               ToIndex(byteOffset), the offset alignment check,
+               ToIndex(length) when present, the detached check, and only
+               then the bounds checks. */
+            obj = mbjs_create_from_ctor(ctx, new_target, classid);
+            if (MBJS_IsException(obj))
+                return MBJS_EXCEPTION;
             abuf = p->u.array_buffer;
             if (MBJS_ToIndex(ctx, &offset, argv[1]))
-                return MBJS_EXCEPTION;
-            if (abuf->detached)
-                return MBJS_ThrowTypeErrorDetachedArrayBuffer(ctx);
-            if ((offset & ((1 << size_log2) - 1)) != 0 ||
-                offset > abuf->byte_length)
-                return MBJS_ThrowRangeError(ctx, "invalid offset");
+                goto fail_obj;
+            if ((offset & ((1 << size_log2) - 1)) != 0) {
+                MBJS_ThrowRangeError(ctx, "invalid offset");
+                goto fail_obj;
+            }
+            if (!MBJS_IsUndefined(argv[2]) &&
+                MBJS_ToIndex(ctx, &len, argv[2]))
+                goto fail_obj;
+            if (abuf->detached) {
+                MBJS_ThrowTypeErrorDetachedArrayBuffer(ctx);
+                goto fail_obj;
+            }
             if (MBJS_IsUndefined(argv[2])) {
                 track_rab = array_buffer_is_resizable(abuf);
-                if (!track_rab)
-                    if ((abuf->byte_length & ((1 << size_log2) - 1)) != 0)
-                        goto invalid_length;
+                if (!track_rab &&
+                    (abuf->byte_length & ((1 << size_log2) - 1)) != 0) {
+                    MBJS_ThrowRangeError(ctx, "invalid length");
+                    goto fail_obj;
+                }
+                if (offset > abuf->byte_length) {
+                    MBJS_ThrowRangeError(ctx, "invalid offset");
+                    goto fail_obj;
+                }
                 len = (abuf->byte_length - offset) >> size_log2;
             } else {
-                if (MBJS_ToIndex(ctx, &len, argv[2]))
-                    return MBJS_EXCEPTION;
-                if (abuf->detached)
-                    return MBJS_ThrowTypeErrorDetachedArrayBuffer(ctx);
-                if ((offset + (len << size_log2)) > abuf->byte_length) {
-                invalid_length:
-                    return MBJS_ThrowRangeError(ctx, "invalid length");
+                if (offset > abuf->byte_length ||
+                    len > (abuf->byte_length - offset) >> size_log2) {
+                    MBJS_ThrowRangeError(ctx, "invalid length");
+                    goto fail_obj;
                 }
             }
             buffer = mbjs_dup(argv[0]);
+            if (typed_array_init(ctx, obj, buffer, offset, len, track_rab))
+                goto fail_obj;
+            return obj;
+        fail_obj:
+            MBJS_FreeValue(ctx, obj);
+            return MBJS_EXCEPTION;
         } else {
             if (is_typed_array(p->class_id)) {
                 return mbjs_typed_array_constructor_ta(ctx, new_target, argv[0],
@@ -100559,27 +100783,6 @@ static MBJSValue mbjs_typed_array_constructor(MBJSContext *ctx,
     if (MBJS_IsException(obj)) {
         MBJS_FreeValue(ctx, buffer);
         return MBJS_EXCEPTION;
-    }
-    // Re-validate buffer after mbjs_create_from_ctor which may have run JS code
-    // that resized or detached the ArrayBuffer
-    abuf = MBJS_VALUE_GET_OBJ(buffer)->u.array_buffer;
-    if (abuf->detached) {
-        MBJS_FreeValue(ctx, buffer);
-        MBJS_FreeValue(ctx, obj);
-        return MBJS_ThrowTypeErrorDetachedArrayBuffer(ctx);
-    }
-    if (offset > abuf->byte_length) {
-        MBJS_FreeValue(ctx, buffer);
-        MBJS_FreeValue(ctx, obj);
-        return MBJS_ThrowRangeError(ctx, "invalid offset");
-    }
-    if (track_rab) {
-        // Recalculate length for RAB-backed view
-        len = (abuf->byte_length - offset) >> size_log2;
-    } else if ((offset + (len << size_log2)) > abuf->byte_length) {
-        MBJS_FreeValue(ctx, buffer);
-        MBJS_FreeValue(ctx, obj);
-        return MBJS_ThrowRangeError(ctx, "invalid length");
     }
     if (typed_array_init(ctx, obj, buffer, offset, len, track_rab)) {
         MBJS_FreeValue(ctx, obj);

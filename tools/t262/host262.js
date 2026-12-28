@@ -133,37 +133,47 @@
     timeouts: { yield: 5, small: 50, long: 500, huge: 4000 }
   };
 
-  var host = {
-    global: g,
-    gc: function () { gcFn(); },
-    evalScript: function (code) {
-      if (typeof g.__mbjsEvalScript === 'function') return g.__mbjsEvalScript(code);
-      if (!evalFn) throw new Error('eval is not available in this context');
-      return (0, evalFn)(code);
-    },
-    createRealm: function () {
-      if (typeof g.__mbjsCreateRealm !== 'function') return undefined;
-      var realmGlobal = g.__mbjsCreateRealm();
-      /* A fresh realm global carries its own $262 (tests reach
-         otherGlobal.$262.detachArrayBuffer); share this host object,
-         whose detach/gc/agent helpers are realm-agnostic, but point
-         .global at the realm. */
-      try {
-        var realmHost = Object.assign({}, host, { global: realmGlobal });
-        Object.defineProperty(realmGlobal, '$262',
-          { value: realmHost, writable: true, configurable: true, enumerable: false });
-      } catch (e) { /* realm global may reject the definition */ }
-      return { global: realmGlobal };
-    },
-    detachArrayBuffer: function (buffer) {
-      /* Detaching an already-detached buffer is a no-op for the host
-         operation; transfer() would throw on it. */
-      if (buffer && buffer.detached) return undefined;
-      if (buffer && typeof buffer.transfer === 'function') return buffer.transfer();
-      throw new TypeError('detachArrayBuffer: buffer cannot be detached');
-    },
-    agent: agent
-  };
+  /* One $262 host object per realm: evalScript and createRealm must act
+     on that realm (test262 createRealm returns the new realm's $262),
+     while detach/gc/agent helpers are realm-agnostic. */
+  function makeHost(globalObj) {
+    return {
+      global: globalObj,
+      gc: function () {
+        if (typeof globalObj.gc === 'function') globalObj.gc();
+        else gcFn();
+      },
+      evalScript: function (code) {
+        if (typeof globalObj.__mbjsEvalScript === 'function')
+          return globalObj.__mbjsEvalScript(code);
+        if (!evalFn) throw new Error('eval is not available in this context');
+        return (0, evalFn)(code);
+      },
+      createRealm: function () {
+        if (typeof globalObj.__mbjsCreateRealm !== 'function')
+          return undefined;
+        var realmGlobal = globalObj.__mbjsCreateRealm();
+        var realmHost = makeHost(realmGlobal);
+        if ('IsHTMLDDA' in host) realmHost.IsHTMLDDA = host.IsHTMLDDA;
+        if ('AbstractModuleSource' in host)
+          realmHost.AbstractModuleSource = host.AbstractModuleSource;
+        try {
+          Object.defineProperty(realmGlobal, '$262',
+            { value: realmHost, writable: true, configurable: true, enumerable: false });
+        } catch (e) { /* realm global may reject the definition */ }
+        return realmHost;
+      },
+      detachArrayBuffer: function (buffer) {
+        /* Detaching an already-detached buffer is a no-op for the host
+           operation; transfer() would throw on it. */
+        if (buffer && buffer.detached) return undefined;
+        if (buffer && typeof buffer.transfer === 'function') return buffer.transfer();
+        throw new TypeError('detachArrayBuffer: buffer cannot be detached');
+      },
+      agent: agent
+    };
+  }
+  var host = makeHost(g);
   if (typeof g.__mbjsIsHTMLDDA === 'function')
     host.IsHTMLDDA = g.__mbjsIsHTMLDDA();
   /* %AbstractModuleSource% (source-phase imports): abstract, throws */
