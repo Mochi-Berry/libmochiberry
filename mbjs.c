@@ -24212,6 +24212,7 @@ typedef struct BlockEnv {
     uint8_t is_regular_stmt : 1; // i.e. not a loop statement
     uint8_t has_using : 1; /* scope has using declarations needing disposal */
     int using_scope_level; /* scope level for OP_dispose_scope (-1 if none) */
+    int cont_close_scope; /* close scopes down to this level on continue (-1 = scope_level) */
 } BlockEnv;
 
 typedef struct MBJSGlobalVar {
@@ -31847,6 +31848,7 @@ static void push_break_entry(MBJSFunctionDef *fd, BlockEnv *be,
     be->is_regular_stmt = false;
     be->has_using = false;
     be->using_scope_level = -1;
+    be->cont_close_scope = -1;
 }
 
 static void pop_break_entry(MBJSFunctionDef *fd)
@@ -31919,7 +31921,11 @@ static __exception int emit_break(MBJSParseState *s, MBJSAtom name, int is_cont)
         if (is_cont &&
             top->label_cont != -1 &&
             (name == MBJS_ATOM_NULL || block_env_has_label(top, name))) {
-            /* continue stays inside the same block */
+            /* Per-iteration bindings: close the loop lexical scope so
+               closures capture this iteration's binding before the
+               increment expression runs. */
+            if (top->cont_close_scope >= 0)
+                close_scopes(s, top->scope_level, top->cont_close_scope);
             emit_goto(s, OP_goto, top->label_cont);
             return 0;
         }
@@ -33282,6 +33288,7 @@ static __exception int mbjs_parse_statement_or_decl(MBJSParseState *s,
 
             push_break_entry(s->cur_func, &break_entry,
                              label_name, label_break, label_cont, 0);
+            break_entry.cont_close_scope = block_scope_level;
             if (s->cur_func->scopes[for_scope_level].has_using) {
                 break_entry.has_using = true;
                 break_entry.using_scope_level = for_scope_level;
