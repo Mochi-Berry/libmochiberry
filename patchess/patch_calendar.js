@@ -599,6 +599,10 @@
         }
     }
     function delegateFrom(nativeFn, value, options) {
+        if (typeof value !== 'string' &&
+            (value === null || typeof value !== 'object'))
+            throw new TypeError('invalid Temporal value');
+        if (typeof value === 'string') nativeFn(value);
         checkOptionsAfter(options, function () { nativeFn(value); });
         return nativeFn(value, options);
     }
@@ -1953,6 +1957,10 @@
             }, 1);
         });
         statik(NPT, 'from', function from(value, options) {
+            if (typeof value !== 'string' &&
+                (value === null || typeof value !== 'object'))
+                throw new TypeError('invalid Temporal value');
+            if (typeof value === 'string') nativePtFrom(stripPtArg(value));
             checkOptionsAfter(options, function () { nativePtFrom(stripPtArg(value)); });
             return nativePtFrom(stripPtArg(value), options);
         }, 1);
@@ -2347,7 +2355,7 @@
         }, {
             from: function from(value, options) {
                 if (isIsoLikeValue(value)) {
-                    return nativeStatics.ZonedDateTime.from(bagWithTz(value), options);
+                    return delegateFrom(nativeStatics.ZonedDateTime.from, bagWithTz(value), options);
                 }
                 if (value instanceof NZDT) {
                     var copy = nativeMethod('ZonedDateTime', 'withCalendar').call(value, 'iso8601');
