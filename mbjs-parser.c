@@ -3854,10 +3854,24 @@ __exception int get_lvalue(MBJSParseState *s, int *popcode, int *pscope,
         }
         if (name == MBJS_ATOM_this || name == MBJS_ATOM_new_target)
             goto invalid_lvalue;
-        if (has_with_scope(fd, scope)) {
-            depth = 2;  /* will generate OP_get_ref_value */
-        } else {
-            depth = 0;
+        {
+            /* Capture the reference before the RHS runs when it could
+               resolve differently afterwards: sloppy direct eval in the
+               RHS can create a local var shadowing an outer/global
+               binding, and a strict unresolvable reference must stay
+               unresolvable even if the RHS creates the global. */
+            MBJSFunctionDef *pfd;
+            int declared_inner = find_var(s->ctx, fd, name) >= 0;
+            int declared_any = declared_inner;
+            for (pfd = fd->parent; pfd && !declared_any; pfd = pfd->parent)
+                declared_any = find_var(s->ctx, pfd, name) >= 0;
+            if (has_with_scope(fd, scope) ||
+                (!declared_inner && !fd->is_strict_mode) ||
+                (!declared_any && fd->is_strict_mode)) {
+                depth = 2;  /* will generate OP_get_ref_value */
+            } else {
+                depth = 0;
+            }
         }
         break;
     case OP_get_field:
@@ -12119,13 +12133,10 @@ int resolve_scope_var(MBJSContext *ctx, MBJSFunctionDef *s,
 
     switch (op) {
     case OP_scope_make_ref:
-        if (label_done == -1 && can_opt_put_global_ref_value(bc_buf, ls->pos)) {
-            pos_next = optimize_scope_make_global_ref(ctx, s, bc, bc_buf, ls,
-                                                      pos_next, var_name);
-        } else {
-            dbuf_putc(bc, OP_make_var_ref);
-            dbuf_put_u32(bc, MBJS_DupAtom(ctx, var_name));
-        }
+        /* No put optimization: the reference (possibly unresolvable)
+           must be captured before the RHS runs. */
+        dbuf_putc(bc, OP_make_var_ref);
+        dbuf_put_u32(bc, MBJS_DupAtom(ctx, var_name));
         break;
     case OP_scope_get_ref:
         /* XXX: should create a dummy object with a named slot that is
