@@ -60085,6 +60085,7 @@ static MBJSValue mbjs_set_difference(MBJSContext *ctx, MBJSValueConst this_val,
 {
     MBJSValue has, item, iter, keys, newset, next, rv;
     MBJSValueConst setlike;
+    struct list_head *el;
     MBJSMapState *s, *t;
     MBJSMapRecord *mr;
     uint64_t size;
@@ -60107,10 +60108,19 @@ static MBJSValue mbjs_set_difference(MBJSContext *ctx, MBJSValueConst this_val,
         next = MBJS_GetProperty(ctx, iter, MBJS_ATOM_next);
         if (MBJS_IsException(next))
             goto exception;
-        newset = mbjs_map_constructor(ctx, MBJS_UNDEFINED, 1, &this_val, MAGIC_SET);
+        newset = mbjs_map_constructor(ctx, MBJS_UNDEFINED, 0, NULL, MAGIC_SET);
         if (MBJS_IsException(newset))
             goto exception;
         t = MBJS_GetOpaque(newset, MBJS_CLASS_SET);
+        list_for_each(el, &s->records) {
+            mr = list_entry(el, MBJSMapRecord, link);
+            if (mr->empty)
+                continue;
+            mr = map_add_record(ctx, t, mr->key);
+            if (!mr)
+                goto exception;
+            mr->value = MBJS_UNDEFINED;
+        }
         for (;;) {
             item = MBJS_IteratorNext(ctx, iter, next, 0, NULL, &done);
             if (MBJS_IsException(item))
@@ -60124,19 +60134,34 @@ static MBJSValue mbjs_set_difference(MBJSContext *ctx, MBJSValueConst this_val,
             MBJS_FreeValue(ctx, item);
         }
     } else {
-        iter = mbjs_create_map_iterator(ctx, this_val, 0, NULL, MAGIC_SET);
+        /* Snapshot this set's keys: |has| may mutate the set, and
+           only the original keys are tested. */
+        iter = mbjs_map_constructor(ctx, MBJS_UNDEFINED, 0, NULL, MAGIC_SET);
         if (MBJS_IsException(iter))
             goto exception;
+        {
+            MBJSMapState *snap = MBJS_GetOpaque(iter, MBJS_CLASS_SET);
+            list_for_each(el, &s->records) {
+                mr = list_entry(el, MBJSMapRecord, link);
+                if (mr->empty)
+                    continue;
+                mr = map_add_record(ctx, snap, mr->key);
+                if (!mr)
+                    goto exception;
+                mr->value = MBJS_UNDEFINED;
+            }
+        }
         newset = mbjs_map_constructor(ctx, MBJS_UNDEFINED, 0, NULL, MAGIC_SET);
         if (MBJS_IsException(newset))
             goto exception;
         t = MBJS_GetOpaque(newset, MBJS_CLASS_SET);
-        for (;;) {
-            item = mbjs_map_iterator_next(ctx, iter, 0, NULL, &done, MAGIC_SET);
-            if (MBJS_IsException(item))
-                goto exception;
-            if (done) // item is MBJS_UNDEFINED
-                break;
+        {
+            MBJSMapState *snap = MBJS_GetOpaque(iter, MBJS_CLASS_SET);
+            list_for_each(el, &snap->records) {
+                mr = list_entry(el, MBJSMapRecord, link);
+                if (mr->empty)
+                    continue;
+                item = mbjs_dup(mr->key);
             rv = MBJS_Call(ctx, has, setlike, 1, vc(&item));
             ok = MBJS_ToBoolFree(ctx, rv); // returns -1 if rv is MBJS_EXCEPTION
             if (ok == 0) {
@@ -60154,6 +60179,7 @@ static MBJSValue mbjs_set_difference(MBJSContext *ctx, MBJSValueConst this_val,
                 MBJS_FreeValue(ctx, item);
                 if (ok < 0)
                     goto exception;
+            }
             }
         }
     }
@@ -60196,6 +60222,12 @@ static MBJSValue mbjs_set_symmetricDifference(MBJSContext *ctx, MBJSValueConst t
     t = MBJS_GetOpaque(newset, MBJS_CLASS_SET);
     // can't clone this_val using mbjs_map_constructor(),
     // test262 mandates we don't call the .add method
+    iter = MBJS_Call(ctx, keys, setlike, 0, NULL);
+    if (MBJS_IsException(iter))
+        goto exception;
+    next = MBJS_GetProperty(ctx, iter, MBJS_ATOM_next);
+    if (MBJS_IsException(next))
+        goto exception;
     list_for_each(el, &s->records) {
         mr = list_entry(el, MBJSMapRecord, link);
         if (mr->empty)
@@ -60205,12 +60237,6 @@ static MBJSValue mbjs_set_symmetricDifference(MBJSContext *ctx, MBJSValueConst t
             goto exception;
         mr->value = MBJS_UNDEFINED;
     }
-    iter = MBJS_Call(ctx, keys, setlike, 0, NULL);
-    if (MBJS_IsException(iter))
-        goto exception;
-    next = MBJS_GetProperty(ctx, iter, MBJS_ATOM_next);
-    if (MBJS_IsException(next))
-        goto exception;
     for (;;) {
         item = MBJS_IteratorNext(ctx, iter, next, 0, NULL, &done);
         if (MBJS_IsException(item))
@@ -60278,6 +60304,12 @@ static MBJSValue mbjs_set_union(MBJSContext *ctx, MBJSValueConst this_val,
     if (MBJS_IsException(newset))
         goto exception;
     t = MBJS_GetOpaque(newset, MBJS_CLASS_SET);
+    iter = MBJS_Call(ctx, keys, setlike, 0, NULL);
+    if (MBJS_IsException(iter))
+        goto exception;
+    next = MBJS_GetProperty(ctx, iter, MBJS_ATOM_next);
+    if (MBJS_IsException(next))
+        goto exception;
     list_for_each(el, &s->records) {
         mr = list_entry(el, MBJSMapRecord, link);
         if (mr->empty)
@@ -60287,12 +60319,6 @@ static MBJSValue mbjs_set_union(MBJSContext *ctx, MBJSValueConst this_val,
             goto exception;
         mr->value = MBJS_UNDEFINED;
     }
-    iter = MBJS_Call(ctx, keys, setlike, 0, NULL);
-    if (MBJS_IsException(iter))
-        goto exception;
-    next = MBJS_GetProperty(ctx, iter, MBJS_ATOM_next);
-    if (MBJS_IsException(next))
-        goto exception;
     for (;;) {
         item = MBJS_IteratorNext(ctx, iter, next, 0, NULL, &done);
         if (MBJS_IsException(item))
