@@ -1004,6 +1004,10 @@
             var ex = extractCalendarAnnotation(value);
             var cal = ex.calendar ? canonicalizeCalendar(ex.calendar, true) : 'iso8601';
             var stripped = ex.stripped;
+            if (cal !== 'iso8601' &&
+                /^[+-]?\d{4,6}-\d{2}(\[|$)/.test(stripped.trim()))
+                throw new RangeError(
+                    'calendar annotation requires a full date for PlainYearMonth');
             /* date-time or zoned string: let native parse the ISO part */
             var native = null, kind = 'PlainDate';
             var trimmed = stripped.trim();

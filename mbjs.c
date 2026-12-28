@@ -87721,12 +87721,13 @@ static const char *temporal_skip_annotations(MBJSContext *ctx, const char *p)
                     goto invalid;
             }
             if (len >= 5 && temporal_ieq_n(k, "u-ca=", 5)) {
-                if (!(len == 12 && temporal_ieq_n(k, "u-ca=iso8601", 12))) {
+                if (seen_cal && (crit || cal_crit))
+                    goto invalid;
+                if (!seen_cal &&
+                    !(len == 12 && temporal_ieq_n(k, "u-ca=iso8601", 12))) {
                     MBJS_ThrowRangeError(ctx, "only the iso8601 calendar is supported");
                     return NULL;
                 }
-                if (seen_cal && (crit || cal_crit))
-                    goto invalid;
                 seen_cal = 1;
                 cal_crit |= crit;
             } else if (crit) {
@@ -90894,15 +90895,22 @@ static int temporal_parse_year_month(MBJSContext *ctx, const char *str,
     }
     if (yneg && year == 0)
         goto error;
-    if (*p != '-')
-        goto error;
-    p++;
-    if (temporal_read_digits(&p, 2, &month))
-        goto error;
     if (*p == '-') {
         p++;
-        if (temporal_read_digits(&p, 2, &day))
+        if (temporal_read_digits(&p, 2, &month))
             goto error;
+        if (*p == '-') {
+            p++;
+            if (temporal_read_digits(&p, 2, &day))
+                goto error;
+        }
+    } else {
+        if (temporal_read_digits(&p, 2, &month))
+            goto error;
+        if (*p >= '0' && *p <= '9') {
+            if (temporal_read_digits(&p, 2, &day))
+                goto error;
+        }
     }
     if (month < 1 || month > 12)
         goto error;
@@ -91266,6 +91274,16 @@ static void temporal_plainyearmonth_finalizer(MBJSRuntime *rt, MBJSValueConst va
         mbjs_free_rt(rt, v);
 }
 
+static int temporal_plainyearmonth_check_range(MBJSContext *ctx, int64_t y, int64_t m)
+{
+    if (y < -271821 || y > 275760 ||
+        (y == -271821 && m < 4) || (y == 275760 && m > 9)) {
+        MBJS_ThrowRangeError(ctx, "PlainYearMonth value is outside the supported range");
+        return -1;
+    }
+    return 0;
+}
+
 static MBJSValue temporal_plainyearmonth_ctor(MBJSContext *ctx,
                                               MBJSValueConst new_target, int argc,
                                               MBJSValueConst *argv)
@@ -91286,6 +91304,8 @@ static MBJSValue temporal_plainyearmonth_ctor(MBJSContext *ctx,
     if (m < 1 || m > 12 || refday < 1 ||
         refday > temporal_days_in_month((int)y, (int)m))
         return MBJS_ThrowRangeError(ctx, "Invalid ISO date");
+    if (temporal_plainyearmonth_check_range(ctx, y, m))
+        return MBJS_EXCEPTION;
     return temporal_plainyearmonth_new(ctx, y, m, refday);
 }
 
@@ -91314,11 +91334,15 @@ static MBJSValue temporal_plainyearmonth_from_value(MBJSContext *ctx,
         MBJS_FreeCString(ctx, str);
         if (ret)
             return MBJS_EXCEPTION;
+        if (temporal_plainyearmonth_check_range(ctx, *py, *pm))
+            return MBJS_EXCEPTION;
         *prefday = 1;
         return MBJS_UNDEFINED;
     }
     if (MBJS_IsObject(v)) {
         if (temporal_year_month_fields(ctx, v, overflow, NULL, false, py, pm))
+            return MBJS_EXCEPTION;
+        if (temporal_plainyearmonth_check_range(ctx, *py, *pm))
             return MBJS_EXCEPTION;
         *prefday = 1;
         return MBJS_UNDEFINED;
@@ -91414,6 +91438,8 @@ static MBJSValue temporal_plainyearmonth_with(MBJSContext *ctx,
     cur[1] = v->month;
     if (temporal_year_month_fields(ctx, argv[0], overflow, cur, true, &y, &m))
         return MBJS_EXCEPTION;
+    if (temporal_plainyearmonth_check_range(ctx, y, m))
+        return MBJS_EXCEPTION;
     return temporal_plainyearmonth_new(ctx, y, m, 1);
 }
 
@@ -91442,6 +91468,12 @@ static MBJSValue temporal_plainyearmonth_add_subtract(MBJSContext *ctx,
         return MBJS_EXCEPTION;
     }
     MBJS_FreeValue(ctx, options);
+    if (dur.v[TD_WEEKS] != 0 || dur.v[TD_DAYS] != 0 ||
+        dur.v[TD_HOURS] != 0 || dur.v[TD_MINUTES] != 0 ||
+        dur.v[TD_SECONDS] != 0 || dur.v[TD_MS] != 0 ||
+        dur.v[TD_US] != 0 || dur.v[TD_NS] != 0)
+        return MBJS_ThrowRangeError(ctx,
+            "duration units lower than months are not allowed for PlainYearMonth");
     dsign = temporal_duration_sign(&dur) * sign;
     start_day = dsign < 0 ? temporal_days_in_month((int)v->year, (int)v->month) : 1;
     months_total = ((int64_t)dur.v[TD_YEARS] * 12 + (int64_t)dur.v[TD_MONTHS]) * sign;
@@ -91449,11 +91481,9 @@ static MBJSValue temporal_plainyearmonth_add_subtract(MBJSContext *ctx,
     m2 = v->month - 1 + months_total -
          temporal_floor_div(v->month - 1 + months_total, 12) * 12 + 1;
     maxday = temporal_days_in_month((int)y2, (int)m2);
-    if (start_day > maxday) {
-        if (overflow == TEMPORAL_OVERFLOW_REJECT)
-            return MBJS_ThrowRangeError(ctx, "date value is outside the supported range");
+    if (start_day > maxday)
         start_day = maxday;
-    }
+    (void)overflow;
     temporal_duration_time_parts(&dur, sign, &dsec, &dns);
     days = intl_days_from_civil((int)y2, (int)m2, (int)start_day) +
            ((int64_t)dur.v[TD_WEEKS] * 7 + (int64_t)dur.v[TD_DAYS]) * sign +
@@ -91463,6 +91493,8 @@ static MBJSValue temporal_plainyearmonth_add_subtract(MBJSContext *ctx,
     {
         int64_t ry, rm, rd;
         temporal_date_fields_from_days(days, &ry, &rm, &rd);
+        if (temporal_plainyearmonth_check_range(ctx, ry, rm))
+            return MBJS_EXCEPTION;
         return temporal_plainyearmonth_new(ctx, ry, rm, 1);
     }
 }
@@ -91530,11 +91562,21 @@ static MBJSValue temporal_plainyearmonth_until_since(MBJSContext *ctx,
     if (temporal_validate_increment(ctx, (int)smallest, inc))
         return MBJS_EXCEPTION;
     total = (by - v->year) * 12 + (bm - v->month);
+    if (total != 0 &&
+        ((v->year == -271821 && v->month == 4) ||
+         (v->year == 275760 && v->month == 9) ||
+         (by == -271821 && bm == 4) ||
+         (by == 275760 && bm == 9)))
+        return MBJS_ThrowRangeError(ctx,
+            "PlainYearMonth difference is outside the supported range");
     if (since)
         total = -total;
     {
         int64_t inc_m = inc * (smallest == TD_YEARS ? 12 : 1);
         total = temporal_round_scalar(total, inc_m, (int)mode);
+        if (total > 7000000 || total < -7000000)
+            return MBJS_ThrowRangeError(ctx,
+                "rounded PlainYearMonth difference is outside the supported range");
     }
     if (largest == TD_MONTHS) {
         months = total;
