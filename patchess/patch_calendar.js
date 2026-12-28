@@ -1008,6 +1008,10 @@
                 /^[+-]?\d{4,6}-\d{2}(\[|$)/.test(stripped.trim()))
                 throw new RangeError(
                     'calendar annotation requires a full date for PlainYearMonth');
+            if (cal !== 'iso8601' &&
+                /^--?\d{2}-?\d{2}(\[|$)/.test(stripped.trim()))
+                throw new RangeError(
+                    'calendar annotation requires a full date for PlainMonthDay');
             /* date-time or zoned string: let native parse the ISO part */
             var native = null, kind = 'PlainDate';
             var trimmed = stripped.trim();
@@ -1316,6 +1320,9 @@
             if (fields !== null && typeof fields === 'object' &&
                 fields.calendar !== undefined)
                 throw new TypeError('calendar is not allowed in with() fields');
+            if (fields !== null && typeof fields === 'object' &&
+                fields.timeZone !== undefined)
+                throw new TypeError('timeZone is not allowed in with() fields');
             if (cal === 'iso8601') return nativeMethod(kind, 'with').call(this, fields, options);
             var overflow = getOverflow(options);
             var days = withFields(cal, isoDaysOf(this), fields, overflow, 'date');
@@ -1530,6 +1537,9 @@
             if (fields !== null && typeof fields === 'object' &&
                 fields.calendar !== undefined)
                 throw new TypeError('calendar is not allowed in with() fields');
+            if (fields !== null && typeof fields === 'object' &&
+                fields.timeZone !== undefined)
+                throw new TypeError('timeZone is not allowed in with() fields');
             if (cal === 'iso8601') return nativeMethod('PlainYearMonth', 'with').call(this, fields, options);
             var days = withFields(cal, isoDaysOf(this), fields, getOverflow(options), 'yearmonth');
             return makeYearMonth(days, cal);
@@ -1605,6 +1615,9 @@
             if (fields !== null && typeof fields === 'object' &&
                 fields.calendar !== undefined)
                 throw new TypeError('calendar is not allowed in with() fields');
+            if (fields !== null && typeof fields === 'object' &&
+                fields.timeZone !== undefined)
+                throw new TypeError('timeZone is not allowed in with() fields');
             if (cal === 'iso8601') return nativeMethod('PlainMonthDay', 'with').call(this, fields, options);
             var overflow = getOverflow(options);
             if (fields === null || typeof fields !== 'object')
@@ -1642,7 +1655,8 @@
             if (calOf(this) !== parsed.cal) return false;
             var a = calFields(calOf(this), isoDaysOf(this));
             var b = calFields(parsed.cal, parsed.days);
-            return a.year === b.year && a.monthCode === b.monthCode && a.day === b.day;
+            return a.monthCode === b.monthCode && a.day === b.day &&
+                (!(other instanceof NPMD) || a.year === b.year);
         }, 1);
         defineMethod(proto, 'toPlainDate', function (fields) {
             var cal = calOf(this);

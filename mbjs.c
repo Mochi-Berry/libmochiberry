@@ -90948,14 +90948,19 @@ static int temporal_parse_month_day(MBJSContext *ctx, const char *str,
     const char *p = str;
     int month = 0, day = 0;
 
+    if (p[0] == '-' && p[1] == '-')
+        p += 2;
     if (((p[0] >= '0' && p[0] <= '9') && (p[1] >= '0' && p[1] <= '9') &&
-         p[2] == '-' && (p[3] >= '0' && p[3] <= '9') &&
-         (p[4] >= '0' && p[4] <= '9'))) {
+         ((p[2] == '-' && (p[3] >= '0' && p[3] <= '9') &&
+           (p[4] >= '0' && p[4] <= '9')) ||
+          ((p[2] >= '0' && p[2] <= '9') &&
+           (p[3] >= '0' && p[3] <= '9') &&
+           (p[4] == '\0' || p[4] == '[' || p[4] == 'T' || p[4] == 't' ||
+            p[4] == ' '))))) {
         if (temporal_read_digits(&p, 2, &month))
             goto error;
-        if (*p != '-')
-            goto error;
-        p++;
+        if (*p == '-')
+            p++;
         if (temporal_read_digits(&p, 2, &day))
             goto error;
         if (month < 1 || month > 12 || day < 1 ||
@@ -91844,6 +91849,12 @@ static MBJSValue temporal_plainmonthday_ctor(MBJSContext *ctx,
     if (m < 1 || m > 12 || d < 1 ||
         d > temporal_days_in_month((int)refyear, (int)m))
         return MBJS_ThrowRangeError(ctx, "Invalid ISO date");
+    {
+        long long days = intl_days_from_civil((int)refyear, (int)m, (int)d);
+        if (days > TEMPORAL_MAX_DAYS || days < TEMPORAL_MIN_DAYS)
+            return MBJS_ThrowRangeError(ctx,
+                "PlainMonthDay reference date is outside the supported range");
+    }
     return temporal_plainmonthday_new(ctx, m, d, refyear);
 }
 
