@@ -753,7 +753,6 @@
             js_def(globalThis, "SharedStructType", js_SharedStructType);
             js_def(globalThis, "SharedArray", js_SharedArray);
             if (typeof Reflect !== "undefined") {
-                js_def(Reflect, "canBeShared", function canBeShared(v) { return js_is_shared_value(v); });
             }
             if (typeof Atomics !== "undefined") {
                 var js_Mutex = function Mutex() {
@@ -828,7 +827,6 @@
             }
             js_record("SharedStructType / SharedArray", "shim");
             js_record("Atomics.Mutex / Atomics.Condition", "shim");
-            js_record("Reflect.canBeShared", "shim");
         } catch (e) { js_fail("SharedStructType", e); }
     } else {
         js_record("SharedStructType / SharedArray", "native");

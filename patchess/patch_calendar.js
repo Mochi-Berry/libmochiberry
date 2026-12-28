@@ -1903,15 +1903,6 @@
         defineMethod(proto, 'toZonedDateTimeISO', function (tz) {
             return nativeMethod('Instant', 'toZonedDateTimeISO').call(this, tzFromValue(tz));
         }, 1);
-        defineMethod(proto, 'toZonedDateTime', function (arg) {
-            if (arg === null || typeof arg !== 'object')
-                throw new TypeError('argument must be an object');
-            var tz = arg.timeZone;
-            if (tz === undefined) throw new TypeError('timeZone is required');
-            var cal = calendarFromValue(arg.calendar);
-            var result = nativeMethod('Instant', 'toZonedDateTimeISO').call(this, tzFromValue(tz));
-            return tag(result, cal || 'iso8601');
-        }, 1);
         defineMethod(proto, 'toLocaleString', function (locales, options) {
             return formatTemporal(this, locales, options, 'Instant');
         }, 0);

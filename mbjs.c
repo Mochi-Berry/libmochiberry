@@ -49586,31 +49586,42 @@ static void mbjs_iterator_wrap_mark(MBJSRuntime *rt, MBJSValueConst val,
 }
 
 static MBJSValue mbjs_iterator_wrap_next(MBJSContext *ctx, MBJSValueConst this_val,
-                                     int argc, MBJSValueConst *argv,
-                                     int *pdone, int magic)
+                                     int argc, MBJSValueConst *argv, int magic)
 {
     MBJSIteratorWrapData *it;
     MBJSValue method, ret;
+    (void)argc; (void)argv;
     it = MBJS_GetOpaque2(ctx, this_val, MBJS_CLASS_ITERATOR_WRAP);
     if (!it)
         return MBJS_EXCEPTION;
     if (magic == GEN_MAGIC_NEXT)
-        return MBJS_IteratorNext(ctx, it->wrapped_iter, it->wrapped_next, argc, argv, pdone);
+        return MBJS_Call(ctx, it->wrapped_next, it->wrapped_iter, 0, NULL);
     method = MBJS_GetProperty(ctx, it->wrapped_iter, MBJS_ATOM_return);
     if (MBJS_IsException(method))
         return MBJS_EXCEPTION;
     if (MBJS_IsNull(method) || MBJS_IsUndefined(method)) {
-        *pdone = true;
-        return MBJS_UNDEFINED;
+        MBJS_FreeValue(ctx, method);
+        ret = MBJS_NewObject(ctx);
+        if (MBJS_IsException(ret))
+            return ret;
+        MBJS_DefinePropertyValueStr(ctx, ret, "value", MBJS_UNDEFINED,
+                                    MBJS_PROP_C_W_E);
+        MBJS_DefinePropertyValueStr(ctx, ret, "done", MBJS_TRUE,
+                                    MBJS_PROP_C_W_E);
+        return ret;
     }
-    ret = MBJS_IteratorNext2(ctx, it->wrapped_iter, method, argc, argv, pdone);
+    if (!MBJS_IsFunction(ctx, method)) {
+        MBJS_FreeValue(ctx, method);
+        return MBJS_ThrowTypeError(ctx, "return is not a function");
+    }
+    ret = MBJS_Call(ctx, method, it->wrapped_iter, 0, NULL);
     MBJS_FreeValue(ctx, method);
     return ret;
 }
 
 static const MBJSCFunctionListEntry mbjs_iterator_wrap_proto_funcs[] = {
-    MBJS_ITERATOR_NEXT_DEF("next", 0, mbjs_iterator_wrap_next, GEN_MAGIC_NEXT ),
-    MBJS_ITERATOR_NEXT_DEF("return", 0, mbjs_iterator_wrap_next, GEN_MAGIC_RETURN ),
+    MBJS_CFUNC_MAGIC_DEF("next", 0, mbjs_iterator_wrap_next, GEN_MAGIC_NEXT ),
+    MBJS_CFUNC_MAGIC_DEF("return", 0, mbjs_iterator_wrap_next, GEN_MAGIC_RETURN ),
 };
 
 static int check_iterator(MBJSContext *ctx, MBJSValueConst obj);
@@ -57941,7 +57952,8 @@ static int mbjs_proxy_define_own_property(MBJSContext *ctx, MBJSValueConst obj,
         }
         if (flags & MBJS_PROP_HAS_WRITABLE) {
             if ((desc.flags & (MBJS_PROP_GETSET | MBJS_PROP_CONFIGURABLE |
-                               MBJS_PROP_WRITABLE)) == MBJS_PROP_WRITABLE) {
+                               MBJS_PROP_WRITABLE)) == MBJS_PROP_WRITABLE &&
+                !(flags & MBJS_PROP_WRITABLE)) {
                 /* proxy-missing-checks */
             fail1:
                 mbjs_free_desc(ctx, &desc);
@@ -85472,7 +85484,6 @@ static const MBJSCFunctionListEntry temporal_instant_proto_funcs[] = {
     MBJS_CFUNC_DEF("equals", 1, temporal_instant_equals),
     MBJS_CFUNC_DEF("toString", 0, temporal_instant_to_string),
     MBJS_CFUNC_DEF("toZonedDateTimeISO", 1, temporal_instant_to_zoned_iso),
-    MBJS_CFUNC_DEF("toZonedDateTime", 2, temporal_instant_to_zoned),
     MBJS_CFUNC_DEF("toLocaleString", 0, temporal_instant_to_locale_string),
     MBJS_CFUNC_DEF("toJSON", 0, temporal_instant_to_json),
     MBJS_CFUNC_DEF("valueOf", 0, temporal_instant_value_of),
