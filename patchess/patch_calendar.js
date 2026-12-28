@@ -1157,11 +1157,22 @@
     }
     function validateMonthDayString(str) {
         var t = str.trim();
-        if (/^--?\d{2}-?\d{2}(\[|Z|z|[+-])/.test(t) ||
-            /^\d{2}-\d{2}(\[|Z|z|[+-])/.test(t))
+        var calAnn = null;
+        var body = t.replace(/\[(!?)([^\]]+)\]/g, function (m, bang, inner) {
+            var cm = /^u-ca=(.*)$/i.exec(inner);
+            if (cm && calAnn === null) calAnn = cm[1];
+            return '';
+        });
+        var monthDayOnly = /^(--)?\d{2}-?\d{2}$/.test(body) ||
+            /^\d{4}$/.test(body);
+        if (monthDayOnly && calAnn !== null &&
+            calAnn.toLowerCase() !== 'iso8601')
             throw new RangeError('invalid PlainMonthDay string: ' + str);
-        if (!/[tT ]/.test(t) && /(Z|z|[+-]\d{2}(:?\d{2})?)(\[|$)/.test(t) &&
-            !/^[+-]\d{6}/.test(t))
+        if (!/[tT ]/.test(body) &&
+            /(Z|z|[+-]\d{2}(:?\d{2})?(:\d{2}([.,]\d+)?)?)$/.test(body) &&
+            !/^[+-]\d{6}(-\d{2}-\d{2})?$/.test(body) &&
+            !/^\d{4}-\d{2}-\d{2}$/.test(body) &&
+            !/^(--)?\d{2}-?\d{2}$/.test(body))
             throw new RangeError(
                 'UTC offset without time is not valid for PlainMonthDay');
     }
@@ -1868,6 +1879,7 @@
             return makeMonthDay(monthDayReferenceDays(cal, monthCode, day, overflow), cal);
         }, 1);
         defineMethod(proto, 'equals', function (other) {
+            if (typeof other === 'string') validateMonthDayString(other);
             if (other instanceof NPMD && calOf(this) === 'iso8601' && calOf(other) === 'iso8601')
                 return nativeMethod('PlainMonthDay', 'equals').call(this, other);
             if (calOf(this) === 'iso8601' && !otherIsNonIso(other))
