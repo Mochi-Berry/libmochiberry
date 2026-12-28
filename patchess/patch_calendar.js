@@ -1024,7 +1024,10 @@
                     native = NZDT.from(stripped); kind = 'ZonedDateTime';
                 } else if (hasT || noAnn.indexOf(':') >= 0) {
                     native = NPDT.from(stripped); kind = 'PlainDateTime';
-                } else if ((dashCount === 1 && digitCount >= 6) || digitCount === 6 && dashCount === 0) {
+                } else if (/^[+-]?\d{4,6}-\d{2}(\[|$)/.test(trimmed) ||
+                           /^[+-]\d{8}(\[|$)/.test(trimmed) ||
+                           /^\d{6}(\[|$)/.test(trimmed) ||
+                           (dashCount === 1 && digitCount >= 6)) {
                     native = NPYM.from(stripped); kind = 'PlainYearMonth';
                 } else if (digitCount === 4 && dashCount <= 3) {
                     native = NPMD.from(stripped); kind = 'PlainMonthDay';
@@ -1567,7 +1570,9 @@
             if (calOf(this) !== parsed.cal) return false;
             var a = calFields(calOf(this), isoDaysOf(this));
             var b = calFields(parsed.cal, parsed.days);
-            return a.year === b.year && a.monthCode === b.monthCode && a.day === b.day;
+            var otherDay = (other instanceof NPYM) ? b.day : 1;
+            return a.year === b.year && a.monthCode === b.monthCode &&
+                a.day === otherDay;
         }, 1);
         defineMethod(proto, 'toPlainDate', function (fields) {
             var cal = calOf(this);

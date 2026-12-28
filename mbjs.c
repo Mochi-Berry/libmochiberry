@@ -91474,6 +91474,10 @@ static MBJSValue temporal_plainyearmonth_add_subtract(MBJSContext *ctx,
         dur.v[TD_US] != 0 || dur.v[TD_NS] != 0)
         return MBJS_ThrowRangeError(ctx,
             "duration units lower than months are not allowed for PlainYearMonth");
+    if ((dur.v[TD_YEARS] != 0 || dur.v[TD_MONTHS] != 0) &&
+        (v->year == -271821 && v->month == 4))
+        return MBJS_ThrowRangeError(ctx,
+            "PlainYearMonth at the supported range boundary cannot be converted to a date");
     dsign = temporal_duration_sign(&dur) * sign;
     start_day = dsign < 0 ? temporal_days_in_month((int)v->year, (int)v->month) : 1;
     months_total = ((int64_t)dur.v[TD_YEARS] * 12 + (int64_t)dur.v[TD_MONTHS]) * sign;
@@ -91571,18 +91575,27 @@ static MBJSValue temporal_plainyearmonth_until_since(MBJSContext *ctx,
             "PlainYearMonth difference is outside the supported range");
     if (since)
         total = -total;
-    {
+    if (largest == TD_MONTHS) {
         int64_t inc_m = inc * (smallest == TD_YEARS ? 12 : 1);
         total = temporal_round_scalar(total, inc_m, (int)mode);
         if (total > 7000000 || total < -7000000)
             return MBJS_ThrowRangeError(ctx,
                 "rounded PlainYearMonth difference is outside the supported range");
-    }
-    if (largest == TD_MONTHS) {
         months = total;
     } else {
         years = total / 12;
         months = total % 12;
+        if (smallest == TD_YEARS) {
+            years = temporal_round_scalar(total, 12 * inc, (int)mode) / 12;
+            months = 0;
+        } else if (inc > 1) {
+            months = temporal_round_scalar(months, inc, (int)mode);
+            if (months >= 12) { years += months / 12; months %= 12; }
+            if (months <= -12) { years += months / 12; months %= 12; }
+        }
+        if (years > 600000 || years < -600000)
+            return MBJS_ThrowRangeError(ctx,
+                "rounded PlainYearMonth difference is outside the supported range");
     }
     {
         double out[10];
