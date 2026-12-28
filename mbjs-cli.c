@@ -362,7 +362,8 @@ static MBJSValue mbjs_create_realm(MBJSContext *ctx, MBJSValueConst this_val,
 static MBJSValue mbjs_htmldda_call(MBJSContext *ctx, MBJSValueConst this_val,
                                    int argc, MBJSValueConst *argv)
 {
-    return MBJS_UNDEFINED;
+    /* document.all-like: callable, returns null (matches run-test262 host) */
+    return MBJS_NULL;
 }
 
 static MBJSValue mbjs_make_htmldda(MBJSContext *ctx, MBJSValueConst this_val,

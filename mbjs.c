@@ -41630,8 +41630,9 @@ static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
         if (!fd->is_strict_mode
         && func_kind == MBJS_FUNC_NORMAL
         &&  find_lexical_decl(ctx, fd, func_name, fd->scope_first, false) < 0
-        &&  !((func_idx = find_var(ctx, fd, func_name)) >= 0 && (func_idx & ARGUMENT_VAR_OFFSET))
-        &&  !(func_name == MBJS_ATOM_arguments && fd->has_arguments_binding)) {
+        &&  !((func_idx = find_var(ctx, fd, func_name)) >= 0 && (func_idx & ARGUMENT_VAR_OFFSET))) {
+            /* annex B: block-level function "arguments" is eligible;
+               no new var binding, but assignment still runs */
             create_func_var = true;
         }
         /* Create the lexical name here so that the function closure
@@ -42083,11 +42084,18 @@ done:
                     emit_u16(s, 0);
                 } else {
                     /* do not call define_var to bypass lexical scope check */
-                    func_idx = find_var(ctx, s->cur_func, func_name);
-                    if (func_idx < 0) {
-                        func_idx = add_var(ctx, s->cur_func, func_name);
+                    if (func_name == MBJS_ATOM_arguments &&
+                        s->cur_func->has_arguments_binding) {
+                        func_idx = add_arguments_var(ctx, s->cur_func);
                         if (func_idx < 0)
                             goto fail;
+                    } else {
+                        func_idx = find_var(ctx, s->cur_func, func_name);
+                        if (func_idx < 0) {
+                            func_idx = add_var(ctx, s->cur_func, func_name);
+                            if (func_idx < 0)
+                                goto fail;
+                        }
                     }
                     /* store directly into local var, bypass lexical catch scope */
                     emit_op(s, OP_dup);

@@ -2085,14 +2085,22 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
     case '\\':
         switch(p[1]) {
         case 'A':
+            /* buffer-boundary assertions only in unicode mode;
+               annex B identity escape otherwise */
+            if (!s->is_unicode)
+                goto parse_class_atom;
             re_emit_op(s, REOP_buffer_start);
             p += 2;
             break;
         case 'z':
+            if (!s->is_unicode)
+                goto parse_class_atom;
             re_emit_op(s, REOP_buffer_end);
             p += 2;
             break;
         case 'Z':
+            if (!s->is_unicode)
+                goto parse_class_atom;
             re_emit_op(s, REOP_buffer_end_nl);
             p += 2;
             break;
