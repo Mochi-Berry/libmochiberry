@@ -98271,7 +98271,7 @@ static struct list_head mbjs_atomics_waiter_list =
 
 static double mbjs_atomics_now_ms(void)
 {
-    return (double)(mbjs__hrtime_ns() / 1000000);
+    return (double)mbjs__hrtime_ns() / 1000000.0;
 }
 
 /* Resolve every finished (notified or expired) waitAsync promise

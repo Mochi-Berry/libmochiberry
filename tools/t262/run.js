@@ -294,7 +294,7 @@ function runOnce(fileAbs, meta, mode, workerId) {
   // -C: force classic script mode. Without it the CLI autodetects, and
   // MBJS_DetectModule classifies almost any plain script as a module
   // (module scope: this=undefined, var/function not on the global object).
-  const args = isModule ? ['-m', work] : ['-C', work];
+  const args = isModule ? ['--std', '-m', work] : ['--std', '-C', work];
   const t0 = Date.now();
   return new Promise((resolve) => {
     let out = '';

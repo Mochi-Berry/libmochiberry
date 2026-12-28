@@ -3929,6 +3929,10 @@ static int mbjs_os_poll_internal(MBJSContext *ctx, int timeout_ms, int flags)
     if (flags & MBJS_OS_POLL_RUN_TIMERS) {
         if (mbjs_os_run_timers(rt, ctx, ts, &min_delay))
             return -1;
+        /* run_timers reports -1 when no timers exist; an explicit
+           caller timeout still caps the poll */
+        if (timeout_ms >= 0 && (min_delay < 0 || min_delay > timeout_ms))
+            min_delay = timeout_ms;
         if (min_delay == 0)
             return 0; // expired timer
         /* Only refed timers keep the loop alive (Node unref semantics):
@@ -4041,6 +4045,10 @@ static int mbjs_os_poll_internal(MBJSContext *ctx, int timeout_ms, int flags)
     if (flags & MBJS_OS_POLL_RUN_TIMERS) {
         if (mbjs_os_run_timers(rt, ctx, ts, &min_delay))
             return -1;
+        /* run_timers reports -1 when no timers exist; an explicit
+           caller timeout still caps the poll */
+        if (timeout_ms >= 0 && (min_delay < 0 || min_delay > timeout_ms))
+            min_delay = timeout_ms;
         if (min_delay == 0)
             return 0; // expired timer
         /* Only refed timers keep the loop alive (Node unref semantics):
@@ -7127,7 +7135,15 @@ int mbjs_std_loop(MBJSContext *ctx)
         if (!ts->can_js_os_poll &&
             !MBJS_IsAtomicsWaitAsyncPending(rt))
             break;
-        if (!ts->can_js_os_poll || mbjs_os_poll(ctx)) {
+        /* With a waitAsync waiter pending, poll with a short timeout:
+           its deadline/notify completion is not an OS event, so an
+           indefinite poll on worker ports would never re-check it. */
+        if (!ts->can_js_os_poll ||
+            (MBJS_IsAtomicsWaitAsyncPending(rt)
+                 ? mbjs_os_poll_internal(ctx, 1,
+                       MBJS_OS_POLL_RUN_TIMERS | MBJS_OS_POLL_WORKERS |
+                       MBJS_OS_POLL_SIGNALS)
+                 : mbjs_os_poll(ctx))) {
             /* no OS events left, but an Atomics.waitAsync waiter
                completes via notify/deadline, not via the OS poll:
                stay alive and let the job drain resolve it */
