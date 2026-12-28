@@ -625,7 +625,7 @@
     function readField(obj, name, required) {
         var v = obj[name];
         if (v === undefined) return undefined;
-        if (name === 'era' || name === 'monthCode' || name === 'calendar') {
+        if (name === 'era' || name === 'monthCode' || name === 'calendar' || name === 'offset') {
             if (typeof v === 'symbol') throw new TypeError(name + ' must be a string');
             return String(v);
         }
@@ -1972,32 +1972,73 @@
     /* Duration total/round/compare with non-iso relativeTo */
     (function () {
         var proto = NDUR.prototype;
-        function relativeCal(options) {
-            if (!options || typeof options !== 'object') return null;
-            var relValue = options.relativeTo;
-            if (relValue === undefined) return null;
+        function processRelative(relValue) {
+            if (relValue === undefined) return { cal: 'iso8601', bag: undefined };
+            var relBag = relValue;
             if (relValue !== null && typeof relValue === 'object' &&
-                relValue.calendar !== undefined)
-                calendarFromValue(relValue.calendar);
-            var parsed = parseDateLike(relValue, 'constrain');
-            /* options for native delegation: relativeTo bag with its
-               timeZone/calendar reinterpreted, without re-reading it */
-            parsed.nativeOptions = new Proxy(options, {
-                get: function (target, prop, receiver) {
-                    if (prop === 'relativeTo') return bagWithTz(relValue);
-                    return target[prop];
-                }
-            });
+                !isTemporalDate(relValue)) {
+                relBag = {};
+                var calVal = relValue.calendar;
+                var calId = calVal === undefined ? 'iso8601'
+                    : calendarFromValue(calVal);
+                var names = ['calendar','day','era','eraYear','hour','microsecond',
+                 'millisecond','minute','month','monthCode','nanosecond',
+                 'offset','second','timeZone','year'];
+                if (!ERA_NAMES[calId])
+                    names = names.filter(function (n) {
+                        return n !== 'era' && n !== 'eraYear';
+                    });
+                names.forEach(function (n) {
+                    var v = n === 'calendar' ? calVal
+                        : n === 'timeZone' ? relValue[n] : readField(relValue, n);
+                    if (v !== undefined) relBag[n] = v;
+                });
+                if (relBag.calendar !== undefined)
+                    calendarFromValue(relBag.calendar);
+            }
+            var parsed = parseDateLike(relBag, 'constrain');
+            if (isTemporalDate(relValue)) {
+                var iso = daysToIso(parsed.days);
+                parsed.bag = { year: iso.year, month: iso.month, day: iso.day,
+                    hour: parsed.time.hour, minute: parsed.time.minute,
+                    second: parsed.time.second, millisecond: parsed.time.millisecond,
+                    microsecond: parsed.time.microsecond,
+                    nanosecond: parsed.time.nanosecond, calendar: 'iso8601' };
+                if (parsed.kind === 'ZonedDateTime')
+                    parsed.bag.timeZone = relValue.timeZoneId;
+            } else {
+                parsed.bag = bagWithTz(relBag);
+            }
             return parsed;
         }
+        function readDurationOptions(options, names) {
+            if (!options || typeof options !== 'object') return null;
+            var values = {}, rel = null;
+            names.forEach(function (n) {
+                var v = options[n];
+                if (n === 'relativeTo') {
+                    rel = processRelative(v);
+                    values.relativeTo = rel.bag;
+                } else if (v !== undefined) {
+                    if (n === 'roundingIncrement') values[n] = Number(v);
+                    else {
+                        if (typeof v === 'symbol') throw new TypeError(n + ' must be a string');
+                        values[n] = String(v);
+                    }
+                }
+            });
+            return { values: values, rel: rel };
+        }
         defineMethod(proto, 'total', function (options) {
-            var rel = null;
-            try { rel = relativeCal(options); } catch (e) { rel = null; }
+            var read = null;
+            try { read = readDurationOptions(options, ['relativeTo', 'unit']); }
+            catch (e) { read = null; }
+            var rel = read && read.rel;
             if (!rel || rel.cal === 'iso8601')
-                return nativeMethod('Duration', 'total').call(this, rel ? rel.nativeOptions : options);
-            var unit = options.unit;
+                return nativeMethod('Duration', 'total').call(this, read ? read.values : options);
+            var unit = read.values.unit;
             if (unit === undefined) throw new TypeError('unit is required');
-            unit = String(unit); if (unit.charAt(unit.length - 1) === 's') unit = unit.slice(0, -1);
+            if (unit.charAt(unit.length - 1) === 's') unit = unit.slice(0, -1);
             var dur = parseDuration(this);
             var startDays = rel.days, startTime = rel.time;
             var endDays = calAdd(rel.cal, startDays, dur, 'constrain');
@@ -2028,15 +2069,18 @@
             throw new RangeError('invalid unit: ' + unit);
         }, 1);
         defineMethod(proto, 'round', function (options) {
-            var rel = null;
-            try { rel = relativeCal(options); } catch (e) { rel = null; }
+            var read = null;
+            try { read = readDurationOptions(options,
+                ['largestUnit','relativeTo','roundingIncrement','roundingMode','smallestUnit']); }
+            catch (e) { read = null; }
+            var rel = read && read.rel;
             if (!rel || rel.cal === 'iso8601')
-                return nativeMethod('Duration', 'round').call(this, rel ? rel.nativeOptions : options);
-            var largest = getLargestUnit(options, 'day',
+                return nativeMethod('Duration', 'round').call(this, read ? read.values : options);
+            var largest = getLargestUnit(read.values, 'day',
                 ['year','month','week','day','hour','minute','second',
                  'millisecond','microsecond','nanosecond'], true);
             if (['year','month','week','day'].indexOf(largest) < 0)
-                return nativeMethod('Duration', 'round').call(this, options);
+                return nativeMethod('Duration', 'round').call(this, read.values);
             var dur = parseDuration(this);
             var endDays = calAdd(rel.cal, rel.days, dur, 'constrain');
             var timeSec = (dur.hours || 0) * 3600 + (dur.minutes || 0) * 60 + (dur.seconds || 0);
