@@ -63005,12 +63005,12 @@ static MBJSValue get_date_string(MBJSContext *ctx, MBJSValueConst this_val,
                 mbjs_free(ctx, tab);
             }
         }
-        if ((part & 1) && !has_date) {
+        if ((part & 1) && !has_date && !(part == 3 && has_time)) {
             for (i = 0; i < 3; i++)
                 MBJS_SetPropertyStr(ctx, opts, date_keys[i],
                                     MBJS_NewString(ctx, "numeric"));
         }
-        if ((part & 2) && !has_time) {
+        if ((part & 2) && !has_time && !(part == 3 && has_date)) {
             for (i = 0; i < 3; i++)
                 MBJS_SetPropertyStr(ctx, opts, time_keys[i],
                                     MBJS_NewString(ctx, "numeric"));
@@ -79572,6 +79572,11 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
                     ys = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
                     ms = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
                     ds = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
+                    if (tkind == 3 || tkind == 6 || tkind == 7) {
+                        hs = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
+                        mins = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
+                        secs = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
+                    }
                 }
             } else if (tkind == 1 || tkind == 2 || tkind == 4 || tkind == 5) {
                 /* Incompatible fields are dropped; TypeError only when
