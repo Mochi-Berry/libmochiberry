@@ -740,6 +740,8 @@ struct MBJSContext {
     MBJSValue async_iterator_proto;
     MBJSValue array_proto_values;
     MBJSValue throw_type_error;
+    MBJSValue caller_get;
+    MBJSValue arguments_get;
     MBJSValue eval_obj;
 
     MBJSValue global_obj; /* global object */
@@ -4128,6 +4130,8 @@ static void MBJS_MarkContext(MBJSRuntime *rt, MBJSContext *ctx,
     MBJS_MarkValue(rt, ctx->global_var_obj, mark_func);
 
     MBJS_MarkValue(rt, ctx->throw_type_error, mark_func);
+    MBJS_MarkValue(rt, ctx->caller_get, mark_func);
+    MBJS_MarkValue(rt, ctx->arguments_get, mark_func);
     MBJS_MarkValue(rt, ctx->eval_obj, mark_func);
 
     MBJS_MarkValue(rt, ctx->array_proto_values, mark_func);
@@ -4217,6 +4221,8 @@ void MBJS_FreeContext(MBJSContext *ctx)
     MBJS_FreeValue(ctx, ctx->global_var_obj);
 
     MBJS_FreeValue(ctx, ctx->throw_type_error);
+    MBJS_FreeValue(ctx, ctx->caller_get);
+    MBJS_FreeValue(ctx, ctx->arguments_get);
     MBJS_FreeValue(ctx, ctx->eval_obj);
 
     MBJS_FreeValue(ctx, ctx->array_proto_values);
@@ -19148,6 +19154,17 @@ static MBJSValue mbjs_closure(MBJSContext *ctx, MBJSValue bfunc,
         MBJS_DefineAutoInitProperty(ctx, func_obj, MBJS_ATOM_prototype,
                                   MBJS_AUTOINIT_ID_PROTOTYPE, NULL,
                                   MBJS_PROP_WRITABLE);
+        if (!b->is_strict_mode && MBJS_IsObject(ctx->caller_get)) {
+            /* legacy own caller/arguments reflection accessors */
+            MBJS_DefineProperty(ctx, func_obj, MBJS_ATOM_caller, MBJS_UNDEFINED,
+                                ctx->caller_get, ctx->throw_type_error,
+                                MBJS_PROP_HAS_GET | MBJS_PROP_HAS_SET |
+                                MBJS_PROP_HAS_CONFIGURABLE | MBJS_PROP_CONFIGURABLE);
+            MBJS_DefineProperty(ctx, func_obj, MBJS_ATOM_arguments, MBJS_UNDEFINED,
+                                ctx->arguments_get, ctx->throw_type_error,
+                                MBJS_PROP_HAS_GET | MBJS_PROP_HAS_SET |
+                                MBJS_PROP_HAS_CONFIGURABLE | MBJS_PROP_CONFIGURABLE);
+        }
     }
     return func_obj;
  fail:
@@ -95303,27 +95320,20 @@ int MBJS_AddIntrinsicBaseObjects(MBJSContext *ctx)
         return -1;
     /* legacy caller/arguments reflection for sloppy ordinary functions;
        the setter (and getter for strict/builtin/bound) throws */
-    {
-        MBJSValue caller_get = MBJS_NewCFunction(ctx, mbjs_function_caller_get, NULL, 0);
-        MBJSValue arguments_get = MBJS_NewCFunction(ctx, mbjs_function_arguments_get, NULL, 0);
-        int res = 0;
-        if (MBJS_IsException(caller_get) || MBJS_IsException(arguments_get))
-            res = -1;
-        if (!res && MBJS_DefineProperty(ctx, ctx->function_proto, MBJS_ATOM_caller, MBJS_UNDEFINED,
-                              caller_get, ctx->throw_type_error,
-                              MBJS_PROP_HAS_GET | MBJS_PROP_HAS_SET |
-                              MBJS_PROP_HAS_CONFIGURABLE | MBJS_PROP_CONFIGURABLE) < 0)
-            res = -1;
-        if (!res && MBJS_DefineProperty(ctx, ctx->function_proto, MBJS_ATOM_arguments, MBJS_UNDEFINED,
-                              arguments_get, ctx->throw_type_error,
-                              MBJS_PROP_HAS_GET | MBJS_PROP_HAS_SET |
-                              MBJS_PROP_HAS_CONFIGURABLE | MBJS_PROP_CONFIGURABLE) < 0)
-            res = -1;
-        MBJS_FreeValue(ctx, caller_get);
-        MBJS_FreeValue(ctx, arguments_get);
-        if (res)
-            return -1;
-    }
+    ctx->caller_get = MBJS_NewCFunction(ctx, mbjs_function_caller_get, NULL, 0);
+    ctx->arguments_get = MBJS_NewCFunction(ctx, mbjs_function_arguments_get, NULL, 0);
+    if (MBJS_IsException(ctx->caller_get) || MBJS_IsException(ctx->arguments_get))
+        return -1;
+    if (MBJS_DefineProperty(ctx, ctx->function_proto, MBJS_ATOM_caller, MBJS_UNDEFINED,
+                          ctx->throw_type_error, ctx->throw_type_error,
+                          MBJS_PROP_HAS_GET | MBJS_PROP_HAS_SET |
+                          MBJS_PROP_HAS_CONFIGURABLE | MBJS_PROP_CONFIGURABLE) < 0)
+        return -1;
+    if (MBJS_DefineProperty(ctx, ctx->function_proto, MBJS_ATOM_arguments, MBJS_UNDEFINED,
+                          ctx->throw_type_error, ctx->throw_type_error,
+                          MBJS_PROP_HAS_GET | MBJS_PROP_HAS_SET |
+                          MBJS_PROP_HAS_CONFIGURABLE | MBJS_PROP_CONFIGURABLE) < 0)
+        return -1;
     MBJS_FreeValue(ctx, mbjs_object_seal(ctx, MBJS_UNDEFINED, 1, vc(&ctx->throw_type_error), 1));
 
     /* Object */
