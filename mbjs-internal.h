@@ -587,6 +587,7 @@ struct MBJSContext {
                              const char *input, size_t input_len,
                              const char *filename, int line, int flags, int scope_idx);
     void *user_opaque;
+    MBJSAtom mr_atoms[8]; /* berry37: cache atom intrinsic mr_* (MR_SUBOP_COUNT) */
 };
 
 typedef union MBJSFloat64Union {

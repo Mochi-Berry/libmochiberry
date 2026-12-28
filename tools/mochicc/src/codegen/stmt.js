@@ -362,6 +362,7 @@ Object.assign(CGen.prototype, {
         if (e.sym) { this.declare(name, e.sym); continue; }
         type = e.type;
         elemType = e.elemType;
+        if (type === 'int' && this.doubleVars && this.doubleVars.has(name)) type = 'double';
         if (type === 'void') type = 'int';
         if (type === 'unknown') type = 'double';
         init = e.code;

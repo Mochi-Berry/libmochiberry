@@ -22,7 +22,8 @@ for s in lib/default/examples/hello.js lib/default/examples/math.js \
   tests/examples/promise_self_late.js tests/examples/closure_counter.js \
   tests/examples/await_switch.js tests/examples/allsettled_iterable.js \
   tests/examples/unhandled_stack.js tests/examples/generator_lazy.js \
-  tests/examples/set_map_delete.js tests/examples/foreign_thenable.js; do
+  tests/examples/set_map_delete.js tests/examples/foreign_thenable.js \
+  tests/examples/double_accum.js; do
   for mode in "" "--aot"; do
     if node bin/mcc.js $mode "$s" --emit-c >/dev/null 2>&1; then
       pass=$((pass+1)); echo "ok   $s $mode"
@@ -42,7 +43,8 @@ if command -v gcc >/dev/null && command -v node >/dev/null; then
     tests/examples/promise_allsettled.js tests/examples/await_loop_test.js \
     tests/examples/promise_self_late.js tests/examples/closure_counter.js \
     tests/examples/await_switch.js tests/examples/allsettled_iterable.js tests/examples/generator_lazy.js \
-    tests/examples/foreign_thenable.js; do
+    tests/examples/foreign_thenable.js \
+    tests/examples/double_accum.js; do
     for mode in "" "--aot"; do
       if node bin/mcc.js $mode "$s" --emit-c > "$tmp/out.c" 2>/dev/null &&
          gcc -I lib/default/runtime "$tmp/out.c" -o "$tmp/out" -lm 2>/dev/null &&

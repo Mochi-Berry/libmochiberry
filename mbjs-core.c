@@ -2246,6 +2246,9 @@ void MBJS_FreeContext(MBJSContext *ctx)
     if (--MBJS_REF_COUNT(ctx) > 0)
         return;
     assert(MBJS_REF_COUNT(ctx) == 0);
+    for (i = 0; i < 8; i++)
+        if (ctx->mr_atoms[i] != MBJS_ATOM_NULL)
+            MBJS_FreeAtom(ctx, ctx->mr_atoms[i]);
 
 #ifdef ENABLE_DUMPS // MBJS_DUMP_ATOMS
     if (check_dump_flag(rt, MBJS_DUMP_ATOMS))

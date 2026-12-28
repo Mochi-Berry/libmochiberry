@@ -731,6 +731,7 @@ struct MBJSContext {
                              const char *input, size_t input_len,
                              const char *filename, int line, int flags, int scope_idx);
     void *user_opaque;
+    MBJSAtom mr_atoms[8]; /* berry37: cache atom intrinsic mr_* (MR_SUBOP_COUNT) */
 };
 
 typedef union MBJSFloat64Union {
@@ -3956,6 +3957,9 @@ void MBJS_FreeContext(MBJSContext *ctx)
     if (--MBJS_REF_COUNT(ctx) > 0)
         return;
     assert(MBJS_REF_COUNT(ctx) == 0);
+    for (i = 0; i < 8; i++)
+        if (ctx->mr_atoms[i] != MBJS_ATOM_NULL)
+            MBJS_FreeAtom(ctx, ctx->mr_atoms[i]);
 
 #ifdef ENABLE_DUMPS // MBJS_DUMP_ATOMS
     if (check_dump_flag(rt, MBJS_DUMP_ATOMS))
@@ -22316,13 +22320,18 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                     MBJS_ThrowInternalError(ctx, "invalid mr_escape sub-op %d", subop);
                     goto exception;
                 }
-                atom = MBJS_NewAtom(ctx, mr_names[subop]);
+                /* berry37: atom di-cache per context; dulu NewAtom+
+                   FreeAtom (hash+refcount) tiap mr_* call di jalur panas. */
+                atom = ctx->mr_atoms[subop];
                 if (atom == MBJS_ATOM_NULL) {
-                    MBJS_ThrowOutOfMemory(ctx);
-                    goto exception;
+                    atom = MBJS_NewAtom(ctx, mr_names[subop]);
+                    if (atom == MBJS_ATOM_NULL) {
+                        MBJS_ThrowOutOfMemory(ctx);
+                        goto exception;
+                    }
+                    ctx->mr_atoms[subop] = atom;
                 }
                 fn = MBJS_GetProperty(ctx, ctx->global_obj, atom);
-                MBJS_FreeAtom(ctx, atom);
                 if (MBJS_IsException(fn))
                     goto exception;
                 if (!MBJS_IsFunction(ctx, fn)) {

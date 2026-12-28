@@ -199,6 +199,26 @@ export function nativeInfo() {
              overheadBytes: overheadBytes(), isNativeStackful: true };
 }
 
+/* berry37: intrinsic global mr_* untuk opcode OP_mr_escape (0xFC).
+   Dulu opcode dispatch ke global yang tidak pernah dipasang modul ini,
+   jadi mr_yield() dari bytecode selalu TypeError. Sekarang dipasang ke
+   fiber native asli (binding .so) begitu modul dimuat; global yang
+   sudah ada (shadow user) tidak ditimpa. Argumen tunggal sesuai ABI
+   escape: pasangan dikirim sebagai array [handle, nilai]. */
+if (native) {
+    const install = (name, fn) => {
+        if (typeof globalThis[name] !== 'function') globalThis[name] = fn;
+    };
+    install('mr_spawn', (fn) => go(fn));
+    install('mr_yield', (v) => yieldValue(v));
+    install('mr_resume', (a) => Array.isArray(a) ? a[0].resume(a[1]) : a.resume());
+    install('mr_sleep', (ms) => { sleep(ms | 0); return ms | 0; });
+    install('mr_chan_send', (a) => { a[0].send(a[1]); return a[1]; });
+    install('mr_chan_recv', (ch) => ch.recv());
+    install('mr_join', (h) => h.join());
+    install('mr_cancel', (h) => h.cancel());
+}
+
 export default { fiber, Fiber, yieldValue, self, go, spawn, run, sleep,
                  cancelled, chan, channel, parallelMap, backend, resolveMode,
                  overheadBytes, poolStats, nativeInfo, STACK, MR,

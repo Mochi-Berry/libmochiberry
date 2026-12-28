@@ -6818,13 +6818,18 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                     MBJS_ThrowInternalError(ctx, "invalid mr_escape sub-op %d", subop);
                     goto exception;
                 }
-                atom = MBJS_NewAtom(ctx, mr_names[subop]);
+                /* berry37: atom di-cache per context; dulu NewAtom+
+                   FreeAtom (hash+refcount) tiap mr_* call di jalur panas. */
+                atom = ctx->mr_atoms[subop];
                 if (atom == MBJS_ATOM_NULL) {
-                    MBJS_ThrowOutOfMemory(ctx);
-                    goto exception;
+                    atom = MBJS_NewAtom(ctx, mr_names[subop]);
+                    if (atom == MBJS_ATOM_NULL) {
+                        MBJS_ThrowOutOfMemory(ctx);
+                        goto exception;
+                    }
+                    ctx->mr_atoms[subop] = atom;
                 }
                 fn = MBJS_GetProperty(ctx, ctx->global_obj, atom);
-                MBJS_FreeAtom(ctx, atom);
                 if (MBJS_IsException(fn))
                     goto exception;
                 if (!MBJS_IsFunction(ctx, fn)) {

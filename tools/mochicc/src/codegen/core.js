@@ -28,6 +28,29 @@ class CGen {
     this.returnBox = false;       // return dibox ke mochi_val (impl closure)
     this.needMochiRountine = false; // intrinsic mr_* dipakai -> include header
     this.mrTrampolines = new Map(); // nama fn user -> nama trampoline fiber
+    this.doubleVars = new Set();  // var int-init yang di-assign double (berry37)
+  }
+
+  /* Pre-scan: `let s = 0; s += <double>` dulu deklarasi int -> truncasi
+     tiap iterasi (salah semantik JS + lambat: cvttsd2si di loop panas).
+     Kumpulkan nama target assignment aritmetika ber-RHS double/mochi_val/
+     unknown; deklarasinya dipromosikan ke double. Nama sama beda scope
+     ikut naik -- aman, konteks int selalu cast eksplisit. */
+  scanDoubleVars(prog) {
+    const walk = (n) => {
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(walk); return; }
+      if (n.type === 'AssignmentExpression' && n.left.type === 'Identifier' &&
+          ['=', '+=', '-=', '*=', '/=', '%=', '**='].includes(n.operator)) {
+        const t = this.inferExprType(n.right);
+        if (t === 'double' || t === 'mochi_val' || t === 'unknown')
+          this.doubleVars.add(n.left.name);
+      }
+      for (const k in n) {
+        if (k !== 'loc' && k !== 'start' && k !== 'end') walk(n[k]);
+      }
+    };
+    walk(prog.body);
   }
 
   /* ---------- heap cell capture (by-reference) ---------- */
@@ -222,6 +245,10 @@ class CGen {
   /* ---------- type coercion ---------- */
   toNum(code, type) {
     if (type === 'int' || type === 'double') return code;
+    // berry37: elemen array tak dikenal di konteks numerik langsung
+    // get_num (tanpa copy mochi_val + switch kind); OOB sama-sama 0.
+    if (type === 'mochi_val' && code.startsWith('mochi_array_get('))
+      return 'mochi_array_get_num(' + code.slice('mochi_array_get('.length);
     if (type === 'mochi_val' || type === 'closure' || type === 'set' || type === 'map' || type === 'gen' || type === 'iterres' || type === 'error') return `mochi_val_num(${code})`;
     if (type === 'null') return '0';
     return `((double)(${code}))`;
@@ -229,6 +256,8 @@ class CGen {
   toInt(code, type) {
     if (type === 'int') return code;
     if (type === 'double') return `((int)(${code}))`;
+    if (type === 'mochi_val' && code.startsWith('mochi_array_get('))
+      return 'mochi_array_get_int(' + code.slice('mochi_array_get('.length);
     if (type === 'mochi_val') return `((int)mochi_val_num(${code}))`;
     return `((int)(${code}))`;
   }
@@ -363,6 +392,8 @@ class CGen {
       }
     }
 
+    this.scanDoubleVars(prog);
+
     // Binding top-level tertangkap: cell global dideklarasikan sebelum
     // fungsi diemit supaya fungsi bisa membaca/menulis binding sama;
     // alokasi+init tetap saat deklarasi dieksekusi di main.
@@ -374,6 +405,7 @@ class CGen {
             d.init.type === 'FunctionExpression')) continue;
         if (this.lookup(d.id.name)) continue;
         let t = d.init ? this.inferExprType(d.init) : 'double';
+        if (t === 'int' && this.doubleVars.has(d.id.name)) t = 'double';
         if (d.init && d.init.type === 'ObjectExpression') {
           const fields = [];
           for (const prop of d.init.properties) {
