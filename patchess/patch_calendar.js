@@ -2139,6 +2139,15 @@
                         [['calendarName','string'],['fractionalSecondDigits','frac'],
                          ['offset','string'],['roundingMode','string'],
                          ['smallestUnit','string'],['timeZoneName','string']]);
+                    if (options.calendarName !== undefined &&
+                        ['auto','always','never','critical'].indexOf(options.calendarName) < 0)
+                        throw new RangeError('invalid calendarName option');
+                    if (options.timeZoneName !== undefined &&
+                        ['auto','never','critical'].indexOf(options.timeZoneName) < 0)
+                        throw new RangeError('invalid timeZoneName option');
+                    if (options.offset !== undefined &&
+                        ['auto','never'].indexOf(options.offset) < 0)
+                        throw new RangeError('invalid offset option');
                 return nativeMethod('ZonedDateTime', 'toString').call(this, options);
             }
             var opt = calendarNameOption(options);
@@ -2252,10 +2261,22 @@
                 if (arg !== null && typeof arg === 'object' &&
                     !(arg instanceof NPT))
                     arg = sanitizeTimeBag(arg);
-                if (name !== 'equals' && isObjLike(options))
+                if (name !== 'equals' && isObjLike(options)) {
                     options = readOptionsInOrder(options,
                         [['largestUnit','string'],['roundingIncrement','number'],
                          ['roundingMode','string'],['smallestUnit','string']]);
+                    var unitRank = { hour: 0, hours: 0, minute: 1, minutes: 1,
+                        second: 2, seconds: 2, millisecond: 3, milliseconds: 3,
+                        microsecond: 4, microseconds: 4,
+                        nanosecond: 5, nanoseconds: 5 };
+                    if (options.largestUnit !== undefined &&
+                        options.smallestUnit !== undefined &&
+                        unitRank[options.smallestUnit] !== undefined &&
+                        unitRank[options.largestUnit] !== undefined &&
+                        unitRank[options.smallestUnit] < unitRank[options.largestUnit])
+                        throw new RangeError(
+                            'smallestUnit must be smaller than largestUnit');
+                }
                 return nativeMethod('PlainTime', name).call(this, arg, options);
             }, 1);
         });

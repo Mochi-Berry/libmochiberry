@@ -85665,31 +85665,36 @@ static int temporal_to_duration(MBJSContext *ctx, MBJSValueConst v,
 static void temporal_duration_time_parts(const TemporalDurationFields *f, int sign,
                                          int64_t *psec, int64_t *pns)
 {
-    int64_t sec = 0, ns = 0;
-    double q, r;
+    __int128 sec = 0;
+    int64_t ns = 0;
+    int i;
+    static const struct { int idx; long double div; long double scale; } sub[3] = {
+        { TD_MS, 1000.0L, 1000000.0L },
+        { TD_US, 1000000.0L, 1000.0L },
+        { TD_NS, 1000000000.0L, 1.0L },
+    };
 
-    sec += (int64_t)f->v[TD_HOURS] * 3600;
-    sec += (int64_t)f->v[TD_MINUTES] * 60;
+    sec += (__int128)(int64_t)f->v[TD_HOURS] * 3600;
+    sec += (__int128)(int64_t)f->v[TD_MINUTES] * 60;
     sec += (int64_t)f->v[TD_SECONDS];
-    q = trunc(f->v[TD_MS] / 1000.0);
-    r = f->v[TD_MS] - q * 1000.0;
-    sec += (int64_t)q;
-    ns += (int64_t)(r * 1e6);
-    q = trunc(f->v[TD_US] / 1e6);
-    r = f->v[TD_US] - q * 1e6;
-    sec += (int64_t)q;
-    ns += (int64_t)(r * 1e3);
-    q = trunc(f->v[TD_NS] / 1e9);
-    r = f->v[TD_NS] - q * 1e9;
-    sec += (int64_t)q;
-    ns += (int64_t)r;
+    for (i = 0; i < 3; i++) {
+        long double v = (long double)f->v[sub[i].idx];
+        long double q = truncl(v / sub[i].div);
+        long double r = v - q * sub[i].div;
+        sec += (int64_t)q;
+        ns += (int64_t)(r * sub[i].scale);
+    }
     if (sign < 0) {
         sec = -sec;
         ns = -ns;
     }
-    temporal_normalize(&sec, &ns);
-    *psec = sec;
-    *pns = ns;
+    {
+        int64_t s64 = sec > INT64_MAX ? INT64_MAX :
+                      sec < INT64_MIN ? INT64_MIN : (int64_t)sec;
+        temporal_normalize(&s64, &ns);
+        *psec = s64;
+        *pns = ns;
+    }
 }
 
 static MBJSValue temporal_duration_create(MBJSContext *ctx, const double *fields)
