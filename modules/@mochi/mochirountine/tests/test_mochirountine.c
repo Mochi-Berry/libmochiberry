@@ -195,8 +195,68 @@ static void test_dynamic_stack(void) {
     for (int i = 0; i < M; i++) mr_fiber_destroy(fs[i]);
     free(fs);
 }
+#ifdef MR_FAST_AVAILABLE
+/* FAST-PATH naked: pingpong nilai, nested rekursi yield tiap level,
+ * local hidup, stack dinamis tumbuh, entry return -> done. */
+static mr_fast *fast_ctx;
+static long fast_val;
+static long fast_rec(long depth, long acc) {
+    long a = acc + depth, b = depth * 3, c = depth * 7, d = depth * 11;
+    if (depth == 0) { mr_fast_switch(&fast_ctx->sp, fast_ctx->caller_sp); return a + b + c + d; }
+    long r = fast_rec(depth - 1, a);
+    mr_fast_switch(&fast_ctx->sp, fast_ctx->caller_sp);
+    return r + b + c + d;
+}
+static long fast_expected(long depth, long acc) {
+    long a = acc + depth, b = depth * 3, c = depth * 7, d = depth * 11;
+    if (depth == 0) return a + b + c + d;
+    return fast_expected(depth - 1, a) + b + c + d;
+}
+static long fast_result;
+static void fast_entry(void *arg) {
+    long n = (long)(intptr_t)arg;
+    for (long i = 0; i < n; i++) { fast_val++; mr_fast_switch(&fast_ctx->sp, fast_ctx->caller_sp); }
+    fast_result = fast_rec(100, 0);
+}
+static volatile char fast_sink;
+static long fast_deep(int depth) {
+    char buf[4096]; memset(buf, depth & 0x7f, sizeof buf); fast_sink = buf[depth & 1023];
+    if (depth == 0) { mr_fast_switch(&fast_ctx->sp, fast_ctx->caller_sp); return buf[0]; }
+    long r = fast_deep(depth - 1);
+    return r + buf[1];
+}
+static void fast_deep_entry(void *arg) { (void)arg; fast_result = fast_deep(128); }
+static void test_fast(void) {
+    fast_val = 0;
+    fast_ctx = mr_fast_create(fast_entry, (void *)(intptr_t)100000, MR_STACK_SMALL);
+    CHECK(fast_ctx != NULL);
+    for (long i = 0; i < 100000; i++) mr_fast_switch(&fast_ctx->caller_sp, fast_ctx->sp);
+    CHECK(fast_val == 100000);
+    int resumes = 0;
+    while (!fast_ctx->done && resumes < 1000) { mr_fast_switch(&fast_ctx->caller_sp, fast_ctx->sp); resumes++; }
+    CHECK(fast_ctx->done);
+    CHECK(fast_result == fast_expected(100, 0));
+    printf("fast-path: pingpong 100000 nilai OK, nested100 hasil=%ld done OK\n", fast_result);
+    mr_fast_destroy(fast_ctx);
+    /* stack dinamis di fast-path: commit awal 16KiB, rekursi ~512KiB tumbuh */
+    fast_ctx = mr_fast_create(fast_deep_entry, NULL, MR_STACK_TINY);
+    CHECK(fast_ctx != NULL);
+    size_t c0 = mr_fast_stack_committed(fast_ctx);
+    mr_fast_switch(&fast_ctx->caller_sp, fast_ctx->sp);   /* sampai yield di dasar */
+    size_t c_deep = mr_fast_stack_committed(fast_ctx);
+    mr_fast_switch(&fast_ctx->caller_sp, fast_ctx->sp);   /* selesai -> done */
+    CHECK(fast_ctx->done);
+    printf("fast-path stack dinamis: commit awal=%zuKiB tumbuh=%zuKiB\n", c0/1024, c_deep/1024);
+    CHECK(c0 == 16*1024 && c_deep >= 512*1024);
+    mr_fast_destroy(fast_ctx);
+    fast_ctx = NULL;
+}
+#endif
 int main(void) {
     printf("backend=%s overhead/fiber=%zu B\n", mr_backend(), mr_fiber_overhead_bytes());
+#ifdef MR_FAST_AVAILABLE
+    test_fast();
+#endif
     test_stackful();
     test_dynamic_stack();
     test_scheduler();

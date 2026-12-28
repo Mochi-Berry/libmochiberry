@@ -46,10 +46,24 @@ fiber), integrasi GC belum.
 - Switch ringan (versi-berry31): TLS initial-exec (tanpa
   `__tls_get_addr` per yield), inline asm tanpa call/PLT, store/load
   offset paralel, continuation `jmp` (bukan `ret` tanpa call pasangan).
-  Terukur VM ini (TSC 1,198 GHz): yield/resume ~14–16 ns/switch
-  (~17 siklus, dari 26,8 ns), raw switch ~11 ns. Under 10 ns = <12
-  siklus di freq ini, belum tercapai di VM ter-throttle ini; siklus
-  yang sama di 3 GHz setara ~5,7 ns (hitung, bukan klaim ukur).
+  Terukur VM ini: yield/resume ~14–16 ns/switch (dari 26,8 ns), raw
+  switch ~11 ns. Koreksi versi-berry32: TSC VM ini 1,198 GHz itu
+  invariant, bukan freq core; core terukur ~2,85 GHz (add-chain
+  dependen 0,35 ns/add), jadi tick TSC bukan siklus core dan
+  ekstrapolasi lama berbasis TSC tidak dipakai lagi.
+- Fast-path naked (versi-berry32, x86_64 GNU): `mr_fast_create` +
+  `mr_fast_switch` inline di caller, tanpa call/PLT/TLS/scheduler,
+  simpan hanya rsp+continuation+rbp, callee-saved lain clobber ke
+  compiler (spill hanya bila live), frame di bawah red zone, stack
+  tetap dinamis (tumbuh via handler, menyusut saat destroy/pool,
+  tanpa cek shrink di jalur panas). Terukur VM ini median:
+  pingpong panas + nilai tukar **1,40 ns/switch** (di bawah 3 ns),
+  64 fiber round-robin 5,79 ns, API penuh 15,2 ns, raw
+  `mr_ctx_switch` 11,9 ns, ucontext ~787 ns. Pingpong = best case
+  (L1 panas, branch predictor hafal target); beban nyata lebih
+  lambat. Kontrak pakai di `native/mochirountine.h`. Perbaikan
+  sekalian: frame switch library lama slotnya di dalam red zone
+  (rsp-56..rsp-8), sekarang di bawah red zone (rsp-184..rsp-128).
 - Scheduler M:N work-stealing: deque per worker, steal dari tail,
   wake disebar round-robin (multicontext + migrasi), timer untuk sleep.
 - Channel/mailbox capacity 0 = rendezvous, >0 = buffered; close, try_*.

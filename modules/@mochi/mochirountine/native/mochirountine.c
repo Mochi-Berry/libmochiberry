@@ -63,19 +63,22 @@ extern void mr_ctx_switch(void **old_sp, void *new_sp);
 static inline void mr_switch_inline(void **old_sp, void *new_sp) {
     register void **old_r __asm__("rdi") = old_sp;
     register void *new_r __asm__("rsi") = new_sp;
-    /* Blok simpan di rsp+128..183: red zone (128B di bawah rsp) tidak
-     * disentuh. Slot terakhir = continuation (label 1) supaya switch
-     * pertama ke fiber baru bisa ret ke trampoline, bukan fallthrough
-     * ke kode resume di stack yang salah. */
+    /* Frame di rsp-184..rsp-128: slot di dasar frame (offset 0..48),
+     * di BAWAH red zone 128B. Versi lama menaruh slot di offset
+     * 128..176 = rsp-56..rsp-8, masih di dalam red zone: local leaf
+     * function di red zone bisa tertimpa (terbukti di eksperimen
+     * fast-path versi-berry32, counter [rsp-8] tertimpa continuation).
+     * Slot terakhir = continuation (label 1) supaya switch pertama ke
+     * fiber baru bisa lompat ke trampoline, bukan fallthrough. */
     __asm__ volatile(
         "lea -184(%%rsp),%%rsp\n\t"
-        "mov %%rbx,128(%%rsp)\n\tmov %%rbp,136(%%rsp)\n\tmov %%r12,144(%%rsp)\n\t"
-        "mov %%r13,152(%%rsp)\n\tmov %%r14,160(%%rsp)\n\tmov %%r15,168(%%rsp)\n\t"
-        "lea 1f(%%rip),%%rax\n\tmov %%rax,176(%%rsp)\n\t"
+        "mov %%rbx,0(%%rsp)\n\tmov %%rbp,8(%%rsp)\n\tmov %%r12,16(%%rsp)\n\t"
+        "mov %%r13,24(%%rsp)\n\tmov %%r14,32(%%rsp)\n\tmov %%r15,40(%%rsp)\n\t"
+        "lea 1f(%%rip),%%rax\n\tmov %%rax,48(%%rsp)\n\t"
         "mov %%rsp,(%%rdi)\n\tmov %%rsi,%%rsp\n\t"
-        "mov 128(%%rsp),%%rbx\n\tmov 136(%%rsp),%%rbp\n\tmov 144(%%rsp),%%r12\n\t"
-        "mov 152(%%rsp),%%r13\n\tmov 160(%%rsp),%%r14\n\tmov 168(%%rsp),%%r15\n\t"
-        "mov 176(%%rsp),%%rax\n\tlea 184(%%rsp),%%rsp\n\tjmp *%%rax\n\t"
+        "mov 0(%%rsp),%%rbx\n\tmov 8(%%rsp),%%rbp\n\tmov 16(%%rsp),%%r12\n\t"
+        "mov 24(%%rsp),%%r13\n\tmov 32(%%rsp),%%r14\n\tmov 40(%%rsp),%%r15\n\t"
+        "mov 48(%%rsp),%%rax\n\tlea 184(%%rsp),%%rsp\n\tjmp *%%rax\n\t"
         "1:\n\t"
         /* caller-saved WAJIB clobber: konteks lain bebas mengacaknya,
          * sama seperti melewati call biasa. Callee-saved tidak: dipulihkan. */
@@ -345,13 +348,14 @@ mr_fiber *mr_fiber_create(mr_fn fn, void *arg, size_t stack_size) {
     makecontext(&f->uc, fiber_trampoline, 0);
 #elif defined(__x86_64__)
     uintptr_t top = ((uintptr_t)top0) & ~(uintptr_t)15;
-    uintptr_t *sp = (uintptr_t *)(top - 192); /* blok simpan di sp+128 */
-    sp[16] = 0;                /* rbx */
-    sp[17] = 0;                /* rbp */
-    sp[18] = (uintptr_t)f;     /* r12 = fiber */
-    sp[19] = 0; sp[20] = 0; sp[21] = 0;  /* r13 r14 r15 */
-    sp[22] = (uintptr_t)fiber_trampoline;
-    sp[23] = 0;                /* pad: rsp%16==8 saat masuk trampoline (ABI) */
+    /* frame switch 184B di dasar: slot 0..48, rsp masuk trampoline
+     * = sp+184 = top-8, rsp%16==8 (ABI) */
+    uintptr_t *sp = (uintptr_t *)(top - 8 - 184);
+    sp[0] = 0;                 /* rbx */
+    sp[1] = 0;                 /* rbp */
+    sp[2] = (uintptr_t)f;      /* r12 = fiber */
+    sp[3] = 0; sp[4] = 0; sp[5] = 0;  /* r13 r14 r15 */
+    sp[6] = (uintptr_t)fiber_trampoline;
     f->sp = sp;
 #elif defined(__aarch64__)
     uintptr_t top = ((uintptr_t)top0) & ~(uintptr_t)15;
@@ -417,6 +421,47 @@ int mr_resume(mr_fiber *f, void *send, void **recv) {
     return (f->state == FS_DONE) ? MR_DONE : MR_OK;
 }
 void *mr_yield(void *value); /* fwd: definisi sesudah scheduler (perlu requeue) */
+
+#ifdef MR_FAST_AVAILABLE
+/* ---- fast-path naked: lihat kontrak di mochirountine.h ---- */
+void mr_fast_prepare(void) { ensure_altstack(); }
+size_t mr_fast_stack_committed(mr_fast *c) {
+    return c && c->stk ? ((struct mr_stack *)c->stk)->committed : 0;
+}
+__attribute__((used, visibility("hidden"))) void mr_fast_trampoline_c(mr_fast *c) {
+    c->entry(c->arg);
+    c->done = 1;
+    for (;;) mr_fast_switch(&c->sp, c->caller_sp); /* jangan resume lagi */
+}
+/* entry stub: rbp awal = ctx (slot rbp frame fast), rsp%16==8 */
+__asm__(
+".text\n.globl mr_fast_entry_stub\n.hidden mr_fast_entry_stub\n"
+".type mr_fast_entry_stub,@function\n"
+"mr_fast_entry_stub:\n mov %rbp,%rdi\n jmp mr_fast_trampoline_c\n"
+".size mr_fast_entry_stub,.-mr_fast_entry_stub\n");
+extern void mr_fast_entry_stub(void);
+mr_fast *mr_fast_create(void (*entry)(void *arg), void *arg, size_t stack_size) {
+    ensure_altstack();
+    mr_fast *c = calloc(1, sizeof *c);
+    if (!c) return NULL;
+    c->entry = entry; c->arg = arg;
+    struct mr_stack *st = stack_acquire(stack_size ? stack_size : MR_STACK_SMALL);
+    if (!st) { free(c); return NULL; }
+    c->stk = st; /* owner NULL: handler tumbuh tidak perlu cermin cache */
+    char *top0 = st->map_base + st->map_size;
+    uintptr_t top = ((uintptr_t)top0) & ~(uintptr_t)15;
+    uintptr_t *sp = (uintptr_t *)(top - 8 - 144); /* frame fast 144B */
+    sp[0] = (uintptr_t)c;                          /* rbp = ctx */
+    sp[1] = (uintptr_t)mr_fast_entry_stub;         /* continuation */
+    c->sp = sp;
+    return c;
+}
+void mr_fast_destroy(mr_fast *c) {
+    if (!c) return;
+    if (c->stk) stack_release((struct mr_stack *)c->stk); /* menyusut ke pool */
+    free(c);
+}
+#endif /* MR_FAST_AVAILABLE */
 
 /* ---------- scheduler M:N work-stealing ---------- */
 typedef struct { mr_fiber *head, *tail; pthread_mutex_t mu; } deque;

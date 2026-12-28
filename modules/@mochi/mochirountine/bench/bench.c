@@ -17,6 +17,15 @@ static ucontext_t uc_main, uc_fib; static char uc_stack[64*1024]; static long uc
 static void uc_fn(void){ for(long i=0;i<uc_n;i++) swapcontext(&uc_fib,&uc_main); }
 static void *raw_sp_a, *raw_sp_b; static long raw_n;
 static void raw_fn_b(void){ for(long i=0;i<raw_n;i++) mr_ctx_switch(&raw_sp_b, raw_sp_a); }
+#ifdef MR_FAST_AVAILABLE
+static mr_fast *fast_ctx; static long fast_val;
+static void fast_entry(void *arg){ long n=(long)(intptr_t)arg;
+  for(long i=0;i<n;i++){ fast_val++; mr_fast_switch(&fast_ctx->sp, fast_ctx->caller_sp); } }
+#define FAST_NF 64
+static mr_fast *fast_fibs[FAST_NF];
+static void fast_rr_entry(void *arg){ mr_fast *me=arg;
+  for(;;) mr_fast_switch(&me->sp, me->caller_sp); }
+#endif
 static long rss_kb(void){ FILE*f=fopen("/proc/self/status","r"); char l[256]; long v=0;
   while(fgets(l,sizeof l,f)) { if(sscanf(l,"VmRSS: %ld",&v)==1) break; } fclose(f); return v; }
 int main(void){
@@ -24,8 +33,11 @@ int main(void){
   printf("backend=%s abi=%u\n",mr_backend(),mr_abi_version());
 #if defined(__x86_64__)
   t0=now_s(); uint64_t c0=__rdtsc(); struct timespec ts={0,300000000}; nanosleep(&ts,NULL);
-  printf("tsc %.3f GHz (10ns = %.1f siklus di freq ini)\n",
-         (__rdtsc()-c0)/(now_s()-t0)/1e9, (__rdtsc()-c0)/(now_s()-t0)/1e8);
+  /* TSC invariant != freq core: di VM ini TSC 1,198GHz, core ~2,85GHz
+   * (add-chain dependen 1 siklus/add = 0,35ns). Tick TSC jangan disebut
+   * siklus core; ns di bawah waktu nyata clock_gettime. */
+  printf("tsc %.3f GHz (3ns = %.2f tick TSC; core lebih tinggi, ukur sendiri)\n",
+         (__rdtsc()-c0)/(now_s()-t0)/1e9, (__rdtsc()-c0)/(now_s()-t0)/1e9*3);
 #endif
   /* median 7 run, benchmark yang sama seperti laporan lama */
   double runs[7];
@@ -45,6 +57,34 @@ int main(void){
   sp[0]=sp[1]=sp[2]=sp[3]=sp[4]=sp[5]=0; sp[6]=(uintptr_t)raw_fn_b; raw_sp_b=sp;
   t0=now_s(); for(long i=0;i<N;i++) mr_ctx_switch(&raw_sp_a, raw_sp_b); t1=now_s();
   printf("raw mr_ctx_switch pingpong: %.1f ns/switch\n",(t1-t0)*1e9/(2*N));
+#endif
+#ifdef MR_FAST_AVAILABLE
+  /* naked fast-path: pingpong panas + nilai tukar, median 7 */
+  for(int r=0;r<7;r++){
+    fast_val=0; fast_ctx=mr_fast_create(fast_entry,(void*)(intptr_t)N,MR_STACK_SMALL);
+    t0=now_s(); for(long i=0;i<N;i++) mr_fast_switch(&fast_ctx->caller_sp, fast_ctx->sp); t1=now_s();
+    runs[r]=(t1-t0)*1e9/(2*N);
+    mr_fast_switch(&fast_ctx->caller_sp, fast_ctx->sp); /* entry return -> done */
+    if(!fast_ctx->done || fast_val!=N) printf("  fast verify GAGAL val=%ld done=%d\n",fast_val,fast_ctx->done);
+    mr_fast_destroy(fast_ctx);
+  }
+  qsort(runs,7,sizeof(double),cmp_d);
+  printf("naked fast-path pingpong median: %.2f ns/switch (min %.2f)\n",runs[3],runs[0]);
+  /* 64 fiber round-robin: stack lebih dingin, target bervariasi */
+  for(int i=0;i<FAST_NF;i++){ fast_fibs[i]=mr_fast_create(fast_rr_entry,NULL,MR_STACK_TINY);
+    fast_fibs[i]->arg=fast_fibs[i]; }
+  for(int i=0;i<FAST_NF;i++) mr_fast_switch(&fast_fibs[i]->caller_sp, fast_fibs[i]->sp);
+  { const long rounds=20000;
+    for(int r=0;r<7;r++){
+      t0=now_s();
+      for(long k=0;k<rounds;k++)
+        for(int i=0;i<FAST_NF;i++) mr_fast_switch(&fast_fibs[i]->caller_sp, fast_fibs[i]->sp);
+      t1=now_s(); runs[r]=(t1-t0)*1e9/(2.0*FAST_NF*rounds);
+    }
+    qsort(runs,7,sizeof(double),cmp_d);
+    printf("naked fast-path 64 fiber round-robin median: %.2f ns/switch\n",runs[3]);
+  }
+  for(int i=0;i<FAST_NF;i++) mr_fast_destroy(fast_fibs[i]);
 #endif
   uc_n=1000000; getcontext(&uc_fib); uc_fib.uc_stack.ss_sp=uc_stack; uc_fib.uc_stack.ss_size=sizeof uc_stack; uc_fib.uc_link=NULL;
   makecontext(&uc_fib,uc_fn,0);
