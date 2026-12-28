@@ -39,6 +39,22 @@
         try { P.failed.push("patch_ecma_stage: " + name + " " + (e && e.message)); } catch (e2) {}
     }
 
+    /* %AbstractModuleSource% intrinsic (source-phase imports). The engine
+       builds each module's [[ModuleSource]] object with a prototype chain
+       ending at this constructor's prototype, including for modules linked
+       before any host ($262) code runs; hosts expose this same constructor
+       as $262.AbstractModuleSource. */
+    if (typeof globalThis.__mbjsAbstractModuleSource !== "function") {
+        try {
+            var js_ams = class AbstractModuleSource {
+                constructor() { throw new TypeError("AbstractModuleSource is abstract"); }
+                get [Symbol.toStringTag]() { return undefined; }
+            };
+            js_def(globalThis, "__mbjsAbstractModuleSource", js_ams);
+            js_record("AbstractModuleSource", "intrinsic");
+        } catch (e) { js_fail("AbstractModuleSource", e); }
+    }
+
     /* ------------------------------------------------------------------ */
     /* Promise.allKeyed / Promise.allSettledKeyed (Stage 3, ES2027)        */
     /* ------------------------------------------------------------------ */

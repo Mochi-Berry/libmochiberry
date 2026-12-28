@@ -30,6 +30,9 @@ trap 'rm -rf "$TMP"' EXIT
 awk '
 /static const unsigned char mbjs_builtin_bootprelude_src\[\] = \{/ {inarr=1; next}
 inarr && /^\};/ {inarr=0; exit}
+# the array ends with a lone C string terminator (a line containing only
+# "0"); it is not part of the source and the parser rejects a trailing NUL
+inarr && /^    0$/ {next}
 inarr {
   gsub(/[^0-9,]/, "")
   n = split($0, a, ",")

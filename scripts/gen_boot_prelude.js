@@ -35,7 +35,7 @@ for (const p of PATCHES) {
     const code = fs.readFileSync(full, 'utf8');
     parts.push('\n/* ===== ' + p + ' ===== */\n');
     parts.push('if ((globalThis.__mbjsECMA || 2027) >= ' + minEcma(p) + ') {\n');
-    parts.push('try { (function(){\n');
+    parts.push('try { (function(){ "hide implementation";\n');
     parts.push(code);
     parts.push('\n})(); globalThis.__mbjs_prelude.loaded++; }\n');
     parts.push("catch(e) { globalThis.__mbjs_prelude.failed.push('" + p + "' + \": \" + (e && e.message)); }\n");

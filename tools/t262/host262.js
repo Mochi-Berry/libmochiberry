@@ -144,9 +144,21 @@
     createRealm: function () {
       if (typeof g.__mbjsCreateRealm !== 'function') return undefined;
       var realmGlobal = g.__mbjsCreateRealm();
+      /* A fresh realm global carries its own $262 (tests reach
+         otherGlobal.$262.detachArrayBuffer); share this host object,
+         whose detach/gc/agent helpers are realm-agnostic, but point
+         .global at the realm. */
+      try {
+        var realmHost = Object.assign({}, host, { global: realmGlobal });
+        Object.defineProperty(realmGlobal, '$262',
+          { value: realmHost, writable: true, configurable: true, enumerable: false });
+      } catch (e) { /* realm global may reject the definition */ }
       return { global: realmGlobal };
     },
     detachArrayBuffer: function (buffer) {
+      /* Detaching an already-detached buffer is a no-op for the host
+         operation; transfer() would throw on it. */
+      if (buffer && buffer.detached) return undefined;
       if (buffer && typeof buffer.transfer === 'function') return buffer.transfer();
       throw new TypeError('detachArrayBuffer: buffer cannot be detached');
     },
@@ -155,7 +167,7 @@
   if (typeof g.__mbjsIsHTMLDDA === 'function')
     host.IsHTMLDDA = g.__mbjsIsHTMLDDA();
   /* %AbstractModuleSource% (source-phase imports): abstract, throws */
-  host.AbstractModuleSource = class AbstractModuleSource {
+  host.AbstractModuleSource = g.__mbjsAbstractModuleSource || class AbstractModuleSource {
     constructor() { throw new TypeError('AbstractModuleSource is abstract'); }
     get [Symbol.toStringTag]() { return undefined; }
   };
@@ -163,5 +175,13 @@
     g.setTimeout = function (cb, ms) { return g.os.setTimeout(cb, ms || 0); };
     g.clearTimeout = function (id) { if (g.os.clearTimeout) g.os.clearTimeout(id); };
   }
-  Object.defineProperty(g, '$262', { value: host, writable: true, configurable: true, enumerable: false });
+  try {
+    Object.defineProperty(g, '$262', { value: host, writable: true, configurable: true, enumerable: false });
+  } catch (e) {
+    /* The test itself may declare `var $262`, whose hoisted global binding
+       is non-configurable/enumerable and already exists by the time this
+       runs; fall back to plain assignment so the test's own assignment
+       can still overwrite it. */
+    g.$262 = host;
+  }
 }());

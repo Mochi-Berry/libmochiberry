@@ -50,7 +50,9 @@ for p in PATCHES:
     code = io.open(path, encoding="utf-8").read()
     parts.append("\n/* ===== %s ===== */\n" % p)
     parts.append("if ((globalThis.__mbjsECMA || 2027) >= %d) {\n" % min_ecma_for(p))
-    parts.append("try { (function(){\n")
+    # "hide implementation" makes every patch-defined function report a
+    # NativeFunction toString, as built-ins must.
+    parts.append("try { (function(){ \"hide implementation\";\n")
     parts.append(code)
     parts.append("\n})(); globalThis.__mbjs_prelude.loaded++; }\n")
     parts.append("catch(e) { globalThis.__mbjs_prelude.failed.push(%r + \": \" + (e && e.message)); }\n" % p)

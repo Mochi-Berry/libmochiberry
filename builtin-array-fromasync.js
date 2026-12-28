@@ -17,8 +17,8 @@
             }
         } else {
             const iter = call(arrayLike, method)
-            result = isConstructor ? new this() : Array()
             try {
+                result = isConstructor ? new this() : Array()
                 for (;;) {
                     let {value, done} = await iter.next()
                     if (done) break
@@ -26,8 +26,15 @@
                     if (mapFn) value = await call(thisArg, mapFn, value, i)
                     Object·defineProperty(result, i++, {value, configurable: true, writable: true, enumerable: true})
                 }
-            } finally {
-                if (iter.return) iter.return()
+            } catch (e) {
+                // AsyncIteratorClose on abrupt completion only: an exhausted
+                // iterator is never closed. The return() result is awaited,
+                // and errors from closing never replace the original error.
+                try {
+                    const ret = iter != null ? iter.return : undefined
+                    if (ret != null) await call(iter, ret)
+                } catch (ignored) {}
+                throw e
             }
         }
         result.length = i

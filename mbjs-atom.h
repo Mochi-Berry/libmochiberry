@@ -164,7 +164,7 @@ DEF(from, "from")
 DEF(fromAsync, "fromAsync")
 DEF(meta, "meta")
 DEF(_default_, "*default*")
-DEF(_star_, "*")
+DEF(_star_, "*namespace*") /* namespace marker; distinct from a "*" export name */
 DEF(Module, "Module")
 DEF(then, "then")
 DEF(resolve, "resolve")

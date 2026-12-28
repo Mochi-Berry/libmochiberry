@@ -1784,6 +1784,18 @@ MBJSModuleDef *mbjs_module_loader(MBJSContext *ctx, const char *module_name,
                               void *opaque, MBJSValueConst attributes)
 {
     MBJSModuleDef *m;
+    /* Host convention (test262): '<module source>' resolves to a synthetic
+       module that exposes a [[ModuleSource]] for source-phase imports. */
+    if (!strcmp(module_name, "<module source>")) {
+        MBJSValue val = MBJS_Eval(ctx, "", 0, module_name,
+                                  MBJS_EVAL_TYPE_MODULE |
+                                  MBJS_EVAL_FLAG_COMPILE_ONLY);
+        if (MBJS_IsException(val))
+            return NULL;
+        m = MBJS_VALUE_GET_PTR(val);
+        MBJS_FreeValue(ctx, val);
+        return m;
+    }
     m = mbjs_module_loader_mochi(ctx, module_name);
     if (m)
         return m;
@@ -6714,8 +6726,18 @@ static MBJSValue mbjs_shadow_realm_import_value(MBJSContext *ctx, MBJSValueConst
                            "function(m){ if(!(globalThis.__mbjs_sr_name in m))"
                            " throw new TypeError('export not found');"
                            " return m[globalThis.__mbjs_sr_name]; })";
-        promise = MBJS_Eval(sr->realm_ctx, code, strlen(code), "<ShadowRealm>",
+        /* Resolve a relative specifier against the calling script/module,
+           not the realm's pseudo filename or the working directory. */
+        MBJSAtom basename_atom = MBJS_GetScriptOrModuleName(ctx, 1);
+        const char *basename = basename_atom == MBJS_ATOM_NULL ? NULL
+            : MBJS_AtomToCString(ctx, basename_atom);
+        if (basename_atom != MBJS_ATOM_NULL)
+            MBJS_FreeAtom(ctx, basename_atom);
+        promise = MBJS_Eval(sr->realm_ctx, code, strlen(code),
+                            basename ? basename : "<ShadowRealm>",
                             MBJS_EVAL_TYPE_GLOBAL);
+        if (basename)
+            MBJS_FreeCString(ctx, basename);
     }
     outer_promise = MBJS_NewPromiseCapability(ctx, resolving);
     if (MBJS_IsException(outer_promise)) {

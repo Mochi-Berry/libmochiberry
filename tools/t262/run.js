@@ -123,7 +123,16 @@ function parseMeta(src, rel) {
   const body = m[1];
   const list = (key) => {
     const mm = body.match(new RegExp('^' + key + ':\\s*\\[([^\\]]*)\\]', 'm'));
-    return mm ? mm[1].split(',').map(s => s.trim()).filter(Boolean) : [];
+    if (mm) return mm[1].split(',').map(s => s.trim()).filter(Boolean);
+    // YAML block style, common in staging/sm tests:
+    //   flags:
+    //     - module
+    //     - noStrict
+    const block = body.match(new RegExp('^' + key + ':[ \\t]*\\n((?:[ \\t]+-[ \\t]*[^\\n]*\\n?)+)', 'm'));
+    if (!block) return [];
+    return block[1].split('\n')
+      .map(s => s.replace(/^[ \t]+-[ \t]*/, '').trim())
+      .filter(Boolean);
   };
   meta.flags = list('flags');
   meta.features = list('features');

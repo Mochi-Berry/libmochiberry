@@ -1209,6 +1209,7 @@ struct MBJSModuleDef {
 
     MBJSValue module_ns;
     MBJSValue deferred_module_ns; /* [[DeferredNamespace]], unset if not created */
+    MBJSValue module_source; /* [[ModuleSource]], unset if not created */
     MBJSValue func_obj; /* only used for JS modules */
     MBJSModuleInitFunc *init_func; /* only used for C modules */
     bool has_tla; /* true if func_obj contains await */
@@ -1674,6 +1675,7 @@ static MBJSValue mbjs_import_defer(MBJSContext *ctx, MBJSValueConst this_val,
 static MBJSValue mbjs_import_source(MBJSContext *ctx, MBJSValueConst this_val,
                                    int argc, MBJSValueConst *argv);
 static int mbjs_ensure_deferred_ns_evaluation(MBJSContext *ctx, MBJSModuleDef *m);
+static MBJSVarRef *mbjs_create_module_var(MBJSContext *ctx, bool is_lexical);
 static MBJSValue MBJS_GetDeferredModuleNamespace(MBJSContext *ctx, MBJSModuleDef *m);
 static void free_var_ref(MBJSRuntime *rt, MBJSVarRef *var_ref);
 static void mbjs_async_function_free(MBJSRuntime *rt, MBJSAsyncFunctionData *s);
@@ -11062,15 +11064,19 @@ retry:
                 uint32_t idx;
                 idx = __JS_AtomToUInt32(prop);
                 if (idx < p->u.array.count) {
+                    /* An immutable backing buffer makes in-bounds index
+                       properties non-writable and non-configurable. */
+                    int elem_flags = MBJS_PROP_ENUMERABLE;
+                    if (!is_typed_array(p->class_id) ||
+                        !typed_array_is_immutable(p))
+                        elem_flags |= MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE;
                     if (desc) {
-                        desc->flags = MBJS_PROP_WRITABLE | MBJS_PROP_ENUMERABLE |
-                            MBJS_PROP_CONFIGURABLE;
+                        desc->flags = elem_flags;
                         desc->getter = MBJS_UNDEFINED;
                         desc->setter = MBJS_UNDEFINED;
                         desc->value = MBJS_GetPropertyUint32(ctx, MBJS_MKPTR(MBJS_TAG_OBJECT, p), idx);
                     } else if (flags_only) {
-                        *pflags = MBJS_PROP_WRITABLE | MBJS_PROP_ENUMERABLE |
-                            MBJS_PROP_CONFIGURABLE;
+                        *pflags = elem_flags;
                     }
                     return true;
                 }
@@ -11905,6 +11911,22 @@ retry:
 
     for(;;) {
         if (p1->is_exotic) {
+            /* TypedArray [[Set]]: a canonical numeric index on an
+               immutable buffer returns false (throwing in strict mode)
+               without coercing the value, even through the prototype
+               chain. An own writable property on the receiver was
+               already handled above and still wins. */
+            if (is_typed_array(p1->class_id) &&
+                typed_array_is_immutable(p1)) {
+                int numeric = __JS_AtomIsTaggedInt(prop) ||
+                    MBJS_AtomIsNumericIndex(ctx, prop);
+                if (numeric < 0)
+                    goto fail;
+                if (numeric) {
+                    MBJS_FreeValue(ctx, val);
+                    return MBJS_ThrowTypeErrorReadOnly(ctx, flags, prop);
+                }
+            }
             if (p1->fast_array) {
                 if (__JS_AtomIsTaggedInt(prop)) {
                     uint32_t idx = __JS_AtomToUInt32(prop);
@@ -12124,6 +12146,14 @@ int MBJS_SetPropertyValue(MBJSContext *ctx, MBJSValueConst this_obj,
         /* fast path for array access */
         p = MBJS_VALUE_GET_OBJ(this_obj);
         idx = MBJS_VALUE_GET_INT(prop);
+        /* TypedArray [[Set]] on an immutable buffer returns false for any
+           canonical numeric index, before the value is coerced. */
+        if (unlikely(is_typed_array(p->class_id) &&
+                     typed_array_is_immutable(p))) {
+            MBJS_FreeValue(ctx, val);
+            return MBJS_ThrowTypeErrorOrFalse(ctx, flags,
+                                              "immutable ArrayBuffer");
+        }
         switch(p->class_id) {
         case MBJS_CLASS_ARRAY:
             if (unlikely(idx >= (uint32_t)p->u.array.count)) {
@@ -12234,7 +12264,8 @@ int MBJS_SetPropertyValue(MBJSContext *ctx, MBJSValueConst this_obj,
             }
             if (typed_array_is_immutable(p)) {
             ta_immutable:
-                return false;
+                return MBJS_ThrowTypeErrorOrFalse(ctx, flags,
+                                                  "immutable ArrayBuffer");
             }
             if (unlikely(idx >= (uint32_t)p->u.array.count)) {
             ta_out_of_bound:
@@ -12762,6 +12793,33 @@ int MBJS_DefineProperty(MBJSContext *ctx, MBJSValueConst this_obj,
             if (idx >= p->u.array.count) {
             typed_array_oob:
                 return MBJS_ThrowTypeErrorOrFalse(ctx, flags, "out-of-bound index in typed array");
+            }
+            if (typed_array_is_immutable(p)) {
+                /* Current descriptor is {writable: false, enumerable: true,
+                   configurable: false}: redefining with the same attributes
+                   (and a SameValue value) is a no-op success, anything
+                   else fails. The value is compared raw, not coerced. */
+                if ((flags & (MBJS_PROP_HAS_GET | MBJS_PROP_HAS_SET)) ||
+                    ((flags & MBJS_PROP_HAS_CONFIGURABLE) &&
+                     (flags & MBJS_PROP_CONFIGURABLE)) ||
+                    ((flags & MBJS_PROP_HAS_ENUMERABLE) &&
+                     !(flags & MBJS_PROP_ENUMERABLE)) ||
+                    ((flags & MBJS_PROP_HAS_WRITABLE) &&
+                     (flags & MBJS_PROP_WRITABLE)))
+                    return MBJS_ThrowTypeErrorOrFalse(ctx, flags,
+                                                      "invalid descriptor flags");
+                if (flags & MBJS_PROP_HAS_VALUE) {
+                    MBJSValue cur = MBJS_GetPropertyUint32(ctx, this_obj, idx);
+                    int same;
+                    if (MBJS_IsException(cur))
+                        return -1;
+                    same = mbjs_same_value(ctx, val, cur);
+                    MBJS_FreeValue(ctx, cur);
+                    if (!same)
+                        return MBJS_ThrowTypeErrorOrFalse(ctx, flags,
+                                                          "invalid descriptor value");
+                }
+                return true;
             }
             prop_flags = get_prop_flags(flags, MBJS_PROP_ENUMERABLE | MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE);
             if (flags & (MBJS_PROP_HAS_GET | MBJS_PROP_HAS_SET) ||
@@ -21873,6 +21931,7 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                          * of MBJS_SetPropertyValue */
                         if (likely(p->class_id == MBJS_CLASS_INT32_ARRAY &&
                                    idx < (uint32_t)p->u.array.count &&
+                                   !typed_array_is_immutable(p) &&
                                    MBJS_VALUE_GET_TAG(val) == MBJS_TAG_INT)) {
                             p->u.array.u.int32_ptr[idx] =
                                 (int32_t)MBJS_VALUE_GET_INT(val);
@@ -21888,7 +21947,8 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                             BREAK;
                         }
                         if (likely(p->class_id == MBJS_CLASS_FLOAT64_ARRAY &&
-                                   idx < (uint32_t)p->u.array.count)) {
+                                   idx < (uint32_t)p->u.array.count &&
+                                   !typed_array_is_immutable(p))) {
                             int vtag = MBJS_VALUE_GET_TAG(val);
                             if (vtag == MBJS_TAG_INT) {
                                 p->u.array.u.double_ptr[idx] =
@@ -29187,79 +29247,10 @@ static int mbjs_parse_destructuring_element(MBJSParseState *s, int tok,
                 goto set_val;
             }
             if (s->token.val == TOK_PRIVATE_NAME) {
-                /* Destructuring private fields (stage 2): { #x: target } */
-                MBJSAtom priv_name = MBJS_DupAtom(s->ctx, s->token.u.ident.atom);
-                if (next_token(s)) {
-                    MBJS_FreeAtom(s->ctx, priv_name);
-                    return -1;
-                }
-                if (mbjs_parse_expect(s, ':')) {
-                    MBJS_FreeAtom(s->ctx, priv_name);
-                    return -1;
-                }
-                prop_name = MBJS_ATOM_NULL;
-                var_name = MBJS_ATOM_NULL;
-                opcode = OP_scope_get_var;
-                scope = s->cur_func->scope_level;
-                label_lvalue = -1;
-                depth_lvalue = 0;
-                if (tok) {
-                    var_name = mbjs_parse_destructuring_var(s, tok, is_arg);
-                    if (var_name == MBJS_ATOM_NULL) {
-                        MBJS_FreeAtom(s->ctx, priv_name);
-                        return -1;
-                    }
-                    emit_op(s, OP_scope_get_var);
-                    emit_atom(s, var_name);
-                    emit_u16(s, s->cur_func->scope_level);
-                } else {
-                    if (mbjs_parse_left_hand_side_expr(s)) {
-                        MBJS_FreeAtom(s->ctx, priv_name);
-                        return -1;
-                    }
-                }
-                if (get_lvalue(s, &opcode, &scope, &var_name,
-                               &label_lvalue, &depth_lvalue, false, '{')) {
-                    MBJS_FreeAtom(s->ctx, priv_name);
-                    return -1;
-                }
-                switch(depth_lvalue) {
-                case 0:
-                    break;
-                case 1:
-                    emit_op(s, OP_swap);
-                    break;
-                case 2:
-                    emit_op(s, OP_rot3l);
-                    break;
-                case 3:
-                    emit_op(s, OP_rot4l);
-                    break;
-                default:
-                    abort();
-                }
-                /* keep source object, read the private field */
-                emit_op(s, OP_dup);
-                emit_op(s, OP_scope_get_private_field);
-                emit_atom(s, priv_name);
-                emit_u16(s, s->cur_func->scope_level);
-                MBJS_FreeAtom(s->ctx, priv_name);
-                switch(depth_lvalue) {
-                case 0:
-                    break;
-                case 1:
-                    emit_op(s, OP_perm3);
-                    break;
-                case 2:
-                    emit_op(s, OP_perm4);
-                    break;
-                case 3:
-                    emit_op(s, OP_perm5);
-                    break;
-                default:
-                    abort();
-                }
-                goto set_val;
+                /* Private names are not valid in object destructuring
+                   patterns (early SyntaxError). */
+                mbjs_parse_error(s, "invalid property name");
+                return -1;
             }
             prop_type = mbjs_parse_property_name(s, &prop_name, false, true, false);
             if (prop_type < 0)
@@ -33936,6 +33927,7 @@ static MBJSModuleDef *mbjs_new_module_def(MBJSContext *ctx, MBJSAtom name)
     m->module_name = name;
     m->module_ns = MBJS_UNDEFINED;
     m->deferred_module_ns = MBJS_UNDEFINED;
+    m->module_source = MBJS_UNDEFINED;
     m->func_obj = MBJS_UNDEFINED;
     m->eval_exception = MBJS_UNDEFINED;
     m->meta_obj = MBJS_UNDEFINED;
@@ -33968,6 +33960,7 @@ static void mbjs_mark_module_def(MBJSRuntime *rt, MBJSModuleDef *m,
 
     MBJS_MarkValue(rt, m->module_ns, mark_func);
     MBJS_MarkValue(rt, m->deferred_module_ns, mark_func);
+    MBJS_MarkValue(rt, m->module_source, mark_func);
     if (m->deferred_ns_data) {
         for(i = 0; i < m->deferred_ns_data->count; i++) {
             MBJSDeferredNSEntry *en = &m->deferred_ns_data->entries[i];
@@ -34018,6 +34011,7 @@ static void mbjs_free_module_def(MBJSContext *ctx, MBJSModuleDef *m)
 
     MBJS_FreeValue(ctx, m->module_ns);
     MBJS_FreeValue(ctx, m->deferred_module_ns);
+    MBJS_FreeValue(ctx, m->module_source);
     mbjs_free_deferred_ns_data(ctx, m->deferred_ns_data);
     MBJS_FreeValue(ctx, m->func_obj);
     MBJS_FreeValue(ctx, m->eval_exception);
@@ -34578,18 +34572,40 @@ static bool mbjs_resolution_is_namespace(MBJSModuleDef *m, MBJSExportEntry *me,
     return false;
 }
 
+/* If a local export re-exports a source-phase import binding
+   (`import source x from "..."; export { x }`), return the target module:
+   the resolution's identity is (target module, ~source~). */
+static MBJSModuleDef *mbjs_resolution_source_target(MBJSModuleDef *m,
+                                                    MBJSExportEntry *me)
+{
+    int i;
+    if (me->export_type != MBJS_EXPORT_TYPE_LOCAL)
+        return NULL;
+    for(i = 0; i < m->import_entries_count; i++) {
+        MBJSImportEntry *mi = &m->import_entries[i];
+        if (mi->var_idx == me->u.local.var_idx &&
+            mi->phase == MBJS_IMPORT_PHASE_SOURCE)
+            return m->req_module_entries[mi->req_module_idx].module;
+    }
+    return NULL;
+}
+
 /* true if two resolutions denote the same binding, as ResolveExport's
    star export comparison defines it */
 static bool mbjs_same_export_resolution(MBJSModuleDef *m1, MBJSExportEntry *me1,
                                         MBJSModuleDef *m2, MBJSExportEntry *me2)
 {
-    MBJSModuleDef *ns1, *ns2;
+    MBJSModuleDef *ns1, *ns2, *src1, *src2;
     bool is_ns1, is_ns2;
 
     is_ns1 = mbjs_resolution_is_namespace(m1, me1, &ns1);
     is_ns2 = mbjs_resolution_is_namespace(m2, me2, &ns2);
     if (is_ns1 || is_ns2)
         return is_ns1 && is_ns2 && ns1 == ns2;
+    src1 = mbjs_resolution_source_target(m1, me1);
+    src2 = mbjs_resolution_source_target(m2, me2);
+    if (src1 || src2)
+        return src1 && src1 == src2;
     return m1 == m2 && me1->local_name == me2->local_name;
 }
 
@@ -34618,6 +34634,12 @@ static MBJSResolveResultEnum mbjs_resolve_export1(MBJSContext *ctx,
             for(i = 0; i < m->import_entries_count; i++) {
                 MBJSImportEntry *mi = &m->import_entries[i];
                 if (mi->var_idx == me->u.local.var_idx) {
+                    if (mi->phase == MBJS_IMPORT_PHASE_SOURCE) {
+                        /* re-exported source binding: the local slot holds
+                           the target's [[ModuleSource]] (spec reclassifies
+                           it as an indirect ~source~ export) */
+                        break;
+                    }
                     if (mi->import_name != MBJS_ATOM__star_) {
                         MBJSModuleDef *m1 =
                             m->req_module_entries[mi->req_module_idx].module;
@@ -34647,9 +34669,12 @@ static MBJSResolveResultEnum mbjs_resolve_export1(MBJSContext *ctx,
         }
     } else {
         {
-            /* not found in direct or indirect exports: try star exports
-               (export * includes default, stage 2.7) */
+            /* Not found in direct or indirect exports: try star exports.
+               A default export is never provided by `export *`. */
             int i;
+
+            if (export_name == MBJS_ATOM_default)
+                return MBJS_RESOLVE_RES_NOT_FOUND;
 
             for(i = 0; i < m->star_export_entries_count; i++) {
                 MBJSStarExportEntry *se = &m->star_export_entries[i];
@@ -34732,6 +34757,15 @@ static MBJSVarRef *mbjs_get_local_export_var_ref1(MBJSContext *ctx, MBJSModuleDe
 
         if (mi->var_idx != me->u.local.var_idx)
             continue;
+        if (mi->phase == MBJS_IMPORT_PHASE_SOURCE) {
+            /* re-exported source binding not linked yet: create the slot
+               now; linking fills it with the [[ModuleSource]] object */
+            MBJSObject *p = MBJS_VALUE_GET_OBJ(m->func_obj);
+            var_ref = mbjs_create_module_var(ctx, true);
+            if (var_ref)
+                p->u.func.var_refs[me->u.local.var_idx] = var_ref;
+            return var_ref;
+        }
         if (find_resolve_entry(s, m, mi->import_name) >= 0)
             return NULL;
         if (add_resolve_entry(ctx, s, m, mi->import_name) < 0)
@@ -34850,7 +34884,9 @@ static __exception int get_exported_names(MBJSContext *ctx,
 
     for(i = 0; i < m->export_entries_count; i++) {
         MBJSExportEntry *me = &m->export_entries[i];
-        /* export * includes default (stage 2.7) */
+        /* `export *` does not re-export the default binding. */
+        if (from_star && me->export_name == MBJS_ATOM_default)
+            continue;
         j = find_exported_name(s, me->export_name);
         if (j < 0) {
             if (mbjs_resize_array(ctx, (void **)&s->exported_names, sizeof(s->exported_names[0]),
@@ -35475,13 +35511,75 @@ static int mbjs_create_module_function(MBJSContext *ctx, MBJSModuleDef *m)
 
 /* Prepare a module to be executed by resolving all the imported
    variables. */
-/* JS source-phase imports (stage 2.7): a ModuleSource wrapper around a
-   compiled-but-not-evaluated module. The engine loads and compiles the
-   module graph before linking, so the source is already available here. */
+/* A source-text module has no [[ModuleSource]]: only typed modules
+   (text/bytes import attributes) and the host's synthetic
+   '<module source>' module (the test262 convention) expose one. */
+static bool mbjs_module_source_available(MBJSContext *ctx, MBJSModuleDef *m,
+                                         MBJSValueConst attributes)
+{
+    const char *name = MBJS_AtomToCString(ctx, m->module_name);
+    bool synthetic = name && !strcmp(name, "<module source>");
+    MBJSValue typev;
+    const char *types;
+    bool typed;
+    if (name)
+        MBJS_FreeCString(ctx, name);
+    if (synthetic)
+        return true;
+    typev = MBJS_IsObject(attributes)
+        ? MBJS_GetPropertyStr(ctx, attributes, "type") : MBJS_UNDEFINED;
+    types = MBJS_IsString(typev) ? MBJS_ToCString(ctx, typev) : NULL;
+    typed = types && (!strcmp(types, "text") || !strcmp(types, "bytes"));
+    if (types)
+        MBJS_FreeCString(ctx, types);
+    MBJS_FreeValue(ctx, typev);
+    return typed;
+}
+
 static MBJSValue mbjs_new_module_source_obj(MBJSContext *ctx, MBJSModuleDef *m)
 {
-    MBJSValue obj, tag;
-    obj = MBJS_NewObjectProto(ctx, MBJS_NULL);
+    MBJSValue obj, tag, proto;
+    /* [[ModuleSource]] is a single object per module. Its prototype's
+       prototype is %AbstractModuleSource%.prototype, which the host
+       exposes as $262.AbstractModuleSource; without a host object the
+       chain is simply two null-prototype levels. */
+    if (m && !MBJS_IsUndefined(m->module_source))
+        return mbjs_dup(m->module_source);
+    proto = MBJS_NULL;
+    {
+        /* Prefer the engine intrinsic (present before host code runs, so
+           statically linked source imports get the right chain); fall back
+           to a host-provided $262.AbstractModuleSource. */
+        MBJSValue ams = MBJS_GetPropertyStr(ctx, ctx->global_obj,
+                                            "__mbjsAbstractModuleSource");
+        if (!MBJS_IsObject(ams)) {
+            MBJSValue host;
+            MBJS_FreeValue(ctx, ams);
+            host = MBJS_GetPropertyStr(ctx, ctx->global_obj, "$262");
+            ams = MBJS_IsObject(host)
+                ? MBJS_GetPropertyStr(ctx, host, "AbstractModuleSource")
+                : MBJS_UNDEFINED;
+            MBJS_FreeValue(ctx, host);
+        }
+        if (MBJS_IsObject(ams)) {
+            MBJSValue ams_proto = MBJS_GetProperty(ctx, ams,
+                                                   MBJS_ATOM_prototype);
+            if (MBJS_IsObject(ams_proto))
+                proto = ams_proto;
+            else
+                MBJS_FreeValue(ctx, ams_proto);
+        } else {
+            MBJS_FreeValue(ctx, ams);
+        }
+    }
+    {
+        MBJSValue mid = MBJS_NewObjectProto(ctx, proto);
+        MBJS_FreeValue(ctx, proto);
+        if (MBJS_IsException(mid))
+            return mid;
+        obj = MBJS_NewObjectProto(ctx, mid);
+        MBJS_FreeValue(ctx, mid);
+    }
     if (MBJS_IsException(obj))
         return obj;
     tag = MBJS_NewString(ctx, "ModuleSource");
@@ -35491,7 +35589,8 @@ static MBJSValue mbjs_new_module_source_obj(MBJSContext *ctx, MBJSModuleDef *m)
     }
     MBJS_DefinePropertyValue(ctx, obj, MBJS_ATOM_Symbol_toStringTag, tag,
                              MBJS_PROP_CONFIGURABLE);
-    (void)m;
+    if (m)
+        m->module_source = mbjs_dup(obj);
     return obj;
 }
 
@@ -35604,7 +35703,15 @@ static int mbjs_inner_module_linking(MBJSContext *ctx, MBJSModuleDef *m,
 #endif
             m1 = m->req_module_entries[mi->req_module_idx].module;
             if (mi->phase == MBJS_IMPORT_PHASE_SOURCE) {
-                MBJSValue src_obj = mbjs_new_module_source_obj(ctx, m1);
+                MBJSValue src_obj;
+                if (!mbjs_module_source_available(
+                        ctx, m1,
+                        m->req_module_entries[mi->req_module_idx].attributes)) {
+                    MBJS_ThrowSyntaxError(ctx,
+                        "source phase import is not available for this module");
+                    goto fail;
+                }
+                src_obj = mbjs_new_module_source_obj(ctx, m1);
                 if (MBJS_IsException(src_obj))
                     goto fail;
                 var_ref = var_refs[mi->var_idx];
@@ -35762,11 +35869,13 @@ static int mbjs_link_module(MBJSContext *ctx, MBJSModuleDef *m)
 MBJSAtom MBJS_GetScriptOrModuleName(MBJSContext *ctx, int n_stack_levels)
 {
     MBJSStackFrame *sf;
-    MBJSFunctionBytecode *b;
-    MBJSObject *p;
-    /* XXX: currently we just use the filename of the englobing
-       function. It does not work for eval(). Need to add a
-       ScriptOrModule info in MBJSFunctionBytecode */
+    MBJSAtom fallback = MBJS_ATOM_NULL;
+    /* The referencing script/module for a dynamic import: walk outwards
+       past C frames and pseudo-filenames ("<input>" for eval code,
+       "<ShadowRealm>", ...) to the first real script/module frame, so
+       import() inside eval resolves relative to the calling script.
+       If only pseudo frames exist, keep the innermost pseudo name so
+       relative specifiers still resolve against the working directory. */
     sf = ctx->rt->current_stack_frame;
     if (!sf)
         return MBJS_ATOM_NULL;
@@ -35775,13 +35884,30 @@ MBJSAtom MBJS_GetScriptOrModuleName(MBJSContext *ctx, int n_stack_levels)
         if (!sf)
             return MBJS_ATOM_NULL;
     }
-    if (MBJS_VALUE_GET_TAG(sf->cur_func) != MBJS_TAG_OBJECT)
-        return MBJS_ATOM_NULL;
-    p = MBJS_VALUE_GET_OBJ(sf->cur_func);
-    if (!mbjs_class_has_bytecode(p->class_id))
-        return MBJS_ATOM_NULL;
-    b = p->u.func.function_bytecode;
-    return MBJS_DupAtom(ctx, b->filename);
+    for(; sf; sf = sf->prev_frame) {
+        MBJSFunctionBytecode *b;
+        MBJSObject *p;
+        char buf[ATOM_GET_STR_BUF_SIZE];
+        const char *name;
+        if (MBJS_VALUE_GET_TAG(sf->cur_func) != MBJS_TAG_OBJECT)
+            continue;
+        p = MBJS_VALUE_GET_OBJ(sf->cur_func);
+        if (!mbjs_class_has_bytecode(p->class_id))
+            continue;
+        b = p->u.func.function_bytecode;
+        if (!b->filename)
+            continue;
+        name = MBJS_AtomGetStr(ctx, buf, sizeof(buf), b->filename);
+        if (name[0] == '<' || name[0] == '\0') {
+            if (fallback == MBJS_ATOM_NULL)
+                fallback = b->filename;
+            continue;
+        }
+        return MBJS_DupAtom(ctx, b->filename);
+    }
+    if (fallback != MBJS_ATOM_NULL)
+        return MBJS_DupAtom(ctx, fallback);
+    return MBJS_ATOM_NULL;
 }
 
 MBJSAtom MBJS_GetModuleName(MBJSContext *ctx, MBJSModuleDef *m)
@@ -35868,6 +35994,9 @@ static MBJSValue mbjs_load_module_fulfilled(MBJSContext *ctx, MBJSValueConst thi
     return MBJS_UNDEFINED;
 }
 
+static int mbjs_defer_evaluate_async_deps(MBJSContext *ctx, MBJSModuleDef *m,
+                                          MBJSValueConst *resolving_funcs);
+
 static void MBJS_LoadModuleInternal(MBJSContext *ctx, const char *basename,
                                   const char *filename,
                                   MBJSValueConst *resolving_funcs,
@@ -35890,20 +36019,18 @@ static void MBJS_LoadModuleInternal(MBJSContext *ctx, const char *basename,
     if (phase != MBJS_IMPORT_PHASE_NORMAL) {
         MBJSValue result;
         if (phase == MBJS_IMPORT_PHASE_DEFER) {
+            int defer_ret = mbjs_defer_evaluate_async_deps(ctx, m,
+                                                           resolving_funcs);
+            if (defer_ret < 0)
+                goto fail;
+            if (defer_ret > 0)
+                return; /* resolves once async dependencies finish */
             result = MBJS_GetDeferredModuleNamespace(ctx, m);
         } else {
             /* GetModuleSource: a source text module throws SyntaxError;
-               only typed modules (text/bytes) expose a module source. */
-            MBJSValue typev = MBJS_IsObject(attributes)
-                ? MBJS_GetPropertyStr(ctx, attributes, "type")
-                : MBJS_UNDEFINED;
-            const char *types = MBJS_IsString(typev)
-                ? MBJS_ToCString(ctx, typev) : NULL;
-            int has_source = types && (!strcmp(types, "text") ||
-                                       !strcmp(types, "bytes"));
-            if (types) MBJS_FreeCString(ctx, types);
-            MBJS_FreeValue(ctx, typev);
-            if (!has_source) {
+               only typed modules (text/bytes) and the host's synthetic
+               '<module source>' expose a module source. */
+            if (!mbjs_module_source_available(ctx, m, attributes)) {
                 MBJS_ThrowSyntaxError(ctx,
                     "source phase import is not available for this module");
                 goto fail;
@@ -36474,6 +36601,122 @@ static int gather_async_transitive_dependencies(MBJSContext *ctx,
             return ret;
     }
     return 0;
+}
+
+/* Dynamic import.defer: the asynchronous transitive dependencies are
+   evaluated eagerly and the import promise only resolves (with the
+   deferred namespace) once they have all finished. The aggregation uses
+   PerformPromiseThen directly, never Promise.prototype.then.
+   func_data: [resolve, reject, module, state] where state is an array
+   [remaining, settled]. */
+static MBJSValue mbjs_defer_async_done(MBJSContext *ctx, MBJSValueConst this_val,
+                                       int argc, MBJSValueConst *argv, int magic,
+                                       MBJSValueConst *func_data)
+{
+    MBJSValue state = func_data[3];
+    MBJSValue remaining_v = MBJS_GetPropertyUint32(ctx, state, 0);
+    MBJSValue settled_v = MBJS_GetPropertyUint32(ctx, state, 1);
+    int remaining;
+    (void)this_val;
+    if (MBJS_IsException(remaining_v) || MBJS_IsException(settled_v)) {
+        MBJS_FreeValue(ctx, remaining_v);
+        MBJS_FreeValue(ctx, settled_v);
+        return MBJS_EXCEPTION;
+    }
+    if (MBJS_ToBool(ctx, settled_v)) {
+        MBJS_FreeValue(ctx, remaining_v);
+        MBJS_FreeValue(ctx, settled_v);
+        return MBJS_UNDEFINED;
+    }
+    MBJS_FreeValue(ctx, settled_v);
+    if (magic == 1) { /* rejected */
+        MBJSValue err = argc >= 1 ? argv[0] : MBJS_UNDEFINED;
+        MBJSValue ret;
+        MBJS_SetPropertyUint32(ctx, state, 1, MBJS_TRUE);
+        MBJS_FreeValue(ctx, remaining_v);
+        ret = MBJS_Call(ctx, func_data[1], MBJS_UNDEFINED, 1, vc(&err));
+        MBJS_FreeValue(ctx, ret);
+        return MBJS_UNDEFINED;
+    }
+    MBJS_ToInt32(ctx, &remaining, remaining_v);
+    MBJS_FreeValue(ctx, remaining_v);
+    remaining--;
+    MBJS_SetPropertyUint32(ctx, state, 0, mbjs_int32(remaining));
+    if (remaining == 0) {
+        MBJSModuleDef *m = MBJS_VALUE_GET_PTR(func_data[2]);
+        MBJSValue ns = MBJS_GetDeferredModuleNamespace(ctx, m);
+        MBJSValue ret;
+        MBJS_SetPropertyUint32(ctx, state, 1, MBJS_TRUE);
+        if (MBJS_IsException(ns)) {
+            MBJSValue err = MBJS_GetException(ctx);
+            ret = MBJS_Call(ctx, func_data[1], MBJS_UNDEFINED, 1, vc(&err));
+            MBJS_FreeValue(ctx, err);
+        } else {
+            ret = MBJS_Call(ctx, func_data[0], MBJS_UNDEFINED, 1, vc(&ns));
+            MBJS_FreeValue(ctx, ns);
+        }
+        MBJS_FreeValue(ctx, ret);
+    }
+    return MBJS_UNDEFINED;
+}
+
+/* Return 1 if async dependencies were started (the resolving functions
+   will be called later), 0 if there are none, -1 on error. */
+static int mbjs_defer_evaluate_async_deps(MBJSContext *ctx, MBJSModuleDef *m,
+                                          MBJSValueConst *resolving_funcs)
+{
+    ModuleSeenList seen = { 0 }, eval_list = { 0 };
+    MBJSValue state, func_data[4], handlers[2];
+    int i;
+
+    if (gather_async_transitive_dependencies(ctx, m, &seen, &eval_list) < 0) {
+        mbjs_free(ctx, seen.tab);
+        mbjs_free(ctx, eval_list.tab);
+        return -1;
+    }
+    mbjs_free(ctx, seen.tab);
+    if (eval_list.count == 0) {
+        mbjs_free(ctx, eval_list.tab);
+        return 0;
+    }
+    state = MBJS_NewArray(ctx);
+    if (MBJS_IsException(state)) {
+        mbjs_free(ctx, eval_list.tab);
+        return -1;
+    }
+    MBJS_SetPropertyUint32(ctx, state, 0, mbjs_int32(eval_list.count));
+    MBJS_SetPropertyUint32(ctx, state, 1, MBJS_FALSE);
+    func_data[0] = resolving_funcs[0];
+    func_data[1] = resolving_funcs[1];
+    func_data[2] = MBJS_NewModuleValue(ctx, m);
+    func_data[3] = state;
+    handlers[0] = MBJS_NewCFunctionData(ctx, mbjs_defer_async_done, 0, 0, 4,
+                                        func_data);
+    handlers[1] = MBJS_NewCFunctionData(ctx, mbjs_defer_async_done, 0, 1, 4,
+                                        func_data);
+    MBJS_FreeValue(ctx, func_data[2]);
+    for(i = 0; i < eval_list.count; i++) {
+        MBJSValue promise = MBJS_EvalFunction(ctx,
+                                MBJS_NewModuleValue(ctx, eval_list.tab[i]));
+        MBJSValue ret;
+        if (MBJS_IsException(promise)) {
+            /* Route through the rejection handler like a rejected
+               evaluation promise. */
+            MBJSValue err = MBJS_GetException(ctx);
+            ret = MBJS_Call(ctx, handlers[1], MBJS_UNDEFINED, 1, vc(&err));
+            MBJS_FreeValue(ctx, err);
+            MBJS_FreeValue(ctx, ret);
+            continue;
+        }
+        ret = mbjs_promise_then(ctx, promise, 2, vc(handlers));
+        MBJS_FreeValue(ctx, ret);
+        MBJS_FreeValue(ctx, promise);
+    }
+    MBJS_FreeValue(ctx, handlers[0]);
+    MBJS_FreeValue(ctx, handlers[1]);
+    MBJS_FreeValue(ctx, state);
+    mbjs_free(ctx, eval_list.tab);
+    return 1;
 }
 
 /* spec: InnerModuleEvaluation. Return (index, MBJS_UNDEFINED) or (-1,
@@ -42068,6 +42311,8 @@ static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
                 return -1;
         }
 
+        {
+        bool has_rest_param = false;
         while (s->token.val != ')') {
             MBJSAtom name;
             bool rest = false;
@@ -42076,6 +42321,7 @@ static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
             if (s->token.val == TOK_ELLIPSIS) {
                 fd->has_simple_parameter_list = false;
                 rest = true;
+                has_rest_param = true;
                 if (next_token(s))
                     goto fail;
             }
@@ -42189,9 +42435,11 @@ static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
                 goto fail;
         }
         if ((func_type == MBJS_PARSE_FUNC_GETTER && fd->arg_count != 0) ||
-            (func_type == MBJS_PARSE_FUNC_SETTER && fd->arg_count != 1)) {
+            (func_type == MBJS_PARSE_FUNC_SETTER &&
+             (fd->arg_count != 1 || has_rest_param))) {
             mbjs_parse_error(s, "invalid number of arguments for getter or setter");
             goto fail;
+        }
         }
     }
 
@@ -42914,12 +43162,18 @@ static bool mbts_source_looks_ts(const char *s, size_t len)
                     size_t q = i;
                     while (q > 0 && (s[q - 1] == ' ' || s[q - 1] == '\t')) q--;
                     char prevc = q > 0 ? s[q - 1] : 0;
-                    if ((prevc == '(' || prevc == ',' || prevc == '.' || prevc == '*') &&
+                    /* A '.' before the name is a parameter only for a rest
+                       parameter (`...args: T`); a member expression in a
+                       ternary (`(a ? o.f : g)`) is valid JS and must not
+                       trigger the eraser, which would mangle it. */
+                    int param_pos = (prevc == '(' || prevc == ',' || prevc == '*') ||
+                        (prevc == '.' && q >= 3 && s[q - 2] == '.' && s[q - 3] == '.');
+                    if (param_pos &&
                         p < len && s[p] == '?' && p + 1 < len) {
                         p++;
                         while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
                     }
-                    if ((prevc == '(' || prevc == ',' || prevc == '.' || prevc == '*') &&
+                    if (param_pos &&
                         p < len && s[p] == ':' && p + 1 < len) {
                         p++;
                         while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n'))
@@ -42930,19 +43184,35 @@ static bool mbts_source_looks_ts(const char *s, size_t len)
                             return true;
                     }
                 }
-                /* class field / property annotation with a known TS scalar
-                   type: `class C { x: number = 1 }`, `let x: string` */
+                /* class field annotation with a known TS scalar type:
+                   `class C { x: number = 1 }`. Valid JS also has
+                   `name: symbol` in object literals (`{then: symbol}`),
+                   ternaries and labels, so require a field-like position:
+                   the name starts a member (after '{', ';' or '}') and the
+                   type is followed by '=' or ';'. Declarations
+                   (`let x: string`) are caught by the var/let/const checks
+                   above. */
                 if (p < len && s[p] == ':' && p + 1 < len) {
-                    p++;
-                    while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n')) p++;
-                    for (k = 0; ty[k] && k < 9; k++) {
-                        size_t tl = strlen(ty[k]);
-                        if (p + tl <= len && !memcmp(s + p, ty[k], tl) &&
-                            (p + tl == len || !((s[p + tl] >= 'a' && s[p + tl] <= 'z') ||
-                                                (s[p + tl] >= 'A' && s[p + tl] <= 'Z') ||
-                                                (s[p + tl] >= '0' && s[p + tl] <= '9') ||
-                                                s[p + tl] == '_' || s[p + tl] == '$')))
-                            return true;
+                    size_t q = i;
+                    while (q > 0 && (s[q - 1] == ' ' || s[q - 1] == '\t' ||
+                                     s[q - 1] == '\n' || s[q - 1] == '\r')) q--;
+                    char prevc = q > 0 ? s[q - 1] : 0;
+                    if (prevc == '{' || prevc == ';' || prevc == '}') {
+                        p++;
+                        while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n')) p++;
+                        for (k = 0; ty[k] && k < 9; k++) {
+                            size_t tl = strlen(ty[k]);
+                            if (p + tl <= len && !memcmp(s + p, ty[k], tl) &&
+                                (p + tl == len || !((s[p + tl] >= 'a' && s[p + tl] <= 'z') ||
+                                                    (s[p + tl] >= 'A' && s[p + tl] <= 'Z') ||
+                                                    (s[p + tl] >= '0' && s[p + tl] <= '9') ||
+                                                    s[p + tl] == '_' || s[p + tl] == '$'))) {
+                                size_t r = p + tl;
+                                while (r < len && (s[r] == ' ' || s[r] == '\t')) r++;
+                                if (r < len && (s[r] == '=' || s[r] == ';'))
+                                    return true;
+                            }
+                        }
                     }
                 }
             }
@@ -47166,7 +47436,11 @@ static MBJSValue mbjs_function_constructor(MBJSContext *ctx, MBJSValueConst new_
     if (func_kind == MBJS_FUNC_GENERATOR || func_kind == MBJS_FUNC_ASYNC_GENERATOR) {
         string_buffer_putc8(b, '*');
     }
-    string_buffer_puts8(b, " anonymous(");
+    /* No name in the parsed source: a named function expression would
+       create an "anonymous" binding visible inside the body, which
+       CreateDynamicFunction must not do. The name property and the
+       toString source are patched to "anonymous" after compilation. */
+    string_buffer_putc8(b, '(');
 
     n = argc - 1;
     for(i = 0; i < n; i++) {
@@ -47200,6 +47474,36 @@ static MBJSValue mbjs_function_constructor(MBJSContext *ctx, MBJSValueConst new_
     MBJS_FreeValue(ctx, s);
     if (MBJS_IsException(obj))
         goto fail1;
+    MBJS_DefinePropertyValue(ctx, obj, MBJS_ATOM_name,
+                             MBJS_NewString(ctx, "anonymous"),
+                             MBJS_PROP_CONFIGURABLE);
+    {
+        /* Insert " anonymous" into the stored source so
+           Function.prototype.toString shows the spec form. */
+        MBJSObject *p = MBJS_VALUE_GET_OBJ(obj);
+        if (mbjs_class_has_bytecode(p->class_id)) {
+            MBJSFunctionBytecode *bc = p->u.func.function_bytecode;
+            if (bc->source) {
+                const char *kw = strstr(bc->source, "function");
+                if (kw) {
+                    size_t at = kw - bc->source + 8;
+                    if (bc->source[at] == '*')
+                        at++;
+                    char *ns = mbjs_malloc(ctx, bc->source_len + 11);
+                    if (ns) {
+                        memcpy(ns, bc->source, at);
+                        memcpy(ns + at, " anonymous", 10);
+                        memcpy(ns + at + 10, bc->source + at,
+                               bc->source_len - at);
+                        ns[bc->source_len + 10] = '\0';
+                        mbjs_free(ctx, bc->source);
+                        bc->source = ns;
+                        bc->source_len += 10;
+                    }
+                }
+            }
+        }
+    }
     if (!MBJS_IsUndefined(new_target)) {
         /* set the prototype */
         proto = MBJS_GetProperty(ctx, new_target, MBJS_ATOM_prototype);
@@ -47479,9 +47783,50 @@ static MBJSValue mbjs_function_toString(MBJSContext *ctx, MBJSValueConst this_va
             break;
         }
         suff = "() {\n    [native code]\n}";
-        name = MBJS_GetProperty(ctx, this_val, MBJS_ATOM_name);
-        if (MBJS_IsUndefined(name))
+        if (p->class_id == MBJS_CLASS_BOUND_FUNCTION) {
+            /* The bound name ("bound fn") is not an IdentifierName, so a
+               bound function's NativeFunction form omits it. */
             name = mbjs_empty_string(ctx->rt);
+        } else {
+            name = MBJS_GetProperty(ctx, this_val, MBJS_ATOM_name);
+            if (MBJS_IsUndefined(name))
+                name = mbjs_empty_string(ctx->rt);
+            else if (MBJS_IsString(name)) {
+                /* The NativeFunction form only allows an optional get/set
+                   prefix plus an IdentifierName (or a computed
+                   [Symbol.x] name). Legacy RegExp accessors are named
+                   e.g. "get $&", which does not fit; drop the invalid
+                   part, keeping a get/set prefix when present. */
+                const char *ns = MBJS_ToCString(ctx, name);
+                if (ns) {
+                    const char *rest = ns;
+                    int accessor = 0;
+                    if (!strncmp(rest, "get ", 4) ||
+                        !strncmp(rest, "set ", 4)) {
+                        accessor = 1;
+                        rest += 4;
+                    }
+                    if (*rest && *rest != '[') {
+                        const unsigned char *u =
+                            (const unsigned char *)rest;
+                        int valid = (*u >= 0x80 || *u == '_' || *u == '$' ||
+                                     (*u >= 'a' && *u <= 'z') ||
+                                     (*u >= 'A' && *u <= 'Z'));
+                        for (u++; valid && *u; u++)
+                            valid = (*u >= 0x80 || *u == '_' || *u == '$' ||
+                                     (*u >= 'a' && *u <= 'z') ||
+                                     (*u >= 'A' && *u <= 'Z') ||
+                                     (*u >= '0' && *u <= '9'));
+                        if (!valid) {
+                            MBJS_FreeValue(ctx, name);
+                            name = MBJS_NewString(ctx, accessor ?
+                                                  (ns[0] == 'g' ? "get" : "set") : "");
+                        }
+                    }
+                    MBJS_FreeCString(ctx, ns);
+                }
+            }
+        }
         return MBJS_ConcatString3(ctx, pref, name, suff);
     }
 }
@@ -49849,7 +50194,7 @@ static MBJSValue mbjs_array_iterator_next(MBJSContext *ctx, MBJSValueConst this_
 {
     MBJSArrayIteratorData *it;
     uint32_t len, idx;
-    MBJSValue val, obj;
+    MBJSValue val, obj = MBJS_UNDEFINED;
     MBJSObject *p;
 
     it = MBJS_GetOpaque2(ctx, this_val, MBJS_CLASS_ARRAY_ITERATOR);
@@ -49857,7 +50202,12 @@ static MBJSValue mbjs_array_iterator_next(MBJSContext *ctx, MBJSValueConst this_
         goto fail1;
     if (MBJS_IsUndefined(it->obj))
         goto done;
-    p = MBJS_VALUE_GET_OBJ(it->obj);
+    /* [[ArrayLikeNextIndex]] is read before the length: a length getter
+       that re-enters next() must not change the index this call uses, and
+       this call then stores index + 1 unconditionally. */
+    idx = it->idx;
+    obj = mbjs_dup(it->obj); /* a re-entrant next() may exhaust/clear it */
+    p = MBJS_VALUE_GET_OBJ(obj);
     if (is_typed_array(p->class_id)) {
         if (typed_array_is_oob(p)) {
             MBJS_ThrowTypeErrorArrayBufferOOB(ctx);
@@ -49865,16 +50215,19 @@ static MBJSValue mbjs_array_iterator_next(MBJSContext *ctx, MBJSValueConst this_
         }
         len = p->u.array.count;
     } else {
-        if (mbjs_get_length32(ctx, &len, it->obj)) {
+        if (mbjs_get_length32(ctx, &len, obj)) {
         fail1:
+            MBJS_FreeValue(ctx, obj);
             *pdone = false;
             return MBJS_EXCEPTION;
         }
     }
-    idx = it->idx;
     if (idx >= len) {
-        MBJS_FreeValue(ctx, it->obj);
-        it->obj = MBJS_UNDEFINED;
+        MBJS_FreeValue(ctx, obj);
+        if (!MBJS_IsUndefined(it->obj)) {
+            MBJS_FreeValue(ctx, it->obj);
+            it->obj = MBJS_UNDEFINED;
+        }
     done:
         *pdone = true;
         return MBJS_UNDEFINED;
@@ -49882,9 +50235,11 @@ static MBJSValue mbjs_array_iterator_next(MBJSContext *ctx, MBJSValueConst this_
     it->idx = idx + 1;
     *pdone = false;
     if (it->kind == MBJS_ITERATOR_KIND_KEY) {
+        MBJS_FreeValue(ctx, obj);
         return mbjs_uint32(idx);
     } else {
-        val = MBJS_GetPropertyUint32(ctx, it->obj, idx);
+        val = MBJS_GetPropertyUint32(ctx, obj, idx);
+        MBJS_FreeValue(ctx, obj);
         if (MBJS_IsException(val))
             return MBJS_EXCEPTION;
         if (it->kind == MBJS_ITERATOR_KIND_VALUE) {
@@ -96094,6 +96449,8 @@ static MBJSValue mbjs_array_buffer_get_immutable(MBJSContext *ctx,
     MBJSArrayBuffer *abuf = MBJS_GetOpaque2(ctx, this_val, MBJS_CLASS_ARRAY_BUFFER);
     if (!abuf)
         return MBJS_EXCEPTION;
+    if (abuf->shared)
+        return MBJS_ThrowTypeError(ctx, "immutable called on SharedArrayBuffer");
     return mbjs_bool(abuf->immutable);
 }
 
