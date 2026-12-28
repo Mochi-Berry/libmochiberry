@@ -69749,6 +69749,8 @@ static const struct IntlLikely {
     { "ne", "Deva", "NP" }, { "sw", "Latn", "TZ" }, { "ha", "Latn", "NG" },
     { "yo", "Latn", "NG" }, { "ig", "Latn", "NG" }, { "zu", "Latn", "ZA" },
     { "af", "Latn", "ZA" }, { "tl", "Latn", "PH" }, { "fil", "Latn", "PH" }, { "hyw", "Armn", "AM" },
+    { "aae", "Latn", "IT" }, { "pap", "Latn", "CW" }, { "ky", "Cyrl", "KG" },
+    { "tg", "Cyrl", "TJ" }, { "mn", "Cyrl", "MN" },
 };
 
 static const struct IntlLikely *intl_likely_find(const char *lang)
@@ -69776,6 +69778,20 @@ static void intl_likely_apply(IntlRec *r)
             { "Geor", "ka", "GE" }, { "Shaw", "en", "GB" },
         };
         int i;
+        if (!strcmp(r->script, "Cyrl") && r->region) {
+            static const struct { const char *region, *lang; } cyrtab[] = {
+                { "RO", "bg" }, { "BG", "bg" }, { "RS", "sr" },
+                { "MK", "mk" }, { "UA", "uk" }, { "BY", "be" },
+                { "KZ", "kk" }, { "KG", "ky" }, { "TJ", "tg" },
+                { "MN", "mn" }, { "RU", "ru" },
+            };
+            for (i = 0; i < (int)countof(cyrtab); i++) {
+                if (!strcmp(r->region, cyrtab[i].region)) {
+                    r->language = intl_arena_strdup(&r->arena, cyrtab[i].lang);
+                    return;
+                }
+            }
+        }
         for (i = 0; i < (int)countof(tab); i++) {
             if (!strcmp(r->script, tab[i].script)) {
                 r->language = intl_arena_strdup(&r->arena, tab[i].lang);
@@ -69810,7 +69826,7 @@ static void intl_likely_apply(IntlRec *r)
             { "RO", "ro" }, { "BG", "bg" }, { "HR", "hr" },
             { "RS", "sr" }, { "SK", "sk" }, { "SI", "sl" },
             { "LT", "lt" }, { "LV", "lv" }, { "EE", "et" },
-            { "IE", "ga" }, { "GB", "en" }, { "US", "en" },
+            { "IE", "ga" }, { "GB", "en" }, { "US", "en" }, { "CW", "pap" },
         };
         const char *lang = "en";
         int i;
@@ -69861,47 +69877,37 @@ static MBJSValue intl_locale_minimize(MBJSContext *ctx,
                                      int argc, MBJSValueConst *argv)
 {
     IntlRec r;
-    char *tag, *out;
-    const struct IntlLikely *lk;
+    char *tag, *out, *max_tag;
     MBJSValue ret = MBJS_EXCEPTION;
-
-    (void)argc;
-    (void)argv;
+    char *saved_script, *saved_region;
+    int cand;
+    (void)argc; (void)argv;
     if (intl_locale_record(ctx, this_val, &r, &tag))
         return MBJS_EXCEPTION;
-    /* maximize first, then drop likely script/region */
     intl_likely_apply(&r);
-    lk = intl_likely_find(r.language);
-    if (lk) {
-        int drop_script = r.script && !strcmp(r.script, lk->script);
-        int drop_region = r.region && !strcmp(r.region, lk->region);
-        /* keep region when script is not the likely one (zh-TW) */
-        if (drop_script && drop_region) {
-            r.script = NULL;
-            r.region = NULL;
-        } else if (drop_script && !r.region) {
-            r.script = NULL;
-        } else if (drop_region && !r.script) {
-            r.region = NULL;
-        } else if (drop_script && r.region &&
-                   strcmp(r.language, "zh")) {
-            r.script = NULL;
+    max_tag = intl_build_tag(&r);
+    if (!max_tag) goto oom;
+    saved_script = r.script; saved_region = r.region;
+    for (cand = 0; cand < 4; cand++) {
+        IntlRec c; char *ctag, *cmax;
+        r.script = (cand == 2 || cand == 3) ? saved_script : NULL;
+        r.region = (cand == 1 || cand == 3) ? saved_region : NULL;
+        ctag = intl_build_tag(&r);
+        if (!ctag) continue;
+        intl_rec_init(&c, ctx);
+        if (intl_parse_tag(ctag, &c) != 0) { intl_rec_free(&c); mbjs_free_rt(ctx->rt, ctag); continue; }
+        intl_likely_apply(&c); cmax = intl_build_tag(&c); intl_rec_free(&c);
+        if (cmax && !strcmp(cmax, max_tag)) {
+            mbjs_free_rt(ctx->rt, cmax); out = ctag; mbjs_free_rt(ctx->rt, max_tag);
+            ret = intl_make_locale(ctx, out); mbjs_free_rt(ctx->rt, out); goto done;
         }
-        if (drop_region && r.script && !strcmp(r.script, lk->script))
-            r.region = NULL;
+        if (cmax) mbjs_free_rt(ctx->rt, cmax);
+        mbjs_free_rt(ctx->rt, ctag);
     }
-    out = intl_build_tag(&r);
-    if (!out)
-        goto oom;
-    ret = intl_make_locale(ctx, out);
-    mbjs_free_rt(ctx->rt, out);
-    goto done;
-oom:
-    MBJS_ThrowOutOfMemory(ctx);
-done:
-    intl_rec_free(&r);
-    MBJS_FreeCString(ctx, tag);
-    return ret;
+    r.script = saved_script; r.region = saved_region; out = max_tag;
+    ret = intl_make_locale(ctx, out); mbjs_free_rt(ctx->rt, out); goto done;
+oom: MBJS_ThrowOutOfMemory(ctx);
+done: intl_rec_free(&r); MBJS_FreeCString(ctx, tag); return ret;
 }
 
 /* RegionPreference: rg override > region > sd subdivision > likely > 001.
@@ -70117,7 +70123,7 @@ static MBJSValue intl_locale_get_hour_cycles(MBJSContext *ctx,
     static const char *const h12_regions[] = {
         "US", "CA", "MX", "AU", "NZ", "IN", "PK", "BD", "KH", "SG", "PH",
         "MY", "KR", "TW", "EG", "SA", "AE", "QA", "KW", "BH", "OM", "JO",
-        "DZ", "LY", "SD", "SY", "YE", "IQ", "TN", "PS", "LB", "GR", "001",
+        "DZ", "LY", "SD", "SY", "YE", "IQ", "TN", "PS", "LB", "GR",
     };
     int i;
 
@@ -70873,7 +70879,7 @@ static MBJSValue intl_supported_values_of(MBJSContext *ctx,
         "Atlantic/St_Helena", "Atlantic/Stanley", "Australia/Adelaide", "Australia/Brisbane", 
         "Australia/Broken_Hill", "Australia/Darwin", "Australia/Eucla", "Australia/Hobart", 
         "Australia/Lindeman", "Australia/Lord_Howe", "Australia/Melbourne", "Australia/Perth", 
-        "Australia/Sydney", "Etc/GMT+1", "UTC", "Etc/GMT+10", "Etc/GMT+11", "Etc/GMT+12", "Etc/GMT+2", "Etc/GMT+3", "Etc/GMT+4", "Etc/GMT+5", "Etc/GMT+6", "Etc/GMT+7", 
+        "Australia/Sydney", "Etc/GMT+1", "Etc/GMT+10", "Etc/GMT+11", "Etc/GMT+12", "Etc/GMT+13", "Etc/GMT+14", "Etc/GMT+2", "Etc/GMT+3", "Etc/GMT+4", "Etc/GMT+5", "Etc/GMT+6", "Etc/GMT+7", 
         "Etc/GMT+8", "Etc/GMT+9", "Etc/GMT-1", "Etc/GMT-10", "Etc/GMT-11", "Etc/GMT-12", 
         "Etc/GMT-13", "Etc/GMT-14", "Etc/GMT-2", "Etc/GMT-3", "Etc/GMT-4", "Etc/GMT-5", 
         "Etc/GMT-6", "Etc/GMT-7", "Etc/GMT-8", "Etc/GMT-9", "Europe/Amsterdam", "Europe/Andorra", 
@@ -70900,7 +70906,7 @@ static MBJSValue intl_supported_values_of(MBJSContext *ctx,
         "Pacific/Norfolk", "Pacific/Noumea", "Pacific/Pago_Pago", "Pacific/Palau", 
         "Pacific/Pitcairn", "Pacific/Ponape", "Pacific/Port_Moresby", "Pacific/Rarotonga", 
         "Pacific/Saipan", "Pacific/Tahiti", "Pacific/Tarawa", "Pacific/Tongatapu", "Pacific/Truk", 
-        "Pacific/Wake", "Pacific/Wallis", 
+        "Pacific/Wake", "Pacific/Wallis", "UTC", 
     };
     static const char *const units[] = {
         "acre", "bit", "byte", "celsius", "centimeter", "day", "degree", "fahrenheit", 
@@ -70960,10 +70966,12 @@ static int intl_apply_newtarget_proto(MBJSContext *ctx, MBJSValueConst obj,
     if (MBJS_IsException(proto))
         return -1;
     if (!MBJS_IsObject(proto)) {
+        MBJSContext *realm;
         MBJS_FreeValue(ctx, proto);
-        proto = MBJS_GetClassProto(ctx, class_id);
-        if (MBJS_IsException(proto))
-            return -1;
+        realm = MBJS_GetFunctionRealm(ctx, new_target);
+        if (!realm) return -1;
+        proto = mbjs_dup(realm->class_proto[class_id]);
+        if (MBJS_IsException(proto)) return -1;
     }
     if (MBJS_SetPrototype(ctx, obj, proto) < 0) {
         MBJS_FreeValue(ctx, proto);
@@ -72150,7 +72158,7 @@ static int intl_dec_parse(IntlDec *d, const char *s)
             p += 3;
         else if ((unsigned char)p[0] == 0xE2 && (unsigned char)p[1] == 0x80 &&
                  ((unsigned char)p[2] >= 0x80 &&
-                  (unsigned char)p[2] <= 0x8A ||
+                  (unsigned char)p[2] <= 0x8A || (unsigned char)p[2] == 0xA8 || (unsigned char)p[2] == 0xA9 ||
                   (unsigned char)p[2] == 0xAF))
             p += 3;
         else if ((unsigned char)p[0] == 0xE2 && (unsigned char)p[1] == 0x81 &&
@@ -72186,7 +72194,7 @@ static int intl_dec_parse(IntlDec *d, const char *s)
             else if ((unsigned char)p[0] == 0xE2 &&
                      (unsigned char)p[1] == 0x80 &&
                      ((unsigned char)p[2] >= 0x80 &&
-                      (unsigned char)p[2] <= 0x8A ||
+                      (unsigned char)p[2] <= 0x8A || (unsigned char)p[2] == 0xA8 || (unsigned char)p[2] == 0xA9 ||
                       (unsigned char)p[2] == 0xAF))
                 p += 3;
             else if ((unsigned char)p[0] == 0xE2 &&
@@ -72269,7 +72277,7 @@ static int intl_dec_parse(IntlDec *d, const char *s)
             else if ((unsigned char)p[0] == 0xE2 &&
                      (unsigned char)p[1] == 0x80 &&
                      ((unsigned char)p[2] >= 0x80 &&
-                      (unsigned char)p[2] <= 0x8A ||
+                      (unsigned char)p[2] <= 0x8A || (unsigned char)p[2] == 0xA8 || (unsigned char)p[2] == 0xA9 ||
                       (unsigned char)p[2] == 0xAF))
                 p += 3;
             else if ((unsigned char)p[0] == 0xE2 &&
@@ -72337,20 +72345,17 @@ static int intl_dec_parse(IntlDec *d, const char *s)
     }
     for (;;) {
         if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
-            *p == '\v' || *p == '\f')
-            p++;
-        else if ((unsigned char)p[0] == 0xEF &&
-                 (unsigned char)p[1] == 0xBB &&
-                 (unsigned char)p[2] == 0xBF)
-            p += 3;
-        else if ((unsigned char)p[0] == 0xC2 &&
-                 (unsigned char)p[1] == 0xA0)
-            p += 2;
-        else
-            break;
+            *p == '\v' || *p == '\f') p++;
+        else if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) p += 3;
+        else if ((unsigned char)p[0] == 0xC2 && (unsigned char)p[1] == 0xA0) p += 2;
+        else if ((unsigned char)p[0] == 0xE1 && (unsigned char)p[1] == 0x9A && (unsigned char)p[2] == 0x80) p += 3;
+        else if ((unsigned char)p[0] == 0xE2 && (unsigned char)p[1] == 0x80 &&
+                 ((unsigned char)p[2] >= 0x80 && (unsigned char)p[2] <= 0x8A || (unsigned char)p[2] == 0xA8 || (unsigned char)p[2] == 0xA9 || (unsigned char)p[2] == 0xAF)) p += 3;
+        else if ((unsigned char)p[0] == 0xE2 && (unsigned char)p[1] == 0x81 && (unsigned char)p[2] == 0x9F) p += 3;
+        else if ((unsigned char)p[0] == 0xE3 && (unsigned char)p[1] == 0x80 && (unsigned char)p[2] == 0x80) p += 3;
+        else break;
     }
-    if (*p)
-        return -1;
+    if (*p) return -1;
     /* strip leading zeros (adjusting point) and trailing zeros */
     {
         int lead = 0;
@@ -73561,9 +73566,16 @@ static int intl_locale_u_value(const char *locale, const char *key,
         }
     }
     p += strlen(pat);
-    while (p[n] && p[n] != '-' && n < outsize - 1) {
-        out[n] = p[n];
-        n++;
+    for (;;) {
+        int seg = 0;
+        while (p[seg] && p[seg] != '-') seg++;
+        if (seg < 3) break;
+        if (n > 0 && n < outsize - 1) out[n++] = '-';
+        { int i; for (i = 0; i < seg && n < outsize - 1; i++) out[n++] = p[i]; }
+        p += seg;
+        if (*p != '-') break;
+        p++;
+        { int nseg = 0; while (p[nseg] && p[nseg] != '-') nseg++; if (nseg < 3) break; }
     }
     out[n] = '\0';
     return n > 0;
@@ -75529,59 +75541,48 @@ typedef struct IntlCollKey {
     int ncase;
 } IntlCollKey;
 
-static void intl_coll_key(const char *s, int numeric, int ignore_punct,
+static void intl_coll_key(MBJSContext *ctx, const char *s, int numeric, int ignore_punct,
                           int phonebook, IntlCollKey *k)
 {
-    const char *p = s;
+    uint32_t *src = NULL, *dst = NULL; int nsrc = 0, ndst = 0, i; const char *p = s;
     k->nprim = k->nacc = k->ncase = 0;
-    while (*p) {
-        int cp, n = intl_utf8_decode(p, &cp);
+    { int cap = 64; src = mbjs_malloc_rt(ctx->rt, sizeof(uint32_t) * cap); if (!src) return;
+      while (*p) { int cp, n = intl_utf8_decode(p, &cp);
+        if (nsrc >= cap) { cap *= 2; src = mbjs_realloc_rt(ctx->rt, src, sizeof(uint32_t) * cap); if (!src) return; }
+        src[nsrc++] = (uint32_t)cp; p += n; } }
+    ndst = unicode_normalize(&dst, src, nsrc, UNICODE_NFD, ctx->rt, (DynBufReallocFunc *)mbjs_realloc_rt);
+    mbjs_free_rt(ctx->rt, src);
+    if (ndst < 0 || !dst) { if (dst) mbjs_free_rt(ctx->rt, dst); return; }
+    for (i = 0; i < ndst; i++) {
+        int cp = (int)dst[i];
         if (numeric && cp >= '0' && cp <= '9') {
-            /* encode digit run as length-prefixed value */
-            const char *q = p;
-            int len = 0, i;
-            while (*q == '0')
-                q++;
-            while (q[len] >= '0' && q[len] <= '9')
-                len++;
-            if (k->nprim < 500)
-                k->prim[k->nprim++] = 0x10000 + len;
-            for (i = 0; i < len && k->nprim < 510; i++)
-                k->prim[k->nprim++] = q[i];
-            p = q + len;
-            continue;
+            int j = i, len = 0, t;
+            while (j < ndst && dst[j] == '0') j++;
+            while (j + len < ndst && dst[j + len] >= '0' && dst[j + len] <= '9') len++;
+            if (k->nprim < 500) k->prim[k->nprim++] = 0x10000 + len;
+            for (t = 0; t < len && k->nprim < 510; t++) k->prim[k->nprim++] = (int)dst[j + t];
+            i = j + len - 1; continue;
         }
         if (cp >= 0x300 && cp <= 0x36F) {
-            int acc = cp == 0x300 ? 2 : cp == 0x301 ? 4 : cp == 0x302 ? 8
-                : cp == 0x303 ? 16 : cp == 0x308 ? 1 : cp == 0x327 ? 128
-                : cp == 0x30A ? 32 : cp == 0x304 ? 64
-                : cp == 0x323 ? 256 : 512;
-            if (k->nacc > 0)
-                k->accent[k->nacc - 1] |= acc;
-            p += n;
+            int acc = cp == 0x300 ? 2 : cp == 0x301 ? 4 : cp == 0x302 ? 8 : cp == 0x303 ? 16 : cp == 0x308 ? 1 : cp == 0x327 ? 128 : cp == 0x30A ? 32 : cp == 0x304 ? 64 : cp == 0x323 ? 256 : 512;
+            if (k->nacc > 0) k->accent[k->nacc - 1] |= acc;
             continue;
         }
-        if (ignore_punct &&
-            (cp == ' ' || cp == '-' || cp == '\'' || cp == '.' ||
-             cp == ',' || cp == '!' || cp == '?' || cp == ';' ||
-             cp == ':' || cp == '(' || cp == ')' || cp == '[' ||
-             cp == ']' || cp == '"' || cp == '/' || cp == '*' || cp == '_' ||
-             cp == 0x2019)) {
-            p += n;
-            continue;
+        if (ignore_punct && (cp == ' ' || cp == '-' || cp == '\'' || cp == '.' || cp == ',' || cp == '!' || cp == '?' || cp == ';' || cp == ':' || cp == '(' || cp == ')' || cp == '[' || cp == ']' || cp == '"' || cp == '/' || cp == '*' || cp == '_' || cp == 0x2019)) continue;
+        if (phonebook && (cp == 'a' || cp == 'A' || cp == 'o' || cp == 'O' || cp == 'u' || cp == 'U') && i + 1 < ndst && dst[i + 1] == 0x308) {
+            int base = (cp >= 'A' && cp <= 'Z') ? cp - 'A' + 'a' : cp;
+            if (k->nprim < 509) { k->prim[k->nprim++] = base; k->prim[k->nprim++] = 'e'; }
+            if (k->nacc < 510) k->accent[k->nacc++] = 1;
+            if (k->ncase < 510) k->kase[k->ncase++] = (cp >= 'A' && cp <= 'Z');
+            i++; continue;
         }
-        {
-            int prim[2], accent, upper, np, i;
-            np = intl_decompose(cp, prim, &accent, &upper, phonebook);
-            for (i = 0; i < np && k->nprim < 510; i++)
-                k->prim[k->nprim++] = prim[i];
-            if (k->nacc < 510)
-                k->accent[k->nacc++] = accent;
-            if (k->ncase < 510)
-                k->kase[k->ncase++] = upper;
-        }
-        p += n;
+        { int prim[2], accent, upper, np, t;
+          np = intl_decompose(cp, prim, &accent, &upper, phonebook);
+          for (t = 0; t < np && k->nprim < 510; t++) k->prim[k->nprim++] = prim[t];
+          if (k->nacc < 510) k->accent[k->nacc++] = accent;
+          if (k->ncase < 510) k->kase[k->ncase++] = upper; }
     }
+    mbjs_free_rt(ctx->rt, dst);
 }
 
 static int intl_coll_cmp_arr(const int *a, int na, const int *b, int nb)
@@ -75965,8 +75966,8 @@ static MBJSValue intl_collator_compare_impl(MBJSContext *ctx,
     sy = (char *)MBJS_ToCString(ctx, y);
     if (!sx || !sy)
         goto done;
-    intl_coll_key(sx, numeric, ignore_punct, phonebook, &kx);
-    intl_coll_key(sy, numeric, ignore_punct, phonebook, &ky);
+    intl_coll_key(ctx, sx, numeric, ignore_punct, phonebook, &kx);
+    intl_coll_key(ctx, sy, numeric, ignore_punct, phonebook, &ky);
     r = intl_coll_cmp_arr(kx.prim, kx.nprim, ky.prim, ky.nprim);
     if (r == 0 && (sensLevel == 1 || sensLevel == 3))
         r = intl_coll_cmp_arr(kx.accent, kx.nacc, ky.accent, ky.nacc);
@@ -76341,6 +76342,43 @@ static const IntlRtfAutoEntry intl_rtf_auto_table[] = {
     { 2, 2, 3, 0, "dziś" },
     { 2, 2, 3, 1, "jutro" },
     { 2, 2, 3, 2, "pojutrze" },
+    { 0, -1, 0, 0, "now" }, { 0, -1, 1, 0, "this minute" }, { 0, -1, 2, 0, "this hour" },
+    { 0, 0, 4, -1, "last week" }, { 0, 0, 4, 0, "this week" }, { 0, 0, 4, 1, "next week" },
+    { 0, 0, 5, -1, "last month" }, { 0, 0, 5, 0, "this month" }, { 0, 0, 5, 1, "next month" },
+    { 0, 0, 6, -1, "last quarter" }, { 0, 0, 6, 0, "this quarter" }, { 0, 0, 6, 1, "next quarter" },
+    { 0, 0, 7, -1, "last year" }, { 0, 0, 7, 0, "this year" }, { 0, 0, 7, 1, "next year" },
+    { 0, 1, 4, -1, "last wk." }, { 0, 1, 4, 0, "this wk." }, { 0, 1, 4, 1, "next wk." },
+    { 0, 1, 5, -1, "last mo." }, { 0, 1, 5, 0, "this mo." }, { 0, 1, 5, 1, "next mo." },
+    { 0, 1, 6, -1, "last qtr." }, { 0, 1, 6, 0, "this qtr." }, { 0, 1, 6, 1, "next qtr." },
+    { 0, 1, 7, -1, "last yr." }, { 0, 1, 7, 0, "this yr." }, { 0, 1, 7, 1, "next yr." },
+    { 0, 2, 4, -1, "last wk." }, { 0, 2, 4, 0, "this wk." }, { 0, 2, 4, 1, "next wk." },
+    { 0, 2, 5, -1, "last mo." }, { 0, 2, 5, 0, "this mo." }, { 0, 2, 5, 1, "next mo." },
+    { 0, 2, 6, -1, "last qtr." }, { 0, 2, 6, 0, "this qtr." }, { 0, 2, 6, 1, "next qtr." },
+    { 0, 2, 7, -1, "last yr." }, { 0, 2, 7, 0, "this yr." }, { 0, 2, 7, 1, "next yr." },
+    { 1, -1, 0, 0, "sekarang" },
+    { 1, 0, 1, 0, "menit ini" }, { 1, 1, 1, 0, "mnt ini" }, { 1, 2, 1, 0, "mnt ini" },
+    { 1, -1, 2, 0, "jam ini" },
+    { 1, 0, 4, 0, "minggu ini" }, { 1, 0, 4, 1, "minggu depan" },
+    { 1, 1, 4, 0, "mgg ini" }, { 1, 1, 4, 1, "mgg depan" },
+    { 1, 2, 4, 0, "mgg ini" }, { 1, 2, 4, 1, "mgg depan" },
+    { 1, 0, 5, 0, "bulan ini" }, { 1, 0, 5, 1, "bulan depan" },
+    { 1, 1, 5, 0, "bln ini" }, { 1, 1, 5, 1, "bln berikutnya" },
+    { 1, 2, 5, 0, "bln ini" }, { 1, 2, 5, 1, "bln berikutnya" },
+    { 1, 0, 6, 0, "kuartal ini" }, { 1, 0, 6, 1, "kuartal berikutnya" },
+    { 1, 1, 6, 0, "krtl ini" }, { 1, 1, 6, 1, "krtl berikutnya" },
+    { 1, 2, 6, 0, "krtl ini" }, { 1, 2, 6, 1, "krtl berikutnya" },
+    { 1, 0, 7, 0, "tahun ini" }, { 1, 0, 7, 1, "tahun depan" },
+    { 1, 1, 7, 0, "thn ini" }, { 1, 1, 7, 1, "thn depan" },
+    { 1, 2, 7, 0, "thn ini" }, { 1, 2, 7, 1, "thn depan" },
+    { 2, -1, 0, 0, "teraz" }, { 2, -1, 1, 0, "ta minuta" }, { 2, -1, 2, 0, "ta godzina" },
+    { 2, 0, 4, -1, "w zeszłym tygodniu" }, { 2, 0, 4, 0, "w tym tygodniu" }, { 2, 0, 4, 1, "w przyszłym tygodniu" },
+    { 2, 1, 4, -1, "w zeszłym tyg." }, { 2, 1, 4, 0, "w tym tyg." }, { 2, 1, 4, 1, "w przyszłym tyg." },
+    { 2, 2, 4, -1, "w zeszłym tyg." }, { 2, 2, 4, 0, "w tym tyg." }, { 2, 2, 4, 1, "w przyszłym tyg." },
+    { 2, 0, 5, -1, "w zeszłym miesiącu" }, { 2, 0, 5, 0, "w tym miesiącu" }, { 2, 0, 5, 1, "w przyszłym miesiącu" },
+    { 2, 1, 5, -1, "w zeszłym mies." }, { 2, 1, 5, 0, "w tym mies." }, { 2, 1, 5, 1, "w przyszłym mies." },
+    { 2, 2, 5, -1, "w zeszłym mies." }, { 2, 2, 5, 0, "w tym mies." }, { 2, 2, 5, 1, "w przyszłym mies." },
+    { 2, -1, 6, -1, "w zeszłym kwartale" }, { 2, -1, 6, 0, "w tym kwartale" }, { 2, -1, 6, 1, "w przyszłym kwartale" },
+    { 2, -1, 7, -1, "w zeszłym roku" }, { 2, -1, 7, 0, "w tym roku" }, { 2, -1, 7, 1, "w przyszłym roku" },
 };
 
 static const char *const intl_rtf_unit_names[] = {
@@ -76446,6 +76484,8 @@ static int intl_add_rtf_part(MBJSContext *ctx, MBJSValue arr, int *idx,
                              const char *type, const char *val, int vlen,
                              const char *unit)
 {
+    if (vlen == 0 && !strcmp(type, "literal"))
+        return 0;
     MBJSValue obj = MBJS_NewObject(ctx);
     if (MBJS_IsException(obj))
         return -1;
@@ -77793,6 +77833,12 @@ static MBJSValue intl_df_format_parts(MBJSContext *ctx, MBJSValueConst this_val,
             int last = frag == total - 1;
             if (d->lang == 2 && last && total >= 3)
                 sep = " und ";
+            else if (!strncmp(d->locale, "es", 2) && last && (d->style == 0 || (d->style == 1 && total == 2))) sep = " y ";
+            else if (!strncmp(d->locale, "es", 2) && d->style == 2) sep = " ";
+            else if (!strncmp(d->locale, "fr", 2) && last && (d->style == 0 || (d->style == 1 && total == 2))) sep = " et ";
+            else if (!strncmp(d->locale, "fr", 2) && d->style == 2) sep = " ";
+            else if (!strncmp(d->locale, "pt", 2) && last && (d->style == 0 || (d->style == 1 && total == 2))) sep = " e ";
+            else if (!strncmp(d->locale, "pt", 2) && d->style == 2) sep = " ";
             if (intl_add_rtf_part(ctx, arr, &idx, "literal", sep,
                                  (int)strlen(sep), NULL))
                 goto fail;
@@ -77826,6 +77872,12 @@ static MBJSValue intl_df_format_parts(MBJSContext *ctx, MBJSValueConst this_val,
             int last = frag == total - 1;
             if (d->lang == 2 && last && total >= 3)
                 sep = " und ";
+            else if (!strncmp(d->locale, "es", 2) && last && (d->style == 0 || (d->style == 1 && total == 2))) sep = " y ";
+            else if (!strncmp(d->locale, "es", 2) && d->style == 2) sep = " ";
+            else if (!strncmp(d->locale, "fr", 2) && last && (d->style == 0 || (d->style == 1 && total == 2))) sep = " et ";
+            else if (!strncmp(d->locale, "fr", 2) && d->style == 2) sep = " ";
+            else if (!strncmp(d->locale, "pt", 2) && last && (d->style == 0 || (d->style == 1 && total == 2))) sep = " e ";
+            else if (!strncmp(d->locale, "pt", 2) && d->style == 2) sep = " ";
             if (intl_add_rtf_part(ctx, arr, &idx, "literal", sep,
                                  (int)strlen(sep), NULL))
                 goto fail;
@@ -78171,7 +78223,7 @@ static MBJSValue intl_durationformat_ctor(MBJSContext *ctx,
             d->unit_display[i] = !strcmp(ds, "always");
         } else {
             MBJS_FreeValue(ctx, dv);
-            d->unit_display[i] = def_display;
+            d->unit_display[i] = explicit_style ? 1 : def_display;
         }
         if (d->unit_style[i] >= 3)
             prev_numeric = 1;
@@ -80133,7 +80185,12 @@ static const char *const intl_dtf_zone_canon[] = {
     "US/Samoa",
     "Universal",
     "Zulu",
-
+    "Cuba", "Egypt", "Eire", "GB", "GB-Eire", "Hongkong", "Iceland",
+    "Iran", "Israel", "Jamaica", "Japan", "Kwajalein", "Libya", "Navajo",
+    "NZ", "NZ-CHAT", "Poland", "Portugal", "PRC", "ROC", "ROK",
+    "Singapore", "Turkey", "W-SU",
+    "Etc/UCT", "Etc/GMT0", "Etc/GMT+0", "Etc/GMT-0", "Greenwich",
+    "Universal", "UCT", "GMT0", "GMT+0", "GMT-0",
 };
 
 
@@ -80158,10 +80215,7 @@ static const IntlDtfZoneAlias intl_dtf_zone_aliases[] = {
     { "america/indianapolis", "America/Indiana/Indianapolis" },
     { "america/jujuy", "America/Argentina/Jujuy" },
     { "america/knox_in", "America/Indiana/Knox" },
-    { "america/kralendijk", "America/Curacao" },
     { "america/louisville", "America/Kentucky/Louisville" },
-    { "america/lower_princes", "America/Curacao" },
-    { "america/marigot", "America/Port_of_Spain" },
     { "america/mendoza", "America/Argentina/Mendoza" },
     { "america/montreal", "America/Toronto" },
     { "america/nipigon", "America/Toronto" },
@@ -80171,12 +80225,10 @@ static const IntlDtfZoneAlias intl_dtf_zone_aliases[] = {
     { "america/rosario", "America/Argentina/Cordoba" },
     { "america/santa_isabel", "America/Tijuana" },
     { "america/shiprock", "America/Denver" },
-    { "america/st_barthelemy", "America/Port_of_Spain" },
     { "america/thunder_bay", "America/Toronto" },
     { "america/virgin", "America/St_Thomas" },
     { "america/yellowknife", "America/Edmonton" },
     { "antarctica/south_pole", "Antarctica/McMurdo" },
-    { "arctic/longyearbyen", "Europe/Oslo" },
     { "asia/ashkhabad", "Asia/Ashgabat" },
     { "asia/calcutta", "Asia/Kolkata" },
     { "asia/choibalsan", "Asia/Ulaanbaatar" },
@@ -80195,7 +80247,7 @@ static const IntlDtfZoneAlias intl_dtf_zone_aliases[] = {
     { "asia/ujung_pandang", "Asia/Makassar" },
     { "asia/ulan_bator", "Asia/Ulaanbaatar" },
     { "atlantic/faeroe", "Atlantic/Faroe" },
-    { "atlantic/jan_mayen", "Europe/Oslo" },
+    { "atlantic/jan_mayen", "Arctic/Longyearbyen" },
     { "australia/act", "Australia/Sydney" },
     { "australia/canberra", "Australia/Sydney" },
     { "australia/currie", "Australia/Hobart" },
@@ -80225,32 +80277,26 @@ static const IntlDtfZoneAlias intl_dtf_zone_aliases[] = {
     { "cuba", "America/Havana" },
     { "egypt", "Africa/Cairo" },
     { "eire", "Europe/Dublin" },
-    { "etc/gmt+0", "Etc/GMT" },
-    { "etc/gmt-0", "Etc/GMT" },
-    { "etc/gmt0", "Etc/GMT" },
-    { "etc/greenwich", "Etc/GMT" },
-    { "etc/uct", "Etc/UTC" },
-    { "etc/universal", "Etc/UTC" },
-    { "etc/zulu", "Etc/UTC" },
+    { "etc/gmt+0", "UTC" },
+    { "etc/gmt-0", "UTC" },
+    { "etc/gmt0", "UTC" },
+    { "etc/greenwich", "UTC" },
+    { "etc/uct", "UTC" },
+    { "etc/universal", "UTC" },
+    { "etc/zulu", "UTC" },
     { "europe/belfast", "Europe/London" },
-    { "europe/bratislava", "Europe/Prague" },
-    { "europe/busingen", "Europe/Zurich" },
     { "europe/kiev", "Europe/Kyiv" },
-    { "europe/mariehamn", "Europe/Helsinki" },
     { "europe/nicosia", "Asia/Nicosia" },
-    { "europe/podgorica", "Europe/Belgrade" },
-    { "europe/san_marino", "Europe/Rome" },
     { "europe/tiraspol", "Europe/Chisinau" },
     { "europe/uzhgorod", "Europe/Kyiv" },
-    { "europe/vatican", "Europe/Rome" },
     { "europe/zaporozhye", "Europe/Kyiv" },
     { "gb", "Europe/London" },
     { "gb-eire", "Europe/London" },
-    { "gmt", "GMT" },
-    { "gmt+0", "Etc/GMT" },
-    { "gmt-0", "Etc/GMT" },
-    { "gmt0", "Etc/GMT" },
-    { "greenwich", "Etc/GMT" },
+    { "gmt", "UTC" },
+    { "gmt+0", "UTC" },
+    { "gmt-0", "UTC" },
+    { "gmt0", "UTC" },
+    { "greenwich", "UTC" },
     { "hongkong", "Asia/Hong_Kong" },
     { "iceland", "Atlantic/Reykjavik" },
     { "iran", "Asia/Tehran" },
@@ -80278,8 +80324,8 @@ static const IntlDtfZoneAlias intl_dtf_zone_aliases[] = {
     { "rok", "Asia/Seoul" },
     { "singapore", "Asia/Singapore" },
     { "turkey", "Europe/Istanbul" },
-    { "uct", "Etc/UTC" },
-    { "universal", "Etc/UTC" },
+    { "uct", "UTC" },
+    { "universal", "UTC" },
     { "us/alaska", "America/Anchorage" },
     { "us/aleutian", "America/Adak" },
     { "us/arizona", "America/Phoenix" },
@@ -80294,7 +80340,7 @@ static const IntlDtfZoneAlias intl_dtf_zone_aliases[] = {
     { "us/samoa", "Pacific/Pago_Pago" },
     { "utc", "UTC" },
     { "w-su", "Europe/Moscow" },
-    { "zulu", "Etc/UTC" },
+    { "zulu", "UTC" },
 };
 
 static const char *intl_dtf_zone_canon_find(const char *lower)
@@ -80336,7 +80382,8 @@ static int intl_dtf_known_zone(const char *id)
 
 static void intl_dtf_canon_tz(const char *lower, char *buf, int bufsize)
 {
-    const char *canon = intl_dtf_zone_primary(lower);
+    const char *canon = intl_dtf_zone_canon_find(lower);
+    if (!canon) canon = intl_dtf_zone_primary(lower);
     if (canon) {
         snprintf(buf, bufsize, "%s", canon);
         return;
@@ -80702,8 +80749,10 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
                 }
             }
             if (tkind >= 1 && tkind <= 5 && tzns) {
-                /* plain Temporal types have no time zone name */
                 MBJS_FreeCString(ctx, tzns); tzns = NULL;
+            }
+            if ((tkind == 2 || tkind == 5) && eras) {
+                MBJS_FreeCString(ctx, eras); eras = NULL;
             }
             if (tkind == 6) {
                 MBJSValue ev = MBJS_GetPropertyStr(ctx, value,
@@ -81099,8 +81148,9 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
             if (frac >= 0 && show_sec && !sec_paren) {
                 char fb[8];
                 snprintf(fb, sizeof(fb), "%03d", msf);
-                if (intl_add_rtf_part(ctx, arr, &idx, "literal", ld->dec_sep,
-                                      (int)strlen(ld->dec_sep), NULL) ||
+                if (intl_add_rtf_part(ctx, arr, &idx, "literal",
+                                      (nus && (!strcmp(nus, "arab") || !strcmp(nus, "arabext"))) ? "\331\253" : ld->dec_sep,
+                                      (nus && (!strcmp(nus, "arab") || !strcmp(nus, "arabext"))) ? 2 : (int)strlen(ld->dec_sep), NULL) ||
                     intl_add_rtf_part(ctx, arr, &idx, "fractionalSecond", fb,
                                       frac, NULL))
                     goto fail;
@@ -81304,7 +81354,6 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
     const char *hc;
     const IntlDtfLocale *ld;
 
-    (void)new_target;
     intl_dtf_host_zone(tz_default, sizeof(tz_default));
     tz_resolved = tz_default;
     if (MBJS_IsNull(options)) {
@@ -81334,8 +81383,8 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
         goto fail;
     if (!MBJS_IsUndefined(calv)) {
         const char *cs = MBJS_ToCString(ctx, calv);
-        if (!cs)
-            goto fail;
+        int ci;
+        if (!cs) goto fail;
         if (!intl_is_unicode_type(cs)) {
             MBJS_FreeCString(ctx, cs);
             MBJS_ThrowRangeError(ctx, "Intl.DateTimeFormat: invalid calendar");
@@ -81343,6 +81392,15 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
         }
         snprintf(cal_opt, sizeof cal_opt, "%s", cs);
         MBJS_FreeCString(ctx, cs);
+        for (ci = 0; cal_opt[ci]; ci++) {
+            if ((unsigned char)cal_opt[ci] >= 0x80) {
+                MBJS_ThrowRangeError(ctx, "Intl.DateTimeFormat: invalid calendar");
+                goto fail;
+            }
+            cal_opt[ci] = (char)intl_lower_c((unsigned char)cal_opt[ci]);
+        }
+        if (!strcmp(cal_opt, "islamicc")) snprintf(cal_opt, sizeof cal_opt, "islamic-civil");
+        else if (!strcmp(cal_opt, "ethiopic-amete-alem")) snprintf(cal_opt, sizeof cal_opt, "ethioaa");
     }
     nuv = intl_read_str_value_opt(ctx, options, "numberingSystem");
     if (MBJS_IsException(nuv))
@@ -81503,14 +81561,20 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
     } else if (h12_opt == 0) {
         hc = (hc && !strcmp(hc, "h24")) ? "h24" : "h23";
     } else if (!hc) {
-        int ext = -1;
+        int ext = -1; char langbuf[16]; int li = 0;
         char *ls = (char *)MBJS_ToCString(ctx, locale);
+        langbuf[0] = '\0';
         if (ls) {
             ext = intl_dtf_hc_ext(ls);
-            MBJS_FreeCString(ctx, ls);
+            while (ls[li] && ls[li] != '-' && li < 15) { langbuf[li] = (char)intl_lower_c((unsigned char)ls[li]); li++; }
+            langbuf[li] = '\0'; MBJS_FreeCString(ctx, ls);
         }
-        hc = ext >= 0 ? intl_dtf_hour_cycles[ext]
-                      : (ld->h12_default ? "h12" : "h23");
+        if (ext >= 0) hc = intl_dtf_hour_cycles[ext];
+        else {
+            static const char *const h12_langs = "en ko ar hi ms el ur bn ta te mr gu pa kn ml km am sq";
+            hc = (li && intl_token_contains(h12_langs, langbuf)) ? "h12" : "h23";
+            if (!li) hc = ld->h12_default ? "h12" : "h23";
+        }
     }
     h12 = h12_opt >= 0 ? h12_opt
         : (!strcmp(hc, "h11") || !strcmp(hc, "h12"));
@@ -81533,6 +81597,8 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
         MBJS_FreeCString(ctx, ls);
         have_ca = intl_locale_u_value(locale_buf, "ca", ext_ca,
                                       sizeof ext_ca);
+        if (have_ca && !strcmp(ext_ca, "islamicc")) snprintf(ext_ca, sizeof ext_ca, "islamic-civil");
+        else if (have_ca && !strcmp(ext_ca, "ethiopic-amete-alem")) snprintf(ext_ca, sizeof ext_ca, "ethioaa");
         have_nu = intl_locale_u_value(locale_buf, "nu", ext_nu,
                                       sizeof ext_nu) &&
             intl_is_supported_nu(ext_nu);
@@ -81547,8 +81613,9 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
                 for (i = 0; i < (int)countof(calendars); i++)
                     if (!strcmp(want, calendars[i]))
                         cal_supported = 1;
-                if (cal_supported)
-                    snprintf(cal_opt, sizeof cal_opt, "%s", want);
+                if (cal_supported) {
+                    if (want != cal_opt) snprintf(cal_opt, sizeof cal_opt, "%s", want);
+                }
                 else if (have_ca && cal_opt[0] &&
                          strcmp(ext_ca, cal_opt)) {
                     /* unsupported option: extension still applies */
@@ -81563,6 +81630,9 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
                 } else
                     cal_opt[0] = '\0';
             }
+            if (!cal_opt[0] && locale_buf[0] == 't' && locale_buf[1] == 'h' &&
+                (locale_buf[2] == '\0' || locale_buf[2] == '-'))
+                snprintf(cal_opt, sizeof cal_opt, "buddhist");
         }
         intl_locale_strip_u(locale_buf);
         {
@@ -81653,6 +81723,11 @@ static MBJSValue intl_datetimeformat_ctor(MBJSContext *ctx,
         MBJS_DefinePropertyValueStr(ctx, obj, "_tzExplicit",
             MBJS_NewBool(ctx, !use_local),
             MBJS_PROP_WRITABLE | MBJS_PROP_CONFIGURABLE) < 0) {
+        MBJS_FreeValue(ctx, obj);
+        goto fail;
+    }
+    if (!MBJS_IsUndefined(new_target) && MBJS_IsObject(new_target) &&
+        intl_apply_newtarget_proto(ctx, obj, new_target, intl_datetimeformat_class_id) < 0) {
         MBJS_FreeValue(ctx, obj);
         goto fail;
     }
@@ -81865,6 +81940,25 @@ static int intl_arr_part_type_is(MBJSContext *ctx, MBJSValueConst arr, int i,
     return r;
 }
 
+static int intl_arr_part_value_is_numeric(MBJSContext *ctx, MBJSValueConst arr, int i)
+{
+    MBJSValue p = MBJS_GetPropertyUint32(ctx, arr, i); MBJSValue vv; char *vs; int r = 0;
+    if (MBJS_IsException(p)) return 0;
+    vv = MBJS_GetPropertyStr(ctx, p, "value"); MBJS_FreeValue(ctx, p);
+    if (MBJS_IsException(vv)) return 0;
+    vs = (char *)MBJS_ToCString(ctx, vv); MBJS_FreeValue(ctx, vv);
+    if (vs) {
+        const char *q = vs; if (*q == '-' || *q == '+') q++;
+        r = *q >= '0' && *q <= '9';
+        if ((unsigned char)vs[0] >= 0x80) r = 1;
+        MBJS_FreeCString(ctx, vs);
+    }
+    return r;
+}
+static int intl_arr_has_type(MBJSContext *ctx, MBJSValueConst arr, int n, const char *type)
+{
+    int i; for (i = 0; i < n; i++) if (intl_arr_part_type_is(ctx, arr, i, type)) return i; return -1;
+}
 static MBJSValue intl_dtf_range_parts(MBJSContext *ctx, MBJSValueConst this_val,
                                      MBJSValueConst a, MBJSValueConst b)
 {
@@ -81877,11 +81971,11 @@ static MBJSValue intl_dtf_range_parts(MBJSContext *ctx, MBJSValueConst this_val,
         double ams, bms;
         int ka = intl_temporal_kind(ctx, a);
         int kb = intl_temporal_kind(ctx, b);
+        if (intl_dtf_time_ms(ctx, a, &ams) || intl_dtf_time_ms(ctx, b, &bms))
+            return MBJS_EXCEPTION;
         if ((ka || kb) && ka != kb)
             return MBJS_ThrowTypeError(ctx,
                 "Intl.DateTimeFormat formatRange arguments must be the same Temporal type");
-        if (intl_dtf_time_ms(ctx, a, &ams) || intl_dtf_time_ms(ctx, b, &bms))
-            return MBJS_EXCEPTION;
         if (ams != ams || bms != bms)
             return MBJS_ThrowRangeError(ctx, "Invalid time value");
     }
@@ -81907,30 +82001,45 @@ static MBJSValue intl_dtf_range_parts(MBJSContext *ctx, MBJSValueConst this_val,
 
         for (i = 0; all_eq && i < na; i++)
             all_eq = intl_arr_keys_eq(ctx, pa, i, pb, i);
-        if (all_eq) {
-            pre = na;
-            suf = 0;
-        } else if (ta >= 0 && tb >= 0) {
+        if (all_eq) { pre = na; suf = 0; }
+        else if (ta >= 0 && tb >= 0) {
             int same_date = (ta == tb);
-            for (i = 0; same_date && i < ta; i++)
-                same_date = intl_arr_keys_eq(ctx, pa, i, pb, i);
+            for (i = 0; same_date && i < ta; i++) same_date = intl_arr_keys_eq(ctx, pa, i, pb, i);
             pre = same_date ? ta : 0;
-            if (!(pre == na && pre == nb) &&
-                intl_arr_keys_eq(ctx, pa, na - 1, pb, nb - 1) &&
+            if (!(pre == na && pre == nb) && intl_arr_keys_eq(ctx, pa, na - 1, pb, nb - 1) &&
                 intl_arr_part_type_is(ctx, pa, na - 1, "dayPeriod")) {
                 suf = 1;
-                if (na - 2 >= pre && nb - 2 >= pre &&
-                    intl_arr_keys_eq(ctx, pa, na - 2, pb, nb - 2) &&
-                    intl_arr_part_type_is(ctx, pa, na - 2, "literal"))
-                    suf = 2;
+                if (na - 2 >= pre && nb - 2 >= pre && intl_arr_keys_eq(ctx, pa, na - 2, pb, nb - 2) &&
+                    intl_arr_part_type_is(ctx, pa, na - 2, "literal")) suf = 2;
+            }
+            if (!same_date && ta > 0) {
+                int mi = intl_arr_has_type(ctx, pa, na, "month");
+                int textual = mi >= 0 && !intl_arr_part_value_is_numeric(ctx, pa, mi);
+                char *loc = intl_dtf_opt_str(ctx, this_val, "_locale");
+                int is_de = loc && loc[0] == 'd' && loc[1] == 'e';
+                if (loc) MBJS_FreeCString(ctx, loc);
+                if (textual || is_de) {
+                    while (suf < na - pre && suf < nb - pre && intl_arr_keys_eq(ctx, pa, na - 1 - suf, pb, nb - 1 - suf) &&
+                           !intl_dtf_part_is_time(ctx, pa, na - 1 - suf)) suf++;
+                    while (suf > 0 && intl_dtf_part_is_time(ctx, pa, na - suf) &&
+                           !intl_arr_part_type_is(ctx, pa, na - suf, "dayPeriod")) suf--;
+                }
             }
         } else {
-            while (pre < na && pre < nb &&
-                   intl_arr_keys_eq(ctx, pa, pre, pb, pre))
-                pre++;
-            while (suf < na - pre && suf < nb - pre &&
-                   intl_arr_keys_eq(ctx, pa, na - 1 - suf, pb, nb - 1 - suf))
-                suf++;
+            int mi = intl_arr_has_type(ctx, pa, na, "month");
+            int textual = mi >= 0 && !intl_arr_part_value_is_numeric(ctx, pa, mi);
+            char *loc = intl_dtf_opt_str(ctx, this_val, "_locale");
+            int is_de = loc && loc[0] == 'd' && loc[1] == 'e';
+            if (loc) MBJS_FreeCString(ctx, loc);
+            {
+                int yi = intl_arr_has_type(ctx, pa, na, "year");
+                int yj = intl_arr_has_type(ctx, pb, nb, "year");
+                if (yi >= 0 && yj >= 0 && !intl_arr_keys_eq(ctx, pa, yi, pb, yj)) textual = 0, is_de = 0;
+            }
+            if (textual || is_de) {
+                while (pre < na && pre < nb && intl_arr_keys_eq(ctx, pa, pre, pb, pre)) pre++;
+                while (suf < na - pre && suf < nb - pre && intl_arr_keys_eq(ctx, pa, na - 1 - suf, pb, nb - 1 - suf)) suf++;
+            } else { pre = 0; suf = 0; }
         }
     }
     for (i = 0; i < pre; i++)
@@ -86110,6 +86219,19 @@ static int temporal_tz_parse_cstr(MBJSContext *ctx, const char *str,
         const IntlDtfZone *z;
         intl_dtf_lower(str, lower, sizeof(lower));
         z = intl_dtf_zone_find(lower);
+        if (!z && !strncmp(lower, "etc/gmt", 7) && (lower[7] == '+' || lower[7] == '-') && intl_dtf_known_zone(str)) {
+            int v = atoi(lower + 8);
+            out->std_off = out->dst_off = (lower[7] == '+' ? -1 : 1) * v * 3600;
+            out->rule = 0; intl_dtf_canon_tz(lower, out->id, sizeof(out->id)); return 0;
+        }
+        if (!z && intl_dtf_known_zone(str)) {
+            const char *prim = intl_dtf_zone_primary(lower); char pl[128];
+            if (prim) { intl_dtf_lower(prim, pl, sizeof(pl)); z = intl_dtf_zone_find(pl); }
+            if (!z) {
+                out->std_off = out->dst_off = 0; out->rule = 0;
+                intl_dtf_canon_tz(lower, out->id, sizeof(out->id)); return 0;
+            }
+        }
         if (!z) {
             MBJS_ThrowRangeError(ctx, "unsupported time zone: %s", str);
             return -1;
@@ -95205,9 +95327,20 @@ static int temporal_locale_force_tz(MBJSContext *ctx, MBJSValue fmt,
     } else {
         intl_dtf_lower(tz->id, lower, sizeof(lower));
         z = intl_dtf_zone_find(lower);
+        if (!z && !strncmp(lower, "etc/gmt", 7) && (lower[7] == '+' || lower[7] == '-')) {
+            int v = atoi(lower + 8); int fo = (lower[7] == '+' ? -1 : 1) * v * 3600;
+            if (temporal_locale_set_prop(ctx, fmt, "_zone", MBJS_NewInt32(ctx, -1)) < 0 ||
+                temporal_locale_set_prop(ctx, fmt, "_fixed", MBJS_NewInt32(ctx, fo)) < 0 ||
+                temporal_locale_set_prop(ctx, fmt, "_local", MBJS_NewBool(ctx, 0)) < 0) return -1;
+            if (temporal_locale_set_prop(ctx, fmt, "_tz", MBJS_NewString(ctx, tz->id)) < 0) return -1;
+            return 0;
+        }
         if (!z) {
-            MBJS_ThrowRangeError(ctx, "unsupported time zone: %s", tz->id);
-            return -1;
+            if (temporal_locale_set_prop(ctx, fmt, "_zone", MBJS_NewInt32(ctx, -1)) < 0 ||
+                temporal_locale_set_prop(ctx, fmt, "_fixed", MBJS_NewInt32(ctx, 0)) < 0 ||
+                temporal_locale_set_prop(ctx, fmt, "_local", MBJS_NewBool(ctx, 0)) < 0) return -1;
+            if (temporal_locale_set_prop(ctx, fmt, "_tz", MBJS_NewString(ctx, tz->id)) < 0) return -1;
+            return 0;
         }
         if (temporal_locale_set_prop(ctx, fmt, "_zone",
                                     MBJS_NewInt32(ctx, (int)(z - intl_dtf_zones))) < 0 ||

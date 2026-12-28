@@ -78,7 +78,7 @@
     /* ---- tables: chinese/dangi 1800-2200, umalqura 1300-1600 ----
        lunisolar entry: cnyOffsetFromIsoJan1,leapMonthCodeNum,monthLenMask
        (bit i set = ordinal month i+1 has 30 days, else 29) */
-    var CHINESE_TABLE = '24,5,2733;43,0,2774;33,0,1492;22,2,3497;41,0,3749;30,7,3722;48,0,1675;37,0,1319;26,5,2391;44,0,2395;34,0,2778;24,3,5844;43,0,1876;31,11,5957;50,0,2885;39,0,2699;28,6,5419;46,0,1197;35,0,2413;25,4,2922;44,0,2986;33,0,2964;22,3,6981;41,0,3397;30,7,6805;48,0,2709;37,0,1325;26,6,2733;45,0,2741;34,0,3498;24,4,7588;43,0,3746;32,9,7498;50,0,3402;39,0,2710;28,6,5430;47,0,1370;35,0,2773;25,4,5834;44,0,1874;33,0,3749;22,3,5450;40,0,1355;29,7,2711;48,0,2731;37,0,1370;26,5,2901;45,0,2985;35,0,1874;23,4,6821;42,0,2853;31,8,6731;50,0,2381;38,0,2733;28,7,5482;47,0,1460;36,0,2985;25,5,7506;44,0,3474;33,0,3365;22,3,6733;40,0,2390;29,8,4789;48,0,2774;38,0,1748;26,5,3497;45,0,3785;35,0,3730;24,4,3366;41,0,1319;30,10,2647;49,0,2395;39,0,2906;28,6,5844;47,0,1876;36,0,1865;25,5,5779;43,0,2707;32,0,1323;21,3,2651;40,0,2413;29,7,2922;48,0,3498;38,0,2980;27,5,6985;45,0,3401;34,0,2709;23,4,5419;42,0,1325;30,12,2733;49,0,2741;39,0,3498;29,6,7588;47,0,3748;36,0,3402;25,5,6805;44,0,2710;32,0,1334;21,3,2741;40,0,2773;30,8,5842;49,0,1874;38,0,3749;28,5,5706;46,0,1611;34,0,2715;24,4,5462;43,0,1386;32,0,2905;21,2,5970;40,0,1874;29,6,6949;48,0,2853;36,0,2635;25,5,5291;44,0,685;33,0,1387;22,3,2921;41,0,3497;31,7,7570;50,0,3730;38,0,3365;27,6,6733;46,0,2646;35,0,694;23,4,5557;43,0,1748;32,0,3753;22,2,7826;40,0,3730;29,6,3366;47,0,1323;36,0,2647;25,5,4790;44,0,2906;34,0,1748;23,3,3785;41,0,1865;30,7,5779;49,0,2707;38,0,1323;26,6,2651;45,0,2733;35,0,1386;24,4,6997;43,0,2980;32,0,2889;21,2,6803;40,0,2709;28,7,5421;47,0,1334;36,0,2733;26,5,5546;44,0,3506;34,0,3492;23,3,7497;42,0,3402;30,8,2709;48,0,2711;38,0,1366;27,6,2741;45,0,2773;35,0,1746;24,4,3749;43,0,3749;32,0,1610;20,3,3223;39,0,2715;29,7,5466;47,0,1386;36,0,2921;26,5,5970;45,0,2898;33,0,2853;22,4,5707;41,0,2635;30,8,5291;48,0,685;37,0,1389;27,6,2921;46,0,3497;35,0,3474;24,4,7461;43,0,3365;32,10,6733;50,0,2646;39,0,694;28,7,1461;47,0,1749;36,0,3753;26,5,7826;45,0,3730;34,0,3366;22,3,2646;40,0,2647;30,8,5334;49,0,858;37,0,1749;27,5,3785;46,0,1865;35,0,1683;23,4,5419;42,0,1323;31,0,2651;21,2,5466;39,0,1386;28,7,6997;48,0,2980;37,0,2889;25,5,6803;44,0,2709;33,0,1325;22,4,2669;40,0,2741;30,9,5546;49,0,1490;38,0,3493;27,6,7498;46,0,3658;35,0,3221;24,4,5422;42,0,1366;31,0,2741;21,2,5554;40,0,1746;28,6,3749;47,0,3877;37,0,1610;25,5,3223;43,0,1195;32,0,1371;22,3,2774;41,0,2921;30,11,5970;49,0,2898;38,0,2853;27,6,6731;45,0,2635;34,0,1195;23,5,1371;42,0,1453;31,0,2922;21,2,6994;40,0,3474;29,7,7461;47,0,3365;36,0,2645;25,5,5293;44,0,1206;32,0,1461;22,3,3498;41,0,3785;31,8,7826;49,0,3730;38,0,3366;27,6,2646;45,0,2647;34,0,1238;23,4,1749;42,0,1877;32,0,1865;20,3,3731;39,0,1683;28,7,5419;47,0,1323;35,0,2651;25,5,5466;44,0,1386;33,0,2917;22,4,5962;41,0,2889;30,8,6805;49,0,2709;37,0,1325;26,6,2733;45,0,2741;35,0,1450;23,4,2981;42,0,3493;32,0,3402;21,3,7317;39,0,3222;28,7,6478;47,0,1366;36,0,2741;25,5,5554;44,0,1746;33,0,3749;23,4,3658;40,0,1675;29,8,3223;48,0,1195;37,0,1371;26,6,2774;45,0,2922;35,0,1874;24,4,5925;42,0,2885;31,0,2699;20,2,5275;39,0,1195;28,7,2411;47,0,1453;37,0,2986;27,5,6994;45,0,3474;34,0,3365;23,4,6731;42,0,2645;30,9,5293;49,0,1206;38,0,1717;28,6,3498;46,0,3785;36,0,3730;25,4,7461;44,0,3370;32,0,2646;21,3,5302;40,0,1370;29,7,2773;47,0,1877;37,0,1866;26,5,3731;45,0,1685;33,0,1323;22,4,2647;41,0,2715;31,11,5466;49,0,1386;38,0,2917;28,6,5962;47,0,2890;35,0,2837;24,5,5419;43,0,1357;32,0,2733;21,2,5482;40,0,1450;29,7,2981;48,0,3493;37,0,3402;26,5,7445;45,0,3350;34,0,2382;22,4,2733;41,0,2774;31,0,1460;20,1,3493;38,0,3749;28,6,3722;46,0,1675;35,0,3351;24,5,2390;42,0,2395;32,0,2778;22,3,5844;40,0,1876;29,7,5957;48,0,2885;37,0,2699;25,6,5419;44,0,1197;33,0,2411;23,4,2922;41,0,2986;31,10,6996;50,0,3490;39,0,3397;27,6,6805;46,0,2709;35,0,1325;24,4,2477;42,0,1717;32,0,3498;22,3,7588;41,0,3746;29,7,7494;48,0,3402;37,0,2710;26,6,5430;44,0,1370;33,0,2773;23,4,5834;42,0,1874;30,0,3749;20,2,3402;38,0,1355;27,6,2711;45,0,2731;35,0,1370;24,5,2773;43,0,2921;32,0,1874;21,3,6821;40,0,2853;29,7,6731;47,0,2381;36,0,2733;26,5,5482;45,0,1460';
+    var CHINESE_TABLE = '24,5,2733;43,0,2774;33,0,1492;22,2,3497;41,0,3749;30,7,3722;48,0,1675;37,0,1319;26,5,2391;44,0,2395;34,0,2778;24,3,5844;43,0,1876;31,11,5957;50,0,2885;39,0,2699;28,6,5419;46,0,1197;35,0,2413;25,4,2922;44,0,2986;33,0,2964;22,3,6981;41,0,3397;30,7,6805;48,0,2709;37,0,1325;26,6,2733;45,0,2741;34,0,3498;24,4,7588;43,0,3746;32,9,7498;50,0,3402;39,0,2710;28,6,5430;47,0,1370;35,0,2773;25,4,5834;44,0,1874;33,0,3749;22,3,5450;40,0,1355;29,7,2711;48,0,2731;37,0,1370;26,5,2901;45,0,2985;35,0,1874;23,4,6821;42,0,2853;31,8,6731;50,0,2381;38,0,2733;28,7,5482;47,0,1460;36,0,2985;25,5,7506;44,0,3474;33,0,3365;22,3,6733;40,0,2390;29,8,4789;48,0,2774;38,0,1748;26,5,3497;45,0,3785;35,0,3730;24,4,3366;41,0,1319;30,10,2647;49,0,2395;39,0,2906;28,6,5844;47,0,1876;36,0,1865;25,5,5779;43,0,2707;32,0,1323;21,3,2651;40,0,2413;29,7,2922;48,0,3498;38,0,2980;27,5,6985;45,0,3401;34,0,2709;23,4,5419;42,0,1325;30,12,2733;49,0,2741;39,0,3498;29,6,7588;47,0,3748;36,0,3402;25,5,6805;44,0,2710;32,0,1334;21,3,2741;40,0,2773;30,8,5842;49,0,1874;38,0,3749;28,5,5706;46,0,1611;34,0,2715;24,4,5462;43,0,1386;32,0,2905;21,2,5970;40,0,1874;29,6,6949;48,0,2853;36,0,2635;25,5,5291;44,0,685;33,0,1387;22,3,2921;41,0,3497;31,7,7570;50,0,3730;38,0,3365;27,6,6733;46,0,2646;35,0,694;23,4,5557;43,0,1748;32,0,3753;22,2,7826;40,0,3730;29,6,3366;47,0,1323;36,0,2647;25,5,4790;44,0,2906;34,0,1748;23,3,3785;41,0,1865;30,7,5779;49,0,2707;38,0,1323;26,6,2651;45,0,2733;35,0,1386;24,4,6997;43,0,2980;32,0,2889;21,2,6803;40,0,2709;28,7,5421;47,0,1334;36,0,2733;26,5,5546;44,0,3506;34,0,3492;23,3,7497;42,0,3402;30,8,2709;48,0,2711;38,0,1366;27,6,2741;45,0,2773;35,0,1746;24,4,3749;43,0,3749;32,0,1610;20,3,3223;39,0,2715;29,7,5466;47,0,1386;36,0,2921;26,5,5970;45,0,2898;33,0,2853;22,4,5707;41,0,2635;30,8,5291;48,0,685;37,0,1389;27,6,2921;46,0,3497;35,0,3474;24,4,7461;43,0,3365;32,10,6733;50,0,2646;39,0,694;28,6,5549;47,0,1749;36,0,3753;26,5,7826;45,0,3730;34,0,3366;22,3,2646;40,0,2647;30,8,5334;49,0,858;37,0,1749;27,5,3785;46,0,1865;35,0,1683;23,4,5419;42,0,1323;31,0,2651;21,2,5466;39,0,1386;28,7,6997;48,0,2980;37,0,2889;25,5,6803;44,0,2709;33,0,1325;22,4,2669;40,0,2741;30,9,5546;49,0,1490;38,0,3493;27,6,7498;46,0,3658;35,0,3221;24,4,5422;42,0,1366;31,0,2741;21,2,5554;40,0,1746;28,6,3749;47,0,1829;36,0,3658;25,5,3223;43,0,3243;33,0,347;22,3,2774;41,0,2921;30,11,5970;49,0,2898;38,0,2853;27,6,6731;45,0,2635;34,0,1195;23,5,1371;42,0,1453;31,0,2922;21,2,6994;40,0,3474;29,7,7461;47,0,3365;36,0,2645;25,5,5293;44,0,1206;32,0,1461;22,3,3498;41,0,3785;31,8,7826;49,0,3730;38,0,3366;27,6,2646;45,0,2647;34,0,1238;23,4,1749;42,0,1877;32,0,1865;20,3,3731;39,0,1683;28,7,5419;47,0,1323;35,0,2651;25,5,5466;44,0,1386;33,0,2917;22,4,5962;41,0,2889;30,8,6805;49,0,2709;37,0,1325;26,6,2733;45,0,2741;35,0,1450;23,4,2981;42,0,3493;32,0,3402;21,3,7317;39,0,3222;28,7,6478;47,0,1366;36,0,2741;25,5,5554;44,0,1746;33,0,3749;23,4,3658;40,0,1675;29,8,3223;48,0,1195;37,0,1371;26,6,2774;45,0,2922;35,0,1874;24,4,5925;42,0,2885;31,0,2699;20,2,5275;39,0,1195;28,7,2411;47,0,1453;37,0,2986;27,5,6994;45,0,3474;34,0,3365;23,4,6731;42,0,2645;30,9,5293;49,0,1206;38,0,1717;28,6,3498;46,0,3785;36,0,3730;25,4,7461;44,0,3370;32,0,2646;21,3,5302;40,0,1370;29,7,2773;47,0,1877;37,0,1866;26,5,3731;45,0,1685;33,0,1323;22,4,2647;41,0,2715;31,11,5466;49,0,1386;38,0,2917;28,6,5962;47,0,2890;35,0,2837;24,5,5419;43,0,1357;32,0,2733;21,2,5482;40,0,1450;29,7,2981;48,0,3493;37,0,3402;26,5,7445;45,0,3350;34,0,2382;22,4,2733;41,0,2774;31,0,1460;20,1,3493;38,0,3749;28,6,3722;46,0,1675;35,0,3351;24,5,2390;42,0,2395;32,0,2778;22,3,5844;40,0,1876;29,7,5957;48,0,2885;37,0,2699;25,6,5419;44,0,1197;33,0,2411;23,4,2922;41,0,2986;31,10,6996;50,0,3490;39,0,3397;27,6,6805;46,0,2709;35,0,1325;24,4,2477;42,0,1717;32,0,3498;22,3,7588;41,0,3746;29,7,7494;48,0,3402;37,0,2710;26,6,5430;44,0,1370;33,0,2773;23,4,5834;42,0,1874;30,0,3749;20,2,3402;38,0,1355;27,6,2711;45,0,2731;35,0,1370;24,5,2773;43,0,2921;32,0,1874;21,3,6821;40,0,2853;29,7,6731;47,0,2381;36,0,2733;26,5,5482;45,0,1460';
     var DANGI_TABLE = '24,5,2733;43,0,2774;33,0,1492;22,2,3497;41,0,3749;30,7,3722;48,0,1675;37,0,1319;26,5,2391;44,0,2395;34,0,2778;24,3,5844;43,0,1876;31,11,5957;50,0,2885;39,0,2699;28,6,5419;46,0,1197;35,0,2413;25,4,2922;44,0,2986;33,0,2964;22,3,6981;41,0,3397;30,7,6805;48,0,2709;37,0,1325;26,6,2733;45,0,2741;34,0,3498;24,4,7588;43,0,3746;32,9,7498;50,0,3402;39,0,2710;28,6,5430;47,0,1370;35,0,2773;25,4,5834;44,0,1874;33,0,3749;22,3,5450;40,0,1355;29,7,2711;48,0,2731;37,0,1370;26,5,2901;45,0,2985;35,0,1874;23,4,6821;42,0,2853;31,8,6731;50,0,2381;38,0,2733;28,7,5482;47,0,1460;36,0,2985;25,5,7506;44,0,3474;33,0,3365;22,3,6733;40,0,2390;29,8,4789;48,0,2774;38,0,1748;26,5,3497;45,0,3785;35,0,3730;24,4,3366;41,0,1319;30,10,2647;49,0,2395;39,0,2906;28,6,5844;47,0,1876;36,0,1865;25,5,5779;43,0,2707;32,0,1323;21,3,2651;40,0,2413;29,7,2922;48,0,3498;38,0,2980;27,5,6985;45,0,3401;34,0,2709;23,4,5419;42,0,1325;30,12,2733;49,0,2741;39,0,3498;29,6,7588;47,0,3748;36,0,3402;25,5,6805;44,0,2710;32,0,1366;21,3,2741;40,0,2773;30,8,5842;49,0,1874;38,0,3749;28,5,5706;46,0,1611;34,0,2715;24,4,5462;43,0,1386;32,0,2905;21,2,5970;40,0,1874;29,6,6949;48,0,2853;36,0,2635;25,5,4763;44,0,2733;34,0,1386;22,2,2921;41,0,2985;31,7,6994;50,0,3474;38,0,3365;27,5,6733;46,0,2390;35,0,693;23,4,5549;43,0,1748;32,0,3497;22,2,7570;40,0,3730;29,6,3366;47,0,1319;36,0,2647;25,5,4790;44,0,2778;34,0,1748;23,3,3753;41,0,1865;30,7,5779;49,0,2707;38,0,1323;26,6,2651;45,0,2413;35,0,2922;25,4,6996;43,0,2980;32,0,2889;21,2,6803;40,0,2709;28,7,5419;47,0,1325;36,0,2733;26,5,5482;44,0,3506;34,0,3492;23,3,7497;42,0,3402;30,8,6805;49,0,2710;38,0,1366;27,6,2741;45,0,2773;35,0,1746;24,4,3749;43,0,3749;32,0,3658;21,3,3222;39,0,2715;29,7,5462;47,0,1386;36,0,2905;26,5,5970;45,0,1874;33,0,1829;22,4,5707;41,0,2635;30,8,4779;48,0,685;37,0,1387;27,6,2921;46,0,3497;35,0,3474;24,4,6949;43,0,3365;32,10,6733;50,0,2646;39,0,694;28,6,5549;48,0,1748;36,0,3497;26,5,7570;45,0,3730;34,0,3366;22,3,2646;40,0,2647;30,8,4790;49,0,2906;38,0,1748;27,5,3785;46,0,1865;35,0,1683;23,4,5415;42,0,1323;31,0,2651;21,2,5466;39,0,874;28,7,6997;48,0,2980;37,0,2889;25,5,6803;44,0,2709;33,0,1325;22,3,2653;40,0,2733;30,9,5546;49,0,1490;38,0,3493;27,5,7497;46,0,3402;35,0,2709;24,4,5421;42,0,1366;31,0,2741;21,2,5546;40,0,1746;28,6,3749;47,0,3749;37,0,3658;26,5,3222;43,0,3227;33,0,1370;22,3,2773;41,0,2921;30,11,5970;49,0,1874;38,0,2853;27,6,5707;45,0,2635;34,0,1195;23,5,1371;42,0,1389;31,0,2921;21,2,6994;40,0,3474;29,7,7461;47,0,3365;36,0,2637;25,5,5293;44,0,694;32,0,1461;22,3,3497;41,0,3529;31,8,7570;49,0,3730;38,0,3366;27,6,2646;45,0,2647;34,0,1238;23,4,1717;42,0,1749;32,0,3785;21,3,3730;39,0,1683;28,7,5419;47,0,1323;35,0,2651;25,5,5466;44,0,1386;33,0,2901;22,4,5961;41,0,2889;30,8,6803;49,0,2709;37,0,1325;26,6,2733;45,0,2741;35,0,1450;23,4,2981;42,0,3493;32,0,3402;21,3,6805;39,0,3221;28,7,5422;47,0,1366;36,0,2741;25,5,5554;44,0,1746;33,0,3749;23,4,7754;41,0,1610;29,8,3223;48,0,3243;38,0,1370;26,6,2773;45,0,2921;35,0,1874;24,4,3749;42,0,2853;31,0,1611;20,3,5271;39,0,1195;28,7,1371;47,0,1453;37,0,2921;27,5,6994;45,0,3474;34,0,3365;23,4,6731;42,0,2645;30,9,5293;49,0,1206;38,0,1461;28,6,3498;46,0,3785;36,0,3730;25,4,7461;44,0,3366;32,0,2646;21,3,5294;40,0,1238;29,7,1749;47,0,1749;37,0,3785;27,5,3730;45,0,1683;33,0,1323;22,4,2647;41,0,2651;31,11,5466;49,0,1386;38,0,2917;28,6,5962;47,0,2889;35,0,2709;24,5,5419;43,0,1325;32,0,2733;21,2,5482;40,0,1450;29,7,2981;48,0,3493;37,0,3402;26,5,7317;45,0,3222;34,0,2382;22,4,2733;41,0,2741;31,0,1458;20,1,3493;38,0,3749;28,6,7754;47,0,1674;35,0,3223;24,5,2390;42,0,1371;32,0,2774;22,3,5844;40,0,1874;29,7,5925;48,0,2885;37,0,1675;25,6,5275;44,0,1195;33,0,2395;23,4,2906;41,0,2986;31,10,6994;50,0,3490;39,0,3397;27,6,6795;46,0,2645;35,0,1197;24,4,2413;42,0,1461;32,0,3498;22,3,7570;41,0,3746;29,7,7493;48,0,3370;37,0,2646;26,6,5302;44,0,1366;33,0,2773;23,4,3498;42,0,1866;30,0,3747;20,2,3398;38,0,1323;27,7,2647;45,0,2715;35,0,1370;24,5,2773;43,0,2917;32,0,1866;21,3,5797;40,0,2709;29,7,5419;47,0,1357;36,0,2733;26,5,5482;45,0,1450';
     var UMALQURA_MASKS = '1365,683,2359,694,1398,876,2901,2730,2390,1182,2397,698,1461,938,2891,2710,1326,685,1389,2906,1874,3877,3722,3350,2646,2741,1716,3497,2962,2853,1611,2715,858,1753,1492,3493,3402,2709,1334,2421,756,1769,1748,1705,1333,605,1213,2490,948,2921,2858,2645,1197,2653,730,1753,3754,3732,3370,3158,1198,2669,1386,3413,3402,2707,1323,2651,1338,1717,3753,3410,3369,2645,1197,1389,2794,1764,3793,3490,2730,2394,730,1465,2994,1892,1737,1365,683,1243,2746,1460,3497,3410,2725,2349,621,2285,730,2773,2725,2635,1175,2359,694,2421,3433,3410,3221,2347,603,1243,2517,1490,3493,3402,2709,1357,2733,938,3026,3012,2953,2709,1325,1453,2922,1748,3529,3474,2726,2390,686,1389,874,2901,2730,2381,1181,2397,698,1461,1450,3413,2714,2350,622,1373,2778,1748,1701,2855,2637,1197,1389,2906,1876,3913,3730,3366,2646,854,1717,2986,2962,2853,1675,2715,1370,2778,1460,3497,2898,2714,1334,630,1397,2802,1748,1705,1365,685,1213,2490,1396,2921,2898,2709,1325,2653,1242,2777,1714,3733,3626,3222,2350,2733,1386,3429,3402,3349,1579,3163,1338,1717,3506,3428,3369,2645,1197,2413,2794,1768,3793,3492,3402,2666,730,1465,2930,2920,1745,1621,1195,2395,698,1461,3497,3410,3238,2382,1134,2397,1242,2773,2730,2637,1179,2359,1206,2421,3434,3410,2725,2379,683,1371,2777,1490,3525,3474,2853,1365,2741,1460,2985,1954,1861,1427,2731,1238,2518,1490,2981,2890,2709,1197,349,733,2522,1460,1449,1325,603,2231,374,1389,2922,2762,2710,1323,347,699,1462,3498,2964,3398,2701,1325,2717,1370,1877,1865,3859,3658,2710,1366,1717,2986,2964';
     var UMALQURA_START = -31826; /* epoch days of 1300-01-01 AH */
@@ -307,7 +307,7 @@
                 approx: civil.approx,
                 leap: function (y) {
                     if (y < UMA_Y0 || y > UMA_Y1) return civil.leap(y);
-                    return (UMA_MASKS[y - UMA_Y0] >> 11) & 1 ? true : (this.months(y).reduce(function (a, x) { return a + x[1]; }, 0) === 355);
+                    return this.months(y).reduce(function (a, x) { return a + x[1]; }, 0) === 355;
                 },
                 era: civil.era, eraToYear: civil.eraToYear, eras: civil.eras, cycle: [1, 12]
             };
@@ -479,13 +479,37 @@
         }
         var f = calFields(calId, days);
         var cur = days;
-        if (years !== 0) {
+        if (years !== 0 || months !== 0) {
+            /* Target year/month first, preserving original day-of-month
+               until the final month (no intermediate constrain). */
+            var targetYear = f.year + years;
+            var targetMonths = cal.months(targetYear);
+            var idx = -1, i;
+            for (i = 0; i < targetMonths.length; i++)
+                if (targetMonths[i][0] === f.monthCode) idx = i;
+            if (idx < 0) {
+                var pc = parseMonthCode(f.monthCode);
+                var fallback = calId === 'hebrew' && f.monthCode === 'M05L' ? 'M06' : monthCodeOf(pc.num);
+                for (i = 0; i < targetMonths.length; i++)
+                    if (targetMonths[i][0] === fallback) idx = i;
+                if (idx < 0) idx = clamp(f.month - 1, 0, targetMonths.length - 1);
+                if (overflow === 'reject' && years !== 0)
+                    throw new RangeError('monthCode ' + f.monthCode + ' does not exist in year ' + targetYear);
+            }
+            idx += months;
+            var guard = 0;
+            while (idx >= cal.months(targetYear).length && guard++ < 200000) {
+                idx -= cal.months(targetYear).length; targetYear++;
+            }
+            while (idx < 0 && guard++ < 400000) {
+                targetYear--; idx += cal.months(targetYear).length;
+            }
+            var tm = cal.months(targetYear);
+            if (overflow === 'reject' && f.day > tm[idx][1])
+                throw new RangeError('day ' + f.day + ' does not exist in resulting month');
             cur = calDaysFromFields(calId,
-                { year: f.year + years, monthCode: f.monthCode, day: f.day }, overflow);
-            f = calFields(calId, cur);
-        }
-        if (months !== 0) {
-            cur = calAddMonthsFields(calId, f, months, overflow);
+                { year: targetYear, month: idx + 1, day: Math.min(f.day, tm[idx][1]) },
+                'constrain');
         }
         var extraDays = (dur.weeks || 0) * 7 + (dur.days || 0);
         return cur + extraDays;
@@ -1691,7 +1715,7 @@
                 return nativeMethod(kind, 'toString').call(this, options);
             }
             var opt = calendarNameOption(options);
-            var opts = {};
+            var opts = Object.create(null);
             if (options && typeof options === 'object') {
                 Object.keys(options).forEach(function (k) { opts[k] = options[k]; });
             }
@@ -1932,28 +1956,66 @@
     function monthDayReferenceDays(cal, monthCode, day, overflow) {
         if (!validMonthCode(cal, parseMonthCode(monthCode)))
             throw new RangeError('invalid monthCode ' + monthCode + ' for calendar ' + cal);
+        if (cal === 'chinese' || cal === 'dangi') {
+            var pc = parseMonthCode(monthCode);
+            var regular30 = cal === 'dangi'
+                ? [1970,1972,1968,1970,1972,1971,1972,1971,1972,1972,1970,1972]
+                : [1970,1972,1966,1970,1972,1971,1972,1971,1972,1972,1970,1972];
+            var leapRef = { M02L:1947, M03L:1966, M04L:1963, M05L:1971, M06L:1960,
+                            M07L:1968, M08L:1957, M09L:2014, M10L:1984, M11L:2033 };
+            var leap30Ref = { M03L:1955, M04L:1944, M05L:1952, M06L:1941, M07L:1938 };
+            var refYear, useCode = monthCode, useDay = day;
+            if (!pc.leap) {
+                if (day > 30) {
+                    if (overflow === 'reject') throw new RangeError('day ' + day + ' does not exist in ' + monthCode);
+                    useDay = 30;
+                }
+                refYear = useDay === 30 ? regular30[pc.num - 1] : 1972;
+            } else if (leap30Ref[monthCode] && day >= 30) {
+                if (day > 30 && overflow === 'reject') throw new RangeError('day ' + day + ' does not exist in ' + monthCode);
+                useDay = 30; refYear = leap30Ref[monthCode];
+            } else if (leapRef[monthCode] && day <= 29) {
+                refYear = monthCode === 'M11L' && day === 29 ? 2034 : leapRef[monthCode];
+            } else {
+                if (overflow === 'reject')
+                    throw new RangeError('monthCode ' + monthCode + ' day ' + day + ' does not exist in ' + cal);
+                useCode = monthCodeOf(pc.num);
+                useDay = Math.min(day, 30);
+                refYear = useDay === 30 ? regular30[pc.num - 1] : 1972;
+            }
+            /* find calendar year whose date falls in refYear (ISO) */
+            var approx = calFields(cal, isoToDays(refYear, 6, 1)).year;
+            for (var dy = -3; dy <= 3; dy++) {
+                var yy = approx + dy;
+                var mm = CAL[cal].months(yy), found = false;
+                for (var i = 0; i < mm.length; i++) if (mm[i][0] === useCode) found = true;
+                if (!found) continue;
+                var dd = calDaysFromFields(cal, { year: yy, monthCode: useCode, day: useDay }, 'constrain');
+                if (daysToIso(dd).year === refYear) return dd;
+            }
+            /* fall through to generic search */
+        }
         var approxYear = calFields(cal, isoToDays(1972, 6, 1)).year;
         var best = null, bestScore = Infinity;
-        for (var dy = -80; dy <= 80; dy++) {
-            var y = approxYear + dy;
+        for (var dy2 = -120; dy2 <= 80; dy2++) {
+            var y = approxYear + dy2;
             var months = CAL[cal].months(y), idx = -1;
-            for (var i = 0; i < months.length; i++) if (months[i][0] === monthCode) idx = i;
+            for (var i2 = 0; i2 < months.length; i2++) if (months[i2][0] === monthCode) idx = i2;
             if (idx < 0) continue;
-            if (day > months[idx][1]) {
-                if (overflow === 'reject') continue;
-            }
+            if (day > months[idx][1]) continue;
             var days = calDaysFromFields(cal, { year: y, monthCode: monthCode, day: day }, 'constrain');
             var isoYear = daysToIso(days).year;
-            var score = Math.abs(isoYear - 1972) * 2 + (isoYear > 1972 ? 1 : 0);
+            var score = isoYear > 1972 ? 10000 + (isoYear - 1972) : (1972 - isoYear);
             if (score < bestScore) { bestScore = score; best = days; }
         }
         if (best === null) {
             if (overflow === 'reject')
                 throw new RangeError('monthCode ' + monthCode + ' day ' + day + ' does not exist in ' + cal);
-            /* constrain: same month code number without leap marker */
-            var pc = parseMonthCode(monthCode);
-            var fallback = cal === 'hebrew' && monthCode === 'M05L' ? 'M06' : monthCodeOf(pc.num);
-            return monthDayReferenceDays(cal, fallback, day, overflow);
+            if (day > 1) return monthDayReferenceDays(cal, monthCode, day - 1, overflow);
+            var pc2 = parseMonthCode(monthCode);
+            var fallback = cal === 'hebrew' && monthCode === 'M05L' ? 'M06' : monthCodeOf(pc2.num);
+            if (fallback !== monthCode) return monthDayReferenceDays(cal, fallback, day, overflow);
+            throw new RangeError('monthCode ' + monthCode + ' does not exist in ' + cal);
         }
         return best;
     }
@@ -2151,7 +2213,7 @@
                 return nativeMethod('ZonedDateTime', 'toString').call(this, options);
             }
             var opt = calendarNameOption(options);
-            var opts = {};
+            var opts = Object.create(null);
             if (options && typeof options === 'object')
                 Object.keys(options).forEach(function (k) { opts[k] = options[k]; });
             opts.calendarName = 'never';
@@ -3071,7 +3133,7 @@
                     reiwa: ['Reiwa','Reiwa','R'], ce: ['AD','Anno Domini','A'],
                     bce: ['BC','Before Christ','B'] },
         coptic: { am: ['AM','Anno Martyrum','AM'] },
-        ethiopic: { am: ['AM','AM','AM'] },
+        ethiopic: { am: ['AM','AM','AM'], aa: ['AA','AA','AA'] },
         ethioaa: { aa: ['AA','AA','AA'] },
         hebrew: { am: ['AM','AM','AM'] },
         indian: { shaka: ['Śaka','Śaka','Śaka'] },
@@ -3118,8 +3180,17 @@
         return stems[idx % 10] + '-' + branches[idx % 12];
     }
 
+    function sexagenaryHanzi(year) {
+        var stems = ['甲','乙','丙','丁','戊','己','庚','辛','壬','癸'];
+        var branches = ['子','丑','寅','卯','辰','巳','午','未','申','酉','戌','亥'];
+        var idx = mod(year - 4, 60);
+        return stems[idx % 10] + branches[idx % 12];
+    }
     var NativeDTF = Intl.DateTimeFormat;
+    var FallbackSymbol = Symbol('IntlLegacyConstructedSymbol');
+    var boundFormatCache = new WeakMap();
     var dtfStore = new WeakMap();
+    var nativeDTFRef = null;
     function localeCalendarFromTag(tag) {
         if (typeof tag !== 'string') return undefined;
         var parts = tag.toLowerCase().split('-');
@@ -3154,36 +3225,38 @@
         return 'gregory';
     }
     function DTFConstructor(locales, options) {
+        var legacyThis = null;
         if (!new.target) {
-            /* Intl.DateTimeFormat called as function returns an instance */
-            return new DTFConstructor(locales, options);
-        }
-        var opts = options;
-        var requestedCal = undefined, calFromOption = false;
-        if (opts !== undefined && opts !== null && typeof opts === 'object' &&
-            opts.calendar !== undefined) {
-            if (typeof opts.calendar !== 'string')
-                throw new TypeError('calendar option must be a string');
-            requestedCal = canonicalizeCalendar(opts.calendar, false);
-            calFromOption = true;
-        }
-        if (requestedCal === undefined && !calFromOption) {
-            var tagCal = undefined;
-            var list = Array.isArray(locales) ? locales : [locales];
-            for (var i = 0; i < list.length; i++) {
-                if (list[i] === undefined) continue;
-                tagCal = localeCalendarFromTag(String(list[i]));
-                if (tagCal) break;
+            if (this && (typeof this === 'object' || typeof this === 'function') &&
+                NativeDTF.prototype.isPrototypeOf(this)) {
+                legacyThis = this;
+            } else {
+                return new DTFConstructor(locales, options);
             }
-            if (tagCal) requestedCal = canonicalizeCalendar(tagCal, false);
         }
-        /* native construction validates locales/options */
-        var instance = new NativeDTF(locales, options);
-        var calendar = requestedCal || defaultCalendarForLocale(locales);
-        dtfStore.set(instance, {
-            calendar: calendar, locales: locales,
-            options: (opts && typeof opts === 'object') ? opts : {}
-        });
+        var instance;
+        if (new.target && new.target !== DTFConstructor) {
+            instance = Reflect.construct(NativeDTF, [locales, options], new.target);
+        } else {
+            instance = new NativeDTF(locales, options);
+        }
+        var ro = nativeDTFRef.resolvedOptions.call(instance);
+        var calendar = ro.calendar || 'gregory';
+        if (!ro.calendar) calendar = defaultCalendarForLocale(locales);
+        var snap = Object.create(null);
+        ['weekday','era','year','month','day','dayPeriod','hour','minute',
+         'second','fractionalSecondDigits','timeZoneName','dateStyle',
+         'timeStyle','hourCycle','hour12','timeZone','numberingSystem']
+        .forEach(function (k) { if (ro[k] !== undefined) snap[k] = ro[k]; });
+        var info = { calendar: calendar, locales: ro.locale || locales, options: snap };
+        dtfStore.set(instance, info);
+        if (legacyThis) {
+            Object.defineProperty(legacyThis, FallbackSymbol, {
+                value: instance, writable: false, enumerable: false, configurable: false
+            });
+            dtfStore.set(legacyThis, info);
+            return legacyThis;
+        }
         return instance;
     }
     Object.defineProperty(DTFConstructor, 'name', { value: 'DateTimeFormat', configurable: true });
@@ -3210,20 +3283,34 @@
         formatRangeToParts: NativeDTF.prototype.formatRangeToParts,
         resolvedOptions: NativeDTF.prototype.resolvedOptions
     };
+    nativeDTFRef = nativeDTF;
+    function unwrapDTF(obj) {
+        if (obj && (typeof obj === 'object' || typeof obj === 'function') &&
+            Object.prototype.hasOwnProperty.call(obj, FallbackSymbol))
+            return obj[FallbackSymbol];
+        return obj;
+    }
     function dtfInfo(dtf) {
+        dtf = unwrapDTF(dtf);
         var info = dtfStore.get(dtf);
         if (info) return info;
         /* instance created before patch / by native code */
         var ro = nativeDTF.resolvedOptions.call(dtf);
-        return { calendar: ro.calendar || 'gregory', locales: ro.locale, options: {} };
+        var snap = Object.create(null);
+        ['weekday','era','year','month','day','dayPeriod','hour','minute',
+         'second','fractionalSecondDigits','timeZoneName','dateStyle',
+         'timeStyle','hourCycle','hour12','timeZone','numberingSystem']
+        .forEach(function (k) { if (ro[k] !== undefined) snap[k] = ro[k]; });
+        return { calendar: ro.calendar || 'gregory', locales: ro.locale, options: snap };
     }
     defineMethod(NativeDTF.prototype, 'resolvedOptions', function () {
-        if (!dtfStore.has(this)) {
-            try { nativeDTF.resolvedOptions.call(this); }
+        var self = unwrapDTF(this);
+        if (!dtfStore.has(self)) {
+            try { nativeDTF.resolvedOptions.call(self); }
             catch (e) { throw new TypeError('incompatible receiver'); }
         }
-        var ro = nativeDTF.resolvedOptions.call(this);
-        var info = dtfInfo(this);
+        var ro = nativeDTF.resolvedOptions.call(self);
+        var info = dtfInfo(self);
         ro.calendar = info.calendar;
         if (typeof ro.locale === 'string' && ro.locale.indexOf('-ca-') >= 0) {
             var lp = ro.locale.split('-');
@@ -3246,7 +3333,7 @@
        using the native (gregory) formatter as the pattern template. */
     function calendarParts(dtf, info, days, time, kind) {
         var ro = nativeDTF.resolvedOptions.call(dtf);
-        var opts = {};
+        var opts = Object.create(null);
         Object.keys(info.options || {}).forEach(function (k) { opts[k] = info.options[k]; });
         delete opts.calendar;
         var cal = info.calendar;
@@ -3254,8 +3341,13 @@
         var iso = daysToIso(days);
         var ms = Date.UTC(iso.year, iso.month - 1, iso.day,
             time ? time.hour : 12, time ? time.minute : 0, time ? time.second : 0);
+        if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) {
+            var wd = mod(days + 4, 7);
+            ms = Date.UTC(2021, 7, 1 + wd, time ? time.hour : 12,
+                time ? time.minute : 0, time ? time.second : 0);
+        }
         /* template in UTC so wall fields match exactly */
-        var templateOpts = {};
+        var templateOpts = Object.create(null);
         Object.keys(opts).forEach(function (k) { templateOpts[k] = opts[k]; });
         templateOpts.timeZone = 'UTC';
         if (kind === 'PlainYearMonth') {
@@ -3307,9 +3399,25 @@
             delete templateOpts.timeStyle; delete templateOpts.timeZoneName;
             delete templateOpts.dayPeriod; delete templateOpts.fractionalSecondDigits;
         }
+        if (templateOpts.era !== undefined && !templateOpts.dateStyle &&
+            !templateOpts.timeStyle && !templateOpts.year && !templateOpts.month &&
+            !templateOpts.day && !templateOpts.weekday && !templateOpts.hour &&
+            !templateOpts.minute && !templateOpts.second && !templateOpts.dayPeriod &&
+            !templateOpts.timeZoneName && templateOpts.fractionalSecondDigits === undefined) {
+            if (kind === 'PlainYearMonth') { templateOpts.year = 'numeric'; templateOpts.month = 'numeric'; }
+            else if (kind === 'PlainMonthDay') { templateOpts.month = 'numeric'; templateOpts.day = 'numeric'; delete templateOpts.era; }
+            else if (kind === 'PlainTime') { templateOpts.hour = 'numeric'; templateOpts.minute = 'numeric'; templateOpts.second = 'numeric'; }
+            else { templateOpts.year = 'numeric'; templateOpts.month = 'numeric'; templateOpts.day = 'numeric'; }
+        }
         var template;
-        try { template = new NativeDTF(info.locales, templateOpts); }
-        catch (e) { template = new NativeDTF('en', templateOpts); }
+        var cacheKey = kind + '|' + JSON.stringify(templateOpts);
+        if (!info._tcache) info._tcache = Object.create(null);
+        template = info._tcache[cacheKey];
+        if (!template) {
+            try { template = new NativeDTF(info.locales, templateOpts); }
+            catch (e) { template = new NativeDTF('en', templateOpts); }
+            info._tcache[cacheKey] = template;
+        }
         var parts = nativeDTF.formatToParts.call(template, ms);
         var tro = nativeDTF.resolvedOptions.call(template);
         var eraStyle = opts.era;
@@ -3339,10 +3447,19 @@
                 sawYear = true;
                 if (isLunisolar) {
                     out.push({ type: 'relatedYear', value: String(f.year) });
-                    if (eraStyle || opts.dateStyle === 'full' || opts.dateStyle === 'long') {
-                        out.push({ type: 'literal', value: '(' });
-                        out.push({ type: 'yearName', value: sexagenary(f.year) });
-                        out.push({ type: 'literal', value: ')' });
+                    var noMonthDay = !opts.month && !opts.day &&
+                        opts.dateStyle !== 'full' && opts.dateStyle !== 'long' &&
+                        opts.dateStyle !== 'medium' && opts.dateStyle !== 'short';
+                    var isZh = typeof ro.locale === 'string' && ro.locale.split('-')[0].toLowerCase() === 'zh';
+                    if (eraStyle || opts.dateStyle === 'full' || opts.dateStyle === 'long' || noMonthDay) {
+                        if (isZh && noMonthDay && !eraStyle) {
+                            out.push({ type: 'yearName', value: sexagenaryHanzi(f.year) });
+                            out.push({ type: 'literal', value: '年' });
+                        } else {
+                            out.push({ type: 'literal', value: '(' });
+                            out.push({ type: 'yearName', value: sexagenary(f.year) });
+                            out.push({ type: 'literal', value: ')' });
+                        }
                     }
                 } else {
                     var yv = eraYearValue;
@@ -3352,8 +3469,13 @@
                 }
             } else if (p.type === 'month') {
                 if (monthStyle === 'numeric' || monthStyle === '2-digit') {
-                    if (cal === 'hebrew' || isLunisolar) {
+                    if (cal === 'hebrew') {
                         out.push({ type: 'month', value: monthName(cal, f, 'long') });
+                    } else if (isLunisolar) {
+                        var pc2 = parseMonthCode(f.monthCode);
+                        var mv = String(pc2.num) + (pc2.leap ? 'bis' : '');
+                        if (monthStyle === '2-digit' && !pc2.leap) mv = pad2(pc2.num);
+                        out.push({ type: 'month', value: mv });
                     } else {
                         out.push({ type: 'month',
                             value: monthStyle === '2-digit' ? pad2(f.month) : String(f.month) });
@@ -3365,10 +3487,17 @@
                 out.push({ type: 'day',
                     value: dayStyle === '2-digit' ? pad2(f.day) : String(f.day) });
             } else if (p.type === 'era') {
+                if (f.era === undefined) {
+                    if (out.length && out[out.length - 1].type === 'literal') out.pop();
+                    return;
+                }
                 sawEra = true;
-                out.push(p);
+                var enames = ERA_NAMES[cal] && ERA_NAMES[cal][f.era];
+                var estyle = eraStyle || 'short';
+                var eval_ = enames ? enames[estyle === 'long' ? 1 : (estyle === 'narrow' ? 2 : 0)] : p.value;
+                out.push({ type: 'era', value: eval_ });
             } else {
-                out.push(p);
+                if (!(p.type === 'literal' && p.value === '')) out.push(p);
             }
         });
         /* era handling: japanese always shows era with year; others when
@@ -3430,15 +3559,20 @@
         if (!Number.isFinite(ms2)) throw new RangeError('invalid time value');
         return wallFromMs(dtf, ms2, 'Date');
     }
+    var wallHelperCache = new WeakMap();
     function wallFromMs(dtf, ms, kind) {
-        var ro = nativeDTF.resolvedOptions.call(dtf);
-        var helper = new NativeDTF('en-US', {
-            timeZone: ro.timeZone || 'UTC', year: 'numeric', month: 'numeric',
-            day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
-            hourCycle: 'h23'
-        });
+        var helper = wallHelperCache.get(dtf);
+        if (!helper) {
+            var ro = nativeDTF.resolvedOptions.call(dtf);
+            helper = new NativeDTF('en-US', {
+                timeZone: ro.timeZone || 'UTC', year: 'numeric', month: 'numeric',
+                day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
+                hourCycle: 'h23'
+            });
+            wallHelperCache.set(dtf, helper);
+        }
         var parts = nativeDTF.formatToParts.call(helper, ms);
-        var v = {};
+        var v = Object.create(null);
         parts.forEach(function (p) { v[p.type] = p.value; });
         var days = isoToDays(parseInt(v.year, 10), parseInt(v.month, 10), parseInt(v.day, 10));
         var time = {
@@ -3455,25 +3589,28 @@
         return false;
     }
     defineMethod(NativeDTF.prototype, 'formatToParts', function (value) {
-        if (!dtfStore.has(this)) {
-            try { nativeDTF.resolvedOptions.call(this); }
+        var self = unwrapDTF(this);
+        if (!dtfStore.has(self)) {
+            try { nativeDTF.resolvedOptions.call(self); }
             catch (e) { throw new TypeError('incompatible receiver'); }
         }
-        var info = dtfInfo(this);
-        if (!needsCalendarPath(info, value))
-            return nativeDTF.formatToParts.call(this, value);
-        var arg = formatArgument(this, info, value);
-        if (arg.kind === 'PlainTime')
-            return nativeDTF.formatToParts.call(this, value);
-        return calendarParts(this, info, arg.days, arg.time, arg.kind);
+        var info = dtfInfo(self);
+        if (value instanceof NZDT) throw new TypeError('Intl.DateTimeFormat does not support Temporal.ZonedDateTime');
+        if (!needsCalendarPath(info, value)) return nativeDTF.formatToParts.call(self, value);
+        var arg = formatArgument(self, info, value);
+        if (arg.kind === 'PlainTime') return nativeDTF.formatToParts.call(self, value);
+        return calendarParts(self, info, arg.days, arg.time, arg.kind);
     }, 1);
     var formatHolder = { get format() {
-        var dtf = this;
+        var dtf = unwrapDTF(this);
         if (!dtfStore.has(dtf)) {
             try { nativeDTF.resolvedOptions.call(dtf); }
             catch (e) { throw new TypeError('incompatible receiver'); }
         }
-        return (value) => {
+        var cached = boundFormatCache.get(dtf);
+        if (cached) return cached;
+        var bound = (value) => {
+            if (value instanceof NZDT) throw new TypeError('Intl.DateTimeFormat does not support Temporal.ZonedDateTime');
             var info = dtfInfo(dtf);
             if (!needsCalendarPath(info, value)) {
                 var nativeFormat = nativeDTF.format.get.call(dtf);
@@ -3486,43 +3623,65 @@
             }
             return partsToString(calendarParts(dtf, info, arg.days, arg.time, arg.kind));
         };
+        Object.defineProperty(bound, 'name', { value: '', configurable: true });
+        boundFormatCache.set(dtf, bound);
+        return bound;
     } };
     Object.defineProperty(NativeDTF.prototype, 'format', {
         get: Object.getOwnPropertyDescriptor(formatHolder, 'format').get,
         set: undefined, enumerable: false, configurable: true
     });
+    function rangeKind(v) {
+        if (v === undefined) return 'undefined';
+        if (isTemporalDate(v) || v instanceof NINST || v instanceof NPT || v instanceof NDUR)
+            return v instanceof NINST ? 'Instant' : v instanceof NPT ? 'PlainTime' : v instanceof NDUR ? 'Duration' : kindOf(v);
+        return 'Date';
+    }
+    function checkRangeKinds(a, b) {
+        if (a === undefined || b === undefined) throw new TypeError('Invalid time value');
+        var ka = rangeKind(a), kb = rangeKind(b);
+        var ca = ka === 'Date' ? (a instanceof Date ? a.getTime() : Number(a)) : null;
+        var cb = kb === 'Date' ? (b instanceof Date ? b.getTime() : Number(b)) : null;
+        if (ka !== kb) throw new TypeError('formatRange arguments must be the same Temporal type');
+        if (ka === 'ZonedDateTime') throw new TypeError('Intl.DateTimeFormat does not support Temporal.ZonedDateTime');
+        return [ca, cb];
+    }
     defineMethod(NativeDTF.prototype, 'formatRange', function (a, b) {
-        if (!dtfStore.has(this)) {
-            try { nativeDTF.resolvedOptions.call(this); }
+        var self = unwrapDTF(this);
+        if (!dtfStore.has(self)) {
+            try { nativeDTF.resolvedOptions.call(self); }
             catch (e) { throw new TypeError('incompatible receiver'); }
         }
-        var info = dtfInfo(this);
+        var info = dtfInfo(self);
         if (!needsCalendarPath(info, a) && !needsCalendarPath(info, b))
-            return nativeDTF.formatRange.call(this, a, b);
-        var pa = this.formatToParts(a), pb = this.formatToParts(b);
+            return nativeDTF.formatRange.call(self, a, b);
+        checkRangeKinds(a, b);
+        var pa = self.formatToParts(a), pb = self.formatToParts(b);
         var sa = partsToString(pa), sb = partsToString(pb);
-        return sa === sb ? sa : sa + ' – ' + sb;
+        return sa === sb ? sa : sa + '\u2009\u2013\u2009' + sb;
     }, 2);
     defineMethod(NativeDTF.prototype, 'formatRangeToParts', function (a, b) {
-        if (!dtfStore.has(this)) {
-            try { nativeDTF.resolvedOptions.call(this); }
+        var self = unwrapDTF(this);
+        if (!dtfStore.has(self)) {
+            try { nativeDTF.resolvedOptions.call(self); }
             catch (e) { throw new TypeError('incompatible receiver'); }
         }
-        var info = dtfInfo(this);
+        var info = dtfInfo(self);
         if (!needsCalendarPath(info, a) && !needsCalendarPath(info, b))
-            return nativeDTF.formatRangeToParts.call(this, a, b);
-        var pa = this.formatToParts(a), pb = this.formatToParts(b);
+            return nativeDTF.formatRangeToParts.call(self, a, b);
+        checkRangeKinds(a, b);
+        var pa = self.formatToParts(a), pb = self.formatToParts(b);
         var sa = partsToString(pa), sb = partsToString(pb);
         if (sa === sb)
             return pa.map(function (p) { return { type: p.type, value: p.value, source: 'shared' }; });
         return pa.map(function (p) { return { type: p.type, value: p.value, source: 'startRange' }; })
-            .concat([{ type: 'literal', value: ' – ', source: 'shared' }])
+            .concat([{ type: 'literal', value: '\u2009\u2013\u2009', source: 'shared' }])
             .concat(pb.map(function (p) { return { type: p.type, value: p.value, source: 'endRange' }; }));
     }, 2);
 
     /* Temporal toLocaleString via DTF overlay */
     function formatTemporal(obj, locales, options, kind) {
-        var opts = {};
+        var opts = Object.create(null);
         if (options !== undefined) {
             if (!isObjLike(options))
                 throw new TypeError('options must be an object');
@@ -3564,7 +3723,7 @@
                     hasCalOverride = true;
             }
         }
-        if ((!objCal || objCal === 'iso8601') && !hasCalOverride) {
+        if ((!objCal || objCal === 'iso8601') && !hasCalOverride && opts.era === undefined && kind !== 'ZonedDateTime') {
             var nativeTLS = nativeMethod(kind === 'Instant' ? 'Instant' : kind, 'toLocaleString');
             if (nativeTLS) return nativeTLS.call(obj, locales, options);
         }
@@ -3584,6 +3743,10 @@
             opts.year = 'numeric'; opts.month = 'numeric'; opts.day = 'numeric';
         }
         var dtf = new DTFConstructor(locales, opts);
+        if (kind === 'ZonedDateTime') {
+            var pdt = obj.toPlainDateTime ? obj.toPlainDateTime() : obj;
+            return dtf.format(pdt);
+        }
         return dtf.format(obj);
     }
 
@@ -3610,10 +3773,20 @@
             IL: ['gregory', 'hebrew'], ET: ['gregory', 'ethiopic'],
             IN: ['gregory', 'indian'], EG: ['gregory', 'coptic', 'islamic-civil'],
             NP: ['gregory'], MM: ['gregory'], KH: ['gregory', 'buddhist'],
-            LA: ['gregory', 'buddhist'], LK: ['gregory', 'buddhist']
+            LA: ['gregory', 'buddhist'], LK: ['gregory', 'buddhist'],
+            PK: ['gregory', 'islamic-civil', 'islamic-tbla'], BD: ['gregory', 'islamic-civil', 'islamic-tbla'],
+            ID: ['gregory', 'islamic-civil', 'islamic-tbla'], MY: ['gregory', 'islamic-civil', 'islamic-tbla'],
+            AE: ['gregory', 'islamic-civil', 'islamic-tbla'], QA: ['gregory', 'islamic-civil', 'islamic-tbla'],
+            KW: ['gregory', 'islamic-civil', 'islamic-tbla'], OM: ['gregory', 'islamic-civil', 'islamic-tbla'],
+            BH: ['gregory', 'islamic-civil', 'islamic-tbla'], JO: ['gregory', 'islamic-civil', 'islamic-tbla'],
+            LB: ['gregory', 'islamic-civil', 'islamic-tbla'], SY: ['gregory', 'islamic-civil', 'islamic-tbla'],
+            IQ: ['gregory', 'islamic-civil', 'islamic-tbla'], YE: ['gregory', 'islamic-civil', 'islamic-tbla'],
+            DZ: ['gregory', 'islamic-civil', 'islamic-tbla'], MA: ['gregory', 'islamic-civil', 'islamic-tbla'],
+            TN: ['gregory', 'islamic-civil', 'islamic-tbla'], LY: ['gregory', 'islamic-civil', 'islamic-tbla'],
+            SD: ['gregory', 'islamic-civil', 'islamic-tbla']
         };
         var LANG_CALENDARS = {
-            th: ['buddhist', 'gregory'], fa: ['persian', 'gregory'],
+            th: ['buddhist', 'gregory'], fa: ['persian', 'gregory', 'islamic-civil', 'islamic-tbla'],
             am: ['gregory', 'ethiopic'], he: ['gregory', 'hebrew'],
             ko: ['gregory', 'dangi'], ja: ['gregory', 'japanese']
         };
@@ -3637,6 +3810,7 @@
             if (rgRegion && REGION_CALENDARS[rgRegion]) lookup = rgRegion;
             else if (region) lookup = region;
             else if (sdRegion) lookup = sdRegion;
+            else { try { var max = this.maximize(); if (max && max.region) lookup = max.region; } catch (e) {} }
             if (lookup && REGION_CALENDARS[lookup]) return REGION_CALENDARS[lookup].slice();
             var lang = this.language;
             if (lang && LANG_CALENDARS[lang]) return LANG_CALENDARS[lang].slice();
@@ -3649,12 +3823,7 @@
         var dnStore = new WeakMap();
         var DNConstructor = function DisplayNames(locales, options) {
             if (!new.target) throw new TypeError("Constructor Intl.DisplayNames requires 'new'");
-            var instance = new NativeDN(locales, options);
-            if (new.target !== DNConstructor &&
-                new.target.prototype !== null &&
-                (typeof new.target.prototype === 'object' ||
-                 typeof new.target.prototype === 'function'))
-                Object.setPrototypeOf(instance, new.target.prototype);
+            var instance = Reflect.construct(NativeDN, [locales, options], new.target);
             dnStore.set(instance, {
                 type: options && options.type, locales: locales,
                 fallback: options && options.fallback
