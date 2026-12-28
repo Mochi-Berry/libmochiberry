@@ -84420,7 +84420,10 @@ static int temporal_to_duration(MBJSContext *ctx, MBJSValueConst v,
     }
     for (i = 0; i < 10; i++)
         f->v[i] = 0;
-    for (i = 0; i < 10; i++) {
+    /* alphabetical field order (observable) */
+    static const int dur_order[10] = { 3, 4, 8, 7, 5, 1, 9, 6, 2, 0 };
+    for (int oi = 0; oi < 10; oi++) {
+        i = dur_order[oi];
         MBJSValue fv = MBJS_GetPropertyStr(ctx, v, temporal_duration_field_names[i]);
         double d;
         if (MBJS_IsException(fv))
@@ -85550,7 +85553,9 @@ static MBJSValue temporal_duration_with(MBJSContext *ctx, MBJSValueConst this_va
     if (!argc || !MBJS_IsObject(argv[0]))
         return MBJS_ThrowTypeError(ctx, "Must provide a duration");
     f = *d;
-    for (i = 0; i < 10; i++) {
+    static const int dur_order[10] = { 3, 4, 8, 7, 5, 1, 9, 6, 2, 0 };
+    for (int oi = 0; oi < 10; oi++) {
+        i = dur_order[oi];
         MBJSValue fv = MBJS_GetPropertyStr(ctx, argv[0], temporal_duration_field_names[i]);
         if (MBJS_IsException(fv))
             return MBJS_EXCEPTION;

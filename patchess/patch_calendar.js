@@ -991,7 +991,7 @@
     }
     /* Parse a date-like value into {days, cal, time?, kind}.
        kindHint: 'date' | 'datetime' | 'yearmonth' | 'monthday' | 'zoned' */
-    function parseDateLike(value, overflow, requireDay) {
+    function parseDateLike(value, overflow, requireDay, withTime) {
         if (isTemporalDate(value)) {
             return { days: isoDaysOf(value), cal: calOf(value), time: timeFieldsOf(value),
                      kind: kindOf(value), obj: value };
@@ -1033,23 +1033,30 @@
         if (value !== null && typeof value === 'object') {
             var cal2 = calendarFromValue(value.calendar);
             if (cal2 === undefined) cal2 = 'iso8601';
-            var f = {
-                year: readField(value, 'year'), era: readField(value, 'era'),
-                eraYear: readField(value, 'eraYear'), month: readField(value, 'month'),
-                monthCode: readField(value, 'monthCode'), day: readField(value, 'day')
-            };
+            /* alphabetical field order (observable) */
+            var f = {}, time = { hour: 0, minute: 0, second: 0,
+                millisecond: 0, microsecond: 0, nanosecond: 0 };
+            f.day = readField(value, 'day');
+            f.era = readField(value, 'era');
+            f.eraYear = readField(value, 'eraYear');
+            if (withTime !== false) {
+                time.hour = readField(value, 'hour') || 0;
+                time.microsecond = readField(value, 'microsecond') || 0;
+                time.millisecond = readField(value, 'millisecond') || 0;
+                time.minute = readField(value, 'minute') || 0;
+            }
+            f.month = readField(value, 'month');
+            f.monthCode = readField(value, 'monthCode');
+            if (withTime !== false) {
+                time.nanosecond = readField(value, 'nanosecond') || 0;
+                time.second = readField(value, 'second') || 0;
+            }
+            f.year = readField(value, 'year');
             if (f.day === undefined) {
                 if (requireDay) throw new TypeError('day is required');
                 f.day = 1;
             }
             var days = calDaysFromFields(cal2, f, overflow || 'constrain');
-            var time = {
-                hour: readField(value, 'hour') || 0, minute: readField(value, 'minute') || 0,
-                second: readField(value, 'second') || 0,
-                millisecond: readField(value, 'millisecond') || 0,
-                microsecond: readField(value, 'microsecond') || 0,
-                nanosecond: readField(value, 'nanosecond') || 0
-            };
             return { days: days, cal: cal2, time: time, kind: 'fields', fields: f };
         }
         throw new TypeError('invalid Temporal date value');
@@ -2109,6 +2116,28 @@
         for (var i = 0; i < ka.length; i++) if (ka[i] !== kb[i]) return ka[i] < kb[i] ? -1 : 1;
         return 0;
     }
+    /* Read an iso8601 bag once, in alphabetical field order, and hand
+       native a plain bag: native would otherwise read calendar/fields
+       a second time and read options before the fields. */
+    function sanitizeIsoBag(value, withTime) {
+        if (value === null || typeof value !== 'object' || isTemporalDate(value))
+            return null;
+        var calProp = value.calendar;
+        if (calProp !== undefined &&
+            !(typeof calProp === 'string' && calProp.toLowerCase() === 'iso8601'))
+            return null;
+        var bag = {};
+        if (calProp !== undefined) bag.calendar = calProp;
+        var names = withTime
+            ? ['day','hour','microsecond','millisecond','minute','month',
+               'monthCode','nanosecond','second','year']
+            : ['day','month','monthCode','year'];
+        names.forEach(function (n) {
+            var v = readField(value, n);
+            if (v !== undefined) bag[n] = v;
+        });
+        return bag;
+    }
     var PlainDateCtor = replaceConstructor('PlainDate', NPD,
         function PlainDate(year, month, day, calendar) {
             if (!new.target) throw new TypeError("Constructor Temporal.PlainDate requires 'new'");
@@ -2120,10 +2149,12 @@
             return makePlainDate(isoToDays(y, m, d), cal);
         }, {
             from: function from(value, options) {
+                var bag = sanitizeIsoBag(value, false);
+                if (bag) return delegateFrom(nativeStatics.PlainDate.from, bag, options);
                 if (isIsoLikeValue(value) && !isTemporalDate(value)) return delegateFrom(nativeStatics.PlainDate.from, value, options);
-                checkOptionsAfter(options, function () { parseDateLike(value, 'constrain', true); });
+                checkOptionsAfter(options, function () { parseDateLike(value, 'constrain', true, false); });
                 var overflow = getOverflow(options);
-                var parsed = parseDateLike(value, overflow, true);
+                var parsed = parseDateLike(value, overflow, true, false);
                 return makePlainDate(parsed.days, parsed.cal);
             },
             compare: function compare(a, b) {
@@ -2162,10 +2193,12 @@
             return makePlainDateTime(days, time, cal);
         }, {
             from: function from(value, options) {
+                var bag = sanitizeIsoBag(value, true);
+                if (bag) return delegateFrom(nativeStatics.PlainDateTime.from, bag, options);
                 if (isIsoLikeValue(value) && !isTemporalDate(value)) return delegateFrom(nativeStatics.PlainDateTime.from, value, options);
-                checkOptionsAfter(options, function () { parseDateLike(value, 'constrain', true); });
+                checkOptionsAfter(options, function () { parseDateLike(value, 'constrain', true, true); });
                 var overflow = getOverflow(options);
-                var parsed = parseDateLike(value, overflow, true);
+                var parsed = parseDateLike(value, overflow, true, true);
                 return makePlainDateTime(parsed.days, parsed.time, parsed.cal);
             },
             compare: function compare(a, b) {
