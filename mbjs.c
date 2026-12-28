@@ -62916,13 +62916,15 @@ static MBJSValue set_date_field(MBJSContext *ctx, MBJSValueConst this_val,
     for(i = 0; i < n; i++) {
         if (MBJS_ToFloat64(ctx, &a, argv[i]))
             return MBJS_EXCEPTION;
-        if (!isfinite(a))
-            res = false;
+        if (!isfinite(a) && res)
+            res = 2; /* valid date + non-finite arg: set [[DateValue]] NaN */
         fields[first_field + i] = trunc(a);
     }
 
     if (!res)
         return MBJS_NAN;
+    if (res == 2)
+        return MBJS_SetThisTimeValue(ctx, this_val, NAN);
 
     if (argc > 0)
         d = set_date_fields(fields, is_local);
@@ -63791,9 +63793,11 @@ static MBJSValue mbjs_date_setYear(MBJSContext *ctx, MBJSValueConst this_val,
 {
     // setYear(y)
     double y;
-    MBJSValue d, ret;
 
-    if (MBJS_ThisTimeValue(ctx, &y, this_val) || MBJS_ToFloat64(ctx, &y, argv[0]))
+    double t;
+    if (MBJS_ThisTimeValue(ctx, &t, this_val))
+        return MBJS_EXCEPTION;
+    if (MBJS_ToFloat64(ctx, &y, argv[0]))
         return MBJS_EXCEPTION;
     y = +y;
     if (isnan(y))
@@ -63803,10 +63807,22 @@ static MBJSValue mbjs_date_setYear(MBJSContext *ctx, MBJSValueConst this_val,
         if (y >= 0 && y < 100)
             y += 1900;
     }
-    d = mbjs_float64(y);
-    ret = set_date_field(ctx, this_val, 1, vc(&d), 0x011);
-    MBJS_FreeValue(ctx, d);
-    return ret;
+    /* fields come from the [[DateValue]] snapshot taken before
+       ToNumber(year), not from the possibly mutated object */
+    {
+        double fields[9];
+        MBJSValue tmp = MBJS_NewDate(ctx, isnan(t) ? 0 : t);
+        int res;
+        if (MBJS_IsException(tmp))
+            return tmp;
+        res = get_date_fields(ctx, tmp, fields, 1, 0);
+        MBJS_FreeValue(ctx, tmp);
+        if (res < 0)
+            return MBJS_EXCEPTION;
+        fields[0] = y;
+        return MBJS_SetThisTimeValue(ctx, this_val,
+                                     set_date_fields(fields, 1));
+    }
 }
 
 static MBJSValue mbjs_date_toJSON(MBJSContext *ctx, MBJSValueConst this_val,
