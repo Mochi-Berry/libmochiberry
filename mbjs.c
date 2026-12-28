@@ -70395,8 +70395,7 @@ static MBJSValue intl_supported_values_of(MBJSContext *ctx,
         "Atlantic/St_Helena", "Atlantic/Stanley", "Australia/Adelaide", "Australia/Brisbane", 
         "Australia/Broken_Hill", "Australia/Darwin", "Australia/Eucla", "Australia/Hobart", 
         "Australia/Lindeman", "Australia/Lord_Howe", "Australia/Melbourne", "Australia/Perth", 
-        "Australia/Sydney", "Etc/GMT+1", "UTC", "Etc/GMT+10", "Etc/GMT+11", "Etc/GMT+12", "Etc/GMT+13", 
-        "Etc/GMT+14", "Etc/GMT+2", "Etc/GMT+3", "Etc/GMT+4", "Etc/GMT+5", "Etc/GMT+6", "Etc/GMT+7", 
+        "Australia/Sydney", "Etc/GMT+1", "UTC", "Etc/GMT+10", "Etc/GMT+11", "Etc/GMT+12", "Etc/GMT+2", "Etc/GMT+3", "Etc/GMT+4", "Etc/GMT+5", "Etc/GMT+6", "Etc/GMT+7", 
         "Etc/GMT+8", "Etc/GMT+9", "Etc/GMT-1", "Etc/GMT-10", "Etc/GMT-11", "Etc/GMT-12", 
         "Etc/GMT-13", "Etc/GMT-14", "Etc/GMT-2", "Etc/GMT-3", "Etc/GMT-4", "Etc/GMT-5", 
         "Etc/GMT-6", "Etc/GMT-7", "Etc/GMT-8", "Etc/GMT-9", "Europe/Amsterdam", "Europe/Andorra", 
@@ -78724,11 +78723,201 @@ static void intl_dtf_transitions(char rule, int year, int std_off,
     }
 }
 
+static const char *intl_dtf_zone_canon_find(const char *lower);
+static void intl_dtf_lower(const char *s, char *buf, int bufsize);
+
+/* Host tzdata (TZif) reader: historical offsets/transitions when the
+   zone file is available; falls back to the modern-rule table. */
+typedef struct IntlTzif {
+    char id[128];
+    int64_t trans[1024];
+    uint8_t tidx[1024];
+    int offs[64];
+    uint8_t isdst[64];
+    int ntrans, ntypes, ok;
+} IntlTzif;
+
+static IntlTzif intl_tzif_cache[64];
+static int intl_tzif_cache_n;
+
+static uint32_t intl_tzif_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static IntlTzif *intl_tzif_load(const char *zone_id)
+{
+    char lower[128], path[512];
+    const char *canon, *tzdir;
+    IntlTzif *e;
+    FILE *f;
+    static uint8_t data_buf[262144];
+    uint8_t *data = data_buf;
+    long size;
+    int i;
+
+    intl_dtf_lower(zone_id, lower, sizeof(lower));
+    canon = intl_dtf_zone_canon_find(lower);
+    if (!canon)
+        canon = zone_id;
+    for (i = 0; i < intl_tzif_cache_n; i++)
+        if (!strcmp(intl_tzif_cache[i].id, canon))
+            return &intl_tzif_cache[i];
+    if (intl_tzif_cache_n >= (int)countof(intl_tzif_cache)) {
+        static int ring;
+        e = &intl_tzif_cache[ring++ % (int)countof(intl_tzif_cache)];
+    } else {
+        e = &intl_tzif_cache[intl_tzif_cache_n++];
+    }
+    memset(e, 0, sizeof(*e));
+    snprintf(e->id, sizeof(e->id), "%s", canon);
+    if (strstr(canon, ".."))
+        return e;
+    tzdir = getenv("TZDIR");
+    if (!tzdir || !*tzdir)
+        tzdir = "/usr/share/zoneinfo";
+    snprintf(path, sizeof(path), "%s/%s", tzdir, canon);
+    f = fopen(path, "rb");
+    if (!f)
+        return e;
+    fseek(f, 0, SEEK_END);
+    size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size < 44 || size > (long)sizeof(data_buf)) {
+        fclose(f);
+        return e;
+    }
+    if (fread(data, 1, (size_t)size, f) != (size_t)size) {
+        fclose(f);
+        return e;
+    }
+    fclose(f);
+    if (memcmp(data, "TZif", 4))
+        return e;
+    {
+        int version = data[4];
+        const uint8_t *h = data;
+        uint32_t isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt;
+        size_t off;
+        int wide = 0;
+
+        isutcnt = intl_tzif_be32(h + 20);
+        isstdcnt = intl_tzif_be32(h + 24);
+        leapcnt = intl_tzif_be32(h + 28);
+        timecnt = intl_tzif_be32(h + 32);
+        typecnt = intl_tzif_be32(h + 36);
+        charcnt = intl_tzif_be32(h + 40);
+        off = 44;
+        if (version >= '2') {
+            size_t v1 = (size_t)timecnt * 5 + (size_t)typecnt * 6 +
+                        charcnt + (size_t)leapcnt * 8 + isstdcnt + isutcnt;
+            if (off + v1 + 44 > (size_t)size)
+                return e;
+            h = data + off + v1;
+            if (memcmp(h, "TZif", 4))
+                return e;
+            isutcnt = intl_tzif_be32(h + 20);
+            isstdcnt = intl_tzif_be32(h + 24);
+            leapcnt = intl_tzif_be32(h + 28);
+            timecnt = intl_tzif_be32(h + 32);
+            typecnt = intl_tzif_be32(h + 36);
+            charcnt = intl_tzif_be32(h + 40);
+            off = (size_t)(h - data) + 44;
+            wide = 1;
+        }
+        if (typecnt == 0 || typecnt > 64 || timecnt > 1024 ||
+            off + (size_t)timecnt * (wide ? 9 : 5) +
+                (size_t)typecnt * 6 > (size_t)size)
+            return e;
+        e->ntrans = (int)timecnt;
+        e->ntypes = (int)typecnt;
+        for (i = 0; i < (int)timecnt; i++) {
+            if (wide) {
+                uint64_t v = 0;
+                int k;
+                for (k = 0; k < 8; k++)
+                    v = (v << 8) | data[off + (size_t)i * 8 + k];
+                e->trans[i] = (int64_t)v;
+            } else {
+                e->trans[i] = (int32_t)intl_tzif_be32(data + off + (size_t)i * 4);
+            }
+        }
+        off += (size_t)timecnt * (wide ? 8 : 4);
+        memcpy(e->tidx, data + off, timecnt);
+        off += timecnt;
+        for (i = 0; i < (int)typecnt; i++) {
+            e->offs[i] = (int32_t)intl_tzif_be32(data + off + (size_t)i * 6);
+            e->isdst[i] = data[off + (size_t)i * 6 + 4];
+        }
+        e->ok = 1;
+    }
+    return e;
+}
+
+static int intl_tzif_offset_at(IntlTzif *e, int64_t epoch_sec, int *found)
+{
+    int lo = 0, hi = e->ntrans - 1, idx = -1, i;
+    *found = 0;
+    if (!e->ok)
+        return 0;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (e->trans[mid] <= epoch_sec) {
+            idx = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    *found = 1;
+    if (idx >= 0) {
+        int ti = e->tidx[idx];
+        return e->offs[ti < e->ntypes ? ti : 0];
+    }
+    for (i = 0; i < e->ntypes; i++)
+        if (!e->isdst[i])
+            return e->offs[i];
+    return e->offs[0];
+}
+
+static int intl_tzif_transition(const char *zone_id, int64_t after, int dir,
+                                int64_t *out)
+{
+    IntlTzif *e = intl_tzif_load(zone_id);
+    int i;
+    if (!e || !e->ok)
+        return -1;
+    if (dir > 0) {
+        for (i = 0; i < e->ntrans; i++) {
+            if (e->trans[i] > after) {
+                *out = e->trans[i];
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (i = e->ntrans - 1; i >= 0; i--) {
+        if (e->trans[i] < after) {
+            *out = e->trans[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int intl_dtf_tz_offset(const IntlDtfZone *z, double epoch_sec)
 {
     int y, mo, d, yy;
     long long t[2];
+    IntlTzif *e = intl_tzif_load(z->id);
+    int found, off;
 
+    if (e && e->ok) {
+        off = intl_tzif_offset_at(e, (int64_t)floor(epoch_sec), &found);
+        if (found)
+            return off;
+    }
     if (z->dst_off == z->std_off)
         return z->std_off;
     intl_civil_from_days((long long)floor(epoch_sec / 86400.0), &y, &mo, &d);
@@ -79411,6 +79600,62 @@ static const char *const intl_dtf_zone_canon[] = {
     "CET", "CST6CDT", "EET", "EST", "EST5EDT", "HST", "MST", "MST7MDT",
     "PST8PDT", "WET", "MET", "GMT0", "Asia/Ulan_Bator", "Asia/Ashkhabad",
     "America/Argentina/ComodRivadavia", "Antarctica/South_Pole",
+
+    "America/Fort_Wayne",
+    "America/Knox_IN",
+    "America/Rosario",
+    "Asia/Chungking",
+    "Asia/Dacca",
+    "Asia/Macao",
+    "Asia/Thimbu",
+    "Asia/Ujung_Pandang",
+    "Australia/ACT",
+    "Australia/LHI",
+    "Australia/NSW",
+    "Australia/North",
+    "Australia/Queensland",
+    "Australia/South",
+    "Australia/Tasmania",
+    "Australia/Victoria",
+    "Australia/West",
+    "Brazil/Acre",
+    "Brazil/DeNoronha",
+    "Brazil/East",
+    "Brazil/West",
+    "Canada/Atlantic",
+    "Canada/Central",
+    "Canada/Eastern",
+    "Canada/Mountain",
+    "Canada/Newfoundland",
+    "Canada/Pacific",
+    "Canada/Saskatchewan",
+    "Canada/Yukon",
+    "Chile/Continental",
+    "Chile/EasterIsland",
+    "Europe/Uzhgorod",
+    "Europe/Zaporozhye",
+    "GMT+0",
+    "GMT-0",
+    "Greenwich",
+    "Mexico/BajaNorte",
+    "Mexico/BajaSur",
+    "Mexico/General",
+    "UCT",
+    "US/Alaska",
+    "US/Aleutian",
+    "US/Arizona",
+    "US/Central",
+    "US/East-Indiana",
+    "US/Eastern",
+    "US/Hawaii",
+    "US/Indiana-Starke",
+    "US/Michigan",
+    "US/Mountain",
+    "US/Pacific",
+    "US/Samoa",
+    "Universal",
+    "Zulu",
+
 };
 
 
@@ -92339,15 +92584,36 @@ static MBJSValue temporal_timezone_get_pdt(MBJSContext *ctx, MBJSValueConst this
 static int temporal_tz_possible_instants(const TemporalTimeZoneValue *tz,
                                          int64_t wall, int64_t out[2])
 {
-    int offs[2], n = 0, count = 0, i;
+    int offs[8], n = 0, count = 0, i, j;
+    int64_t probes[5];
 
     offs[n++] = tz->std_off;
     if (tz->dst_off != tz->std_off)
         offs[n++] = tz->dst_off;
+    probes[0] = wall - 2 * TEMPORAL_DAY_SEC;
+    probes[1] = wall - TEMPORAL_DAY_SEC;
+    probes[2] = wall;
+    probes[3] = wall + TEMPORAL_DAY_SEC;
+    probes[4] = wall + 2 * TEMPORAL_DAY_SEC;
+    for (i = 0; i < 5; i++) {
+        int o = temporal_tz_offset_sec(tz, probes[i]);
+        int seen = 0;
+        for (j = 0; j < n; j++)
+            if (offs[j] == o)
+                seen = 1;
+        if (!seen && n < 8)
+            offs[n++] = o;
+    }
     for (i = 0; i < n; i++) {
         int64_t u = wall - offs[i];
-        if (temporal_tz_offset_sec(tz, u) == offs[i])
-            out[count++] = u;
+        if (temporal_tz_offset_sec(tz, u) == offs[i]) {
+            int seen = 0;
+            for (j = 0; j < count; j++)
+                if (out[j] == u)
+                    seen = 1;
+            if (!seen && count < 2)
+                out[count++] = u;
+        }
     }
     if (count == 2 && out[0] > out[1]) {
         int64_t tmp = out[0];
@@ -92489,7 +92755,13 @@ static int64_t temporal_tz_find_transition(const TemporalTimeZoneValue *tz,
 {
     int y, mo, d, yy, k, found = 0;
     long long t[2], best = 0;
+    int64_t tt64;
+    int r = intl_tzif_transition(tz->id, after, dir, &tt64);
 
+    if (r == 1)
+        return tt64;
+    if (r == 0 && dir < 0)
+        return INT64_MIN;
     if (tz->rule == 0 || tz->dst_off == tz->std_off)
         return INT64_MIN;
     intl_civil_from_days((long long)temporal_floor_div(after, TEMPORAL_DAY_SEC),
@@ -92506,7 +92778,13 @@ static int64_t temporal_tz_find_transition(const TemporalTimeZoneValue *tz,
             }
         }
     }
-    return found ? (int64_t)best : INT64_MIN;
+    if (!found)
+        return INT64_MIN;
+    if (dir > 0 && best > TEMPORAL_MAX_SEC)
+        return INT64_MIN;
+    if (dir < 0 && best < -TEMPORAL_MAX_SEC)
+        return INT64_MIN;
+    return (int64_t)best;
 }
 
 static MBJSValue temporal_timezone_get_next(MBJSContext *ctx, MBJSValueConst this_val,
@@ -92722,19 +93000,17 @@ static int temporal_zdt_resolve(MBJSContext *ctx, const TemporalTimeZoneValue *t
         return 0;
     }
     {
-        int64_t c0 = wall - tz->std_off, c1 = wall - tz->dst_off, tmp;
-        if (c0 > c1) {
-            tmp = c0;
-            c0 = c1;
-            c1 = tmp;
-        }
+        int off_before = temporal_tz_offset_sec(tz, wall - TEMPORAL_DAY_SEC);
+        int off_after = temporal_tz_offset_sec(tz, wall + TEMPORAL_DAY_SEC);
         if (mode == 3) {
             MBJS_ThrowRangeError(ctx, "wall time falls in a gap in time zone %s", tz->id);
             return -1;
         } else if (mode == 1) {
-            *psec = c0;
+            /* earlier: shift back by gap */
+            *psec = wall - off_after;
         } else {
-            *psec = c1;
+            /* compatible/later: shift forward by gap */
+            *psec = wall - off_before;
         }
         return 0;
     }
