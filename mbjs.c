@@ -78260,6 +78260,7 @@ static const IntlDtfZone intl_dtf_zones[] = {
     { "pacific/wallis", 43200, 43200, 0 },
     { "pacific/yap", 36000, 36000, 0 },
     { "cet", 3600, 7200, 'M' },
+    { "met", 3600, 7200, 'M' },
     { "cst6cdt", -21600, -18000, 'U' },
     { "eet", 7200, 10800, 'M' },
     { "est", -18000, -18000, 0 },
@@ -79381,7 +79382,8 @@ static const char *const intl_dtf_zone_canon[] = {
     "Pacific/Yap",
     "UTC",
     "CET", "CST6CDT", "EET", "EST", "EST5EDT", "HST", "MST", "MST7MDT",
-    "PST8PDT", "WET",
+    "PST8PDT", "WET", "MET", "GMT0", "Asia/Ulan_Bator", "Asia/Ashkhabad",
+    "America/Argentina/ComodRivadavia", "Antarctica/South_Pole",
 };
 
 
@@ -93023,7 +93025,7 @@ static MBJSValue temporal_zdt_from_bag_opts(MBJSContext *ctx, MBJSValueConst v,
         if (off == -2147483647) {
             MBJS_FreeCString(ctx, s);
             MBJS_FreeValue(ctx, offv);
-            return MBJS_ThrowTypeError(ctx, "invalid offset string");
+            return MBJS_ThrowRangeError(ctx, "invalid offset string");
         }
         MBJS_FreeCString(ctx, s);
         if (opts->offset_mode == 1) {
@@ -93299,17 +93301,42 @@ static MBJSValue temporal_zdt_get_time_zone_transition(MBJSContext *ctx,
                                                        int argc, MBJSValueConst *argv)
 {
     TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
+    MBJSValue dirv;
     const char *s;
+    size_t slen;
     int64_t tt;
 
     if (!d)
         return MBJS_EXCEPTION;
-    s = MBJS_ToCString(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
+    if (!argc || MBJS_IsUndefined(argv[0]))
+        return MBJS_ThrowTypeError(ctx, "options argument is required");
+    if (MBJS_IsString(argv[0])) {
+        dirv = MBJS_DupValue(ctx, argv[0]);
+    } else if (MBJS_IsObject(argv[0])) {
+        dirv = MBJS_GetPropertyStr(ctx, argv[0], "direction");
+        if (MBJS_IsException(dirv))
+            return dirv;
+        if (MBJS_IsUndefined(dirv)) {
+            MBJS_FreeValue(ctx, dirv);
+            return MBJS_ThrowTypeError(ctx, "direction option is required");
+        }
+    } else {
+        return MBJS_ThrowTypeError(ctx, "direction must be a string or options object");
+    }
+    if (!MBJS_IsString(dirv)) {
+        MBJSValue sv = MBJS_ToString(ctx, dirv);
+        MBJS_FreeValue(ctx, dirv);
+        if (MBJS_IsException(sv))
+            return sv;
+        dirv = sv;
+    }
+    s = MBJS_ToCStringLen(ctx, &slen, dirv);
+    MBJS_FreeValue(ctx, dirv);
     if (!s)
         return MBJS_EXCEPTION;
-    if (!strcmp(s, "next"))
+    if (slen == 4 && !strcmp(s, "next"))
         tt = temporal_tz_find_transition(&d->tz, d->sec, 1);
-    else if (!strcmp(s, "previous"))
+    else if (slen == 8 && !strcmp(s, "previous"))
         tt = temporal_tz_find_transition(&d->tz, d->sec, -1);
     else {
         MBJS_FreeCString(ctx, s);
