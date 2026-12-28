@@ -1842,6 +1842,7 @@ typedef struct MBJSIteratorHelperData {
     MBJSValue next;
     MBJSValue func; // predicate (filter) or mapper (flatMap, map)
     MBJSValue inner; // innerValue (flatMap)
+    MBJSValue inner_next; // cached inner next method (flatMap)
     MBJSValue *buf; // buffered values (chunks, windows)
     int64_t count; // limit (drop, take), counter (filter, map, flatMap) or
                    // chunk/window size (chunks, windows)
@@ -1850,6 +1851,7 @@ typedef struct MBJSIteratorHelperData {
     MBJSIteratorHelperKindEnum kind : 8;
     uint8_t executing : 1;
     uint8_t done : 1;
+    uint8_t started : 1; // next() entered: suspended-yield vs suspended-start
     uint8_t allow_partial : 1; // yield a partial final window (windows)
 } MBJSIteratorHelperData;
 

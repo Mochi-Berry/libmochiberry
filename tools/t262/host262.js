@@ -154,6 +154,11 @@
   };
   if (typeof g.__mbjsIsHTMLDDA === 'function')
     host.IsHTMLDDA = g.__mbjsIsHTMLDDA();
+  /* %AbstractModuleSource% (source-phase imports): abstract, throws */
+  host.AbstractModuleSource = class AbstractModuleSource {
+    constructor() { throw new TypeError('AbstractModuleSource is abstract'); }
+    get [Symbol.toStringTag]() { return undefined; }
+  };
   if (typeof g.setTimeout !== 'function' && g.os && g.os.setTimeout) {
     g.setTimeout = function (cb, ms) { return g.os.setTimeout(cb, ms || 0); };
     g.clearTimeout = function (id) { if (g.os.clearTimeout) g.os.clearTimeout(id); };

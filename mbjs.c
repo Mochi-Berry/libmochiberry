@@ -49961,6 +49961,7 @@ typedef struct MBJSIteratorHelperData {
     MBJSValue next;
     MBJSValue func; // predicate (filter) or mapper (flatMap, map)
     MBJSValue inner; // innerValue (flatMap)
+    MBJSValue inner_next; // cached inner next method (flatMap)
     MBJSValue *buf; // buffered values (chunks, windows)
     int64_t count; // limit (drop, take), counter (filter, map, flatMap) or
                    // chunk/window size (chunks, windows)
@@ -49969,6 +49970,7 @@ typedef struct MBJSIteratorHelperData {
     MBJSIteratorHelperKindEnum kind : 8;
     uint8_t executing : 1;
     uint8_t done : 1;
+    uint8_t started : 1; // next() entered: suspended-yield vs suspended-start
     uint8_t allow_partial : 1; // yield a partial final window (windows)
 } MBJSIteratorHelperData;
 
@@ -50083,12 +50085,14 @@ static MBJSValue mbjs_create_iterator_helper(MBJSContext *ctx, MBJSValueConst th
     it->func = mbjs_dup(func);
     it->next = method;
     it->inner = MBJS_UNDEFINED;
+    it->inner_next = MBJS_UNDEFINED;
     it->buf = NULL;
     it->count = count;
     it->buf_count = 0;
     it->buf_size = 0;
     it->executing = 0;
     it->done = 0;
+    it->started = 0;
     it->allow_partial = allow_partial;
     MBJS_SetOpaqueInternal(obj, it);
     return obj;
@@ -50592,6 +50596,7 @@ static void mbjs_iterator_helper_finalizer(MBJSRuntime *rt, MBJSValueConst val)
         MBJS_FreeValueRT(rt, it->func);
         MBJS_FreeValueRT(rt, it->next);
         MBJS_FreeValueRT(rt, it->inner);
+        MBJS_FreeValueRT(rt, it->inner_next);
         while (it->buf_count > 0)
             MBJS_FreeValueRT(rt, it->buf[--it->buf_count]);
         mbjs_free_rt(rt, it->buf);
@@ -50609,6 +50614,7 @@ static void mbjs_iterator_helper_mark(MBJSRuntime *rt, MBJSValueConst val,
         MBJS_MarkValue(rt, it->func, mark_func);
         MBJS_MarkValue(rt, it->next, mark_func);
         MBJS_MarkValue(rt, it->inner, mark_func);
+        MBJS_MarkValue(rt, it->inner_next, mark_func);
         for (int i = 0; i < it->buf_count; i++)
             MBJS_MarkValue(rt, it->buf[i], mark_func);
     }
@@ -50646,6 +50652,8 @@ static MBJSValue mbjs_iterator_helper_next(MBJSContext *ctx, MBJSValueConst this
     }
 
     it->executing = 1;
+    if (magic == GEN_MAGIC_NEXT)
+        it->started = 1;
 
     switch (it->kind) {
     case MBJS_ITERATOR_HELPER_KIND_CHUNKS:
@@ -50715,12 +50723,25 @@ static MBJSValue mbjs_iterator_helper_next(MBJSContext *ctx, MBJSValueConst this
             if (magic == GEN_MAGIC_RETURN)
                 goto close;
             while (it->count > 0) {
+                int step_done;
                 it->count--;
-                item = MBJS_IteratorNext(ctx, it->obj, it->next, 0, NULL, pdone);
+                /* IteratorStep without reading the dropped value */
+                item = MBJS_IteratorNext2(ctx, it->obj, it->next, 0, NULL,
+                                          &step_done);
                 if (MBJS_IsException(item))
                     goto step_fail;
-                MBJS_FreeValue(ctx, item);
-                if (*pdone) {
+                if (step_done == 2) {
+                    MBJSValue done_val = MBJS_GetProperty(ctx, item,
+                                                          MBJS_ATOM_done);
+                    MBJS_FreeValue(ctx, item);
+                    if (MBJS_IsException(done_val))
+                        goto step_fail;
+                    step_done = MBJS_ToBoolFree(ctx, done_val);
+                } else {
+                    MBJS_FreeValue(ctx, item);
+                }
+                if (step_done) {
+                    *pdone = true;
                     ret = MBJS_UNDEFINED;
                     goto done;
                 }
@@ -50811,24 +50832,33 @@ static MBJSValue mbjs_iterator_helper_next(MBJSContext *ctx, MBJSValueConst this
                 it->inner = iter;
             }
 
-            method = MBJS_GetProperty(ctx, it->inner, MBJS_ATOM_next);
-            if (MBJS_IsException(method)) {
+            if (MBJS_IsUndefined(it->inner_next)) {
+                it->inner_next = MBJS_GetProperty(ctx, it->inner,
+                                                  MBJS_ATOM_next);
+                if (MBJS_IsException(it->inner_next)) {
+                    it->inner_next = MBJS_UNDEFINED;
+                    goto inner_fail;
+                }
+            }
+            item = MBJS_IteratorNext(ctx, it->inner, it->inner_next,
+                                     0, NULL, pdone);
+            if (MBJS_IsException(item)) {
             inner_fail:
                 /* the inner iterator is only marked done, the outer one is
                    closed by the |fail| label */
                 MBJS_FreeValue(ctx, it->inner);
                 it->inner = MBJS_UNDEFINED;
+                MBJS_FreeValue(ctx, it->inner_next);
+                it->inner_next = MBJS_UNDEFINED;
                 goto fail;
             }
-            item = MBJS_IteratorNext(ctx, it->inner, method, 0, NULL, pdone);
-            MBJS_FreeValue(ctx, method);
-            if (MBJS_IsException(item))
-                goto inner_fail;
             if (*pdone) {
                 *pdone = false; // The outer iterator must continue.
-                MBJS_IteratorClose(ctx, it->inner, false);
+                /* exhausted inner iterator is not closed again */
                 MBJS_FreeValue(ctx, it->inner);
                 it->inner = MBJS_UNDEFINED;
+                MBJS_FreeValue(ctx, it->inner_next);
+                it->inner_next = MBJS_UNDEFINED;
                 goto flat_map_again;
             }
             ret = item;
@@ -50879,15 +50909,21 @@ static MBJSValue mbjs_iterator_helper_next(MBJSContext *ctx, MBJSValueConst this
 close:
     *pdone = true;
     ret = MBJS_UNDEFINED;
-    /* generator state is completed before IteratorClose runs, so a
-       reentrant return()/next() from the underlying return() succeeds */
-    it->done = 1;
-    it->executing = 0;
+    if (!it->started) {
+        /* suspended-start: generator completes before IteratorClose, so a
+           reentrant return()/next() from the underlying return() succeeds.
+           Suspended-yield keeps executing state during close, so a
+           reentrant call throws TypeError (GeneratorValidate). */
+        it->done = 1;
+        it->executing = 0;
+    }
     if (!MBJS_IsUndefined(it->inner)) {
         if (MBJS_IteratorClose(ctx, it->inner, false))
             ret = MBJS_EXCEPTION;
         MBJS_FreeValue(ctx, it->inner);
         it->inner = MBJS_UNDEFINED;
+        MBJS_FreeValue(ctx, it->inner_next);
+        it->inner_next = MBJS_UNDEFINED;
     }
     if (MBJS_IteratorClose(ctx, it->obj, MBJS_IsException(ret)))
         ret = MBJS_EXCEPTION;
