@@ -665,6 +665,10 @@
         validateTemporalString(str);
         var s = extractCalendarAnnotation(str).stripped;
         s = s.replace(/\[[^\]]*\]/g, '').trim();
+        var offM = /([+-])(\d{2})(?::?(\d{2}))?$/.exec(s);
+        if (offM && (parseInt(offM[2], 10) > 23 ||
+                     (offM[3] && parseInt(offM[3], 10) > 59)))
+            throw new RangeError('invalid UTC offset in PlainTime string');
         var dim = [31,29,31,30,31,30,31,31,30,31,30,31];
         var m;
         if ((m = /^(\d{4})-(\d{2})$/.exec(s)) && +m[2] >= 1 && +m[2] <= 12)
@@ -1139,6 +1143,27 @@
             else opts[pair[0]] = toStringOption(v);
         });
         return opts;
+    }
+    function checkPdtRange(result) {
+        var days = isoDaysOf(result), tf = timeFieldsOf(result);
+        var minDays = isoToDays(-271821, 4, 19);
+        var maxDays = isoToDays(275760, 9, 13);
+        var tns = ((tf.hour * 3600 + tf.minute * 60 + tf.second) * 1e9 +
+            tf.millisecond * 1e6 + tf.microsecond * 1e3 + tf.nanosecond);
+        if (days < minDays || days > maxDays ||
+            (days === minDays && tns === 0))
+            throw new RangeError('PlainDateTime is outside the valid range');
+        return result;
+    }
+    function validateMonthDayString(str) {
+        var t = str.trim();
+        if (/^--?\d{2}-?\d{2}(\[|Z|z|[+-])/.test(t) ||
+            /^\d{2}-\d{2}(\[|Z|z|[+-])/.test(t))
+            throw new RangeError('invalid PlainMonthDay string: ' + str);
+        if (!/[tT ]/.test(t) && /(Z|z|[+-]\d{2}(:?\d{2})?)(\[|$)/.test(t) &&
+            !/^[+-]\d{6}/.test(t))
+            throw new RangeError(
+                'UTC offset without time is not valid for PlainMonthDay');
     }
     function sanitizeTimeBag(time) {
         if (time === null || typeof time !== 'object' || isTemporalDate(time) ||
@@ -2628,14 +2653,14 @@
                             isoDaysOf(value) <= isoToDays(-271821, 4, 19))
                             throw new RangeError(
                                 'PlainDate is outside the PlainDateTime range');
-                        return nativeStatics.PlainDateTime.from(
-                            isoOtherArg(value, DATETIME_NAMES), optsI);
+                        return checkPdtRange(nativeStatics.PlainDateTime.from(
+                            isoOtherArg(value, DATETIME_NAMES), optsI));
                     }
                     options = optsI;
                 } else {
                     var bag = sanitizeBagNames(value, DATETIME_NAMES);
                     var opts = readFromOptions(options, [['overflow','string']]);
-                    if (bag) return nativeStatics.PlainDateTime.from(bag, opts);
+                    if (bag) return checkPdtRange(nativeStatics.PlainDateTime.from(bag, opts));
                     options = opts;
                 }
                 var opts = options;
@@ -2739,12 +2764,15 @@
             return makeMonthDay(isoToDays(refYear, m, Math.min(d, isoMonthLen(refYear, m))), cal);
         }, {
             from: function from(value, options) {
+                if (typeof value === 'string') validateMonthDayString(value);
                 if (typeof value !== 'string' && !isTemporalDate(value)) {
                     if (value === null || typeof value !== 'object')
                         throw new TypeError('invalid Temporal value');
                     var bagMD = sanitizeBagNames(value, DATE_NAMES);
                     var optsMD = readFromOptions(options, [['overflow','string']]);
                     if (bagMD) {
+                        if (bagMD.day !== undefined && bagMD.day < 1)
+                            throw new RangeError('day value out of range');
                         var nativeMD2 = nativeStatics.PlainMonthDay.from(bagMD, optsMD);
                         return tag(nativeMD2, 'iso8601', undefined);
                     }

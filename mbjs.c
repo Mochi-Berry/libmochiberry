@@ -89602,8 +89602,8 @@ static MBJSValue temporal_plaindate_add_subtract(MBJSContext *ctx,
         }
     }
     temporal_duration_time_parts(&dur, 1, &time_sec, &time_ns);
-    day_delta = (int64_t)trunc(((double)time_sec * 1e9 + (double)time_ns) /
-                              8.64e13) * sign;
+    day_delta = (int64_t)((( (__int128)time_sec * 1000000000 + time_ns) /
+                            86400000000000LL)) * sign;
     days = intl_days_from_civil((int)y2, (int)m2, (int)day2) +
            ((int64_t)dur.v[TD_WEEKS] * 7 + (int64_t)dur.v[TD_DAYS]) * sign +
            day_delta;
