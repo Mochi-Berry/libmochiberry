@@ -58875,7 +58875,7 @@ static MBJSValue mbjs_map_constructor(MBJSContext *ctx, MBJSValueConst new_targe
     MBJSMapState *s;
     MBJSValue obj, adder = MBJS_UNDEFINED, iter = MBJS_UNDEFINED, next_method = MBJS_UNDEFINED;
     MBJSValueConst arr;
-    bool is_set, is_weak;
+    bool is_set, is_weak, close_iter = false;
 
     is_set = magic & MAGIC_SET;
     is_weak = ((magic & MAGIC_WEAK) != 0);
@@ -58923,6 +58923,7 @@ static MBJSValue mbjs_map_constructor(MBJSContext *ctx, MBJSValueConst new_targe
                 goto fail;
             if (done)
                 break;
+            close_iter = true;
             if (is_set) {
                 ret = MBJS_Call(ctx, adder, obj, 1, vc(&item));
                 if (MBJS_IsException(ret)) {
@@ -58959,6 +58960,7 @@ static MBJSValue mbjs_map_constructor(MBJSContext *ctx, MBJSValueConst new_targe
             }
             MBJS_FreeValue(ctx, ret);
             MBJS_FreeValue(ctx, item);
+            close_iter = false;
         }
         MBJS_FreeValue(ctx, next_method);
         MBJS_FreeValue(ctx, iter);
@@ -58966,7 +58968,7 @@ static MBJSValue mbjs_map_constructor(MBJSContext *ctx, MBJSValueConst new_targe
     }
     return obj;
  fail:
-    if (MBJS_IsObject(iter)) {
+    if (close_iter && MBJS_IsObject(iter)) {
         /* close the iterator object, preserving pending exception */
         MBJS_IteratorClose(ctx, iter, true);
     }
