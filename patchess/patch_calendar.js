@@ -2399,15 +2399,29 @@
             return sign * Number(mant) * Math.pow(2, exp);
         }
         defineMethod(proto, 'total', function (options) {
+            if (!(this instanceof NDUR))
+                throw new TypeError('Duration.prototype.total called on incompatible receiver');
+            if (typeof options === 'string') options = { unit: options };
             var read = readDurationOptions(options, ['relativeTo', 'unit']);
             var rel = read && read.rel;
             if (!rel || rel.cal === 'iso8601') {
                 var unit0 = read ? read.values.unit : undefined;
                 var dur0 = parseDuration(this);
-                var relIsZoned = rel && rel.bag && rel.bag.timeZone !== undefined;
+                var relIsZoned = rel && rel.bag && rel.bag.timeZone !== undefined &&
+                    rel.bag.timeZone !== 'UTC' &&
+                    !/^[+-]\d{2}:\d{2}$/.test(rel.bag.timeZone);
+                var hasRel = !!(rel && rel.bag !== undefined);
+                if (unit0 !== undefined) {
+                    var uu = unit0.charAt(unit0.length - 1) === 's'
+                        ? unit0.slice(0, -1) : unit0;
+                    if (!hasRel && (uu === 'year' || uu === 'month' || uu === 'week'))
+                        throw new RangeError('relativeTo is required for total of ' + unit0);
+                    if (!hasRel && uu === 'day' &&
+                        (dur0.years || dur0.months || dur0.weeks))
+                        throw new RangeError('relativeTo is required for total of days');
+                }
                 if (unit0 !== undefined && !relIsZoned &&
-                    !dur0.years && !dur0.months &&
-                    (rel && rel.bag !== undefined || !dur0.weeks)) {
+                    (hasRel || (!dur0.years && !dur0.months && !dur0.weeks))) {
                     var u = unit0.charAt(unit0.length - 1) === 's'
                         ? unit0.slice(0, -1) : unit0;
                     var per = { week: 604800000000000n, day: 86400000000000n,
@@ -2415,14 +2429,26 @@
                         second: 1000000000n, millisecond: 1000000n,
                         microsecond: 1000n, nanosecond: 1n }[u];
                     if (per !== undefined) {
-                        var ns = BigInt(dur0.weeks || 0) * 604800000000000n +
-                            BigInt(dur0.days || 0) * 86400000000000n +
-                            BigInt(dur0.hours || 0) * 3600000000000n +
-                            BigInt(dur0.minutes || 0) * 60000000000n +
-                            BigInt(dur0.seconds || 0) * 1000000000n +
-                            BigInt(dur0.milliseconds || 0) * 1000000n +
-                            BigInt(dur0.microseconds || 0) * 1000n +
-                            BigInt(dur0.nanoseconds || 0);
+                        var ns;
+                        if (dur0.years || dur0.months) {
+                            var endD = calAdd('iso8601', rel.days, dur0, 'constrain');
+                            ns = BigInt(endD - rel.days) * 86400000000000n +
+                                BigInt(dur0.hours || 0) * 3600000000000n +
+                                BigInt(dur0.minutes || 0) * 60000000000n +
+                                BigInt(dur0.seconds || 0) * 1000000000n +
+                                BigInt(dur0.milliseconds || 0) * 1000000n +
+                                BigInt(dur0.microseconds || 0) * 1000n +
+                                BigInt(dur0.nanoseconds || 0);
+                        } else {
+                            ns = BigInt(dur0.weeks || 0) * 604800000000000n +
+                                BigInt(dur0.days || 0) * 86400000000000n +
+                                BigInt(dur0.hours || 0) * 3600000000000n +
+                                BigInt(dur0.minutes || 0) * 60000000000n +
+                                BigInt(dur0.seconds || 0) * 1000000000n +
+                                BigInt(dur0.milliseconds || 0) * 1000000n +
+                                BigInt(dur0.microseconds || 0) * 1000n +
+                                BigInt(dur0.nanoseconds || 0);
+                        }
                         return rationalToNumber(ns, per);
                     }
                 }
