@@ -70,6 +70,17 @@
 
 #include <string.h>
 
+/* Portable branch hints (lane tier hot path): __builtin_expect on
+ * GCC/Clang (Linux/Unix/Apple/MinGW), plain C99 identity elsewhere
+ * (MSVC, tcc). No native asm; deopt guards are the cold side. */
+#if defined(__GNUC__) || defined(__clang__)
+#  define LLI_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define LLI_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#  define LLI_LIKELY(x)   (x)
+#  define LLI_UNLIKELY(x) (x)
+#endif
+
 int mb_lli_has_musttail(void)
 {
     return MB_LLI_TAIL_OK;
@@ -204,7 +215,7 @@ static void lli_deopt(MbLliVM *vm)
  * backward branch. Returns 0 when the VM must stop (deopt flag set). */
 static int lli_backedge(MbLliVM *vm, const uint8_t *from, const uint8_t *to)
 {
-    if (to < from && vm->poll) {
+    if (LLI_UNLIKELY(to < from && vm->poll)) {
         int interval = vm->poll_interval;
         if (interval <= 0)
             interval = 4096;
@@ -498,9 +509,9 @@ static void lli_op_dec_loc(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     int64_t tos_tag = (int64_t)(tos >> 32);
     uint8_t idx = pc[1];
     int32_t v;
-    if (vm->locals[idx].tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(vm->locals[idx].tag != MB_LLI_TAG_INT)) { lli_deopt(vm); return; }
     v = (int32_t)vm->locals[idx].u;
-    if (v == INT32_MIN) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(v == INT32_MIN)) { lli_deopt(vm); return; }
     vm->locals[idx].u = (uint64_t)(uint32_t)(v - 1);
     vm->locals[idx].tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 2);
@@ -514,12 +525,13 @@ static void lli_op_add_loc(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     uint8_t idx = pc[1];
     int32_t a, b;
     int64_t r;
-    if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
-    if (vm->locals[idx].tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY((tos_tag | vm->locals[idx].tag) != MB_LLI_TAG_INT))
+        { lli_deopt(vm); return; }
     b = (int32_t)tos_u;
     a = (int32_t)vm->locals[idx].u;
     r = (int64_t)a + b;
-    if (r < INT32_MIN || r > INT32_MAX) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY((uint64_t)(r - (int64_t)INT32_MIN) > 0xFFFFFFFFu))
+        { lli_deopt(vm); return; }
     vm->locals[idx].u = (uint64_t)(uint32_t)(int32_t)r;
     vm->locals[idx].tag = MB_LLI_TAG_INT;
     { uint64_t lli_t_ = *--sp; tos_u = (uint64_t)(uint32_t)lli_t_; tos_tag = (int64_t)(lli_t_ >> 32); }
@@ -532,9 +544,9 @@ static void lli_op_post_inc(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     uint64_t tos_u = (uint64_t)(uint32_t)tos;
     int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t v;
-    if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(tos_tag != MB_LLI_TAG_INT)) { lli_deopt(vm); return; }
     v = (int32_t)tos_u;
-    if (v == INT32_MAX) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(v == INT32_MAX)) { lli_deopt(vm); return; }
     *sp++ = LLI_PACK(tos_u, tos_tag);
     tos_u = (uint64_t)(uint32_t)(v + 1);
     tos_tag = MB_LLI_TAG_INT;
@@ -547,9 +559,9 @@ static void lli_op_post_dec(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     uint64_t tos_u = (uint64_t)(uint32_t)tos;
     int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t v;
-    if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(tos_tag != MB_LLI_TAG_INT)) { lli_deopt(vm); return; }
     v = (int32_t)tos_u;
-    if (v == INT32_MIN) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(v == INT32_MIN)) { lli_deopt(vm); return; }
     *sp++ = LLI_PACK(tos_u, tos_tag);
     tos_u = (uint64_t)(uint32_t)(v - 1);
     tos_tag = MB_LLI_TAG_INT;
@@ -624,10 +636,10 @@ static void fn(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,                \
     int64_t tos_tag = (int64_t)(tos >> 32);                                  \
     int32_t a, b, r;                                                           \
     sp--;                                                                     \
-    if ((tos_tag | LLI_PT(*sp)) != 0) { lli_deopt(vm); return; }                  \
+    if (LLI_UNLIKELY((tos_tag | LLI_PT(*sp)) != 0)) { lli_deopt(vm); return; }                  \
     a = (int32_t)LLI_PU(*sp);                                                       \
     b = (int32_t)tos_u;                                                       \
-    if (__builtin_ ## OP ## _overflow(a, b, &r)) { lli_deopt(vm); return; }  \
+    if (LLI_UNLIKELY(__builtin_ ## OP ## _overflow(a, b, &r))) { lli_deopt(vm); return; }  \
     tos_u = (uint64_t)(uint32_t)r;                                            \
     tos_tag = MB_LLI_TAG_INT;                                                 \
     LLI_DISPATCH(pc + 1);                                                     \
@@ -643,11 +655,11 @@ static void lli_op_c_mul(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t a, b, r;
     sp--;
-    if ((tos_tag | LLI_PT(*sp)) != 0) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY((tos_tag | LLI_PT(*sp)) != 0)) { lli_deopt(vm); return; }
     a = (int32_t)LLI_PU(*sp);
     b = (int32_t)tos_u;
-    if (__builtin_mul_overflow(a, b, &r)) { lli_deopt(vm); return; }
-    if (r == 0 && (a | b) < 0) { lli_deopt(vm); return; } /* -0 */
+    if (LLI_UNLIKELY(__builtin_mul_overflow(a, b, &r))) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(r == 0 && (a | b) < 0)) { lli_deopt(vm); return; } /* -0 */
     tos_u = (uint64_t)(uint32_t)r;
     tos_tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 1);
@@ -660,12 +672,12 @@ static void lli_op_c_mod(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t a, b;
     sp--;
-    if ((tos_tag | LLI_PT(*sp)) != 0) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY((tos_tag | LLI_PT(*sp)) != 0)) { lli_deopt(vm); return; }
     a = (int32_t)LLI_PU(*sp);
     b = (int32_t)tos_u;
     /* Engine fast path: v1 >= 0 && v2 > 0; everything else is the slow
      * path (negative operands, -0 results, division by zero). */
-    if (a < 0 || b <= 0) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(a < 0 || b <= 0)) { lli_deopt(vm); return; }
     tos_u = (uint64_t)(uint32_t)(a % b);
     tos_tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 1);
@@ -679,7 +691,7 @@ static void fn(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,                \
     int64_t tos_tag = (int64_t)(tos >> 32);                                  \
     int32_t a, b;                                                             \
     sp--;                                                                     \
-    if ((tos_tag | LLI_PT(*sp)) != 0) { lli_deopt(vm); return; }                  \
+    if (LLI_UNLIKELY((tos_tag | LLI_PT(*sp)) != 0)) { lli_deopt(vm); return; }                  \
     a = (int32_t)LLI_PU(*sp);                                                       \
     b = (int32_t)tos_u;                                                       \
     tos_u = (a CMP b) ? 1u : 0u;                                              \
@@ -703,7 +715,7 @@ static void lli_op_c_shl(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t a, b;
     sp--;
-    if ((tos_tag | LLI_PT(*sp)) != 0) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY((tos_tag | LLI_PT(*sp)) != 0)) { lli_deopt(vm); return; }
     a = (int32_t)LLI_PU(*sp);
     b = (int32_t)tos_u & 0x1f;
     tos_u = (uint64_t)(uint32_t)((uint32_t)a << b);
@@ -718,7 +730,7 @@ static void lli_op_c_sar(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t a, b;
     sp--;
-    if ((tos_tag | LLI_PT(*sp)) != 0) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY((tos_tag | LLI_PT(*sp)) != 0)) { lli_deopt(vm); return; }
     a = (int32_t)LLI_PU(*sp);
     b = (int32_t)tos_u & 0x1f;
     tos_u = (uint64_t)(uint32_t)(a >> b);
@@ -734,12 +746,12 @@ static void lli_op_c_shr(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     int32_t a, b;
     uint32_t r;
     sp--;
-    if ((tos_tag | LLI_PT(*sp)) != 0) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY((tos_tag | LLI_PT(*sp)) != 0)) { lli_deopt(vm); return; }
     a = (int32_t)LLI_PU(*sp);
     b = (int32_t)tos_u & 0x1f;
     r = (uint32_t)a >> b;
     /* Engine's mbjs_uint32() promotes results > INT32_MAX to float64. */
-    if (r > INT32_MAX) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(r > INT32_MAX)) { lli_deopt(vm); return; }
     tos_u = (uint64_t)r;
     tos_tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 1);
@@ -753,7 +765,7 @@ static void fn(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,                \
     int64_t tos_tag = (int64_t)(tos >> 32);                                  \
     int32_t a, b;                                                             \
     sp--;                                                                     \
-    if ((tos_tag | LLI_PT(*sp)) != 0) { lli_deopt(vm); return; }                  \
+    if (LLI_UNLIKELY((tos_tag | LLI_PT(*sp)) != 0)) { lli_deopt(vm); return; }                  \
     a = (int32_t)LLI_PU(*sp);                                                       \
     b = (int32_t)tos_u;                                                       \
     tos_u = (uint64_t)(uint32_t)(a OP b);                                     \
@@ -772,9 +784,9 @@ static void lli_op_c_inc_loc(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     int64_t tos_tag = (int64_t)(tos >> 32);
     uint8_t idx = pc[1];
     int32_t v;
-    if (vm->locals[idx].tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(vm->locals[idx].tag != MB_LLI_TAG_INT)) { lli_deopt(vm); return; }
     v = (int32_t)vm->locals[idx].u;
-    if (v == INT32_MAX) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(v == INT32_MAX)) { lli_deopt(vm); return; }
     vm->locals[idx].u = (uint64_t)(uint32_t)(v + 1);
     vm->locals[idx].tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 2);
@@ -786,10 +798,10 @@ static void lli_op_c_neg(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     uint64_t tos_u = (uint64_t)(uint32_t)tos;
     int64_t tos_tag = (int64_t)(tos >> 32);
     int32_t a;
-    if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(tos_tag != MB_LLI_TAG_INT)) { lli_deopt(vm); return; }
     a = (int32_t)tos_u;
     /* -0.0 and -(INT32_MIN) are float64 results in the engine. */
-    if (a == 0 || a == INT32_MIN) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(a == 0 || a == INT32_MIN)) { lli_deopt(vm); return; }
     tos_u = (uint64_t)(uint32_t)(-a);
     LLI_DISPATCH(pc + 1);
 }
@@ -799,7 +811,7 @@ static void lli_op_c_bitnot(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
 {
     uint64_t tos_u = (uint64_t)(uint32_t)tos;
     int64_t tos_tag = (int64_t)(tos >> 32);
-    if (tos_tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(tos_tag != MB_LLI_TAG_INT)) { lli_deopt(vm); return; }
     tos_u = (uint64_t)(uint32_t)(~(int32_t)tos_u);
     LLI_DISPATCH(pc + 1);
 }
@@ -810,7 +822,7 @@ static void lli_op_c_lnot(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     uint64_t tos_u = (uint64_t)(uint32_t)tos;
     int64_t tos_tag = (int64_t)(tos >> 32);
     int truth;
-    if (!lli_cond_checked(tos_u, tos_tag, &truth)) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(!lli_cond_checked(tos_u, tos_tag, &truth))) { lli_deopt(vm); return; }
     tos_u = truth ? 0u : 1u;
     tos_tag = MB_LLI_TAG_BOOL;
     LLI_DISPATCH(pc + 1);
@@ -824,7 +836,7 @@ static void lli_op_c_if_false(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     int32_t off = lli_i32(pc + 1);
     int truth;
     const uint8_t *next = pc + 5;
-    if (!lli_cond_checked(tos_u, tos_tag, &truth)) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(!lli_cond_checked(tos_u, tos_tag, &truth))) { lli_deopt(vm); return; }
     { uint64_t lli_t_ = *--sp; tos_u = (uint64_t)(uint32_t)lli_t_; tos_tag = (int64_t)(lli_t_ >> 32); }
     if (!truth) next += off;
     if (!lli_backedge(vm, pc, next)) return;
@@ -839,7 +851,7 @@ static void lli_op_c_if_true(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     int32_t off = lli_i32(pc + 1);
     int truth;
     const uint8_t *next = pc + 5;
-    if (!lli_cond_checked(tos_u, tos_tag, &truth)) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(!lli_cond_checked(tos_u, tos_tag, &truth))) { lli_deopt(vm); return; }
     { uint64_t lli_t_ = *--sp; tos_u = (uint64_t)(uint32_t)lli_t_; tos_tag = (int64_t)(lli_t_ >> 32); }
     if (truth) next += off;
     if (!lli_backedge(vm, pc, next)) return;
@@ -852,7 +864,7 @@ static void lli_op_c_return(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     uint64_t tos_u = (uint64_t)(uint32_t)tos;
     int64_t tos_tag = (int64_t)(tos >> 32);
     (void)pc; (void)sp;
-    if (!lli_ret_tag_ok(tos_tag)) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(!lli_ret_tag_ok(tos_tag))) { lli_deopt(vm); return; }
     vm->ret.u = tos_u;
     vm->ret.tag = tos_tag;
     vm->halted = 1;
@@ -1313,7 +1325,8 @@ void mb_lli_exec_switch(MbLliVM *vm, const uint8_t *code)
             a = (int32_t)op1.u;
             b = (int32_t)tos.u;
             r = (int64_t)a + b;
-            if (r < INT32_MIN || r > INT32_MAX) { lli_deopt(vm); return; }
+            if (LLI_UNLIKELY((uint64_t)(r - (int64_t)INT32_MIN) > 0xFFFFFFFFu))
+                { lli_deopt(vm); return; }
             tos = lli_int((int32_t)r);
             pc += 1;
             break;
@@ -1328,7 +1341,8 @@ void mb_lli_exec_switch(MbLliVM *vm, const uint8_t *code)
             a = (int32_t)op1.u;
             b = (int32_t)tos.u;
             r = (int64_t)a - b;
-            if (r < INT32_MIN || r > INT32_MAX) { lli_deopt(vm); return; }
+            if (LLI_UNLIKELY((uint64_t)(r - (int64_t)INT32_MIN) > 0xFFFFFFFFu))
+                { lli_deopt(vm); return; }
             tos = lli_int((int32_t)r);
             pc += 1;
             break;
@@ -1343,7 +1357,8 @@ void mb_lli_exec_switch(MbLliVM *vm, const uint8_t *code)
             a = (int32_t)op1.u;
             b = (int32_t)tos.u;
             r = (int64_t)a * b;
-            if (r < INT32_MIN || r > INT32_MAX) { lli_deopt(vm); return; }
+            if (LLI_UNLIKELY((uint64_t)(r - (int64_t)INT32_MIN) > 0xFFFFFFFFu))
+                { lli_deopt(vm); return; }
             if (r == 0 && (a | b) < 0) { lli_deopt(vm); return; }
             tos = lli_int((int32_t)r);
             pc += 1;
