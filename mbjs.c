@@ -18188,7 +18188,9 @@ static MBJSValue mbjs_function_caller_get(MBJSContext *ctx, MBJSValueConst this_
     if (!sf)
         return MBJS_NULL;
     prev = sf->prev_frame;
-    while (prev && MBJS_IsUndefined(prev->cur_func))
+    while (prev && (MBJS_IsUndefined(prev->cur_func) ||
+           (MBJS_GetFunctionBytecode(prev->cur_func) &&
+            MBJS_GetFunctionBytecode(prev->cur_func)->func_name == MBJS_ATOM__eval_)))
         prev = prev->prev_frame;
     if (!prev)
         return MBJS_NULL;
