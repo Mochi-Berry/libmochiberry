@@ -1848,7 +1848,8 @@
             arg = { timeZone: tzFromValue(tzVal) };
             if (ptVal !== undefined)
                 arg.plainTime = typeof ptVal === 'string'
-                    ? stripCalendarAnnotation(ptVal) : sanitizeTimeBag(ptVal);
+                    ? stripCalendarAnnotation(validatePlainTimeString(ptVal))
+                    : sanitizeTimeBag(ptVal);
         }
         var result = nativeMethod('PlainDate', 'toZonedDateTime').call(this, arg);
         return tag(result, cal);
@@ -3024,6 +3025,16 @@
                         compareArgString(a, 'PlainYearMonth'),
                         compareArgString(b, 'PlainYearMonth'));
                     var key = function (v) {
+                        if (typeof v === 'string') {
+                            /* a string's day/time components do not
+                               count, and may lie outside the PlainDate
+                               range at the PlainYearMonth limits
+                               (e.g. "-271821-04-01", "+275760-09-30"),
+                               so key on the year/month alone; native
+                               compare above already validated it */
+                            var ym = nativeStatics.PlainYearMonth.from(v);
+                            return isoToDays(ym.year, ym.month, 1);
+                        }
                         var parsed = parseDateLike(v, 'constrain');
                         if (v instanceof NPYM) return parsed.days;
                         if (v !== null && typeof v === 'object' &&

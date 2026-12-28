@@ -86555,6 +86555,8 @@ static MBJSValue temporal_plaindate_new(MBJSContext *ctx, int64_t days);
 static MBJSValue temporal_plaintime_new(MBJSContext *ctx, const int64_t *fields);
 static MBJSValue temporal_plaindatetime_new(MBJSContext *ctx, int64_t days,
                                             int64_t sec, int32_t ns);
+static int temporal_plaindatetime_check(MBJSContext *ctx, int64_t days,
+                                        int64_t sec, int64_t ns);
 static MBJSValue temporal_plaindate_from_value(MBJSContext *ctx, MBJSValueConst v,
                                                int overflow, int64_t *pdays);
 static MBJSValue temporal_plainyearmonth_new(MBJSContext *ctx, int64_t year,
@@ -89706,6 +89708,11 @@ static MBJSValue temporal_plaintime_to_plain_datetime(MBJSContext *ctx,
                                       &days);
     if (MBJS_IsException(r))
         return r;
+    if (temporal_plaindatetime_check(ctx, days,
+                                     cur[0] * 3600 + cur[1] * 60 + cur[2],
+                                     cur[3] * 1000000 + cur[4] * 1000 +
+                                     cur[5]))
+        return MBJS_EXCEPTION;
     return temporal_plaindatetime_new(ctx, days,
                                       cur[0] * 3600 + cur[1] * 60 + cur[2],
                                       (int32_t)(cur[3] * 1000000 + cur[4] * 1000 +
@@ -90194,16 +90201,21 @@ static int temporal_check_calendar(MBJSContext *ctx, MBJSValueConst v)
     return temporal_calendar_id_ok(ctx, v);
 }
 
+/* monthCode syntax only (M + two digits + optional L); a leap code is
+   returned negated.  Suitability for the ISO calendar (1..12, not
+   leap) is checked by the caller after required-field checks, so a
+   missing field TypeError beats an unsuitable monthCode RangeError
+   (CalendarResolveFields). */
 static int temporal_month_code_to_month(MBJSContext *ctx, const char *s, int *pm)
 {
     int m;
 
-    if (s[0] != 'M' || s[1] < '0' || s[1] > '9' || s[2] < '0' || s[2] > '9' || s[3] != '\0')
+    if (!(s[0] == 'M' && s[1] >= '0' && s[1] <= '9' &&
+          s[2] >= '0' && s[2] <= '9' &&
+          (s[3] == '\0' || (s[3] == 'L' && s[4] == '\0'))))
         goto error;
     m = (s[1] - '0') * 10 + (s[2] - '0');
-    if (m < 1 || m > 12)
-        goto error;
-    *pm = m;
+    *pm = s[3] == 'L' ? -m : m;
     return 0;
 error:
     MBJS_ThrowRangeError(ctx, "invalid monthCode");
@@ -90804,6 +90816,70 @@ static int temporal_negate_rounding_mode(int mode)
     }
 }
 
+/* NudgeToCalendarUnit range check: rounding a calendar-unit difference
+   computes both the truncated start duration and the end duration one
+   increment further in the direction of travel, and CalendarDateAdd of
+   each from the receiver date must stay within the valid ISO date
+   range -- even when the rounded result itself would be the start
+   duration (e.g. a huge increment truncating to zero).  years/months/
+   weeks are the signed duration components in the receiver -> other
+   direction, in the representation chosen by largestUnit. */
+static int temporal_check_calendar_nudge(MBJSContext *ctx,
+                                         int64_t receiver_days, int sign,
+                                         int64_t smallest, int64_t inc,
+                                         int64_t years, int64_t months,
+                                         int64_t weeks)
+{
+    int64_t start_y, start_m, start_w, end_y, end_m, end_w;
+    int64_t ry, rm, rd;
+    int i;
+
+    if (!sign || inc < 1)
+        return 0;
+    if (smallest == TD_YEARS) {
+        start_y = years / inc * inc;
+        start_m = 0;
+        start_w = 0;
+        end_y = start_y + sign * inc;
+        end_m = 0;
+        end_w = 0;
+    } else if (smallest == TD_MONTHS) {
+        start_y = years;
+        start_m = months / inc * inc;
+        start_w = 0;
+        end_y = years;
+        end_m = start_m + sign * inc;
+        end_w = 0;
+    } else if (smallest == TD_WEEKS) {
+        start_y = years;
+        start_m = months;
+        start_w = weeks / inc * inc;
+        end_y = years;
+        end_m = months;
+        end_w = start_w + sign * inc;
+    } else {
+        return 0;
+    }
+    temporal_date_fields_from_days(receiver_days, &ry, &rm, &rd);
+    for (i = 0; i < 2; i++) {
+        int64_t y = i ? end_y : start_y;
+        int64_t m = i ? end_m : start_m;
+        int64_t w = i ? end_w : start_w;
+        int64_t ty = ry, tm, td = rd, days;
+
+        tm = temporal_balance_year_month(&ty, rm + y * 12 + m);
+        if (td > temporal_days_in_month((int)ty, (int)tm))
+            td = temporal_days_in_month((int)ty, (int)tm);
+        days = intl_days_from_civil((int)ty, (int)tm, (int)td) + w * 7;
+        if (days > TEMPORAL_MAX_DAYS || days < TEMPORAL_MIN_DAYS) {
+            MBJS_ThrowRangeError(ctx,
+                "rounded date is outside the supported range");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
                                                 MBJSValueConst this_val, int argc,
                                                 MBJSValueConst *argv, bool since)
@@ -90896,6 +90972,11 @@ static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
             weeks = days / 7;
             days %= 7;
         }
+        if (temporal_check_calendar_nudge(ctx, a_days,
+                                          a_days == b_days ? 0 : dir,
+                                          smallest, inc, years, months,
+                                          weeks))
+            return MBJS_EXCEPTION;
         if (smallest == TD_YEARS || smallest == TD_MONTHS) {
             int64_t total_months = years * 12 + months;
             int64_t inter_m = smallest == TD_YEARS ? years * 12 : total_months;
@@ -91294,6 +91375,10 @@ static MBJSValue temporal_plaindate_to_plain_datetime(MBJSContext *ctx,
                                           TEMPORAL_OVERFLOW_CONSTRAIN, f))
             return MBJS_EXCEPTION;
     }
+    if (temporal_plaindatetime_check(ctx, d->days,
+                                     f[0] * 3600 + f[1] * 60 + f[2],
+                                     f[3] * 1000000 + f[4] * 1000 + f[5]))
+        return MBJS_EXCEPTION;
     return temporal_plaindatetime_new(ctx, d->days, f[0] * 3600 + f[1] * 60 + f[2],
                                       (int32_t)(f[3] * 1000000 + f[4] * 1000 + f[5]));
 }
@@ -91496,6 +91581,8 @@ static MBJSValue temporal_plaindatetime_from_value(MBJSContext *ctx,
             return MBJS_EXCEPTION;
         *psec = tf[0] * 3600 + tf[1] * 60 + tf[2];
         *pns = (int32_t)(tf[3] * 1000000 + tf[4] * 1000 + tf[5]);
+        if (temporal_plaindatetime_check(ctx, *pdays, *psec, *pns))
+            return MBJS_EXCEPTION;
         return MBJS_UNDEFINED;
     }
     MBJS_ThrowTypeError(ctx, "invalid value for Temporal.PlainDateTime");
@@ -91534,62 +91621,53 @@ static int temporal_date_diff_parts(MBJSContext *ctx, int64_t a_days,
                                     int64_t *py, int64_t *pm, int64_t *pw,
                                     int64_t *pd)
 {
+    /* Signed calendar difference anchored at a_days (the receiver):
+       whole months from a toward b, constraining the day of month,
+       plus the remaining days.  Anchoring matters: the magnitude from
+       the later date back to the earlier one is not in general the
+       negation of the forward magnitude. */
     int64_t ay, am, ad, by, bm, bd;
     int64_t years = 0, months = 0, weeks = 0, days;
-    int dir = 1;
+    int dir = b_days > a_days ? 1 : b_days < a_days ? -1 : 0;
 
+    (void)ctx;
     temporal_date_fields_from_days(a_days, &ay, &am, &ad);
     temporal_date_fields_from_days(b_days, &by, &bm, &bd);
-    if (a_days > b_days) {
-        int64_t t;
-        t = ay; ay = by; by = t;
-        t = am; am = bm; bm = t;
-        t = ad; ad = bd; bd = t;
-        t = a_days; a_days = b_days; b_days = t;
-        dir = -1;
-    }
     if (largest == TD_DAYS || largest == TD_WEEKS) {
         days = b_days - a_days;
     } else {
-        int64_t cy, cm, cdays, cd;
-        years = by - ay;
-        months = bm - am;
-        cy = ay;
-        cm = temporal_balance_year_month(&cy, am + years * 12 + months);
-        cd = ad;
-        if (cd > temporal_days_in_month((int)cy, (int)cm))
-            cd = temporal_days_in_month((int)cy, (int)cm);
-        if (temporal_date_days_from_fields(ctx, cy, cm, cd, &cdays))
-            return -1;
-        if (cdays > b_days) {
-            months--;
+        int64_t total_months = (by - ay) * 12 + (bm - am);
+        int64_t cy, cm, cd, cdays;
+        int i;
+
+        for (i = 0; i < 2; i++) {
             cy = ay;
-            cm = temporal_balance_year_month(&cy, am + years * 12 + months);
+            cm = temporal_balance_year_month(&cy, am + total_months);
             cd = ad;
             if (cd > temporal_days_in_month((int)cy, (int)cm))
                 cd = temporal_days_in_month((int)cy, (int)cm);
-            if (temporal_date_days_from_fields(ctx, cy, cm, cd, &cdays))
-                return -1;
+            /* the cursor may fall just outside the valid ISO range
+               (e.g. Sep 30 of the maximum year); its day number is
+               still well defined, and the overshoot adjustment below
+               brings it back toward b */
+            cdays = intl_days_from_civil((int)cy, (int)cm, (int)cd);
+            if ((dir > 0 && cdays > b_days) ||
+                (dir < 0 && cdays < b_days))
+                total_months -= dir;
+            else
+                break;
         }
         days = b_days - cdays;
-        if (months < 0) {
-            years--;
-            months += 12;
-        }
+        years = total_months / 12;
+        months = total_months % 12;
         if (largest == TD_MONTHS) {
-            months += years * 12;
+            months = total_months;
             years = 0;
         }
     }
     if (largest == TD_WEEKS) {
         weeks = days / 7;
         days %= 7;
-    }
-    if (dir < 0) {
-        years = -years;
-        months = -months;
-        weeks = -weeks;
-        days = -days;
     }
     *py = years;
     *pm = months;
@@ -91710,6 +91788,10 @@ static MBJSValue temporal_plaindatetime_with(MBJSContext *ctx,
         return MBJS_EXCEPTION;
     if (temporal_date_days_from_fields(ctx, y, m, dd, &days))
         return MBJS_EXCEPTION;
+    if (temporal_plaindatetime_check(ctx, days,
+                                     tf[0] * 3600 + tf[1] * 60 + tf[2],
+                                     tf[3] * 1000000 + tf[4] * 1000 + tf[5]))
+        return MBJS_EXCEPTION;
     return temporal_plaindatetime_new(ctx, days, tf[0] * 3600 + tf[1] * 60 + tf[2],
                                       (int32_t)(tf[3] * 1000000 + tf[4] * 1000 +
                                                 tf[5]));
@@ -91730,6 +91812,10 @@ static MBJSValue temporal_plaindatetime_with_plain_time(MBJSContext *ctx,
                                           TEMPORAL_OVERFLOW_CONSTRAIN, f))
             return MBJS_EXCEPTION;
     }
+    if (temporal_plaindatetime_check(ctx, t->days,
+                                     f[0] * 3600 + f[1] * 60 + f[2],
+                                     f[3] * 1000000 + f[4] * 1000 + f[5]))
+        return MBJS_EXCEPTION;
     return temporal_plaindatetime_new(ctx, t->days, f[0] * 3600 + f[1] * 60 + f[2],
                                       (int32_t)(f[3] * 1000000 + f[4] * 1000 +
                                                 f[5]));
@@ -91752,6 +91838,8 @@ static MBJSValue temporal_plaindatetime_with_plain_date(MBJSContext *ctx,
                                         TEMPORAL_OVERFLOW_CONSTRAIN, &days);
     if (MBJS_IsException(ret))
         return ret;
+    if (temporal_plaindatetime_check(ctx, days, t->sec, t->ns))
+        return MBJS_EXCEPTION;
     return temporal_plaindatetime_new(ctx, days, t->sec, t->ns);
 }
 
@@ -91840,8 +91928,8 @@ static MBJSValue temporal_plaindatetime_add_subtract(MBJSContext *ctx,
     total_ns -= temporal_floor_div(total_ns, TEMPORAL_NS_PER_DAY) * TEMPORAL_NS_PER_DAY;
     new_sec = total_ns / TEMPORAL_NS_PER_SEC;
     new_ns = (int32_t)(total_ns % TEMPORAL_NS_PER_SEC);
-    if (days > TEMPORAL_MAX_DAYS || days < TEMPORAL_MIN_DAYS)
-        return MBJS_ThrowRangeError(ctx, "date/time value is outside the supported range");
+    if (temporal_plaindatetime_check(ctx, days, new_sec, new_ns))
+        return MBJS_EXCEPTION;
     return temporal_plaindatetime_new(ctx, days, new_sec, new_ns);
 }
 
@@ -91914,31 +92002,29 @@ static MBJSValue temporal_plaindatetime_until_since(MBJSContext *ctx,
     if (temporal_validate_increment(ctx, (int)smallest, inc))
         return MBJS_EXCEPTION;
     {
-        /* Work on the positive magnitude from the earlier to the later
-           date-time; sign is applied at the end (with the rounding mode
-           negated for a negative result). */
+        /* Signed difference anchored at the receiver (s) toward the
+           other date-time (e): rounding and balancing happen relative
+           to the receiver, so a negative difference is not simply the
+           negation of the forward magnitude.  For since, the rounded
+           receiver -> other duration is negated at the end, with the
+           rounding mode negated so the result rounds as specified. */
         int64_t s_days = t->days, s_sec = t->sec, e_days = b_days, e_sec = b_sec;
         int32_t s_ns = t->ns, e_ns = b_ns;
-        int sign = 1, eff_mode;
+        int sign, eff_mode;
         int64_t time_ns, edays;
         double out[10];
         int i;
 
-        if (since) {
-            int64_t ts = s_days; s_days = e_days; e_days = ts;
-            ts = s_sec; s_sec = e_sec; e_sec = ts;
-            { int32_t tn = s_ns; s_ns = e_ns; e_ns = tn; }
-        }
-        if (e_days < s_days ||
-            (e_days == s_days && (e_sec < s_sec ||
-             (e_sec == s_sec && e_ns < s_ns)))) {
-            int64_t ts = s_days; s_days = e_days; e_days = ts;
-            ts = s_sec; s_sec = e_sec; e_sec = ts;
-            { int32_t tn = s_ns; s_ns = e_ns; e_ns = tn; }
-            sign = -1;
-        }
-        eff_mode = sign < 0 ? temporal_negate_rounding_mode((int)mode)
-                            : (int)mode;
+        if (e_days != s_days)
+            sign = e_days > s_days ? 1 : -1;
+        else if (e_sec != s_sec)
+            sign = e_sec > s_sec ? 1 : -1;
+        else if (e_ns != s_ns)
+            sign = e_ns > s_ns ? 1 : -1;
+        else
+            sign = 0;
+        eff_mode = since ? temporal_negate_rounding_mode((int)mode)
+                         : (int)mode;
         for (i = 0; i < 10; i++)
             out[i] = 0;
         if (largest >= TD_HOURS) {
@@ -91958,20 +92044,30 @@ static MBJSValue temporal_plaindatetime_until_since(MBJSContext *ctx,
             int64_t say, sam, sad;
             time_ns = (e_sec - s_sec) * TEMPORAL_NS_PER_SEC + (e_ns - s_ns);
             edays = e_days;
-            if (time_ns < 0) {
+            /* borrow a day when the time-of-day difference runs
+               opposite to the overall direction, so the date and
+               time parts carry the same sign */
+            if (sign > 0 && time_ns < 0) {
                 time_ns += TEMPORAL_NS_PER_DAY;
                 edays--;
+            } else if (sign < 0 && time_ns > 0) {
+                time_ns -= TEMPORAL_NS_PER_DAY;
+                edays++;
             }
             temporal_date_fields_from_days(s_days, &say, &sam, &sad);
             if (smallest != -1 && smallest >= TD_HOURS) {
                 int64_t inc_ns = (int64_t)temporal_unit_ns(smallest) * inc;
-                int64_t round_sec = time_ns / TEMPORAL_NS_PER_SEC;
-                int64_t round_ns = time_ns % TEMPORAL_NS_PER_SEC;
+                int64_t round_sec = temporal_floor_div(time_ns,
+                                                       TEMPORAL_NS_PER_SEC);
+                int64_t round_ns = time_ns - round_sec * TEMPORAL_NS_PER_SEC;
                 temporal_round_parts(&round_sec, &round_ns, inc_ns, eff_mode);
                 time_ns = round_sec * TEMPORAL_NS_PER_SEC + round_ns;
                 if (time_ns >= TEMPORAL_NS_PER_DAY) {
                     time_ns -= TEMPORAL_NS_PER_DAY;
                     edays++;
+                } else if (time_ns <= -TEMPORAL_NS_PER_DAY) {
+                    time_ns += TEMPORAL_NS_PER_DAY;
+                    edays--;
                 }
                 if (temporal_date_diff_parts(ctx, s_days, edays, largest,
                                              &y, &mo, &w, &d))
@@ -91986,12 +92082,17 @@ static MBJSValue temporal_plaindatetime_until_since(MBJSContext *ctx,
                     double time_frac = (double)time_ns /
                                        (double)TEMPORAL_NS_PER_DAY;
                     double rounded;
+                    if (temporal_check_calendar_nudge(ctx, s_days, sign,
+                                                      smallest, inc,
+                                                      y, mo, w))
+                        return MBJS_EXCEPTION;
                     if (smallest == TD_YEARS || smallest == TD_MONTHS) {
                         int64_t total_months = y * 12 + mo;
                         int64_t base = smallest == TD_YEARS ? y : total_months;
                         int64_t inter_m = smallest == TD_YEARS ? y * 12
                                                                : total_months;
-                        int64_t step_m = smallest == TD_YEARS ? 12 : 1;
+                        int64_t step_m = sign *
+                            (smallest == TD_YEARS ? 12 : 1);
                         int64_t iy = say, im, iday, inter_days;
                         int64_t ny = say, nm, next_days;
                         double q = 0;
@@ -91999,22 +92100,22 @@ static MBJSValue temporal_plaindatetime_until_since(MBJSContext *ctx,
                         iday = sad;
                         if (iday > temporal_days_in_month((int)iy, (int)im))
                             iday = temporal_days_in_month((int)iy, (int)im);
-                        if (temporal_date_days_from_fields(ctx, iy, im, iday,
-                                                           &inter_days))
-                            return MBJS_EXCEPTION;
+                        inter_days = intl_days_from_civil((int)iy, (int)im,
+                                                          (int)iday);
                         nm = temporal_balance_year_month(&ny,
                                                          sam + inter_m + step_m);
                         iday = sad;
                         if (iday > temporal_days_in_month((int)ny, (int)nm))
                             iday = temporal_days_in_month((int)ny, (int)nm);
-                        if (temporal_date_days_from_fields(ctx, ny, nm, iday,
-                                                           &next_days))
-                            return MBJS_EXCEPTION;
-                        if (next_days > inter_days)
+                        next_days = intl_days_from_civil((int)ny, (int)nm,
+                                                         (int)iday);
+                        if (next_days != inter_days)
                             q = ((double)(edays - inter_days) + time_frac) /
                                 (double)(next_days - inter_days);
-                        rounded = temporal_round_number((double)base + q,
-                                                        (double)inc, eff_mode);
+                        if (q < 0)
+                            q = -q;
+                        rounded = temporal_round_number(
+                            (double)base + sign * q, (double)inc, eff_mode);
                         if (smallest == TD_YEARS) {
                             y = (int64_t)rounded; mo = 0;
                         } else if (largest == TD_YEARS) {
@@ -92037,10 +92138,9 @@ static MBJSValue temporal_plaindatetime_until_since(MBJSContext *ctx,
                             iday = sad;
                             if (iday > temporal_days_in_month((int)iy, (int)im))
                                 iday = temporal_days_in_month((int)iy, (int)im);
-                            if (temporal_date_days_from_fields(ctx, iy, im,
-                                                               iday,
-                                                               &inter_days))
-                                return MBJS_EXCEPTION;
+                            inter_days = intl_days_from_civil((int)iy,
+                                                              (int)im,
+                                                              (int)iday);
                             inter_days += w * 7;
                             rounded = temporal_round_number(
                                 (double)w +
@@ -92074,7 +92174,7 @@ static MBJSValue temporal_plaindatetime_until_since(MBJSContext *ctx,
             out[TD_US] = (double)(time_ns % 1000000 / 1000);
             out[TD_NS] = (double)(time_ns % 1000);
         }
-        if (sign < 0) {
+        if (since) {
             for (i = 0; i < 10; i++)
                 if (out[i] != 0)
                     out[i] = -out[i];
@@ -92312,6 +92412,8 @@ static MBJSValue temporal_plaindatetime_to_string(MBJSContext *ctx,
     temporal_round_parts_positive(&sec, &ns, inc, mode);
     days = temporal_floor_div(sec, TEMPORAL_DAY_SEC);
     sec -= days * TEMPORAL_DAY_SEC;
+    if (temporal_plaindatetime_check(ctx, days, sec, ns))
+        return MBJS_EXCEPTION;
     temporal_date_fields_from_days(days, &y, &m, &dd);
     if (precision == -2) {
         if (ns == 0) {
@@ -92619,6 +92721,7 @@ static int temporal_year_month_fields(MBJSContext *ctx, MBJSValueConst v,
 {
     MBJSValue fv;
     int64_t year, month;
+    int month_code_month = 0;
     bool has_year = false, has_month = false, has_month_code = false, any = false;
 
     year = defaults ? defaults[0] : 0;
@@ -92647,19 +92750,6 @@ static int temporal_year_month_fields(MBJSContext *ctx, MBJSValueConst v,
             MBJS_FreeValue(ctx, fv);
             return -1;
         }
-        if (month < 1) {
-            MBJS_FreeValue(ctx, fv);
-            MBJS_ThrowRangeError(ctx, "month value out of range");
-            return -1;
-        }
-        if (month > 12) {
-            if (overflow != TEMPORAL_OVERFLOW_CONSTRAIN) {
-                MBJS_FreeValue(ctx, fv);
-                MBJS_ThrowRangeError(ctx, "month value out of range");
-                return -1;
-            }
-            month = 12;
-        }
     }
     MBJS_FreeValue(ctx, fv);
 
@@ -92668,7 +92758,6 @@ static int temporal_year_month_fields(MBJSContext *ctx, MBJSValueConst v,
         return -1;
     if (!MBJS_IsUndefined(fv)) {
         const char *str;
-        int m;
         any = true;
         has_month_code = true;
         str = MBJS_ToCString(ctx, fv);
@@ -92676,18 +92765,12 @@ static int temporal_year_month_fields(MBJSContext *ctx, MBJSValueConst v,
             MBJS_FreeValue(ctx, fv);
             return -1;
         }
-        if (temporal_month_code_to_month(ctx, str, &m)) {
+        if (temporal_month_code_to_month(ctx, str, &month_code_month)) {
             MBJS_FreeCString(ctx, str);
             MBJS_FreeValue(ctx, fv);
             return -1;
         }
         MBJS_FreeCString(ctx, str);
-        if (has_month && month != m) {
-            MBJS_FreeValue(ctx, fv);
-            MBJS_ThrowRangeError(ctx, "month and monthCode could not be resolved");
-            return -1;
-        }
-        month = m;
     }
     MBJS_FreeValue(ctx, fv);
 
@@ -92700,12 +92783,13 @@ static int temporal_year_month_fields(MBJSContext *ctx, MBJSValueConst v,
     }
     MBJS_FreeValue(ctx, fv);
 
+    /* required-field TypeErrors before range/conflict RangeErrors */
     if (!defaults) {
         if (!has_year) {
             MBJS_ThrowTypeError(ctx, "Required year property missing");
             return -1;
         }
-        if (month == 0) {
+        if (!has_month && !has_month_code) {
             MBJS_ThrowTypeError(ctx, "Month or monthCode must be provided.");
             return -1;
         }
@@ -92713,7 +92797,28 @@ static int temporal_year_month_fields(MBJSContext *ctx, MBJSValueConst v,
         MBJS_ThrowTypeError(ctx, "Must specify at least one calendar field.");
         return -1;
     }
-    (void)has_month_code;
+    if (has_month_code) {
+        if (month_code_month < 1 || month_code_month > 12) {
+            MBJS_ThrowRangeError(ctx, "invalid monthCode");
+            return -1;
+        }
+        if (has_month && month != month_code_month) {
+            MBJS_ThrowRangeError(ctx, "month and monthCode could not be resolved");
+            return -1;
+        }
+        month = month_code_month;
+    }
+    if (month < 1) {
+        MBJS_ThrowRangeError(ctx, "month value out of range");
+        return -1;
+    }
+    if (month > 12) {
+        if (overflow != TEMPORAL_OVERFLOW_CONSTRAIN) {
+            MBJS_ThrowRangeError(ctx, "month value out of range");
+            return -1;
+        }
+        month = 12;
+    }
     *py = year;
     *pm = month;
     return 0;
@@ -92725,7 +92830,8 @@ static int temporal_month_day_fields(MBJSContext *ctx, MBJSValueConst v,
 {
     MBJSValue fv;
     int64_t year = 1972, month, day;
-    bool has_month = false, any = false;
+    int month_code_month = 0;
+    bool has_month = false, has_month_code = false, has_day = false, any = false;
 
     month = defaults ? defaults[0] : 0;
     day = defaults ? defaults[1] : 0;
@@ -92752,19 +92858,6 @@ static int temporal_month_day_fields(MBJSContext *ctx, MBJSValueConst v,
             MBJS_FreeValue(ctx, fv);
             return -1;
         }
-        if (month < 1) {
-            MBJS_FreeValue(ctx, fv);
-            MBJS_ThrowRangeError(ctx, "month value out of range");
-            return -1;
-        }
-        if (month > 12) {
-            if (overflow != TEMPORAL_OVERFLOW_CONSTRAIN) {
-                MBJS_FreeValue(ctx, fv);
-                MBJS_ThrowRangeError(ctx, "month value out of range");
-                return -1;
-            }
-            month = 12;
-        }
     }
     MBJS_FreeValue(ctx, fv);
 
@@ -92773,25 +92866,19 @@ static int temporal_month_day_fields(MBJSContext *ctx, MBJSValueConst v,
         return -1;
     if (!MBJS_IsUndefined(fv)) {
         const char *str;
-        int m;
         any = true;
+        has_month_code = true;
         str = MBJS_ToCString(ctx, fv);
         if (!str) {
             MBJS_FreeValue(ctx, fv);
             return -1;
         }
-        if (temporal_month_code_to_month(ctx, str, &m)) {
+        if (temporal_month_code_to_month(ctx, str, &month_code_month)) {
             MBJS_FreeCString(ctx, str);
             MBJS_FreeValue(ctx, fv);
             return -1;
         }
         MBJS_FreeCString(ctx, str);
-        if (has_month && month != m) {
-            MBJS_FreeValue(ctx, fv);
-            MBJS_ThrowRangeError(ctx, "month and monthCode could not be resolved");
-            return -1;
-        }
-        month = m;
     }
     MBJS_FreeValue(ctx, fv);
 
@@ -92800,6 +92887,7 @@ static int temporal_month_day_fields(MBJSContext *ctx, MBJSValueConst v,
         return -1;
     if (!MBJS_IsUndefined(fv)) {
         any = true;
+        has_day = true;
         if (temporal_to_field_number_int(ctx, fv, &day)) {
             MBJS_FreeValue(ctx, fv);
             return -1;
@@ -92816,18 +92904,41 @@ static int temporal_month_day_fields(MBJSContext *ctx, MBJSValueConst v,
     }
     MBJS_FreeValue(ctx, fv);
 
+    /* required-field TypeErrors before range/conflict RangeErrors */
     if (!defaults) {
-        if (month == 0) {
+        if (!has_month && !has_month_code) {
             MBJS_ThrowTypeError(ctx, "Month or monthCode must be provided.");
             return -1;
         }
-        if (day == 0) {
+        if (!has_day) {
             MBJS_ThrowTypeError(ctx, "MonthDay must specify day");
             return -1;
         }
     } else if (require_any && !any) {
         MBJS_ThrowTypeError(ctx, "Must specify at least one calendar field.");
         return -1;
+    }
+    if (has_month_code) {
+        if (month_code_month < 1 || month_code_month > 12) {
+            MBJS_ThrowRangeError(ctx, "invalid monthCode");
+            return -1;
+        }
+        if (has_month && month != month_code_month) {
+            MBJS_ThrowRangeError(ctx, "month and monthCode could not be resolved");
+            return -1;
+        }
+        month = month_code_month;
+    }
+    if (month < 1) {
+        MBJS_ThrowRangeError(ctx, "month value out of range");
+        return -1;
+    }
+    if (month > 12) {
+        if (overflow != TEMPORAL_OVERFLOW_CONSTRAIN) {
+            MBJS_ThrowRangeError(ctx, "month value out of range");
+            return -1;
+        }
+        month = 12;
     }
     {
         int64_t maxday = temporal_days_in_month((int)year, (int)month);
@@ -93180,13 +93291,31 @@ static MBJSValue temporal_plainyearmonth_until_since(MBJSContext *ctx,
     if (temporal_validate_increment(ctx, (int)smallest, inc))
         return MBJS_EXCEPTION;
     total = (by - v->year) * 12 + (bm - v->month);
+    /* The difference is taken between the first days of the two
+       months.  The first day of the minimum month (-271821-04-01)
+       lies before the valid ISO date range, so a nonzero difference
+       involving it throws; the first day of the maximum month
+       (+275760-09-01) is within range.  A zero difference returns
+       zero without converting either endpoint to a date. */
     if (total != 0 &&
         ((v->year == -271821 && v->month == 4) ||
-         (v->year == 275760 && v->month == 9) ||
-         (by == -271821 && bm == 4) ||
-         (by == 275760 && bm == 9)))
+         (by == -271821 && bm == 4)))
         return MBJS_ThrowRangeError(ctx,
             "PlainYearMonth difference is outside the supported range");
+    /* RoundRelativeDuration is only invoked when the smallest unit
+       is not month or the increment is not 1; a plain month
+       difference to the limits must not nudge past them */
+    if ((smallest != TD_MONTHS || inc != 1) &&
+        temporal_check_calendar_nudge(ctx,
+                                      intl_days_from_civil((int)v->year,
+                                                           (int)v->month, 1),
+                                      total > 0 ? 1 : total < 0 ? -1 : 0,
+                                      smallest, inc,
+                                      largest == TD_MONTHS ? 0 : total / 12,
+                                      largest == TD_MONTHS ? total
+                                                           : total % 12,
+                                      0))
+        return MBJS_EXCEPTION;
     if (since)
         total = -total;
     if (largest == TD_MONTHS) {
