@@ -433,6 +433,13 @@ struct MBJSRuntime {
     void *user_opaque;
     void *libc_opaque;
     MBJSRuntimeFinalizerState *finalizers;
+    /* Shape+atom inline cache; must match the tail of struct MBJSRuntime
+     * in mbjs.c (append-only, earlier offsets are ABI for split TUs). */
+    struct MBJSFieldIC {
+        MBJSShape *shape;
+        uint32_t atom;
+        int offset;
+    } field_ic[8];
 };
 
 typedef struct MBJSStackFrame {

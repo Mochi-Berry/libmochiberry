@@ -561,6 +561,15 @@ struct MBJSRuntime {
     void *user_opaque;
     void *libc_opaque;
     MBJSRuntimeFinalizerState *finalizers;
+    /* Shape+atom inline cache (see find_own_property_ic). At the end of
+     * the struct: this layout is duplicated in mbjs-internal.h for split
+     * TUs, and appending keeps every earlier offset stable. Entries hold
+     * no reference; they are invalidated when a shape is freed/moved. */
+    struct MBJSFieldIC {
+        MBJSShape *shape;
+        uint32_t atom;
+        int offset;
+    } field_ic[8];
 };
 
 typedef struct MBJSStackFrame {
@@ -3197,6 +3206,8 @@ static void mbjs_lli_cache_free_all(MBJSRuntime *rt)
     }
     rt->lli_cache_next = 0;
     rt->lli_last = NULL;
+    for (i = 0; i < 8; i++)
+        rt->field_ic[i].shape = NULL;
 }
 
 /* Prepare tier 0 for one function in a single cache pass: returns 1 with
@@ -6995,8 +7006,20 @@ static MBJSShape *mbjs_dup_shape(MBJSShape *sh)
     return sh;
 }
 
+/* Drop inline-cache entries naming this shape: called wherever a shape
+ * allocation is freed or moved, so a recycled address can never hit. */
+static void mbjs_field_ic_invalidate(MBJSRuntime *rt, MBJSShape *sh)
+{
+    int i;
+    for (i = 0; i < 8; i++) {
+        if (rt->field_ic[i].shape == sh)
+            rt->field_ic[i].shape = NULL;
+    }
+}
+
 static void mbjs_free_shape0(MBJSRuntime *rt, MBJSShape *sh)
 {
+    mbjs_field_ic_invalidate(rt, sh);
     uint32_t i;
     MBJSShapeProperty *pr;
 
@@ -7083,10 +7106,12 @@ static no_inline int resize_properties(MBJSContext *ctx, MBJSShape **psh,
                 prop_hash_end(sh)[-h - 1] = i + 1;
             }
         }
+        mbjs_field_ic_invalidate(ctx->rt, old_sh);
         mbjs_free(ctx, get_alloc_from_shape(old_sh));
     } else {
         /* only resize the properties */
         list_del(&sh->header.link);
+        mbjs_field_ic_invalidate(ctx->rt, sh);
         sh_alloc = mbjs_realloc(ctx, get_alloc_from_shape(sh),
                               get_shape_size(new_hash_size, new_size));
         if (unlikely(!sh_alloc)) {
@@ -7169,6 +7194,7 @@ static int compact_properties(MBJSContext *ctx, MBJSObject *p)
     sh->prop_count = j;
 
     p->shape = sh;
+    mbjs_field_ic_invalidate(ctx->rt, old_sh);
     mbjs_free(ctx, get_alloc_from_shape(old_sh));
 
     /* reduce the size of the object properties */
@@ -8065,6 +8091,35 @@ static inline MBJSShapeProperty *find_own_property(MBJSProperty **ppr,
     }
     *ppr = NULL;
     return NULL;
+}
+
+/* Own-property lookup through the shape+atom inline cache. Returns the
+ * shape property (and *ppr) on a hit, NULL on a genuine miss. */
+static inline MBJSShapeProperty *find_own_property_ic(MBJSRuntime *rt,
+                                                      MBJSProperty **ppr,
+                                                      MBJSObject *p,
+                                                      MBJSAtom atom)
+{
+    struct MBJSFieldIC *e =
+        &rt->field_ic[(((uintptr_t)p->shape >> 4) ^ (atom * 2654435761u >> 29)) & 7];
+    MBJSShapeProperty *prs;
+    if (likely(e->shape == p->shape && e->atom == atom)) {
+        prs = &get_shape_prop(p->shape)[e->offset];
+        if (likely(prs->atom == atom)) {
+            *ppr = &p->prop[e->offset];
+            return prs;
+        }
+    }
+    prs = find_own_property(ppr, p, atom);
+    if (prs) {
+        /* No shape reference is held (that would block in-place shape
+         * updates); entries are invalidated when a shape is freed or
+         * moved, see mbjs_field_ic_invalidate(). */
+        e->shape = p->shape;
+        e->atom = atom;
+        e->offset = (int)(prs - get_shape_prop(p->shape));
+    }
+    return prs;
 }
 
 /* Release a counted reference an open var_ref held on the coroutine
@@ -17930,7 +17985,7 @@ static __exception int mbjs_operator_private_in(MBJSContext *ctx, MBJSValue *sp)
         if (unlikely(atom == MBJS_ATOM_NULL))
             return -1;
         p = MBJS_VALUE_GET_OBJ(op1);
-        prs = find_own_property(&pr, p, atom);
+        prs = find_own_property_ic(ctx->rt, &pr, p, atom);
         MBJS_FreeAtom(ctx, atom);
         ret = (prs != NULL);
     }
@@ -19968,7 +20023,7 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                 if (likely(MBJS_VALUE_GET_TAG(obj) == MBJS_TAG_OBJECT)) {
                     p = MBJS_VALUE_GET_OBJ(obj);
                     for(;;) {
-                        prs = find_own_property(&pr, p, atom);
+                        prs = find_own_property_ic(rt, &pr, p, atom);
                         if (prs) {
                             /* found */
                             if (unlikely(prs->flags & MBJS_PROP_TMASK))
@@ -21523,7 +21578,7 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                 if (likely(MBJS_VALUE_GET_TAG(obj) == MBJS_TAG_OBJECT)) {
                     p = MBJS_VALUE_GET_OBJ(obj);
                     for(;;) {
-                        prs = find_own_property(&pr, p, atom);
+                        prs = find_own_property_ic(rt, &pr, p, atom);
                         if (prs) {
                             /* found */
                             if (unlikely(prs->flags & MBJS_PROP_TMASK))
@@ -21571,7 +21626,7 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                 if (likely(MBJS_VALUE_GET_TAG(obj) == MBJS_TAG_OBJECT)) {
                     p = MBJS_VALUE_GET_OBJ(obj);
                     for(;;) {
-                        prs = find_own_property(&pr, p, atom);
+                        prs = find_own_property_ic(rt, &pr, p, atom);
                         if (prs) {
                             /* found */
                             if (unlikely(prs->flags & MBJS_PROP_TMASK))
@@ -21618,7 +21673,7 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                 obj = sp[-2];
                 if (likely(MBJS_VALUE_GET_TAG(obj) == MBJS_TAG_OBJECT)) {
                     p = MBJS_VALUE_GET_OBJ(obj);
-                    prs = find_own_property(&pr, p, atom);
+                    prs = find_own_property_ic(rt, &pr, p, atom);
                     if (!prs)
                         goto put_field_slow_path;
                     if (likely((prs->flags & (MBJS_PROP_TMASK | MBJS_PROP_WRITABLE |
