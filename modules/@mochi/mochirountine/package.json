@@ -1,0 +1,20 @@
+{
+  "description": "MochiRountine: stackful fiber runtime, hybrid mochi_modules + shared lib libMochiRountine",
+  "exports": {
+    ".": {
+      "import": "./index.js",
+      "require": "./index.cjs"
+    }
+  },
+  "license": "MIT",
+  "main": "index.js",
+  "mochi": {
+    "abiVersion": 1,
+    "alias": "@mochi:mochirountine",
+    "mbjsNative": "mochirountine.so",
+    "native": "libMochiRountine.so"
+  },
+  "name": "@mochi/mochirountine",
+  "types": "index.d.ts",
+  "version": "0.1.0"
+}

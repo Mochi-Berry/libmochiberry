@@ -1,0 +1,166 @@
+#define _GNU_SOURCE
+#include "../native/mochirountine.h"
+#include <assert.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#define CHECK(x) do{ if(!(x)){ printf("FAIL %s:%d %s\n",__FILE__,__LINE__,#x); exit(1);} }while(0)
+
+/* PROBE STACKFUL: local + nested 3 lapis + rekursi utuh sesudah yield berkali-kali.
+ * Generator stackless tidak bisa ini tanpa memecah state ke heap manual. */
+static long deep3(long acc, int depth) {
+    long local = acc * 10 + depth;              /* local hidup di stack fiber */
+    char buf[64]; snprintf(buf, sizeof buf, "frame-%d-%ld", depth, local);
+    void *back = mr_yield((void *)(intptr_t)local);   /* yield dari nested dalam */
+    CHECK((intptr_t)back == local + 1000);             /* resume persis di sini */
+    char expect[64]; snprintf(expect, sizeof expect, "frame-%d-%ld", depth, local);
+    CHECK(strcmp(buf, expect) == 0);
+    if (depth == 0) return local;
+    return deep3(local, depth - 1) + local;
+}
+static void *probe_fn(void *arg) {
+    (void)arg;
+    long r = deep3(12, 3);
+    return (void *)(intptr_t)r;
+}
+static long fib_yield(int n) {                   /* rekursi + yield tiap level */
+    long a = n;
+    mr_yield((void *)(intptr_t)n);
+    if (n < 2) return a;
+    long x = fib_yield(n - 1);
+    long y = fib_yield(n - 2);
+    return x + y;
+}
+static void *fib_fn(void *arg) { return (void *)(intptr_t)fib_yield((int)(intptr_t)arg); }
+
+static void test_stackful(void) {
+    mr_fiber *f;
+    void *v; int yields;
+    /* pola bersih: send = yield_terakhir + 1000 */
+    f = mr_fiber_create(probe_fn, NULL, MR_STACK_SMALL);
+    void *send = NULL; yields = 0;
+    for (;;) {
+        int r = mr_resume(f, send, &v);
+        if (r == MR_DONE) break;
+        yields++;
+        send = (void *)((intptr_t)v + 1000);
+    }
+    printf("stackful nested: yields=%d result=%ld stack_used=%zu\n",
+           yields, (long)(intptr_t)v, mr_fiber_stack_used(f));
+    CHECK(yields == 4);
+    mr_fiber_destroy(f);
+
+    f = mr_fiber_create(fib_fn, (void *)(intptr_t)10, MR_STACK_MED);
+    send = NULL; yields = 0;
+    for (;;) { int r = mr_resume(f, send, &v); if (r == MR_DONE) break; yields++; }
+    printf("stackful rekursi fib(10)=%ld yields=%d\n", (long)(intptr_t)v, yields);
+    CHECK((long)(intptr_t)v == 55);
+    mr_fiber_destroy(f);
+}
+
+/* migrasi thread: fiber yield di scheduler 4 worker, catat thread id berubah,
+   local tetap utuh */
+static int seen_w[64]; static int seen_n;
+static void *migrate_fn(void *arg) {
+    long local = (long)(intptr_t)arg;
+    for (int i = 0; i < 100; i++) {
+        int t = mr_worker_id();
+        int found = 0;
+        for (int j = 0; j < seen_n; j++) if (seen_w[j] == t) found = 1;
+        if (!found && seen_n < 64) seen_w[seen_n++] = t;
+        local += 1;
+        mr_sleep_ms(1);   /* bangun di worker mana pun yang bebas: migrasi */
+        if (local != (long)(intptr_t)arg + i + 1) return (void *)(intptr_t)-1;
+    }
+    return (void *)(intptr_t)local;
+}
+static void *counter_fn(void *arg) {
+    long n = (long)(intptr_t)arg, s = 0;
+    for (long i = 0; i < n; i++) { s += i; if ((i & 1023) == 0) mr_yield(NULL); }
+    return (void *)(intptr_t)s;
+}
+static mr_chan *ping_chan, *pong_chan;
+static void *ping_fn(void *arg) {
+    long n = (long)(intptr_t)arg;
+    for (long i = 0; i < n; i++) { void *v; mr_chan_send(ping_chan, (void *)(intptr_t)i);
+                                    mr_chan_recv(pong_chan, &v); CHECK((long)(intptr_t)v == i); }
+    return (void *)(intptr_t)n;
+}
+static void *pong_fn(void *arg) {
+    long n = (long)(intptr_t)arg;
+    for (long i = 0; i < n; i++) { void *v; mr_chan_recv(ping_chan, &v);
+                                    mr_chan_send(pong_chan, v); }
+    return (void *)(intptr_t)n;
+}
+static void *sleep_fn(void *arg) { mr_sleep_ms((int)(intptr_t)arg); return arg; }
+
+static void test_scheduler(void) {
+    mr_sched *s = mr_sched_create(4);
+    mr_fiber *mig = mr_go(s, migrate_fn, (void *)(intptr_t)1000, MR_STACK_SMALL);
+    enum { N = 64 };
+    mr_fiber *fs[N];
+    for (int i = 0; i < N; i++) fs[i] = mr_go(s, counter_fn, (void *)(intptr_t)10000, MR_STACK_TINY);
+    ping_chan = mr_chan_create(0); pong_chan = mr_chan_create(0);   /* rendezvous */
+    mr_fiber *p1 = mr_go(s, ping_fn, (void *)(intptr_t)5000, MR_STACK_SMALL);
+    mr_fiber *p2 = mr_go(s, pong_fn, (void *)(intptr_t)5000, MR_STACK_SMALL);
+    mr_fiber *sl = mr_go(s, sleep_fn, (void *)(intptr_t)30, MR_STACK_TINY);
+    mr_sched_run(s);
+    void *r;
+    CHECK(mr_join(mig, &r) == MR_OK && (long)(intptr_t)r == 1100);
+    printf("migrasi: fiber jalan di %d thread berbeda, local utuh\n", seen_n);
+    for (int i = 0; i < N; i++) { CHECK(mr_join(fs[i], &r) == MR_OK);
+        CHECK((long)(intptr_t)r == 10000L * 9999 / 2); mr_fiber_destroy(fs[i]); }
+    CHECK(mr_join(p1, &r) == MR_OK && (long)(intptr_t)r == 5000);
+    CHECK(mr_join(p2, &r) == MR_OK && (long)(intptr_t)r == 5000);
+    CHECK(mr_join(sl, &r) == MR_OK);
+    printf("scheduler: 64 fiber paralel + channel rendezvous 5000 pingpong + sleep OK, switches=%llu\n",
+           (unsigned long long)mr_switch_count(s));
+    mr_fiber_destroy(mig); mr_fiber_destroy(p1); mr_fiber_destroy(p2); mr_fiber_destroy(sl);
+    mr_chan_destroy(ping_chan); mr_chan_destroy(pong_chan);
+    mr_sched_destroy(s);
+}
+
+static void *noop_fn(void *arg) { mr_yield(arg); return arg; }
+static void test_10k(void) {
+    enum { N = 10000 };
+    mr_fiber **fs = malloc(sizeof(void *) * N);
+    for (int i = 0; i < N; i++) fs[i] = mr_fiber_create(noop_fn, (void *)(intptr_t)i, MR_STACK_TINY);
+    for (int i = 0; i < N; i++) { void *v; CHECK(mr_resume(fs[i], NULL, &v) == MR_OK);
+                                  CHECK((long)(intptr_t)v == i); }
+    for (int i = 0; i < N; i++) { void *v; CHECK(mr_resume(fs[i], NULL, &v) == MR_DONE); }
+    for (int i = 0; i < N; i++) mr_fiber_destroy(fs[i]);
+    free(fs);
+    size_t pooled, bytes; mr_pool_stats(&pooled, &bytes);
+    printf("10k fiber: OK, pool sesudah destroy=%zu stack (%zu KiB virtual)\n", pooled, bytes / 1024);
+}
+
+static volatile char sink;
+static void *overflow_fn(void *arg) {
+    char buf[8192]; memset(buf, 1, sizeof buf); sink = buf[0];
+    void *r = overflow_fn(arg); sink += buf[1]; return r;   /* rekursi tanpa henti -> guard page */
+}
+static void test_guard(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        mr_fiber *f = mr_fiber_create(overflow_fn, NULL, MR_STACK_TINY);
+        void *v; mr_resume(f, NULL, &v);
+        _exit(42);             /* tidak boleh sampai sini */
+    }
+    int st; waitpid(pid, &st, 0);
+    printf("guard page: child mati signal=%d (SIGSEGV=%d)\n",
+           WIFSIGNALED(st) ? WTERMSIG(st) : -1, SIGSEGV);
+    CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+}
+int main(void) {
+    printf("backend=%s overhead/fiber=%zu B\n", mr_backend(), mr_fiber_overhead_bytes());
+    test_stackful();
+    test_scheduler();
+    test_10k();
+    test_guard();
+    printf("ALL TESTS PASS\n");
+    return 0;
+}

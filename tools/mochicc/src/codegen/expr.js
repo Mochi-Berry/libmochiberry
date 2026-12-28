@@ -837,6 +837,13 @@ Object.assign(CGen.prototype, {
            node.arguments[0].type === 'Identifier')) {
         return this.emitMicrotaskCallback(node.arguments[0], null);
       }
+      // Intrinsic MochiRountine (versi-berry30): mr_* global yang tidak
+      // dideklarasi user di-lowering ke fiber stack native asli.
+      // Subset numerik (intptr_t); fn harus identifier fungsi user.
+      if (name.startsWith('mr_') && !this.lookup(name)) {
+        const mr = this.emitMochiRountineCall(name, node);
+        if (mr) return mr;
+      }
       const resolverSym = this.lookup(name);
       if (resolverSym && (resolverSym.type === 'promise_resolver' ||
           resolverSym.type === 'promise_rejecter')) {
@@ -1448,6 +1455,61 @@ Object.assign(CGen.prototype, {
     if (sourceCode) pre.push('mochi_promise_then(' + sourceCode + ', ' + thunk.name + ', ' + ctxVar + ');');
     else pre.push('mochi_promise_queue(' + thunk.name + ', ' + ctxVar + ', mochi_undef(), 0);');
     return { code: outVar, type: 'promise', pre };
+  },
+  /* Trampoline fiber per fungsi user: void*(*)(void*) -> fn(double).
+     Dideklarasikan di preamble, didefinisikan sesudah fungsi user
+     (fnLines), jadi mr_go di dalam fungsi lain tetap sah C99. */
+  mrTrampoline(fnName) {
+    if (this.mrTrampolines.has(fnName)) return this.mrTrampolines.get(fnName);
+    const tramp = '__mr_tramp_' + this.cName(fnName);
+    this.mrTrampolines.set(fnName, tramp);
+    if (!this.fnLines) this.fnLines = [];
+    this.fnLines.push(
+      'static void *' + tramp + '(void *__mr_arg) {\n' +
+      '    return (void *)(intptr_t)(long long)' + this.cName(fnName) +
+      '((double)(intptr_t)__mr_arg);\n}');
+    return tramp;
+  },
+  emitMochiRountineCall(name, node) {
+    const num = (i) => {
+      if (!node.arguments[i]) return { code: '0', pre: [] };
+      const a = this.emitExpr(node.arguments[i]);
+      return { code: '(double)(' + a.code + ')', pre: a.pre || [] };
+    };
+    const fnArg = () => {
+      const f = node.arguments[0];
+      if (!f || f.type !== 'Identifier') {
+        this.warnings.push(name + ': argumen pertama harus identifier fungsi');
+        return null;
+      }
+      return this.mrTrampoline(f.name);
+    };
+    let code = null, pre = [];
+    switch (name) {
+      case 'mr_yield': { const a = num(0); pre = a.pre;
+        code = 'mr_yield_num(' + a.code + ')'; break; }
+      case 'mr_sleep': { const a = num(0); pre = a.pre;
+        code = '(mr_sleep_ms((int)' + a.code + '), 0)'; break; }
+      case 'mr_run': code = 'mr_run_num()'; break;
+      case 'mr_go': case 'mr_fiber_create': {
+        const tramp = fnArg(); if (!tramp) return { code: '0', type: 'int', pre };
+        const a = num(1); pre = a.pre;
+        code = (name === 'mr_go' ? 'mr_go_num(' : 'mr_fiber_create_num(') +
+          tramp + ', ' + a.code + ')';
+        break; }
+      case 'mr_resume': { const a = num(0), b = num(1);
+        pre = a.pre.concat(b.pre);
+        code = 'mr_resume_num(' + a.code + ', ' + b.code + ')'; break; }
+      case 'mr_fiber_done': { const a = num(0); pre = a.pre;
+        code = 'mr_fiber_done_num(' + a.code + ')'; break; }
+      case 'mr_join': { const a = num(0); pre = a.pre;
+        code = 'mr_join_num(' + a.code + ')'; break; }
+      case 'mr_cancel': { const a = num(0); pre = a.pre;
+        code = 'mr_cancel_num(' + a.code + ')'; break; }
+      default: return null; // mr_* lain: bukan intrinsic, jalur biasa
+    }
+    this.needMochiRountine = true;
+    return { code, type: 'double', pre };
   },
   emitMicrotaskCallback(cb, value) {
     // queueMicrotask / Promise.resolve(v).then(cb) jalur lama

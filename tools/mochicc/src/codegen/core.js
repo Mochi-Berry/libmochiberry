@@ -26,6 +26,8 @@ class CGen {
     this.fnDepth = 0;             // >0 di dalam badan fungsi (closure bersarang)
     this.fnNameStack = [];        // nama fungsi untuk stack Error
     this.returnBox = false;       // return dibox ke mochi_val (impl closure)
+    this.needMochiRountine = false; // intrinsic mr_* dipakai -> include header
+    this.mrTrampolines = new Map(); // nama fn user -> nama trampoline fiber
   }
 
   /* ---------- heap cell capture (by-reference) ---------- */
@@ -418,6 +420,12 @@ class CGen {
     for (const x of h) out += '#include <' + x + '>\n';
     if (this.needMath) out += '#include <math.h>\n';
     out += '#include "mochi.h"\n';
+    if (this.needMochiRountine) {
+      out += '#include "mochirountine_intrinsic.h" /* link: mochirountine.c -pthread */\n';
+      for (const tramp of this.mrTrampolines.values()) {
+        out += 'static void *' + tramp + '(void *__mr_arg);\n';
+      }
+    }
     return out;
   }
 
