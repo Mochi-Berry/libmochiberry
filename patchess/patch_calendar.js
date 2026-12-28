@@ -3091,6 +3091,7 @@
             value: wrapper, writable: true, enumerable: false, configurable: true
         });
     });
+    delete T.TimeZone; /* removed from Temporal */
     /* Temporal / Temporal.Now shape */
     Object.defineProperty(T, Symbol.toStringTag, {
         value: 'Temporal', writable: false, enumerable: false, configurable: true

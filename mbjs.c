@@ -63190,16 +63190,16 @@ static MBJSValue mbjs_date_constructor(MBJSContext *ctx, MBJSValueConst new_targ
         double fields[] = { 0, 0, 1, 0, 0, 0, 0 };
         if (n > 7)
             n = 7;
+        int all_finite = 1;
         for(i = 0; i < n; i++) {
             if (MBJS_ToFloat64(ctx, &a, argv[i]))
                 return MBJS_EXCEPTION;
-            if (!isfinite(a))
-                break;
+            if (!isfinite(a)) { all_finite = 0; continue; }
             fields[i] = trunc(a);
             if (i == 0 && fields[0] >= 0 && fields[0] < 100)
                 fields[0] += 1900;
         }
-        val = (i == n) ? set_date_fields(fields, 1) : NAN;
+        val = all_finite ? set_date_fields(fields, 1) : NAN;
     }
 has_val:
     rv = mbjs_create_from_ctor(ctx, new_target, MBJS_CLASS_DATE);
@@ -63228,15 +63228,17 @@ static MBJSValue mbjs_Date_UTC(MBJSContext *ctx, MBJSValueConst this_val,
         return MBJS_NAN;
     if (n > 7)
         n = 7;
+    int all_finite = 1;
     for(i = 0; i < n; i++) {
         if (MBJS_ToFloat64(ctx, &a, argv[i]))
             return MBJS_EXCEPTION;
-        if (!isfinite(a))
-            return MBJS_NAN;
+        if (!isfinite(a)) { all_finite = 0; continue; }
         fields[i] = trunc(a);
         if (i == 0 && fields[0] >= 0 && fields[0] < 100)
             fields[0] += 1900;
     }
+    if (!all_finite)
+        return MBJS_NAN;
     return mbjs_float64(set_date_fields(fields, 0));
 }
 
@@ -63530,6 +63532,7 @@ static bool mbjs_date_parse_otherstring(const uint8_t *sp,
                             return false;
                         val = -val;
                     }
+                    if (has_year) return false;
                     fields[0] = val;
                     has_year = true;
                 }
@@ -63551,10 +63554,12 @@ static bool mbjs_date_parse_otherstring(const uint8_t *sp,
                 has_time = true;
             } else {
                 if (p - p_start > 2) {
+                    if (has_year) return false;
                     fields[0] = val;
                     has_year = true;
                 } else
                 if (val < 1 || val > 31) {
+                    if (has_year) return false;
                     fields[0] = val + (val < 100) * 1900 + (val < 50) * 100;
                     has_year = true;
                 } else {
