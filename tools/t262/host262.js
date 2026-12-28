@@ -9,10 +9,11 @@
       if (!evalFn) throw new Error('eval is not available in this context');
       return (0, evalFn)(code);
     },
-    // ponytail: mbjs has no realm API (no Realm/ShadowRealm/Worker), so createRealm
-    // cannot make a real realm. Returning undefined keeps cross-realm tests failing
-    // honestly instead of faking a same-realm pass. Upgrade when the engine exposes a realm constructor.
-    createRealm: function () { return undefined; },
+    createRealm: function () {
+      if (typeof g.__mbjsCreateRealm !== 'function') return undefined;
+      var realmGlobal = g.__mbjsCreateRealm();
+      return { global: realmGlobal };
+    },
     detachArrayBuffer: function (buffer) {
       if (buffer && typeof buffer.transfer === 'function') return buffer.transfer();
       throw new TypeError('detachArrayBuffer: buffer cannot be detached');

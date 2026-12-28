@@ -347,8 +347,21 @@ static const MBJSCFunctionListEntry navigator_proto_funcs[] = {
     MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Navigator", MBJS_PROP_CONFIGURABLE),
 };
 
+/* Fresh realm in the same runtime: new context, own intrinsics/global.
+   Exposed for test262 $262.createRealm; returns the realm global object. */
+static MBJSValue mbjs_create_realm(MBJSContext *ctx, MBJSValueConst this_val,
+                                   int argc, MBJSValueConst *argv)
+{
+    MBJSContext *rctx = MBJS_NewCustomContext(MBJS_GetRuntime(ctx));
+    if (!rctx)
+        return MBJS_ThrowOutOfMemory(ctx);
+    mbjs_load_patches(rctx, NULL);
+    return MBJS_GetGlobalObject(rctx);
+}
+
 static const MBJSCFunctionListEntry global_obj[] = {
     MBJS_CFUNC_DEF("gc", 0, mbjs_gc),
+    MBJS_CFUNC_DEF("__mbjsCreateRealm", 0, mbjs_create_realm),
 };
 
 /* also used to initialize the worker context */
