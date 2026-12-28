@@ -53730,6 +53730,8 @@ static MBJSValue mbjs_string_dedent(MBJSContext *ctx, MBJSValueConst this_val,
 static MBJSValue mbjs_string_proto_dedent(MBJSContext *ctx, MBJSValueConst this_val,
                                           int argc, MBJSValueConst *argv)
 {
+    if (MBJS_IsUndefined(this_val) || MBJS_IsNull(this_val))
+        return MBJS_ThrowTypeError(ctx, "cannot convert to object");
     return mbjs_string_dedent_text(ctx, this_val);
 }
 
@@ -55616,7 +55618,8 @@ static MBJSValue mbjs_regexp_Symbol_match(MBJSContext *ctx, MBJSValueConst this_
             if (MBJS_IsException(matchStr))
                 goto exception;
             isEmpty = MBJS_IsEmptyString(matchStr);
-            if (MBJS_SetPropertyInt64(ctx, A, n++, matchStr) < 0)
+            if (MBJS_DefinePropertyValueInt64(ctx, A, n++, matchStr,
+                                              MBJS_PROP_C_W_E | MBJS_PROP_THROW) < 0)
                 goto exception;
             if (isEmpty) {
                 int64_t thisIndex, nextIndex;
@@ -96748,7 +96751,7 @@ static MBJSValue mbjs_typed_array_with(MBJSContext *ctx, MBJSValueConst this_val
        have been resized or detached by user code) */
     if (p->u.typed_array->buffer->u.array_buffer->detached) {
         MBJS_FreeValue(ctx, val);
-        return MBJS_ThrowTypeErrorDetachedArrayBuffer(ctx);
+        return MBJS_ThrowRangeError(ctx, "invalid typed array index");
     }
     if (typed_array_is_oob(p) || idx < 0 || idx >= p->u.array.count) {
         MBJS_FreeValue(ctx, val);
