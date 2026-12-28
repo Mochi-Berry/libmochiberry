@@ -27059,6 +27059,7 @@ static bool is_regexp_allowed(int tok)
     case TOK_NUMBER:
     case TOK_STRING:
     case TOK_REGEXP:
+    case TOK_TEMPLATE:
     case TOK_DEC:
     case TOK_INC:
     case TOK_NULL:
