@@ -252,8 +252,68 @@ static void test_fast(void) {
     fast_ctx = NULL;
 }
 #endif
+/* FP callee-saved hidup melewati yield: di aarch64 d8-d15 wajib disimpan
+ * switch (AAPCS64), fiber lain yang menimpa d8-d15 tidak boleh merusak. */
+static void *fp_fn(void *arg) {
+    double base = (double)(intptr_t)arg;
+    double a0=base+0.5,a1=base+1.5,a2=base+2.5,a3=base+3.5;
+    double a4=base+4.5,a5=base+5.5,a6=base+6.5,a7=base+7.5;
+    double a8=base+8.5,a9=base+9.5,a10=base+10.5,a11=base+11.5;
+    for (int i = 0; i < 3; i++) mr_yield(NULL);
+    double s = a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+a10+a11;
+    return (void *)(intptr_t)(s * 2);   /* base=100 -> 2*(1200+72)=2544 */
+}
+#if defined(__aarch64__)
+static const double fp_vals[8] = {1,2,4,8,16,32,64,128};
+static const double fp_clob[8] = {1000,2000,4000,8000,16000,32000,64000,128000};
+static void *fp_asm_fn(void *arg) {
+    const double *vals = (const double *)arg;
+    double sum;
+    __asm__ volatile(
+        "ldp d8,d9,[%1]\n\tldp d10,d11,[%1,#16]\n\t"
+        "ldp d12,d13,[%1,#32]\n\tldp d14,d15,[%1,#48]\n\t"
+        "mov x0,xzr\n\tbl mr_yield\n\t"
+        "fadd d0,d8,d9\n\tfadd d0,d0,d10\n\tfadd d0,d0,d11\n\t"
+        "fadd d0,d0,d12\n\tfadd d0,d0,d13\n\tfadd d0,d0,d14\n\t"
+        "fadd d0,d0,d15\n\tfmov %d0,d0\n\t"
+        : "=&w"(sum) : "r"(vals)
+        : "x0","x1","x2","x3","x4","x5","x6","x7","x8","x9","x10","x11",
+          "x12","x13","x14","x15","x16","x17","x18","x30",
+          "d0","d1","d2","d3","d4","d5","d6","d7",
+          "d16","d17","d18","d19","d20","d21","d22","d23",
+          "d24","d25","d26","d27","d28","d29","d30","d31",
+          "memory","cc");
+    return (void *)(intptr_t)sum;
+}
+#endif
+static void test_fp(void) {
+    mr_fiber *a = mr_fiber_create(fp_fn, (void *)(intptr_t)100, MR_STACK_SMALL);
+    mr_fiber *b = mr_fiber_create(fp_fn, (void *)(intptr_t)1000, MR_STACK_SMALL);
+    void *va = NULL, *vb = NULL;
+    for (int i = 0; i < 10; i++) {
+        if (mr_resume(a, NULL, &va) == MR_DONE) break;
+        mr_resume(b, NULL, &vb);
+    }
+    while (mr_resume(b, NULL, &vb) != MR_DONE) {}
+    printf("fp callee-saved: a=%ld b=%ld\n", (long)(intptr_t)va, (long)(intptr_t)vb);
+    CHECK((intptr_t)va == 2544 && (intptr_t)vb == 24144);
+    mr_fiber_destroy(a); mr_fiber_destroy(b);
+#if defined(__aarch64__)
+    mr_fiber *x = mr_fiber_create(fp_asm_fn, (void *)fp_vals, MR_STACK_SMALL);
+    mr_fiber *y = mr_fiber_create(fp_asm_fn, (void *)fp_clob, MR_STACK_SMALL);
+    void *vx = NULL, *vy = NULL;
+    mr_resume(x, NULL, &vx);            /* x set d8-d15=1..128 lalu yield */
+    mr_resume(y, NULL, &vy);            /* y timpa d8-d15=1000..128000, yield */
+    CHECK(mr_resume(x, NULL, &vx) == MR_DONE);
+    CHECK(mr_resume(y, NULL, &vy) == MR_DONE);
+    printf("fp asm d8-d15: x=%ld y=%ld\n", (long)(intptr_t)vx, (long)(intptr_t)vy);
+    CHECK((intptr_t)vx == 255 && (intptr_t)vy == 255000);
+    mr_fiber_destroy(x); mr_fiber_destroy(y);
+#endif
+}
 int main(void) {
     printf("backend=%s overhead/fiber=%zu B\n", mr_backend(), mr_fiber_overhead_bytes());
+    test_fp();
 #ifdef MR_FAST_AVAILABLE
     test_fast();
 #endif

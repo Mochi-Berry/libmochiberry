@@ -29,9 +29,10 @@ mr_fiber *mr_self(void);                            /* NULL di luar fiber */
 int       mr_fiber_done(mr_fiber *f);
 void     *mr_fiber_result(mr_fiber *f);
 size_t    mr_fiber_stack_used(mr_fiber *f);         /* watermark kasar */
-/* stack DINAMIS: reservasi virtual besar, commit awal kecil, tumbuh saat
- * rekursi dalam menyentuh halaman baru (SIGSEGV handler mprotect),
- * menyusut saat yield dangkal/idle. stack_size di create = commit awal. */
+/* stack DINAMIS: reservasi virtual besar RW + guard page, tumbuh via
+ * demand paging kernel saat rekursi dalam (RSS hanya halaman disentuh),
+ * menyusut via madvise saat yield dangkal/idle. committed = watermark.
+ * stack_size di create = commit awal (kelas pool). */
 size_t    mr_fiber_stack_committed(mr_fiber *f);    /* byte ter-commit saat ini */
 size_t    mr_fiber_stack_reserved(mr_fiber *f);     /* batas tumbuh (reservasi) */
 
@@ -92,7 +93,12 @@ static inline void mr_fast_switch(void **my_sp, void *peer_sp) {
 }
 #endif
 
-/* ---- scheduler M:N work-stealing ---- */
+/* ---- scheduler M:N work-stealing ----
+ * Fiber boleh migrasi antar worker thread. Konsekuensi: variabel
+ * __thread milik user (termasuk errno) TIDAK ikut fiber; di aarch64
+ * alamat TLS bahkan bisa ter-cache compiler melewati yield. Jangan
+ * pegang alamat/nilai __thread melewati yield/block di fiber scheduler.
+ * TLS internal library sudah diamankan accessor noinline. */
 mr_sched *mr_sched_create(int workers);             /* 0 = jumlah CPU */
 void      mr_sched_destroy(mr_sched *s);
 mr_fiber *mr_go(mr_sched *s, mr_fn fn, void *arg, size_t stack_size);

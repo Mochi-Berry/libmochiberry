@@ -89,14 +89,27 @@ static inline void mr_switch_inline(void **old_sp, void *new_sp) {
 }
 #elif defined(__aarch64__)
 const char *mr_backend(void) { return "asm-aarch64"; }
+/* AAPCS64 callee-saved: x19-x28, x29/x30, sp, DAN d8-d15 (64-bit bawah
+ * v8-v15). Versi awal hanya simpan integer: fiber lain bisa menimpa
+ * d8-d15 milik fiber yang yield di tengah hitungan FP (compiler menganggap
+ * d8-d15 utuh melewati call mr_yield). Frame 160B: integer 0..95,
+ * d8-d15 di 96..159, sp tetap 16-byte aligned.
+ * Catatan PAC/BTI: x30 disimpan apa adanya dan di-ret tanpa autentikasi,
+ * jadi library wajib dibangun -mbranch-protection=none (build.sh);
+ * x30 bertanda milik fungsi user hidup di frame stack-nya sendiri dan
+ * diautentikasi epilogue-nya, bukan oleh switch ini. */
 __asm__(
 ".text\n.globl mr_ctx_switch\n.hidden mr_ctx_switch\n.type mr_ctx_switch,%function\n"
 "mr_ctx_switch:\n"
-" stp x19,x20,[sp,#-96]!\n stp x21,x22,[sp,#16]\n stp x23,x24,[sp,#32]\n"
+" stp x19,x20,[sp,#-160]!\n stp x21,x22,[sp,#16]\n stp x23,x24,[sp,#32]\n"
 " stp x25,x26,[sp,#48]\n stp x27,x28,[sp,#64]\n stp x29,x30,[sp,#80]\n"
+" stp d8,d9,[sp,#96]\n stp d10,d11,[sp,#112]\n"
+" stp d12,d13,[sp,#128]\n stp d14,d15,[sp,#144]\n"
 " mov x2,sp\n str x2,[x0]\n mov sp,x1\n"
+" ldp d14,d15,[sp,#144]\n ldp d12,d13,[sp,#128]\n"
+" ldp d10,d11,[sp,#112]\n ldp d8,d9,[sp,#96]\n"
 " ldp x29,x30,[sp,#80]\n ldp x27,x28,[sp,#64]\n ldp x25,x26,[sp,#48]\n"
-" ldp x23,x24,[sp,#32]\n ldp x21,x22,[sp,#16]\n ldp x19,x20,[sp],#96\n ret\n"
+" ldp x23,x24,[sp,#32]\n ldp x21,x22,[sp,#16]\n ldp x19,x20,[sp],#160\n ret\n"
 ".size mr_ctx_switch,.-mr_ctx_switch\n");
 extern void mr_ctx_switch(void **old_sp, void *new_sp);
 static inline void mr_switch_inline(void **old_sp, void *new_sp) {
@@ -127,16 +140,23 @@ static inline void mr_switch_inline(void **old_sp, void *new_sp) {
 /* ---------- fiber ---------- */
 enum { FS_NEW, FS_READY, FS_RUNNING, FS_BLOCKED, FS_DONE };
 enum { DEF_NONE, DEF_READY, DEF_TIMER, DEF_SEND_WAIT, DEF_RECV_WAIT, DEF_JOIN_WAIT };
-/* stack dinamis: reservasi virtual besar (PROT_NONE), commit awal kecil di
- * ujung atas, tumbuh via SIGSEGV handler saat rekursi menyentuh halaman
- * baru, menyusut saat yield dangkal. Idle ringan: RSS hanya halaman
- * ter-commit yang disentuh, reservasi cuma virtual. */
+/* stack dinamis: reservasi virtual besar RW (MAP_NORESERVE) + guard page
+ * PROT_NONE di dasar. Tumbuh via demand paging kernel: halaman anonim
+ * yang belum disentuh tidak resident, jadi RSS hanya yang dipakai.
+ * committed = watermark pemakaian (di-update dari sp saat switch-out),
+ * menyusut via madvise(MADV_DONTNEED) saat yield dangkal/release.
+ * Desain lama tumbuh via SIGSEGV handler + mprotect PROT_NONE: rapuh
+ * (qemu-user aarch64 mati internal saat fault dengan sp di area
+ * PROT_NONE, terbukti 2026-12-28; handler tetap dipasang untuk guard
+ * page + chaining handler lama). Tradeoff RW: tulis liar di dalam
+ * reservasi di bawah sp tidak segfault, guard hanya di dasar reservasi. */
 struct mr_stack {
     char *map_base; size_t map_size;   /* mmap utuh, halaman pertama = guard */
     volatile size_t committed;         /* byte RW dari ujung atas */
     size_t init_commit;
     struct mr_stack *pool_next;
     mr_fiber *owner;
+    size_t page;               /* ukuran halaman OS (aarch64 bisa 16K/64K) */
 };
 struct mr_fiber {
     /* hot: satu cache line pertama, disentuh tiap switch */
@@ -144,6 +164,7 @@ struct mr_fiber {
     void *yield_val, *send_val;
     volatile int state; int started;
     int running;               /* sedang dieksekusi thread mana pun */
+    volatile int inqueue;      /* sudah ada entri deque: anti double-enqueue */
     int registered;            /* sudah masuk waitlist (timer/chan/join) */
     int cancel_wake_pending;   /* cancel datang saat deferred belum terdaftar */
     int block_kind; void *block_ptr;
@@ -175,15 +196,29 @@ static MR_TLS __thread mr_fiber *tls_self;
 #ifndef MR_UCONTEXT
 static MR_TLS __thread void *tls_worker_sp;
 #endif
+/* Akses TLS internal WAJIB lewat accessor noinline: di aarch64 alamat
+ * TLS dimaterialisasi ke register (tpidr_el0+offset) dan compiler boleh
+ * men-cache alamat itu di callee-saved melewati switch. Fiber yang
+ * migrasi ke worker lain lalu membaca TLS thread lama (tls_worker_sp
+ * terbaca 0 -> sp=0 segfault, terbukti gdb qemu arm64 2026-12-28).
+ * x86_64 aman karena %fs implisit, tapi accessor sama dipakai semua arch.
+ * Nilai fiber pointer hasil get boleh di-cache: itu memang identitasnya. */
+static __attribute__((noinline)) mr_fiber *tls_self_get(void) { return tls_self; }
+static __attribute__((noinline)) void tls_self_set(mr_fiber *f) { tls_self = f; }
+#ifndef MR_UCONTEXT
+static __attribute__((noinline)) void *tls_worker_sp_get(void) { return tls_worker_sp; }
+static __attribute__((noinline)) void tls_worker_sp_set(void *sp) { tls_worker_sp = sp; }
+static __attribute__((noinline)) void **tls_worker_sp_addr(void) { return &tls_worker_sp; }
+#endif
 #ifdef MR_UCONTEXT
 static __thread ucontext_t tls_worker_uc;
 #endif
-mr_fiber *mr_self(void) { return tls_self; }
+mr_fiber *mr_self(void) { return tls_self_get(); }
 unsigned mr_abi_version(void) { return MR_ABI_VERSION; }
 size_t mr_fiber_overhead_bytes(void) { return sizeof(mr_fiber); }
 int mr_fiber_done(mr_fiber *f) { return f && f->state == FS_DONE; }
 void *mr_fiber_result(mr_fiber *f) { return f ? f->result : NULL; }
-int mr_cancelled(void) { return tls_self && tls_self->cancelled; }
+int mr_cancelled(void) { mr_fiber *f = tls_self_get(); return f && f->cancelled; }
 size_t mr_fiber_stack_used(mr_fiber *f) {
     if (!f || !f->stk) return 0;
     char *top = f->stk->map_base + f->stk->map_size;
@@ -218,7 +253,7 @@ static void mr_segv_handler(int sig, siginfo_t *info, void *uctx) {
     size_t n = reg_count;
     for (size_t i = 0; i < n; i++) {
         struct mr_stack *st = reg_items[i];
-        char *lo = st->map_base + 4096;              /* sesudah guard */
+        char *lo = st->map_base + st->page;          /* sesudah guard */
         char *hi = st->map_base + st->map_size;
         if (addr < lo || addr >= hi) continue;
         char *commit_bottom = hi - st->committed;
@@ -279,8 +314,9 @@ static void stack_shrink_to(struct mr_stack *st, size_t target) {
     char *hi = st->map_base + st->map_size;
     char *old_bottom = hi - st->committed;
     char *new_bottom = hi - target;
+    /* cukup madvise: halaman kembali ke kernel, akses berikutnya
+     * demand-fault halaman nol. Tanpa mprotect PROT_NONE (lihat atas). */
     madvise(old_bottom, (size_t)(new_bottom - old_bottom), MADV_DONTNEED);
-    mprotect(old_bottom, (size_t)(new_bottom - old_bottom), PROT_NONE);
     st->committed = target;
     if (st->owner) st->owner->committed_cache = target;
 }
@@ -294,15 +330,14 @@ static struct mr_stack *stack_acquire(size_t n) {
     if (st) return st;                               /* sudah menyusut ke init saat release */
     long page = sysconf(_SC_PAGESIZE);
     size_t map_size = pool_reserve[c] + (size_t)page;
-    char *base = mmap(NULL, map_size, PROT_NONE,
+    char *base = mmap(NULL, map_size, PROT_READ|PROT_WRITE,
                       MAP_PRIVATE|MAP_ANONYMOUS|MAP_STACK|MAP_NORESERVE, -1, 0);
     if (base == MAP_FAILED) return NULL;
-    /* guard = halaman pertama tetap PROT_NONE; commit awal di ujung atas */
-    if (mprotect(base + map_size - pool_init[c], pool_init[c],
-                 PROT_READ|PROT_WRITE) != 0) { munmap(base, map_size); return NULL; }
+    /* guard = halaman pertama PROT_NONE: overflow melewati reservasi mati */
+    if (mprotect(base, (size_t)page, PROT_NONE) != 0) { munmap(base, map_size); return NULL; }
     st = calloc(1, sizeof *st);
     if (!st) { munmap(base, map_size); return NULL; }
-    st->map_base = base; st->map_size = map_size;
+    st->map_base = base; st->map_size = map_size; st->page = (size_t)page;
     st->committed = st->init_commit = pool_init[c];
     if (reg_add(st) != 0) { free(st); munmap(base, map_size); return NULL; }
     return st;
@@ -345,8 +380,8 @@ mr_fiber *mr_fiber_create(mr_fn fn, void *arg, size_t stack_size) {
     if (!f->stk) { pthread_mutex_destroy(&f->mu); free(f); return NULL; }
     f->stk->owner = f; f->committed_cache = f->stk->committed;
     f->shrink_at = f->stk->init_commit * 2;
-    f->stack = f->stk->map_base + 4096;
-    f->stack_size = f->stk->map_size - 4096;   /* reservasi = batas tumbuh */
+    f->stack = f->stk->map_base + f->stk->page;
+    f->stack_size = f->stk->map_size - f->stk->page; /* reservasi = batas tumbuh */
     char *top0 = f->stk->map_base + f->stk->map_size;
 #ifdef MR_UCONTEXT
     getcontext(&f->uc);
@@ -367,8 +402,8 @@ mr_fiber *mr_fiber_create(mr_fn fn, void *arg, size_t stack_size) {
     f->sp = sp;
 #elif defined(__aarch64__)
     uintptr_t top = ((uintptr_t)top0) & ~(uintptr_t)15;
-    uintptr_t *sp = (uintptr_t *)(top - 96);
-    memset(sp, 0, 96);
+    uintptr_t *sp = (uintptr_t *)(top - 160); /* frame switch 160B */
+    memset(sp, 0, 160);
     sp[0] = (uintptr_t)f;                 /* x19 = fiber */
     sp[11] = (uintptr_t)fiber_trampoline; /* x30 */
     f->sp = sp;
@@ -394,27 +429,42 @@ void mr_fiber_destroy(mr_fiber *f) {
 }
 static inline void switch_to_fiber(mr_fiber *f) {
     /* Simpan konteks pemanggil: mr_resume bersarang (fiber resume fiber
-     * manual lain) harus memulihkan tls_self/sp pemanggil, bukan NULL. */
-    mr_fiber *prev_self = tls_self;
+     * manual lain) harus memulihkan tls_self_get()/sp pemanggil, bukan NULL. */
+    mr_fiber *prev_self = tls_self_get();
     f->running = 1;
-    tls_self = f; f->state = FS_RUNNING;
+    tls_self_set(f); f->state = FS_RUNNING;
 #ifdef MR_UCONTEXT
     ucontext_t prev_uc = tls_worker_uc;
     swapcontext(&tls_worker_uc, &f->uc);
     tls_worker_uc = prev_uc;
 #else
-    void *prev_sp = tls_worker_sp;
-    mr_switch_inline(&tls_worker_sp, f->sp);
-    tls_worker_sp = prev_sp;
+    void *prev_sp = tls_worker_sp_get();
+    mr_switch_inline(tls_worker_sp_addr(), f->sp);
+    tls_worker_sp_set(prev_sp);
 #endif
     f->running = 0;
-    tls_self = prev_self;
+    tls_self_set(prev_self);
 }
 static inline void switch_to_worker(mr_fiber *f) {
+    /* watermark committed dari sp saat ini (demand paging sudah
+     * menumbuhkan RSS; ini akuntansinya untuk shrink/stats) */
+    if (f->stk) {
+        char *hi = f->stk->map_base + f->stk->map_size;
+        char *sp = (char *)__builtin_frame_address(0);
+        if (sp >= f->stk->map_base && sp < hi) {
+            size_t used = (size_t)(hi - sp) + 16384;
+            size_t pg = f->stk->page;
+            used = (used + pg - 1) & ~(pg - 1);
+            if (used > f->stk->committed) {
+                f->stk->committed = used;
+                f->committed_cache = used;
+            }
+        }
+    }
 #ifdef MR_UCONTEXT
     swapcontext(&f->uc, &tls_worker_uc);
 #else
-    mr_switch_inline(&f->sp, tls_worker_sp);
+    mr_switch_inline(&f->sp, tls_worker_sp_get());
 #endif
 }
 static void fiber_trampoline(void) {
@@ -425,7 +475,7 @@ static void fiber_trampoline(void) {
 #elif !defined(MR_UCONTEXT) && defined(__riscv) && __riscv_xlen == 64
     register mr_fiber *f __asm__("s0");
 #else
-    mr_fiber *f = tls_self;
+    mr_fiber *f = tls_self_get();
 #endif
     f->started = 1;
     f->result = f->fn(f->arg);   /* seluruh call tree hidup di stack fiber ini */
@@ -449,7 +499,20 @@ void *mr_yield(void *value); /* fwd: definisi sesudah scheduler (perlu requeue) 
 /* ---- fast-path naked: lihat kontrak di mochirountine.h ---- */
 void mr_fast_prepare(void) { ensure_altstack(); }
 size_t mr_fast_stack_committed(mr_fast *c) {
-    return c && c->stk ? ((struct mr_stack *)c->stk)->committed : 0;
+    if (!c || !c->stk) return 0;
+    struct mr_stack *st = (struct mr_stack *)c->stk;
+    size_t committed = st->committed;
+    /* fast-path tidak lewat library saat yield: hitung dari sp tersimpan */
+    if (c->sp) {
+        char *hi = st->map_base + st->map_size;
+        char *sp = (char *)c->sp;
+        if (sp >= st->map_base && sp < hi) {
+            size_t used = (size_t)(hi - sp);
+            used = (used + st->page - 1) & ~(st->page - 1);
+            if (used > committed) committed = used;
+        }
+    }
+    return committed;
 }
 __attribute__((used, visibility("hidden"))) void mr_fast_trampoline_c(mr_fast *c) {
     c->started = 1;
@@ -506,6 +569,13 @@ static long now_ms(void) {
     return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 static void deque_push(deque *d, mr_fiber *f) {
+    /* Invariant: satu fiber maksimal satu entri deque. Wake ganda dari
+     * jalur mana pun (close/timer/cancel/chan balapan) tidak boleh
+     * meng-enqueue fiber yang sudah antre/berjalan: entri ganda berarti
+     * fiber jalan di dua worker / di-resume sesudah done (abort
+     * trampoline, terbukti stress arm64/qemu 2026-12-28). */
+    if (f->running) return;
+    if (!__sync_bool_compare_and_swap(&f->inqueue, 0, 1)) return;
     pthread_mutex_lock(&d->mu);
     f->qnext = NULL;
     if (d->tail) d->tail->qnext = f; else d->head = f;
@@ -517,6 +587,7 @@ static mr_fiber *deque_pop(deque *d) {           /* pemilik: dari head (FIFO) */
     mr_fiber *f = d->head;
     if (f) { d->head = f->qnext; if (!d->head) d->tail = NULL; f->qnext = NULL; }
     pthread_mutex_unlock(&d->mu);
+    if (f) __sync_lock_release(&f->inqueue);
     return f;
 }
 static mr_fiber *deque_steal(deque *d) {         /* pencuri: dari tail */
@@ -529,6 +600,7 @@ static mr_fiber *deque_steal(deque *d) {         /* pencuri: dari tail */
         f->qnext = NULL;
     }
     pthread_mutex_unlock(&d->mu);
+    if (f) __sync_lock_release(&f->inqueue);
     return f;
 }
 static void sched_wake(mr_sched *s) {
@@ -569,7 +641,7 @@ mr_fiber *mr_go(mr_sched *s, mr_fn fn, void *arg, size_t stack_size) {
     return f;
 }
 uint64_t mr_switch_count(mr_sched *s) { return s ? s->switches : 0; }
-int mr_worker_id(void) { return tls_sched ? tls_worker_id : -1; }
+__attribute__((noinline)) int mr_worker_id(void) { return tls_sched ? tls_worker_id : -1; }
 /* Klaim wake: tepat satu pihak (timer/chan/close/join/cancel) yang
  * meng-enqueue fiber blocked. Tanpa ini cancel-wake vs wake normal
  * bisa enqueue ganda = fiber jalan di dua worker sekaligus. */
@@ -687,6 +759,7 @@ static void *worker_main(void *arg) {
             pthread_mutex_unlock(&s->mu);
             continue;
         }
+        if ((f->state != FS_READY && f->state != FS_NEW) || f->running) continue; /* entri basi/blocked/done: jangan resume */
         __sync_fetch_and_add(&s->switches, 1);
         switch_to_fiber(f);
         int was_done = (f->state == FS_DONE); /* tangkap sebelum enqueue: worker lain bisa finish duluan */
@@ -757,7 +830,7 @@ int mr_sched_run(mr_sched *s) {
     return MR_OK;
 }
 void *mr_yield(void *value) {
-    mr_fiber *f = tls_self;
+    mr_fiber *f = tls_self_get();
     if (!f) return NULL;
     f->yield_val = value;
     if (__builtin_expect(f->committed_cache > f->shrink_at, 0))
@@ -767,16 +840,16 @@ void *mr_yield(void *value) {
     return f->send_val;
 }
 void mr_sleep_ms(int ms) {
-    mr_fiber *f = tls_self;
+    mr_fiber *f = tls_self_get();
     if (!f || !f->sched) { struct timespec ts = { ms/1000, (ms%1000)*1000000L }; nanosleep(&ts, NULL); return; }
     f->wake_ms = now_ms() + ms; f->state = FS_BLOCKED; f->deferred = DEF_TIMER;
     f->block_kind = DEF_TIMER; f->block_ptr = NULL; f->registered = 0;
     switch_to_worker(f);
 }
 int mr_join(mr_fiber *f, void **result) {
-    if (!f || f == tls_self) return MR_ERR; /* self-join = deadlock */
-    if (f->state != FS_DONE && tls_self && tls_self->sched) {
-        mr_fiber *me = tls_self; me->state = FS_BLOCKED;
+    if (!f || f == tls_self_get()) return MR_ERR; /* self-join = deadlock */
+    if (f->state != FS_DONE && tls_self_get() && tls_self_get()->sched) {
+        mr_fiber *me = tls_self_get(); me->state = FS_BLOCKED;
         me->deferred = DEF_JOIN_WAIT; me->deferred_ptr = f;
         me->block_kind = DEF_JOIN_WAIT; me->block_ptr = f; me->registered = 0;
         switch_to_worker(me);
@@ -843,10 +916,10 @@ int mr_chan_send(mr_chan *c, void *v) {
     for (;;) {
         if (mr_cancelled()) return MR_CANCELLED;
         if (mr_chan_try_send(c, v) == MR_OK) {
-            if (c->cap == 0 && tls_self && tls_self->sched) {
+            if (c->cap == 0 && tls_self_get() && tls_self_get()->sched) {
                 /* rendezvous: tunggu diambil (ack dari receiver) */
                 int ack = 0;
-                mr_fiber *me = tls_self; me->state = FS_BLOCKED; me->chan_slot = (void **)&ack;
+                mr_fiber *me = tls_self_get(); me->state = FS_BLOCKED; me->chan_slot = (void **)&ack;
                 me->deferred = DEF_SEND_WAIT; me->deferred_ptr = c;
                 me->block_kind = DEF_SEND_WAIT; me->block_ptr = c; me->registered = 0;
                 switch_to_worker(me);
@@ -862,8 +935,8 @@ int mr_chan_send(mr_chan *c, void *v) {
             return MR_OK;
         }
         if (c->closed) return MR_DONE;
-        if (!tls_self || !tls_self->sched) return MR_ERR;
-        mr_fiber *me = tls_self; me->state = FS_BLOCKED;
+        if (!tls_self_get() || !tls_self_get()->sched) return MR_ERR;
+        mr_fiber *me = tls_self_get(); me->state = FS_BLOCKED;
         me->deferred = DEF_SEND_WAIT; me->deferred_ptr = c;
         me->block_kind = DEF_SEND_WAIT; me->block_ptr = c; me->registered = 0;
         switch_to_worker(me);
@@ -877,8 +950,8 @@ int mr_chan_recv(mr_chan *c, void **v) {
         if (mr_cancelled()) return MR_CANCELLED;
         int r = mr_chan_try_recv(c, v);
         if (r != MR_ERR) return r;
-        if (!tls_self || !tls_self->sched) return MR_ERR;
-        mr_fiber *me = tls_self; me->state = FS_BLOCKED;
+        if (!tls_self_get() || !tls_self_get()->sched) return MR_ERR;
+        mr_fiber *me = tls_self_get(); me->state = FS_BLOCKED;
         me->deferred = DEF_RECV_WAIT; me->deferred_ptr = c;
         me->block_kind = DEF_RECV_WAIT; me->block_ptr = c; me->registered = 0;
         switch_to_worker(me);

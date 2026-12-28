@@ -36,12 +36,15 @@ fiber), integrasi GC belum.
 - Portable assembly ala `.mbcd`: .mbcd isinya kode mesin per-arch yang
   ditag arch, bukan satu assembly untuk semua CPU. Pola sama di sini:
   satu API C, backend asm per-arch (x86_64 inline callee-saved SysV
-  rbx/rbp/r12–r15+rsp, aarch64 x19–x30+sp, riscv64 ra/s0–s11+sp;
-  aarch64/riscv64 belum dites hardware), fallback ucontext portabel
+  rbx/rbp/r12–r15+rsp, aarch64 x19–x30+d8–d15+sp, riscv64 ra/s0–s11+sp;
+  aarch64 dites emulasi qemu-user 2026-12-28, riscv64 belum), fallback ucontext portabel
   (`-DMR_USE_UCONTEXT`, scheduler dipin 1 worker).
-- Stack dinamis + pool: reservasi `PROT_NONE` 1/4/16/64 MiB per kelas,
-  commit awal 16/32/64/256 KiB, tumbuh via fault handler, menyusut
-  `madvise(MADV_DONTNEED)`+`PROT_NONE` saat dangkal/release.
+- Stack dinamis + pool: reservasi RW `MAP_NORESERVE` 1/4/16/64 MiB per
+  kelas + guard page, commit awal 16/32/64/256 KiB, tumbuh via demand
+  paging kernel (watermark committed dari sp), menyusut
+  `madvise(MADV_DONTNEED)` saat dangkal/release. (Desain lama tumbuh via
+  SIGSEGV handler+`PROT_NONE` diganti: qemu-user aarch64 mati internal
+  saat fault dengan sp di area PROT_NONE.)
   `mr_fiber_stack_committed/reserved()` untuk observasi.
 - Switch ringan (versi-berry31): TLS initial-exec (tanpa
   `__tls_get_addr` per yield), inline asm tanpa call/PLT, store/load
@@ -93,7 +96,7 @@ Lihat `native/mochirountine_intrinsic.h`:
 3. **ABI stabil**: compiler/runtime cek `mr_abi_version()` saat load.
 
 Status jujur: emit mcc + header intrinsic + ABI sudah jalan dan dites;
-opcode mbjsc asli belum, aarch64 belum dites hardware.
+opcode mbjsc asli belum, aarch64 baru dites emulasi qemu (bukan hardware).
 
 ## Pakai
 
@@ -126,3 +129,23 @@ tree engine baru. Overhead struct per fiber 232 B (termasuk mutex
 klaim wake). Tes ekstrem regresi audit: `tests/test_extreme.c`
 (cancel/close/self-join/destroy/resume guard/stress, jalankan
 dengan timeout, ulangi berkali-kali untuk race).
+
+## arm64 (versi-berry34, 2026-12-28)
+
+Cross-compile `aarch64-linux-gnu-gcc`, jalan di `qemu-aarch64-static`
+(emulasi, BUKAN hardware asli; angka bench qemu tidak valid sebagai ns):
+
+```sh
+CC=aarch64-linux-gnu-gcc ./build.sh
+aarch64-linux-gnu-gcc -std=c99 -O2 tests/test_mochirountine.c -o /tmp/test_mr_arm64 \
+    -L. -lMochiRountine -Wl,-rpath,. -pthread -lm
+qemu-aarch64-static -L /usr/aarch64-linux-gnu /tmp/test_mr_arm64
+```
+
+Hasil: `backend=asm-aarch64`, ALL TESTS PASS (FP d8–d15 asm, nested,
+fib(10) 177 yield, stack dinamis 16KiB→548KiB→32KiB, migrasi 4 thread,
+scheduler, 10k fiber, guard signal 11), tes ekstrem ALL PASS 10/10 run,
+ucontext arm64 ekstrem PASS. Bug ketemu+diperbaiki di jalur ini:
+d8–d15 belum disimpan switch (AAPCS64), alamat TLS ter-cache compiler
+melewati switch saat fiber migrasi (sp=0), stack-grow SIGSEGV rapuh di
+qemu. Sisa: hardware arm64 asli, Windows/macOS, riscv64.
