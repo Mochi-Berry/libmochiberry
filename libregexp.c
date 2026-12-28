@@ -3100,6 +3100,14 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
             {
                 const uint8_t *cptr2 = cptr;
                 GET_CHAR(c, cptr2, cbuf_end, cbuf_type);
+                if (c == '\r' && cptr2 < cbuf_end) {
+                    /* CRLF counts as one line terminator sequence */
+                    const uint8_t *cptr3 = cptr2;
+                    uint32_t c2;
+                    GET_CHAR(c2, cptr3, cbuf_end, cbuf_type);
+                    if (c2 == '\n')
+                        cptr2 = cptr3;
+                }
                 if (cptr2 != cbuf_end || !is_line_terminator(c))
                     goto no_match;
             }

@@ -12358,6 +12358,8 @@ static int MBJS_CreateProperty(MBJSContext *ctx, MBJSObject *p,
                 plen = &p->prop[0];
                 MBJS_ToUint32(ctx, &len, plen->u.value);
                 if ((idx + 1) > len) {
+                    if (!p->extensible)
+                        goto not_extensible;
                     pslen = get_shape_prop(p->shape);
                     if (unlikely(!(pslen->flags & MBJS_PROP_WRITABLE)))
                         return MBJS_ThrowTypeErrorReadOnly(ctx, flags, MBJS_ATOM_length);
@@ -27959,7 +27961,7 @@ static __exception int mbjs_parse_class(MBJSParseState *s, bool is_class_expr,
             emit_op(s, OP_swap);
         is_accessor = false;
         if (prop_type < 0 && mbjs_ident_is(s, "accessor") &&
-            s->token.ptr[0] == 'a') {
+            !memcmp(s->token.ptr, "accessor", 8)) {
             /* unescaped 'accessor' with no line terminator before name */
             const uint8_t *p = s->token.ptr + 8;
             int next;
@@ -46374,21 +46376,30 @@ static MBJSValue mbjs_object_groupBy(MBJSContext *ctx, MBJSValueConst this_val,
         if (MBJS_IsException(k))
             goto exception_close;
 
-        k = mbjs_dup(k);
-        prop = MBJS_GetPropertyValue(ctx, groups, k);
-        if (MBJS_IsException(prop))
-            goto exception;
-
-        if (MBJS_IsUndefined(prop)) {
-            prop = MBJS_NewArray(ctx);
-            if (MBJS_IsException(prop))
-                goto exception;
-            k = mbjs_dup(k);
-            prop = mbjs_dup(prop);
-            if (MBJS_SetPropertyValue(ctx, groups, k, prop,
-                                    MBJS_PROP_C_W_E|MBJS_PROP_THROW) < 0) {
-                goto exception;
+        {
+            /* ToPropertyKey exactly once; abrupt closes iterator */
+            MBJSAtom katom = MBJS_ValueToAtom(ctx, k);
+            if (katom == MBJS_ATOM_NULL)
+                goto exception_close;
+            prop = MBJS_GetProperty(ctx, groups, katom);
+            if (MBJS_IsException(prop)) {
+                MBJS_FreeAtom(ctx, katom);
+                goto exception_close;
             }
+            if (MBJS_IsUndefined(prop)) {
+                prop = MBJS_NewArray(ctx);
+                if (MBJS_IsException(prop)) {
+                    MBJS_FreeAtom(ctx, katom);
+                    goto exception_close;
+                }
+                if (MBJS_DefinePropertyValue(ctx, groups, katom,
+                                             mbjs_dup(prop),
+                                             MBJS_PROP_C_W_E) < 0) {
+                    MBJS_FreeAtom(ctx, katom);
+                    goto exception_close;
+                }
+            }
+            MBJS_FreeAtom(ctx, katom);
         }
 
         res = mbjs_array_push(ctx, prop, 1, vc(&v), /*unshift*/0);
@@ -49516,6 +49527,8 @@ static MBJSValue mbjs_array_sort(MBJSContext *ctx, MBJSValueConst this_val,
     obj = MBJS_ToObject(ctx, this_val);
     if (mbjs_get_length64(ctx, &len, obj))
         goto exception;
+    if (len <= 1)
+        return obj;
 
     /* XXX: should special case fast arrays */
     for (i = 0; i < len; i++) {

@@ -3235,7 +3235,7 @@ __exception int mbjs_parse_class(MBJSParseState *s, bool is_class_expr,
             emit_op(s, OP_swap);
         is_accessor = false;
         if (prop_type < 0 && mbjs_ident_is(s, "accessor") &&
-            s->token.ptr[0] == 'a') {
+            !memcmp(s->token.ptr, "accessor", 8)) {
             /* unescaped 'accessor' with no line terminator before name */
             const uint8_t *p = s->token.ptr + 8;
             int next;
