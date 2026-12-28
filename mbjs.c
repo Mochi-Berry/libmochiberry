@@ -92982,6 +92982,11 @@ static MBJSValue temporal_zdt_parse_string_opts(MBJSContext *ctx, const char *st
     ns = (int32_t)f.ns;
     has_offset = f.has_offset;
     offset_sec = f.offset_sec;
+    if (has_offset && !f.has_z &&
+        (opts->offset_mode == 0 || opts->offset_mode == 3) &&
+        wall < -TEMPORAL_MAX_SEC)
+        return MBJS_ThrowRangeError(ctx,
+            "wall-clock time is outside the representable range of ZonedDateTime");
     if (f.has_z) {
         sec = wall;
     } else if (has_offset) {
@@ -93279,7 +93284,14 @@ static MBJSValue temporal_zdt_getter(MBJSContext *ctx, MBJSValueConst this_val, 
     case ZDT_HOURS_IN_DAY: {
         int64_t o0 = temporal_tz_offset_sec(&d->tz, days * TEMPORAL_DAY_SEC);
         int64_t o1 = temporal_tz_offset_sec(&d->tz, (days + 1) * TEMPORAL_DAY_SEC - 1);
-        return MBJS_NewFloat64(ctx, (double)(24 + (o0 - o1) / 3600));
+        int64_t s0, s1;
+        if (temporal_zdt_resolve(ctx, &d->tz, days * TEMPORAL_DAY_SEC, 0, &s0) ||
+            temporal_zdt_resolve(ctx, &d->tz, (days + 1) * TEMPORAL_DAY_SEC, 0, &s1))
+            return MBJS_EXCEPTION;
+        if (!temporal_in_range(s0, 0) || !temporal_in_range(s1, 0))
+            return MBJS_ThrowRangeError(ctx,
+                "day boundary is outside the representable range of ZonedDateTime");
+        return MBJS_NewFloat64(ctx, (double)(s1 - s0) / 3600.0);
     }
     case ZDT_ERA:
     case ZDT_ERA_YEAR:
@@ -93971,6 +93983,8 @@ static MBJSValue temporal_zdt_round(MBJSContext *ctx, MBJSValueConst this_val,
         MBJS_ThrowRangeError(ctx, "smallestUnit must be day or smaller for ZonedDateTime.round");
         return MBJS_EXCEPTION;
     }
+    if (temporal_validate_increment(ctx, smallest, inc))
+        return MBJS_EXCEPTION;
     if (smallest == TD_DAYS) {
         int64_t ddays, dsod, o0, o1, day_len, rsec = 0, rns = 0, wall_d;
         temporal_zdt_local(d, &ddays, &dsod);
@@ -93989,14 +94003,16 @@ static MBJSValue temporal_zdt_round(MBJSContext *ctx, MBJSValueConst this_val,
             return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
         return temporal_zdt_create(ctx, mid, 0, &d->tz);
     }
-    if (temporal_validate_increment(ctx, smallest, inc))
-        return MBJS_EXCEPTION;
     inc = inc * unit_ns[smallest];
     sec = d->sec;
     ns64 = d->ns;
     temporal_round_parts_positive(&sec, &ns64, inc, mode);
     ns = (int32_t)ns64;
     wall = sec + temporal_tz_offset_sec(&d->tz, sec);
+    if (temporal_floor_div(wall, TEMPORAL_DAY_SEC) > TEMPORAL_MAX_DAYS ||
+        temporal_floor_div(wall, TEMPORAL_DAY_SEC) < TEMPORAL_MIN_DAYS)
+        return MBJS_ThrowRangeError(ctx,
+            "rounded date-time is outside the valid limits");
     if (temporal_zdt_resolve(ctx, &d->tz, wall, 0, &mid))
         return MBJS_EXCEPTION;
     if (!temporal_in_range(mid, ns))
@@ -94017,6 +94033,9 @@ static MBJSValue temporal_zdt_start_of_day(MBJSContext *ctx, MBJSValueConst this
     temporal_zdt_local(d, &days, &sod);
     if (temporal_zdt_resolve(ctx, &d->tz, days * TEMPORAL_DAY_SEC, 0, &sec))
         return MBJS_EXCEPTION;
+    if (!temporal_in_range(sec, 0))
+        return MBJS_ThrowRangeError(ctx,
+            "start of day is outside the representable range of ZonedDateTime");
     return temporal_zdt_create(ctx, sec, 0, &d->tz);
 }
 
