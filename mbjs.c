@@ -84194,6 +84194,7 @@ static MBJSClassID temporal_plaintime_class_id;
 enum {
     TEMPORAL_OVERFLOW_CONSTRAIN,
     TEMPORAL_OVERFLOW_REJECT,
+    TEMPORAL_OVERFLOW_PREPARE, /* read+validate types, regulate later */
 };
 
 static const char *const temporal_duration_field_names[10] = {
@@ -89091,15 +89092,20 @@ error:
 }
 
 /* Resolve year/month/monthCode/day from an object. When defaults is not
-   NULL (with()), undefined properties keep the default value. */
+   NULL (with()), undefined properties keep the default value.
+   Observable order is alphabetical (calendar, day, month, monthCode,
+   year); monthCode *syntax* is validated when read (before year type),
+   but suitability/conflict/range checks wait until every field type and
+   required-field check has passed (CalendarResolveFields), so a missing
+   field TypeError beats an out-of-range RangeError. */
 static int temporal_resolve_date_fields(MBJSContext *ctx, MBJSValueConst v,
                                         int overflow, const int64_t *defaults,
                                         bool require_any, int64_t *py, int64_t *pm,
                                         int64_t *pd)
 {
     MBJSValue fv;
-    double d;
     int64_t year, month, day;
+    int month_code_month = 0;
     bool has_month = false, has_month_code = false, any = false;
     bool has_year = false, has_day = false;
 
@@ -89107,13 +89113,22 @@ static int temporal_resolve_date_fields(MBJSContext *ctx, MBJSValueConst v,
     month = defaults ? defaults[1] : 0;
     day = defaults ? defaults[2] : 0;
 
-    fv = MBJS_GetPropertyStr(ctx, v, "year");
+    fv = MBJS_GetPropertyStr(ctx, v, "calendar");
+    if (MBJS_IsException(fv))
+        return -1;
+    if (temporal_check_calendar(ctx, fv)) {
+        MBJS_FreeValue(ctx, fv);
+        return -1;
+    }
+    MBJS_FreeValue(ctx, fv);
+
+    fv = MBJS_GetPropertyStr(ctx, v, "day");
     if (MBJS_IsException(fv))
         return -1;
     if (!MBJS_IsUndefined(fv)) {
         any = true;
-        has_year = true;
-        if (temporal_to_field_number_int(ctx, fv, &year)) {
+        has_day = true;
+        if (temporal_to_field_number_int(ctx, fv, &day)) {
             MBJS_FreeValue(ctx, fv);
             return -1;
         }
@@ -89130,19 +89145,6 @@ static int temporal_resolve_date_fields(MBJSContext *ctx, MBJSValueConst v,
             MBJS_FreeValue(ctx, fv);
             return -1;
         }
-        if (month < 1) {
-            MBJS_FreeValue(ctx, fv);
-            MBJS_ThrowRangeError(ctx, "month value out of range");
-            return -1;
-        }
-        if (overflow == TEMPORAL_OVERFLOW_CONSTRAIN) {
-            if (month > 12)
-                month = 12;
-        } else if (month > 12) {
-            MBJS_FreeValue(ctx, fv);
-            MBJS_ThrowRangeError(ctx, "month value out of range");
-            return -1;
-        }
     }
     MBJS_FreeValue(ctx, fv);
 
@@ -89151,53 +89153,57 @@ static int temporal_resolve_date_fields(MBJSContext *ctx, MBJSValueConst v,
         return -1;
     if (!MBJS_IsUndefined(fv)) {
         const char *str;
-        int m;
         any = true;
         has_month_code = true;
+        if (!MBJS_IsString(fv)) {
+            MBJSValue prim;
+            if (!MBJS_IsObject(fv)) {
+                MBJS_FreeValue(ctx, fv);
+                MBJS_ThrowTypeError(ctx, "monthCode must be a string");
+                return -1;
+            }
+            prim = MBJS_ToPrimitive(ctx, fv, HINT_STRING);
+            MBJS_FreeValue(ctx, fv);
+            if (MBJS_IsException(prim))
+                return -1;
+            if (!MBJS_IsString(prim)) {
+                MBJS_FreeValue(ctx, prim);
+                MBJS_ThrowTypeError(ctx, "monthCode must be a string");
+                return -1;
+            }
+            fv = prim;
+        }
         str = MBJS_ToCString(ctx, fv);
         if (!str) {
             MBJS_FreeValue(ctx, fv);
             return -1;
         }
-        if (temporal_month_code_to_month(ctx, str, &m)) {
+        /* syntax only: M + two digits + optional L */
+        if (!(str[0] == 'M' && str[1] >= '0' && str[1] <= '9' &&
+              str[2] >= '0' && str[2] <= '9' &&
+              (str[3] == '\0' || (str[3] == 'L' && str[4] == '\0')))) {
             MBJS_FreeCString(ctx, str);
             MBJS_FreeValue(ctx, fv);
+            MBJS_ThrowRangeError(ctx, "invalid monthCode");
             return -1;
         }
+        month_code_month = (str[1] - '0') * 10 + (str[2] - '0');
+        if (str[3] == 'L')
+            month_code_month = -month_code_month; /* leap: unsuitable for ISO */
         MBJS_FreeCString(ctx, str);
-        if (has_month && month != m) {
-            MBJS_FreeValue(ctx, fv);
-            MBJS_ThrowRangeError(ctx, "month and monthCode could not be resolved");
-            return -1;
-        }
-        month = m;
     }
     MBJS_FreeValue(ctx, fv);
 
-    fv = MBJS_GetPropertyStr(ctx, v, "day");
+    fv = MBJS_GetPropertyStr(ctx, v, "year");
     if (MBJS_IsException(fv))
         return -1;
     if (!MBJS_IsUndefined(fv)) {
         any = true;
-        has_day = true;
-        if (temporal_to_field_number_int(ctx, fv, &day)) {
+        has_year = true;
+        if (temporal_to_field_number_int(ctx, fv, &year)) {
             MBJS_FreeValue(ctx, fv);
             return -1;
         }
-        if (day < 1) {
-            MBJS_FreeValue(ctx, fv);
-            MBJS_ThrowRangeError(ctx, "day value out of range");
-            return -1;
-        }
-    }
-    MBJS_FreeValue(ctx, fv);
-
-    fv = MBJS_GetPropertyStr(ctx, v, "calendar");
-    if (MBJS_IsException(fv))
-        return -1;
-    if (temporal_check_calendar(ctx, fv)) {
-        MBJS_FreeValue(ctx, fv);
-        return -1;
     }
     MBJS_FreeValue(ctx, fv);
 
@@ -89220,20 +89226,59 @@ static int temporal_resolve_date_fields(MBJSContext *ctx, MBJSValueConst v,
             return -1;
         }
     }
-    {
-        int64_t maxday = temporal_days_in_month((int)year, (int)month);
-        if (overflow == TEMPORAL_OVERFLOW_CONSTRAIN) {
-            if (day > maxday)
-                day = maxday;
-        } else if (day > maxday) {
+    if (overflow == TEMPORAL_OVERFLOW_PREPARE) {
+        /* caller regulates after reading options; encode monthCode
+           suitability/conflict as month > 1000 for the caller check */
+        if (has_month_code &&
+            (month_code_month < 1 || month_code_month > 12 ||
+             (has_month && month != month_code_month)))
+            month = 2000;
+        else if (has_month_code)
+            month = month_code_month;
+        *py = year; *pm = month; *pd = day;
+        return 0;
+    }
+    /* suitability / conflict / ranges, after type+required checks */
+    if (has_month_code) {
+        if (month_code_month < 1 || month_code_month > 12) {
+            MBJS_ThrowRangeError(ctx, "invalid monthCode");
+            return -1;
+        }
+        if (has_month && month != month_code_month) {
+            MBJS_ThrowRangeError(ctx, "month and monthCode could not be resolved");
+            return -1;
+        }
+        month = month_code_month;
+    }
+    if (has_month && month < 1) {
+        MBJS_ThrowRangeError(ctx, "month value out of range");
+        return -1;
+    }
+    if (has_day && day < 1) {
+        MBJS_ThrowRangeError(ctx, "day value out of range");
+        return -1;
+    }
+    if (overflow == TEMPORAL_OVERFLOW_CONSTRAIN) {
+        int64_t maxday;
+        if (month > 12)
+            month = 12;
+        maxday = temporal_days_in_month((int)year, (int)month);
+        if (day > maxday)
+            day = maxday;
+    } else if (overflow == TEMPORAL_OVERFLOW_REJECT) {
+        if (month > 12) {
+            MBJS_ThrowRangeError(ctx, "month value out of range");
+            return -1;
+        }
+        if (day > temporal_days_in_month((int)year, (int)month)) {
             MBJS_ThrowRangeError(ctx, "day value out of range");
             return -1;
         }
     }
+    /* TEMPORAL_OVERFLOW_PREPARE: caller regulates after reading options */
     *py = year;
     *pm = month;
     *pd = day;
-    (void)d;
     return 0;
 }
 
@@ -89451,6 +89496,10 @@ static MBJSValue temporal_plaindate_with(MBJSContext *ctx, MBJSValueConst this_v
         return MBJS_EXCEPTION;
     if (!argc || !MBJS_IsObject(argv[0]))
         return MBJS_ThrowTypeError(ctx, "Must provide a date-like object");
+    temporal_date_fields_from_days(d->days, &cur[0], &cur[1], &cur[2]);
+    if (temporal_resolve_date_fields(ctx, argv[0], TEMPORAL_OVERFLOW_PREPARE,
+                                     cur, true, &y, &m, &dd))
+        return MBJS_EXCEPTION;
     options = temporal_get_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED);
     if (MBJS_IsException(options))
         return options;
@@ -89459,9 +89508,16 @@ static MBJSValue temporal_plaindate_with(MBJSContext *ctx, MBJSValueConst this_v
         return MBJS_EXCEPTION;
     }
     MBJS_FreeValue(ctx, options);
-    temporal_date_fields_from_days(d->days, &cur[0], &cur[1], &cur[2]);
-    if (temporal_resolve_date_fields(ctx, argv[0], overflow, cur, true, &y, &m, &dd))
-        return MBJS_EXCEPTION;
+    if (m > 1000 || m < 1 || dd < 1)
+        return MBJS_ThrowRangeError(ctx, "date value out of range");
+    if (overflow == TEMPORAL_OVERFLOW_CONSTRAIN) {
+        int64_t maxday;
+        if (m > 12) m = 12;
+        maxday = temporal_days_in_month((int)y, (int)m);
+        if (dd > maxday) dd = maxday;
+    } else if (m > 12 || dd > temporal_days_in_month((int)y, (int)m)) {
+        return MBJS_ThrowRangeError(ctx, "date value out of range");
+    }
     if (temporal_date_days_from_fields(ctx, y, m, dd, &days))
         return MBJS_EXCEPTION;
     return temporal_plaindate_new(ctx, days);
@@ -89686,7 +89742,7 @@ static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
         int64_t a_days = d->days, b_days = other_days;
         int dir = 1;
         int eff_mode = since ?
-            temporal_negate_rounding_mode(eff_mode) : (int)mode;
+            temporal_negate_rounding_mode((int)mode) : (int)mode;
         dir = b_days < a_days ? -1 : 1;
         if (largest == TD_DAYS || largest == TD_WEEKS) {
             days = b_days - a_days;
@@ -90042,43 +90098,44 @@ static int temporal_resolve_time_fields(MBJSContext *ctx, MBJSValueConst v,
                                         int overflow, const int64_t *defaults,
                                         int64_t *pout)
 {
-    static const char *const names[6] = { "hour", "minute", "second",
-                                         "millisecond", "microsecond",
-                                         "nanosecond" };
+    /* alphabetical read order: hour, microsecond, millisecond, minute,
+       nanosecond, second; range validation after all reads */
+    static const char *const names[6] = { "hour", "microsecond",
+                                         "millisecond", "minute",
+                                         "nanosecond", "second" };
+    static const int idx[6] = { 0, 4, 3, 1, 5, 2 };
     static const int64_t limits[6] = { 23, 59, 59, 999, 999, 999 };
     int64_t f[6];
     int i;
 
-    for (i = 0; i < 6; i++) {
-        MBJSValue fv;
+    for (i = 0; i < 6; i++)
         f[i] = defaults ? defaults[i] : 0;
-        fv = MBJS_GetPropertyStr(ctx, v, names[i]);
+    for (i = 0; i < 6; i++) {
+        MBJSValue fv = MBJS_GetPropertyStr(ctx, v, names[i]);
         if (MBJS_IsException(fv))
             return -1;
-        if (!MBJS_IsUndefined(fv)) {
-            if (temporal_to_field_number_int(ctx, fv, &f[i])) {
-                MBJS_FreeValue(ctx, fv);
-                return -1;
-            }
-            if (overflow == TEMPORAL_OVERFLOW_CONSTRAIN) {
-                if (f[i] < 0)
-                    f[i] = 0;
-                if (f[i] > limits[i])
-                    f[i] = limits[i];
-            } else if (f[i] < 0 || f[i] > limits[i]) {
-                MBJS_FreeValue(ctx, fv);
+        if (!MBJS_IsUndefined(fv) &&
+            temporal_to_field_number_int(ctx, fv, &f[idx[i]])) {
+            MBJS_FreeValue(ctx, fv);
+            return -1;
+        }
+        MBJS_FreeValue(ctx, fv);
+    }
+    if (overflow == TEMPORAL_OVERFLOW_CONSTRAIN) {
+        for (i = 0; i < 6; i++) {
+            if (f[i] < 0) f[i] = 0;
+            if (f[i] > limits[i]) f[i] = limits[i];
+        }
+    } else if (overflow == TEMPORAL_OVERFLOW_REJECT) {
+        for (i = 0; i < 6; i++) {
+            if (f[i] < 0 || f[i] > limits[i]) {
                 MBJS_ThrowRangeError(ctx, "time field value out of range");
                 return -1;
             }
         }
-        MBJS_FreeValue(ctx, fv);
     }
-    pout[0] = (int64_t)f[0];
-    pout[1] = (int64_t)f[1];
-    pout[2] = (int64_t)f[2];
-    pout[3] = (int64_t)f[3];
-    pout[4] = (int64_t)f[4];
-    pout[5] = (int64_t)f[5];
+    for (i = 0; i < 6; i++)
+        pout[i] = f[i];
     return 0;
 }
 
