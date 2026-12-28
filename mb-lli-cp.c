@@ -153,6 +153,11 @@ typedef struct {
     uint64_t cur_loc_int;
     int      cur_tos_int;
     int      cur_under_int;
+    /* Set while emitting a -0-producing checked op whose result is
+     * consumed by an instruction that cannot observe zero sign
+     * (cp_nz_consumer_at): the -0 bail is then skipped and int 0 is
+     * kept. See lli_nz_consumer in mb-lli.c for the exactness argument. */
+    int      nz_ok;
 } CpEmit;
 
 static int32_t cp_rd_i32(const uint8_t *p)
@@ -808,6 +813,33 @@ static int cp_is_putloc(uint8_t op)
            op == MB_LLI_OP_put_loc_check_init;
 }
 
+
+/* True when the instruction at bc_off consumes TOS without observing
+ * zero sign. A jump target there is still fine: the peephole only
+ * changes the value this producer leaves, and every path that reaches
+ * the consumer from this producer goes through it. */
+static int cp_nz_consumer_at(const uint8_t *code, size_t len, int32_t bc_off)
+{
+    if (bc_off < 0 || (size_t)bc_off >= len)
+        return 0;
+    switch (code[bc_off]) {
+    case MB_LLI_OP_checked_add: case MB_LLI_OP_checked_sub:
+    case MB_LLI_OP_add_loc:
+    case MB_LLI_OP_checked_lt: case MB_LLI_OP_lte:
+    case MB_LLI_OP_gt: case MB_LLI_OP_gte:
+    case MB_LLI_OP_eq: case MB_LLI_OP_neq:
+    case MB_LLI_OP_strict_eq: case MB_LLI_OP_strict_neq:
+    case MB_LLI_OP_shl: case MB_LLI_OP_sar: case MB_LLI_OP_shr:
+    case MB_LLI_OP_and: case MB_LLI_OP_xor: case MB_LLI_OP_or:
+    case MB_LLI_OP_bitnot: case MB_LLI_OP_lnot:
+    case MB_LLI_OP_if_true: case MB_LLI_OP_checked_if_false:
+    case MB_LLI_OP_drop:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static int cp_local_const(const CpEmit *e, int idx, int32_t *out)
 {
     if (idx < 0 || idx >= MB_LLI_MAX_LOCALS) return 0;
@@ -846,7 +878,7 @@ static void cp_emit_const_mod_signed(CpEmit *e, uint32_t k)
  * which would also trap idiv). Result eax, tag edx = INT. */
 static void cp_emit_checked_mod_reg(CpEmit *e, int breg)
 {
-    int ok1, ok2;
+    int ok1, ok2 = -1;
     cp_mov_rr(e, R10, RAX, 0);                  /* save a */
     cp_alu_rr32(e, 0x85, breg, breg);
     cp_jcc_bail(e, CC_E);                       /* b == 0 */
@@ -859,13 +891,15 @@ static void cp_emit_checked_mod_reg(CpEmit *e, int breg)
     cp_patch_here(e, ok1);
     cp_u8(e, 0x99);                             /* cdq */
     cp_idiv_reg(e, breg);
-    cp_alu_rr32(e, 0x85, RDX, RDX);
-    cp_u8(e, 0x0F); cp_u8(e, 0x85);             /* jne ok2 */
-    ok2 = cp_add_patch(e, (uint32_t)e->used, 1, 0);
-    cp_u32(e, 0);
-    cp_alu_rr32(e, 0x85, R10, R10);
-    cp_jcc_bail(e, CC_S);                       /* r == 0, a < 0: -0 */
-    cp_patch_here(e, ok2);
+    if (!e->nz_ok) {
+        cp_alu_rr32(e, 0x85, RDX, RDX);
+        cp_u8(e, 0x0F); cp_u8(e, 0x85);         /* jne ok2 */
+        ok2 = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+        cp_u32(e, 0);
+        cp_alu_rr32(e, 0x85, R10, R10);
+        cp_jcc_bail(e, CC_S);                   /* r == 0, a < 0: -0 */
+        cp_patch_here(e, ok2);
+    }
     cp_mov_rr(e, RAX, RDX, 0);
     cp_zero32(e, RDX);
 }
@@ -879,15 +913,28 @@ static void cp_emit_checked_const_mod(CpEmit *e, int32_t k)
     uint32_t d;
     int pneg, pdone;
     if (k == INT32_MIN) {
+        int ok;
         cp_alu_imm32(e, 7, RAX, 0x80000000u);
-        cp_jcc_bail(e, CC_E);                   /* a == INT32_MIN: -0 */
-        cp_zero32(e, RDX);                      /* result is a itself */
+        if (!e->nz_ok) {
+            cp_jcc_bail(e, CC_E);               /* a == INT32_MIN: -0 */
+            cp_zero32(e, RDX);                  /* result is a itself */
+            return;
+        }
+        /* a == INT32_MIN gives -0, kept as int 0 for the consumer */
+        cp_u8(e, 0x0F); cp_u8(e, 0x85);         /* jne ok */
+        ok = cp_add_patch(e, (uint32_t)e->used, 1, 0);
+        cp_u32(e, 0);
+        cp_zero32(e, RAX);
+        cp_patch_here(e, ok);
+        cp_zero32(e, RDX);
         return;
     }
     d = k < 0 ? (uint32_t)-k : (uint32_t)k;
     if (d == 1) {
-        cp_alu_rr32(e, 0x85, RAX, RAX);
-        cp_jcc_bail(e, CC_S);                   /* a < 0: -0 */
+        if (!e->nz_ok) {
+            cp_alu_rr32(e, 0x85, RAX, RAX);
+            cp_jcc_bail(e, CC_S);               /* a < 0: -0 */
+        }
         cp_zero32(e, RAX);
         cp_zero32(e, RDX);
         return;
@@ -915,8 +962,10 @@ static void cp_emit_checked_const_mod(CpEmit *e, int32_t k)
     } else {
         cp_emit_mod_magic(e, d);
     }
-    cp_alu_rr32(e, 0x85, RAX, RAX);
-    cp_jcc_bail(e, CC_E);                       /* r == 0, a < 0: -0 */
+    if (!e->nz_ok) {
+        cp_alu_rr32(e, 0x85, RAX, RAX);
+        cp_jcc_bail(e, CC_E);                   /* r == 0, a < 0: -0 */
+    }
     cp_u8(e, 0xF7); cp_u8(e, 0xD8);             /* neg eax */
     cp_zero32(e, RDX);
     cp_patch_here(e, pdone);
@@ -1017,9 +1066,10 @@ static void cp_fused_ll_cbin(CpEmit *e, uint8_t op, int a, int b)
         cp_alu_rr32(e, 0x29, RAX, R8); cp_jo_bail(e); break;
     case MB_LLI_OP_checked_mul: {
         int ok;
-        cp_mov_rr(e, R10, RAX, 0);
+        if (!e->nz_ok) cp_mov_rr(e, R10, RAX, 0);
         cp_imul_rr32(e, RAX, R8);
         cp_jo_bail(e);
+        if (!e->nz_ok) {
         cp_alu_rr32(e, 0x85, RAX, RAX);
         cp_u8(e, 0x0F); cp_u8(e, 0x85);         /* jne ok */
         ok = cp_add_patch(e, (uint32_t)e->used, 1, 0);
@@ -1028,6 +1078,7 @@ static void cp_fused_ll_cbin(CpEmit *e, uint8_t op, int a, int b)
         cp_alu_rr32(e, 0x85, R10, R10);
         cp_jcc_bail(e, CC_S);
         cp_patch_here(e, ok);
+        }
         break;
     }
     case MB_LLI_OP_checked_mod:
@@ -1064,10 +1115,10 @@ static void cp_fused_imm_bin(CpEmit *e, uint8_t op, int32_t k)
     case MB_LLI_OP_checked_mul: {
         int ok;
         cp_check_tos_tag(e, MB_LLI_TAG_INT);
-        if (k <= 0) cp_mov_rr(e, R10, RAX, 0);
+        if (k <= 0 && !e->nz_ok) cp_mov_rr(e, R10, RAX, 0);
         cp_u8(e, 0x69); cp_u8(e, 0xC0); cp_i32(e, k);
         cp_jo_bail(e);
-        if (k <= 0) {
+        if (k <= 0 && !e->nz_ok) {
             /* k > 0 can never produce -0 (0 * k = +0), so only k <= 0
              * needs the negative-zero guard. */
             cp_alu_rr32(e, 0x85, RAX, RAX);
@@ -1121,12 +1172,12 @@ static void cp_fused_local_imm(CpEmit *e, uint8_t op, int a, int32_t k)
         cp_zero32(e, RDX); break;
     case MB_LLI_OP_mul: case MB_LLI_OP_checked_mul: {
         int ok;
-        if (op == MB_LLI_OP_checked_mul && k <= 0)
+        if (op == MB_LLI_OP_checked_mul && k <= 0 && !e->nz_ok)
             cp_mov_rr(e, R10, RAX, 0);
         cp_u8(e, 0x69); cp_u8(e, 0xC0); cp_i32(e, k);
         if (op == MB_LLI_OP_checked_mul) {
             cp_jo_bail(e);
-            if (k <= 0) {
+            if (k <= 0 && !e->nz_ok) {
                 /* k > 0 can never produce -0 (0 * k = +0). */
                 cp_alu_rr32(e, 0x85, RAX, RAX);
                 cp_u8(e, 0x0F); cp_u8(e, 0x85);
@@ -1232,9 +1283,10 @@ static void cp_fused_tos_local(CpEmit *e, uint8_t op, int a)
         int ok;
         cp_check_tos_tag(e, MB_LLI_TAG_INT);
         cp_check_local_tag(e, a, MB_LLI_TAG_INT);
-        cp_mov_rr(e, R10, RAX, 0);
+        if (!e->nz_ok) cp_mov_rr(e, R10, RAX, 0);
         cp_imul_rr32(e, RAX, R11);
         cp_jo_bail(e);
+        if (!e->nz_ok) {
         cp_alu_rr32(e, 0x85, RAX, RAX);
         cp_u8(e, 0x0F); cp_u8(e, 0x85);
         ok = cp_add_patch(e, (uint32_t)e->used, 1, 0);
@@ -1243,6 +1295,7 @@ static void cp_fused_tos_local(CpEmit *e, uint8_t op, int a)
         cp_alu_rr32(e, 0x85, R10, R10);
         cp_jcc_bail(e, CC_S);
         cp_patch_here(e, ok);
+        }
         cp_zero32(e, RDX); break;
     }
     case MB_LLI_OP_checked_mod:
@@ -1663,7 +1716,9 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
                 default: break;
                 }
                 if (isbin) {
+                    e.nz_ok = cp_nz_consumer_at(code, len, off1 + 1);
                     cp_fused_tos_local(&e, op1, idxA);
+                    e.nz_ok = 0;
                     pc = code + off1 + 1;
                     continue;
                 }
@@ -1751,10 +1806,12 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
                     }
                     if ((op2 == un || op2 == chk) && !cp_is_target(&e, off2) &&
                         (un || chk) && off2 + 1 <= (int32_t)len) {
+                        e.nz_ok = cp_nz_consumer_at(code, len, off2 + 1);
                         if (op2 == chk && chk != un)
                             cp_fused_ll_cbin(&e, op2, idxA, idxB);
                         else
                             cp_fused_ll_bin(&e, op2, idxA, idxB);
+                        e.nz_ok = 0;
                         pc = code + off2 + 1;
                         continue;
                     }
@@ -1778,7 +1835,9 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
                 default: break;
                 }
                 if (isimm && !cp_is_target(&e, off2)) {
+                    e.nz_ok = cp_nz_consumer_at(code, len, off2 + 1);
                     cp_fused_local_imm(&e, op2, idxA, k);
+                    e.nz_ok = 0;
                     pc = code + off2 + 1;
                     continue;
                 }
@@ -1821,7 +1880,9 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
                     op1 == MB_LLI_OP_mul || op1 == MB_LLI_OP_checked_add ||
                     op1 == MB_LLI_OP_checked_sub || op1 == MB_LLI_OP_checked_mul ||
                     op1 == MB_LLI_OP_checked_mod) {
+                    e.nz_ok = cp_nz_consumer_at(code, len, off1 + 1);
                     cp_fused_imm_bin(&e, op1, k);
+                    e.nz_ok = 0;
                     pc = code + off1 + 1;
                     continue;
                 }
@@ -2091,8 +2152,19 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
         /* ---------------- unary checked ---------------- */
         case MB_LLI_OP_neg: {
             cp_check_tos_tag(&e, MB_LLI_TAG_INT);
-            cp_alu_rr32(&e, 0x85, RAX, RAX);
-            cp_jcc_bail(&e, CC_E);
+            if (!cp_nz_consumer_at(code, len, off + 1) &&
+                !(off + 7 < (int32_t)len &&
+                  code[off + 1] == MB_LLI_OP_push_i32 &&
+                  (code[off + 6] == MB_LLI_OP_checked_mod ||
+                   code[off + 6] == MB_LLI_OP_checked_mul) &&
+                  cp_nz_consumer_at(code, len, off + 7)) &&
+                !(off + 2 < (int32_t)len &&
+                  (code[off + 1] == MB_LLI_OP_checked_mod ||
+                   code[off + 1] == MB_LLI_OP_checked_mul) &&
+                  cp_nz_consumer_at(code, len, off + 2))) {
+                cp_alu_rr32(&e, 0x85, RAX, RAX);
+                cp_jcc_bail(&e, CC_E);          /* -0 */
+            }
             cp_alu_imm32(&e, 7, RAX, 0x80000000u);
             cp_jcc_bail(&e, CC_E);
             cp_u8(&e, 0xF7); cp_u8(&e, 0xD8);   /* neg eax */
@@ -2123,6 +2195,7 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
             cp_mov_rr(&e, R8, RAX, 0);          /* b payload */
             cp_fill(&e);                        /* a -> rax/rdx */
             cp_check_rdx_tag(&e, MB_LLI_TAG_INT, e.cur_under_int);
+            e.nz_ok = cp_nz_consumer_at(code, len, off + 1);
             switch (op) {
             case MB_LLI_OP_lte: cp_alu_rr32(&e, 0x39, RAX, R8); cp_tos_bool(&e, CC_LE); break;
             case MB_LLI_OP_gt:  cp_alu_rr32(&e, 0x39, RAX, R8); cp_tos_bool(&e, CC_G); break;
@@ -2158,9 +2231,10 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
                 cp_zero32(&e, RDX); break;
             case MB_LLI_OP_checked_mul: {
                 int ok;
-                cp_mov_rr(&e, R10, RAX, 0);
+                if (!e.nz_ok) cp_mov_rr(&e, R10, RAX, 0);
                 cp_imul_rr32(&e, RAX, R8);
                 cp_jo_bail(&e);
+                if (!e.nz_ok) {
                 cp_alu_rr32(&e, 0x85, RAX, RAX);
                 cp_u8(&e, 0x0F); cp_u8(&e, 0x85);
                 ok = cp_add_patch(&e, (uint32_t)e.used, 1, 0);
@@ -2169,6 +2243,7 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
                 cp_alu_rr32(&e, 0x85, R10, R10);
                 cp_jcc_bail(&e, CC_S);
                 cp_patch_here(&e, ok);
+                }
                 cp_zero32(&e, RDX); break;
             }
             case MB_LLI_OP_checked_mod:
@@ -2178,6 +2253,7 @@ int mb_lli_cp_compile_len(const uint8_t *code, size_t len, void **out_fn,
                 cp_alu_rr32(&e, 0x39, RAX, R8); cp_tos_bool(&e, CC_L); break;
             default: e.failed = 1; break;
             }
+            e.nz_ok = 0;
             break;
         }
 

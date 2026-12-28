@@ -455,6 +455,21 @@ if("mbjs-turboj.c" IN_LIST mbjs_sources)
     # without TurboJet). The TU is part of this library: make the reference
     # strong so the linker includes it.
     target_compile_definitions(mbjs PRIVATE MBJS_TURBOJ_STRONG_REF=1)
+    # mbjs-turboj.c is a shim that #includes the sibling mochijitty
+    # emitter when present and compiles a stub otherwise. The compiler
+    # dependency file only records the included file once it was seen,
+    # so a build configured before the sibling checkout appeared (or
+    # before it changed) silently kept the stub and TurboJet never
+    # engaged. Depend on the sibling source explicitly when it exists.
+    foreach(_tj_candidate
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../mochijitty/src/mbjs-turboj.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../mochijitty/src/mbjs-turboj.c")
+        if(EXISTS "${_tj_candidate}")
+            set_property(SOURCE mbjs-turboj.c APPEND PROPERTY
+                OBJECT_DEPENDS "${_tj_candidate}")
+            break()
+        endif()
+    endforeach()
 endif()
 target_compile_definitions(mbjs PRIVATE ${mbjs_defines})
 target_include_directories(mbjs PUBLIC

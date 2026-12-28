@@ -648,6 +648,57 @@ static void fn(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,                \
     LLI_DISPATCH(pc + 1);                                                     \
 }
 
+/* True when the next instruction consumes TOS in a way that cannot
+ * observe the sign of a zero result: add/sub with an int operand
+ * (x + -0 == x, x - -0 == x), add_loc, comparisons/equality (-0 == 0,
+ * -0 === 0), truthiness, bitwise/shift (ToInt32(-0) == 0), or drop.
+ * A -0-producing checked op may then keep int 0 instead of deopting;
+ * if the consumer itself deopts (non-int other operand, overflow) the
+ * whole function reruns in the interpreter, so semantics stay exact.
+ * This is what keeps `s += (-i) % 97` on the fast lane at exact
+ * multiples instead of deopting every 97 iterations. */
+static int lli_nz_consumer_op(uint8_t op)
+{
+    switch (op) {
+    case MB_LLI_OP_checked_add: case MB_LLI_OP_checked_sub:
+    case MB_LLI_OP_add_loc:
+    case MB_LLI_OP_checked_lt: case MB_LLI_OP_lte:
+    case MB_LLI_OP_gt: case MB_LLI_OP_gte:
+    case MB_LLI_OP_eq: case MB_LLI_OP_neq:
+    case MB_LLI_OP_strict_eq: case MB_LLI_OP_strict_neq:
+    case MB_LLI_OP_shl: case MB_LLI_OP_sar: case MB_LLI_OP_shr:
+    case MB_LLI_OP_and: case MB_LLI_OP_xor: case MB_LLI_OP_or:
+    case MB_LLI_OP_bitnot: case MB_LLI_OP_lnot:
+    case MB_LLI_OP_if_true: case MB_LLI_OP_checked_if_false:
+    case MB_LLI_OP_drop:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int lli_nz_consumer(const uint8_t *pc)
+{
+    return lli_nz_consumer_op(pc[1]);
+}
+
+/* For OP_neg: -0 also stays unobservable through a following
+ * push_i32 K; checked_mod/checked_mul whose own result is consumed
+ * sign-insensitively (-0 % K == -0, -0 * K == +-0). Without this,
+ * `(-i) % 97` would still deopt on the very first iteration (i == 0)
+ * of every call. */
+static int lli_neg_nz_consumer(const uint8_t *pc)
+{
+    if (lli_nz_consumer(pc))
+        return 1;
+    if (pc[1] == MB_LLI_OP_push_i32 &&
+        (pc[6] == MB_LLI_OP_checked_mod || pc[6] == MB_LLI_OP_checked_mul))
+        return lli_nz_consumer_op(pc[7]);
+    if (pc[1] == MB_LLI_OP_checked_mod || pc[1] == MB_LLI_OP_checked_mul)
+        return lli_nz_consumer_op(pc[2]);
+    return 0;
+}
+
 LLI_DEF_INT_BIN(lli_op_c_add, add)
 LLI_DEF_INT_BIN(lli_op_c_sub, sub)
 
@@ -662,7 +713,8 @@ static void lli_op_c_mul(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     a = (int32_t)LLI_PU(*sp);
     b = (int32_t)tos_u;
     if (LLI_UNLIKELY(__builtin_mul_overflow(a, b, &r))) { lli_deopt(vm); return; }
-    if (LLI_UNLIKELY(r == 0 && (a | b) < 0)) { lli_deopt(vm); return; } /* -0 */
+    if (LLI_UNLIKELY(r == 0 && (a | b) < 0 && !lli_nz_consumer(pc)))
+        { lli_deopt(vm); return; } /* -0 */
     tos_u = (uint64_t)(uint32_t)r;
     tos_tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 1);
@@ -673,21 +725,25 @@ static void lli_op_c_mul(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
  * result is not an int32: b == 0 -> NaN, exact division of a negative
  * dividend -> -0 (incl. INT32_MIN % -1, also C UB). Power-of-two
  * divisors strength-reduce to a mask on the magnitude. */
-static int lli_mod_i32(int32_t a, int32_t b, int32_t *out)
+static int lli_mod_i32(int32_t a, int32_t b, int32_t *out, int allow_nz)
 {
     uint32_t ua, ub, r;
     if (b == 0)
         return 0;
     if (b == INT32_MIN) {
-        if (a == INT32_MIN)
-            return 0; /* -0 */
+        if (a == INT32_MIN) {
+            if (!allow_nz)
+                return 0; /* -0 */
+            *out = 0;
+            return 1;
+        }
         *out = a;
         return 1;
     }
     ua = a < 0 ? (uint32_t)(-(int64_t)a) : (uint32_t)a;
     ub = b < 0 ? (uint32_t)-b : (uint32_t)b;
     r = (ub & (ub - 1)) == 0 ? ua & (ub - 1) : ua % ub;
-    if (r == 0 && a < 0)
+    if (r == 0 && a < 0 && !allow_nz)
         return 0; /* -0 */
     *out = a < 0 ? -(int32_t)r : (int32_t)r;
     return 1;
@@ -703,7 +759,7 @@ static void lli_op_c_mod(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     if (LLI_UNLIKELY((tos_tag | LLI_PT(*sp)) != 0)) { lli_deopt(vm); return; }
     a = (int32_t)LLI_PU(*sp);
     b = (int32_t)tos_u;
-    if (LLI_UNLIKELY(!lli_mod_i32(a, b, &r))) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(!lli_mod_i32(a, b, &r, lli_nz_consumer(pc)))) { lli_deopt(vm); return; }
     tos_u = (uint64_t)(uint32_t)r;
     tos_tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 1);
@@ -827,7 +883,7 @@ static void lli_op_c_neg(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     if (LLI_UNLIKELY(tos_tag != MB_LLI_TAG_INT)) { lli_deopt(vm); return; }
     a = (int32_t)tos_u;
     /* -0.0 and -(INT32_MIN) are float64 results in the engine. */
-    if (LLI_UNLIKELY(a == 0 || a == INT32_MIN)) { lli_deopt(vm); return; }
+    if (LLI_UNLIKELY(a == INT32_MIN || (a == 0 && !lli_neg_nz_consumer(pc)))) { lli_deopt(vm); return; }
     tos_u = (uint64_t)(uint32_t)(-a);
     LLI_DISPATCH(pc + 1);
 }
@@ -1295,7 +1351,7 @@ void mb_lli_exec_switch(MbLliVM *vm, const uint8_t *code)
             int32_t a;
             if (tos.tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
             a = (int32_t)tos.u;
-            if (a == 0 || a == INT32_MIN) { lli_deopt(vm); return; }
+            if (a == INT32_MIN || (a == 0 && !lli_neg_nz_consumer(pc))) { lli_deopt(vm); return; }
             tos = lli_int(-a);
             pc += 1;
             break;
@@ -1388,7 +1444,7 @@ void mb_lli_exec_switch(MbLliVM *vm, const uint8_t *code)
             r = (int64_t)a * b;
             if (LLI_UNLIKELY((uint64_t)(r - (int64_t)INT32_MIN) > 0xFFFFFFFFu))
                 { lli_deopt(vm); return; }
-            if (r == 0 && (a | b) < 0) { lli_deopt(vm); return; }
+            if (r == 0 && (a | b) < 0 && !lli_nz_consumer(pc)) { lli_deopt(vm); return; }
             tos = lli_int((int32_t)r);
             pc += 1;
             break;
@@ -1401,7 +1457,7 @@ void mb_lli_exec_switch(MbLliVM *vm, const uint8_t *code)
             if (op1.tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
             a = (int32_t)op1.u;
             b = (int32_t)tos.u;
-            if (!lli_mod_i32(a, b, &r)) { lli_deopt(vm); return; }
+            if (!lli_mod_i32(a, b, &r, lli_nz_consumer(pc))) { lli_deopt(vm); return; }
             tos = lli_int(r);
             pc += 1;
             break;

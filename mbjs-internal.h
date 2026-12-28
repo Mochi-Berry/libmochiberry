@@ -439,7 +439,7 @@ struct MBJSRuntime {
         MBJSShape *shape;
         uint32_t atom;
         int offset;
-    } field_ic[8];
+    } field_ic[64];
 };
 
 typedef struct MBJSStackFrame {
