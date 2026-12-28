@@ -20299,6 +20299,7 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                 MBJSObject *tc_p = NULL;
                 MBJSFunctionBytecode *tc_b = NULL;
                 if (sf == &sf_s && !sf->is_constructor &&
+                    b->is_strict_mode &&
                     b->func_kind == MBJS_FUNC_NORMAL &&
                     MBJS_VALUE_GET_TAG(tc_func) == MBJS_TAG_OBJECT) {
                     /* a pending catch/finally handler on the operand
@@ -20314,6 +20315,7 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                         goto tail_call_fallback;
                 }
                 if (sf == &sf_s && !sf->is_constructor &&
+                    b->is_strict_mode &&
                     b->func_kind == MBJS_FUNC_NORMAL &&
                     MBJS_VALUE_GET_TAG(tc_func) == MBJS_TAG_OBJECT) {
                     tc_p = MBJS_VALUE_GET_OBJ(tc_func);
