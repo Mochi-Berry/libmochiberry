@@ -867,7 +867,7 @@ start:
         }
     }
     /* like node, the main thread may block in Atomics.wait */
-    MBJS_SetCanBlock(rt, true);
+    MBJS_SetCanBlock(rt, !getenv("MBJS_CAN_BLOCK_FALSE"));
     if (memory_limit >= 0)
         MBJS_SetMemoryLimit(rt, (size_t)memory_limit);
     if (stack_size >= 0) {

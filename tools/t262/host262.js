@@ -45,7 +45,7 @@
     '  report: function (s) { __writeReport(String(s)); },',
     '  sleep: function (ms) { os.sleep(ms); },',
     '  monotonicNow: function () { return performance.now(); },',
-    '  leaving: function () { __left = true; __writeReport("\\0leaving"); if (__reportSab) __parent.onmessage = null; },',
+    '  leaving: function () { __left = true; __writeReport("\\0leaving"); __parent.postMessage({ __leaving: 1 }); if (__reportSab) __parent.onmessage = null; },',
     '  timeouts: { yield: 5, small: 50, long: 500, huge: 4000 },',
     '} };',
     '__parent.onmessage = function (e) {',
@@ -73,7 +73,9 @@
       var rec = { worker: worker, sab: sab,
                   head: new Int32Array(sab, 0, 2),
                   bytes: new Uint8Array(sab), left: false };
-      worker.onmessage = function () {};
+      worker.onmessage = function (e) {
+        if (e.data && e.data.__leaving) worker.onmessage = null;
+      };
       worker.postMessage({ __reportSab: sab });
       agents.push(rec);
     },
