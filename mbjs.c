@@ -87464,7 +87464,7 @@ static MBJSValue temporal_plaintime_ctor(MBJSContext *ctx, MBJSValueConst new_ta
         return MBJS_ThrowTypeError(ctx, "Constructor Temporal.PlainTime requires 'new'");
     for (i = 0; i < 6; i++) {
         double d = 0;
-        if (i < argc && temporal_to_time_number(ctx, argv[i], &d))
+        if (i < argc && !MBJS_IsUndefined(argv[i]) && temporal_to_time_number(ctx, argv[i], &d))
             return MBJS_EXCEPTION;
         if (d < 0 || d > (double)temporal_plaintime_field_limits[i])
             return MBJS_ThrowRangeError(ctx, "time field value out of range");

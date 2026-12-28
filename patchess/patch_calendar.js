@@ -1003,17 +1003,18 @@
             /* date-time or zoned string: let native parse the ISO part */
             var native = null, kind = 'PlainDate';
             var trimmed = stripped.trim();
-            var hasT = trimmed.indexOf('T') >= 0 || trimmed.indexOf('t') >= 0;
+            var noAnn = trimmed.replace(/\[[^\]]*\]/g, '');
+            var hasT = noAnn.indexOf('T') >= 0 || noAnn.indexOf('t') >= 0;
             var digitCount = 0, dashCount = 0;
-            for (var si = 0; si < trimmed.length; si++) {
-                var sc = trimmed.charAt(si);
+            for (var si = 0; si < noAnn.length; si++) {
+                var sc = noAnn.charAt(si);
                 if (sc >= '0' && sc <= '9') digitCount++;
                 if (sc === '-') dashCount++;
             }
             try {
                 if (trimmed.indexOf('[') >= 0 && hasT) {
                     native = NZDT.from(stripped); kind = 'ZonedDateTime';
-                } else if (hasT || trimmed.indexOf(':') >= 0) {
+                } else if (hasT || noAnn.indexOf(':') >= 0) {
                     native = NPDT.from(stripped); kind = 'PlainDateTime';
                 } else if ((dashCount === 1 && digitCount >= 6) || digitCount === 6 && dashCount === 0) {
                     native = NPYM.from(stripped); kind = 'PlainYearMonth';
