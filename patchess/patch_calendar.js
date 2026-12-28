@@ -2699,15 +2699,45 @@
         Object.keys(opts).forEach(function (k) { templateOpts[k] = opts[k]; });
         templateOpts.timeZone = 'UTC';
         if (kind === 'PlainYearMonth') {
+            var ds1 = templateOpts.dateStyle;
+            if (!templateOpts.month && !templateOpts.year && !ds1 &&
+                (templateOpts.day || templateOpts.weekday || templateOpts.hour ||
+                 templateOpts.minute || templateOpts.second || templateOpts.timeStyle))
+                throw new TypeError('no overlap between options and PlainYearMonth');
             delete templateOpts.day; delete templateOpts.weekday;
-            if (!templateOpts.month && !templateOpts.year && !templateOpts.dateStyle) {
+            delete templateOpts.hour; delete templateOpts.minute;
+            delete templateOpts.second; delete templateOpts.timeStyle;
+            delete templateOpts.timeZoneName; delete templateOpts.dayPeriod;
+            delete templateOpts.fractionalSecondDigits;
+            if (ds1) {
+                if (!templateOpts.year)
+                    templateOpts.year = (ds1 === 'short') ? '2-digit' : 'numeric';
+                if (!templateOpts.month)
+                    templateOpts.month = (ds1 === 'full' || ds1 === 'long') ? 'long'
+                        : ds1 === 'medium' ? 'short' : 'numeric';
+            } else if (!templateOpts.month && !templateOpts.year) {
                 templateOpts.year = 'numeric'; templateOpts.month = 'numeric';
             }
             delete templateOpts.dateStyle;
         }
         if (kind === 'PlainMonthDay') {
+            var ds2 = templateOpts.dateStyle;
+            if (!templateOpts.month && !templateOpts.day && !ds2 &&
+                (templateOpts.year || templateOpts.weekday || templateOpts.hour ||
+                 templateOpts.minute || templateOpts.second || templateOpts.timeStyle))
+                throw new TypeError('no overlap between options and PlainMonthDay');
             delete templateOpts.year; delete templateOpts.era;
-            if (!templateOpts.month && !templateOpts.day && !templateOpts.dateStyle) {
+            delete templateOpts.weekday;
+            delete templateOpts.hour; delete templateOpts.minute;
+            delete templateOpts.second; delete templateOpts.timeStyle;
+            delete templateOpts.timeZoneName; delete templateOpts.dayPeriod;
+            delete templateOpts.fractionalSecondDigits;
+            if (ds2) {
+                if (!templateOpts.month)
+                    templateOpts.month = (ds2 === 'full' || ds2 === 'long') ? 'long'
+                        : ds2 === 'medium' ? 'short' : 'numeric';
+                if (!templateOpts.day) templateOpts.day = 'numeric';
+            } else if (!templateOpts.month && !templateOpts.day) {
                 templateOpts.month = 'numeric'; templateOpts.day = 'numeric';
             }
             delete templateOpts.dateStyle;

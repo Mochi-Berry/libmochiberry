@@ -79553,22 +79553,66 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
                     ms = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
                     ds = (char *)MBJS_ToCString(ctx, MBJS_NewString(ctx, "numeric"));
                 }
-            } else if ((tkind == 1 || tkind == 4 || tkind == 5) && has_time) {
-                MBJS_ThrowTypeError(ctx,
-                    "Intl.DateTimeFormat: time fields cannot format a date-only Temporal value");
-                goto done;
-            } else if (tkind == 2 && has_date) {
-                MBJS_ThrowTypeError(ctx,
-                    "Intl.DateTimeFormat: date fields cannot format Temporal.PlainTime");
-                goto done;
-            } else if (tkind == 4 && (ds || wds)) {
-                MBJS_ThrowTypeError(ctx,
-                    "Intl.DateTimeFormat: day/weekday cannot format Temporal.PlainYearMonth");
-                goto done;
-            } else if (tkind == 5 && (ys || wds)) {
-                MBJS_ThrowTypeError(ctx,
-                    "Intl.DateTimeFormat: year/weekday cannot format Temporal.PlainMonthDay");
-                goto done;
+            } else if (tkind == 1 || tkind == 2 || tkind == 4 || tkind == 5) {
+                /* Incompatible fields are dropped; TypeError only when
+                   no field overlaps the Temporal type. */
+                int overlap = 0;
+                if (tkind == 1) {
+                    overlap = ys || ms || ds || wds || dstyle;
+                    if (hs) { MBJS_FreeCString(ctx, hs); hs = NULL; }
+                    if (mins) { MBJS_FreeCString(ctx, mins); mins = NULL; }
+                    if (secs) { MBJS_FreeCString(ctx, secs); secs = NULL; }
+                    if (tstyle) { MBJS_FreeCString(ctx, tstyle); tstyle = NULL; }
+                    frac = -1;
+                } else if (tkind == 2) {
+                    overlap = hs || mins || secs || tstyle || frac >= 0;
+                    if (ys) { MBJS_FreeCString(ctx, ys); ys = NULL; }
+                    if (ms) { MBJS_FreeCString(ctx, ms); ms = NULL; }
+                    if (ds) { MBJS_FreeCString(ctx, ds); ds = NULL; }
+                    if (wds) { MBJS_FreeCString(ctx, wds); wds = NULL; }
+                    if (dstyle) { MBJS_FreeCString(ctx, dstyle); dstyle = NULL; }
+                } else if (tkind == 4) {
+                    overlap = ys || ms || dstyle;
+                    if (ds) { MBJS_FreeCString(ctx, ds); ds = NULL; }
+                    if (wds) { MBJS_FreeCString(ctx, wds); wds = NULL; }
+                    if (hs) { MBJS_FreeCString(ctx, hs); hs = NULL; }
+                    if (mins) { MBJS_FreeCString(ctx, mins); mins = NULL; }
+                    if (secs) { MBJS_FreeCString(ctx, secs); secs = NULL; }
+                    if (tstyle) { MBJS_FreeCString(ctx, tstyle); tstyle = NULL; }
+                    frac = -1;
+                    if (dstyle) {
+                        int full = !strcmp(dstyle, "full") || !strcmp(dstyle, "long");
+                        int med = !strcmp(dstyle, "medium");
+                        MBJS_FreeCString(ctx, dstyle); dstyle = NULL;
+                        if (!ys) ys = (char *)MBJS_ToCString(ctx,
+                            MBJS_NewString(ctx, full || med ? "numeric" : "2-digit"));
+                        if (!ms) ms = (char *)MBJS_ToCString(ctx,
+                            MBJS_NewString(ctx, full ? "long" : med ? "short" : "numeric"));
+                    }
+                } else {
+                    overlap = ms || ds || dstyle;
+                    if (ys) { MBJS_FreeCString(ctx, ys); ys = NULL; }
+                    if (wds) { MBJS_FreeCString(ctx, wds); wds = NULL; }
+                    if (hs) { MBJS_FreeCString(ctx, hs); hs = NULL; }
+                    if (mins) { MBJS_FreeCString(ctx, mins); mins = NULL; }
+                    if (secs) { MBJS_FreeCString(ctx, secs); secs = NULL; }
+                    if (tstyle) { MBJS_FreeCString(ctx, tstyle); tstyle = NULL; }
+                    frac = -1;
+                    if (dstyle) {
+                        int full = !strcmp(dstyle, "full") || !strcmp(dstyle, "long");
+                        int med = !strcmp(dstyle, "medium");
+                        MBJS_FreeCString(ctx, dstyle); dstyle = NULL;
+                        if (!ms) ms = (char *)MBJS_ToCString(ctx,
+                            MBJS_NewString(ctx, full ? "long" : med ? "short" : "numeric"));
+                        if (!ds) ds = (char *)MBJS_ToCString(ctx,
+                            MBJS_NewString(ctx, "numeric"));
+                    }
+                }
+                if (!overlap) {
+                    MBJS_ThrowTypeError(ctx,
+                        "Intl.DateTimeFormat: no overlap between options and Temporal value");
+                    goto done;
+                }
             }
             if (tkind == 6) {
                 MBJSValue ev = MBJS_GetPropertyStr(ctx, value,
