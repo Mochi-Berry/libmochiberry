@@ -76388,6 +76388,7 @@ static const MBJSCFunctionListEntry intl_relativetimeformat_funcs[] = {
 /* Intl.DurationFormat */
 
 static MBJSClassID intl_durationformat_class_id;
+static MBJSClassID temporal_duration_class_id; /* defined with Temporal below */
 
 /* options snapshot; lang: 0 en, 1 id, 2 de;
    style: 0 long, 1 short, 2 narrow, 3 digital (numeric accepted as alias);
@@ -76785,7 +76786,7 @@ static int intl_df_validate(double *vals, int *sign)
                 return -1;
             sgn = -1;
         }
-        if (i < 4 && fabs(vals[i]) > 4294967295.0)
+        if (i < 3 && fabs(vals[i]) > 4294967295.0)
             return -1;
     }
     *sign = sgn ? sgn : 1;
@@ -76827,6 +76828,15 @@ static int intl_df_read_duration(MBJSContext *ctx, MBJSValueConst dv,
         if (r) {
             MBJS_ThrowRangeError(ctx, "Invalid duration string");
             return -1;
+        }
+        any = 1;
+    } else if (MBJS_IsObject(dv) &&
+               MBJS_GetOpaque(dv, temporal_duration_class_id)) {
+        /* Temporal.Duration: internal fields, prototype getters not read */
+        const double *f = MBJS_GetOpaque(dv, temporal_duration_class_id);
+        for (i = 0; i < 10; i++) {
+            vals[i] = f[i];
+            present[i] = 1;
         }
         any = 1;
     } else if (MBJS_IsObject(dv)) {
@@ -77091,8 +77101,15 @@ static MBJSValue intl_df_format_parts(MBJSContext *ctx, MBJSValueConst this_val,
                 if (vals[i] != 0)
                     all_zero = 0;
             for (i = clock_start; i <= 6; i++) {
+            /* auto display omits zero clock units, except zero minutes
+               between shown hours and nonzero seconds, fractional
+               seconds, and the all-zero duration (seconds shown) */
             int show = vals[i] != 0 || d->unit_display[i] ||
-                !first_clock;
+                (i == 5 && !first_clock &&
+                 (vals[6] != 0 || vals[7] != 0 || vals[8] != 0 ||
+                  vals[9] != 0 || d->unit_display[6])) ||
+                (i == 6 && (frac_len > 0 || vals[7] != 0 ||
+                            vals[8] != 0 || vals[9] != 0));
             (void)all_zero;
             if (!show)
                 continue;
@@ -83455,7 +83472,6 @@ enum {
 };
 
 static MBJSClassID temporal_instant_class_id;
-static MBJSClassID temporal_duration_class_id;
 static MBJSClassID temporal_plaintime_class_id;
 
 #define TEMPORAL_NS_PER_SEC  1000000000LL

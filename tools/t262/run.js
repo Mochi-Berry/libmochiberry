@@ -191,6 +191,9 @@ function modeFor(meta) {
 
 function buildSource(testSrc, meta, mode) {
   const parts = [];
+  // Hashbang must stay the very first line, ahead of harness/strict directive
+  const hb = testSrc.match(/^#![^\n]*(\n|$)/);
+  if (hb) { parts.push(hb[0]); testSrc = testSrc.slice(hb[0].length); }
   // The strict directive MUST be the first statement of the file, otherwise it
   // is not a directive at all and the whole test silently runs sloppy (that bug
   // made every "strict" result in the first baseline worthless).
