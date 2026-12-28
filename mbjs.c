@@ -85973,7 +85973,11 @@ static MBJSValue temporal_now_instant(MBJSContext *ctx, MBJSValueConst this_val,
     (void)this_val;
     (void)argc;
     (void)argv;
-    return temporal_instant_create(ctx, (int64_t)time(NULL), 0);
+    {
+        int64_t us = mbjs__gettimeofday_us();
+        return temporal_instant_create(ctx, us / 1000000,
+                                       (int32_t)(us % 1000000) * 1000);
+    }
 }
 
 static void temporal_drop_exception(MBJSContext *ctx)
@@ -86234,8 +86238,19 @@ static MBJSValue temporal_instant_round(MBJSContext *ctx, MBJSValueConst this_va
         return MBJS_ThrowRangeError(ctx, "smallestUnit is required");
     if (smallest < TD_HOURS)
         return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for Temporal.Instant");
-    if (temporal_validate_increment(ctx, smallest, inc))
-        return MBJS_EXCEPTION;
+    {
+        /* Instant increments may divide a solar day */
+        static const int64_t solar[6] = { 24, 1440, 86400, 86400000LL,
+                                          86400000000LL, 86400000000000LL };
+        int64_t max = solar[smallest - TD_HOURS];
+        if (inc < 1 || inc > max || max % inc != 0)
+            return MBJS_ThrowRangeError(ctx, "roundingIncrement out of range");
+    }
+    /* RoundNumberToIncrementAsIfPositive: expand/trunc act as ceil/floor */
+    if (mode == TEMPORAL_ROUND_EXPAND) mode = TEMPORAL_ROUND_CEIL;
+    else if (mode == TEMPORAL_ROUND_TRUNC) mode = TEMPORAL_ROUND_FLOOR;
+    else if (mode == TEMPORAL_ROUND_HALF_EXPAND) mode = TEMPORAL_ROUND_HALF_CEIL;
+    else if (mode == TEMPORAL_ROUND_HALF_TRUNC) mode = TEMPORAL_ROUND_HALF_FLOOR;
     sec = d->sec;
     ns = d->ns;
     inc_ns = (int64_t)(temporal_unit_ns(smallest) * (double)inc);

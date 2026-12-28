@@ -658,8 +658,7 @@
             throw new RangeError('minus zero extended year is not allowed');
         if (/[.,]\d{10,}/.test(str))
             throw new RangeError('more than 9 fractional digits');
-        var m = /\[[+-]\d{2}:\d{2}:(\d{2})/.exec(str);
-        if (m && m[1] !== '00')
+        if (/\[[+-](\d{2}:\d{2}:\d{2}|\d{6})/.test(str))
             throw new RangeError('sub-minute offset in time zone annotation');
     }
     function validatePlainTimeString(str) {
@@ -1019,6 +1018,9 @@
        code so they are not read a second time. */
     function withFieldsArg(fields) {
         if (fields === null || typeof fields !== 'object') return fields;
+        if (isTemporalDate(fields) || fields instanceof NPT ||
+            fields instanceof NDUR || fields instanceof NINST)
+            throw new TypeError('Temporal object is not allowed in with() fields');
         if (fields.calendar !== undefined)
             throw new TypeError('calendar is not allowed in with() fields');
         if (fields.timeZone !== undefined)
@@ -1070,6 +1072,9 @@
        after fields and validates algorithmically after options. */
     function sanitizeWithFields(fields, names) {
         if (fields === null || typeof fields !== 'object') return null;
+        if (isTemporalDate(fields) || fields instanceof NPT ||
+            fields instanceof NDUR || fields instanceof NINST)
+            throw new TypeError('Temporal object is not allowed in with() fields');
         if (fields.calendar !== undefined)
             throw new TypeError('calendar is not allowed in with() fields');
         if (fields.timeZone !== undefined)
@@ -2117,7 +2122,12 @@
     (function () {
         var proto = NINST.prototype;
         var stripArg = function (v) {
-            return typeof v === 'string' ? stripCalendarAnnotation(v) : v;
+            if (v instanceof NZDT) return new NINST(v.epochNanoseconds);
+            if (typeof v === 'string') {
+                validateTemporalString(v);
+                return stripCalendarAnnotation(v);
+            }
+            return v;
         };
         ['equals', 'since', 'until'].forEach(function (name) {
             defineMethod(proto, name, function (other, options) {
@@ -2312,7 +2322,7 @@
                     rel = processRelative(v);
                     values.relativeTo = rel.bag;
                 } else if (v !== undefined) {
-                    if (n === 'roundingIncrement') values[n] = Number(v);
+                    if (n === 'roundingIncrement') values[n] = +v;
                     else {
                         if (typeof v === 'symbol') throw new TypeError(n + ' must be a string');
                         values[n] = String(v);
@@ -2328,11 +2338,59 @@
                      ['smallestUnit','string']]);
             return nativeMethod('Duration', 'toString').call(this, options);
         }, 0);
+        function rationalToNumber(p, q) {
+            if (p === 0n) return 0;
+            var sign = 1;
+            if (p < 0n) { sign = -1; p = -p; }
+            var bl = function (x) { return x.toString(2).length; };
+            var e = bl(p) - bl(q);
+            /* scale so quotient has 54 bits */
+            var shift = 54 - e;
+            var num = shift >= 0 ? p << BigInt(shift) : p;
+            var den = shift >= 0 ? q : q << BigInt(-shift);
+            var quot = num / den, rem = num % den;
+            /* quot in [2^53, 2^55); normalize to 53-bit mantissa */
+            var excess = bl(quot) - 53;
+            var mant = quot >> BigInt(excess);
+            var dropped = quot - (mant << BigInt(excess));
+            var half = 1n << BigInt(excess - 1);
+            var cmp = dropped > half || (dropped === half && rem > 0n) ? 1
+                : dropped === half ? 0 : -1;
+            if (cmp > 0 || (cmp === 0 && (mant & 1n) === 1n)) mant += 1n;
+            var exp = e - 54 + excess;
+            if (mant >= (1n << 53n)) { mant >>= 1n; exp += 1; }
+            return sign * Number(mant) * Math.pow(2, exp);
+        }
         defineMethod(proto, 'total', function (options) {
             var read = readDurationOptions(options, ['relativeTo', 'unit']);
             var rel = read && read.rel;
-            if (!rel || rel.cal === 'iso8601')
+            if (!rel || rel.cal === 'iso8601') {
+                var unit0 = read ? read.values.unit : undefined;
+                var dur0 = parseDuration(this);
+                var relIsZoned = rel && rel.bag && rel.bag.timeZone !== undefined;
+                if (unit0 !== undefined && !relIsZoned &&
+                    !dur0.years && !dur0.months &&
+                    (rel && rel.bag !== undefined || !dur0.weeks)) {
+                    var u = unit0.charAt(unit0.length - 1) === 's'
+                        ? unit0.slice(0, -1) : unit0;
+                    var per = { week: 604800000000000n, day: 86400000000000n,
+                        hour: 3600000000000n, minute: 60000000000n,
+                        second: 1000000000n, millisecond: 1000000n,
+                        microsecond: 1000n, nanosecond: 1n }[u];
+                    if (per !== undefined) {
+                        var ns = BigInt(dur0.weeks || 0) * 604800000000000n +
+                            BigInt(dur0.days || 0) * 86400000000000n +
+                            BigInt(dur0.hours || 0) * 3600000000000n +
+                            BigInt(dur0.minutes || 0) * 60000000000n +
+                            BigInt(dur0.seconds || 0) * 1000000000n +
+                            BigInt(dur0.milliseconds || 0) * 1000000n +
+                            BigInt(dur0.microseconds || 0) * 1000n +
+                            BigInt(dur0.nanoseconds || 0);
+                        return rationalToNumber(ns, per);
+                    }
+                }
                 return nativeMethod('Duration', 'total').call(this, read ? read.values : options);
+            }
             var unit = read.values.unit;
             if (unit === undefined) throw new TypeError('unit is required');
             if (unit.charAt(unit.length - 1) === 's') unit = unit.slice(0, -1);
