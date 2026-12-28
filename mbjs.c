@@ -769,6 +769,8 @@ struct MBJSContext {
                              const char *input, size_t input_len,
                              const char *filename, int line, int flags, int scope_idx);
     void *user_opaque;
+    long parse_outer_param_close_offset;
+    long parse_outer_func_close_offset;
 };
 
 typedef union MBJSFloat64Union {
@@ -13188,9 +13190,9 @@ static int MBJS_GetGlobalVarRef(MBJSContext *ctx, MBJSAtom prop, MBJSValue *sp)
             MBJS_ThrowReferenceErrorUninitialized(ctx, prs->atom);
             return -1;
         }
-        if (unlikely(!(prs->flags & MBJS_PROP_WRITABLE))) {
-            return MBJS_ThrowTypeErrorReadOnly(ctx, MBJS_PROP_THROW, prop);
-        }
+        /* Do not throw read-only here: capturing a reference for a
+           logical assignment that short-circuits must not throw.
+           The actual put throws. */
         sp[0] = mbjs_dup(ctx->global_var_obj);
     } else {
         int ret;
@@ -20370,13 +20372,63 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                        stack means this is not a true tail position:
                        tearing the frame down would skip the handler */
                     MBJSValue *scan;
+                    int catch_count = 0;
                     for (scan = stack_buf; scan < sp; scan++) {
                         if (MBJS_VALUE_GET_TAG(*scan) ==
                             MBJS_TAG_CATCH_OFFSET)
-                            break;
+                            catch_count++;
                     }
-                    if (scan < sp)
-                        goto tail_call_fallback;
+                    if (catch_count > 0) {
+                        /* Allow the single catch-block handler whose
+                           finally is empty: the bytes after this tail
+                           call are nip_catch, gosub to a bare OP_ret,
+                           return.  That handler only rethrows, so
+                           tearing down the frame is unobservable.
+                           Any other pending handler falls back. */
+                        bool empty_finally = false;
+                        if (catch_count == 1 && pc[0] == OP_nip_catch &&
+                            (pc[1] == OP_return ||
+                             (pc[1] == OP_gosub && pc[6] == OP_return))) {
+                            /* The pending handler must be the catch
+                               block's rethrow handler (gosub to a bare
+                               OP_ret, then throw), not a try handler
+                               that would catch the callee's exception. */
+                            MBJSValue *scan2;
+                            for (scan2 = stack_buf; scan2 < sp; scan2++) {
+                                if (MBJS_VALUE_GET_TAG(*scan2) ==
+                                    MBJS_TAG_CATCH_OFFSET) {
+                                    int pos = MBJS_VALUE_GET_INT(*scan2);
+                                    const uint8_t *handler =
+                                        b->byte_code_buf + pos;
+                                    if (pos > 0 && handler[0] == OP_throw) {
+                                        /* empty finally optimized to
+                                           a bare rethrow */
+                                        empty_finally = true;
+                                    } else if (pos > 0 &&
+                                        handler[0] == OP_gosub &&
+                                        handler[5] == OP_throw) {
+                                        int32_t diff =
+                                            (int32_t)get_u32(handler + 1);
+                                        const uint8_t *target =
+                                            handler + 1 + diff;
+                                        empty_finally =
+                                            target >= b->byte_code_buf &&
+                                            *target == OP_ret;
+                                    }
+                                    break;
+                                }
+                            }
+                            if (empty_finally && pc[1] == OP_gosub) {
+                                int32_t diff = (int32_t)get_u32(pc + 2);
+                                const uint8_t *target = pc + 2 + diff;
+                                empty_finally =
+                                    target >= b->byte_code_buf &&
+                                    *target == OP_ret;
+                            }
+                        }
+                        if (!empty_finally)
+                            goto tail_call_fallback;
+                    }
                 }
                 if (sf == &sf_s && !sf->is_constructor &&
                     b->is_strict_mode &&
@@ -22040,6 +22092,10 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                     if (is_strict_mode(ctx))
                         flags |= MBJS_PROP_NO_ADD;
                 }
+                if (MBJS_VALUE_GET_TAG(sp[-3]) == MBJS_TAG_OBJECT &&
+                    MBJS_VALUE_GET_OBJ(sp[-3]) ==
+                    MBJS_VALUE_GET_OBJ(ctx->global_var_obj))
+                    flags |= MBJS_PROP_THROW;
                 ret = MBJS_SetPropertyValue(ctx, sp[-3], sp[-2], sp[-1], flags);
                 MBJS_FreeValue(ctx, sp[-3]);
                 sp -= 3;
@@ -22920,7 +22976,11 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                         *sp++ = MBJS_AtomToValue(ctx, atom);
                         break;
                     case OP_with_get_ref:
-                        /* produce a pair object/method on the stack */
+                        /* produce a pair object/method on the stack.
+                           Only a real with environment supplies an
+                           implicit this; a var object backing a
+                           declarative environment (sloppy eval) does
+                           not. */
                         ret = MBJS_HasProperty(ctx, obj, atom);
                         if (unlikely(ret < 0))
                             goto exception;
@@ -22934,6 +22994,10 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                             val = MBJS_GetProperty(ctx, obj, atom);
                             if (unlikely(MBJS_IsException(val)))
                                 goto exception;
+                        }
+                        if (!is_with) {
+                            MBJS_FreeValue(ctx, sp[-1]);
+                            sp[-1] = MBJS_UNDEFINED;
                         }
                         *sp++ = val;
                         break;
@@ -24484,6 +24548,17 @@ typedef struct MBJSFunctionDef {
     int global_var_size;
     MBJSGlobalVar *global_vars;
 
+    /* Annex B block-function var assignments, checked for lexical
+       disqualification once the whole function is parsed (a let/const
+       in an enclosing block may be declared after the block). */
+    struct {
+        int pos;
+        int scope_level;
+        MBJSAtom name;
+    } *annex_puts;
+    int annex_put_count;
+    int annex_put_size;
+
     DynBuf byte_code;
     int last_opcode_pos; /* -1 if no last opcode */
 
@@ -24580,6 +24655,9 @@ typedef struct MBJSParseState {
     int pipe_topic_used;  /* '%' already used in this pipeline step */
     int pipe_props;       /* postfix property accesses in pipeline target */
     int tmp_counter;      /* counter for hidden temporary variables */
+    int arrow_in_accepted; /* 'in' allowed in the next arrow body */
+    const uint8_t *outer_param_close_ptr; /* CreateDynamicFunction check */
+    const uint8_t *outer_func_close_ptr;
 } MBJSParseState;
 
 typedef struct MBJSOpCode {
@@ -25150,6 +25228,30 @@ static __exception int ident_realloc(MBJSContext *ctx, char **pbuf, size_t *psiz
 
 #ifndef MBJS_DISABLE_PARSER
 
+/* Arrow formal parameters inherit the [Yield]/[Await] context of the
+   enclosing function, through any number of nested arrow parameter
+   lists: in an async function, `(a = (b = await) => {}) => {}` uses
+   'await' as a keyword, not as an identifier.  The arrow body itself
+   resets the context. */
+static bool mbjs_arrow_params_in_context(MBJSParseState *s, int kind)
+{
+    MBJSFunctionDef *fd = s->cur_func;
+    if (fd->func_type != MBJS_PARSE_FUNC_ARROW || fd->in_function_body)
+        return false;
+    while (fd && fd->func_type == MBJS_PARSE_FUNC_ARROW &&
+           !fd->in_function_body) {
+        if (fd->func_kind & kind)
+            return true; /* async arrow parameter list */
+        fd = fd->parent;
+    }
+    if (!fd)
+        return false;
+    if (fd->func_kind & kind)
+        return true;
+    return kind == MBJS_FUNC_ASYNC &&
+        fd->func_type == MBJS_PARSE_FUNC_CLASS_STATIC_INIT;
+}
+
 /* convert a TOK_IDENT to a keyword when needed */
 static void update_token_ident(MBJSParseState *s)
 {
@@ -25164,17 +25266,12 @@ static void update_token_ident(MBJSParseState *s)
          s->cur_func->is_strict_mode) ||
         (s->token.u.ident.atom == MBJS_ATOM_yield &&
          ((s->cur_func->func_kind & MBJS_FUNC_GENERATOR) ||
-          (s->cur_func->func_type == MBJS_PARSE_FUNC_ARROW &&
-           !s->cur_func->in_function_body && s->cur_func->parent &&
-           (s->cur_func->parent->func_kind & MBJS_FUNC_GENERATOR)))) ||
+          mbjs_arrow_params_in_context(s, MBJS_FUNC_GENERATOR))) ||
         (s->token.u.ident.atom == MBJS_ATOM_await &&
          (s->is_module ||
           (s->cur_func->func_kind & MBJS_FUNC_ASYNC) ||
           s->cur_func->func_type == MBJS_PARSE_FUNC_CLASS_STATIC_INIT ||
-          (s->cur_func->func_type == MBJS_PARSE_FUNC_ARROW &&
-           !s->cur_func->in_function_body && s->cur_func->parent &&
-           ((s->cur_func->parent->func_kind & MBJS_FUNC_ASYNC) ||
-            s->cur_func->parent->func_type == MBJS_PARSE_FUNC_CLASS_STATIC_INIT))))) {
+          mbjs_arrow_params_in_context(s, MBJS_FUNC_ASYNC)))) {
         if (s->token.u.ident.has_escape) {
             s->token.u.ident.is_reserved = true;
             s->token.val = TOK_IDENT;
@@ -26913,6 +27010,27 @@ static __exception int mbjs_parse_function_decl(MBJSParseState *s,
                                               MBJSAtom func_name, const uint8_t *ptr,
                                               int start_line, int start_col);
 static MBJSFunctionDef *mbjs_parse_function_class_fields_init(MBJSParseState *s);
+/* Emit Annex B var assignment. Scope 0xffff = variable environment
+   only: bypass with objects and lexical scopes. Recorded for later
+   lexical disqualification check. */
+static int emit_annex_b_put(MBJSParseState *s, MBJSAtom func_name)
+{
+    MBJSFunctionDef *fd = s->cur_func;
+    emit_op(s, OP_dup);
+    if (mbjs_resize_array(s->ctx, (void **)&fd->annex_puts,
+                          sizeof(fd->annex_puts[0]),
+                          &fd->annex_put_size, fd->annex_put_count + 1))
+        return -1;
+    fd->annex_puts[fd->annex_put_count].pos = fd->byte_code.size;
+    fd->annex_puts[fd->annex_put_count].scope_level = fd->scope_level;
+    fd->annex_puts[fd->annex_put_count].name = func_name;
+    fd->annex_put_count++;
+    emit_op(s, OP_scope_put_var);
+    emit_atom(s, func_name);
+    emit_u16(s, 0xffff);
+    return 0;
+}
+
 static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
                                                MBJSParseFunctionEnum func_type,
                                                MBJSFunctionKindEnum func_kind,
@@ -27173,7 +27291,9 @@ static int __exception mbjs_parse_property_name(MBJSParseState *s,
     } else if (s->token.val == '[') {
         if (next_token(s))
             goto fail;
-        if (mbjs_parse_expr(s))
+        /* ComputedPropertyName is an AssignmentExpression: a comma
+           here is a syntax error, not a sequence expression. */
+        if (mbjs_parse_assign_expr(s))
             goto fail;
         if (mbjs_parse_expect(s, ']'))
             goto fail;
@@ -27575,6 +27695,7 @@ static __exception int mbjs_parse_object_literal(MBJSParseState *s)
 /* forbid the exponentiation operator in mbjs_parse_unary() */
 #define PF_POW_FORBIDDEN (1 << 3)
 #define PF_AWAIT_USING   (1 << 4)
+#define PF_NO_OPTIONAL_CHAIN (1 << 5) /* MemberExpression after 'new' */
 
 static __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flags);
 
@@ -27959,6 +28080,15 @@ static __exception int mbjs_parse_class(MBJSParseState *s, bool is_class_expr,
 
     push_scope(s);
 
+    /* The inner const binding for the class name exists (in TDZ)
+       while the heritage expression is evaluated:
+       `class a extends (a &&= 0) {}` is a TDZ ReferenceError. */
+    if (class_name != MBJS_ATOM_NULL) {
+        class_name_var_idx = define_var(s, fd, class_name, MBJS_VAR_DEF_CONST);
+        if (class_name_var_idx < 0)
+            goto fail;
+    }
+
     if (s->token.val == TOK_EXTENDS) {
         class_flags = MBJS_DEFINE_CLASS_HAS_HERITAGE;
         if (next_token(s))
@@ -27967,13 +28097,6 @@ static __exception int mbjs_parse_class(MBJSParseState *s, bool is_class_expr,
             goto fail;
     } else {
         emit_op(s, OP_undefined);
-    }
-
-    /* add a 'const' definition for the class name */
-    if (class_name != MBJS_ATOM_NULL) {
-        class_name_var_idx = define_var(s, fd, class_name, MBJS_VAR_DEF_CONST);
-        if (class_name_var_idx < 0)
-            goto fail;
     }
 
     if (mbjs_parse_expect(s, '{'))
@@ -28733,6 +28856,58 @@ static bool has_with_scope(MBJSFunctionDef *s, int scope_level)
     return false;
 }
 
+/* True if name clearly resolves to a lexical (or function-name)
+   binding without crossing a with environment.  Such a reference
+   must not be captured as an object reference before a logical
+   assignment short-circuits: capturing a const would throw read-only
+   (or TDZ) even when no assignment happens. */
+static bool mbjs_resolves_to_lexical(MBJSParseState *s, MBJSAtom name, int scope)
+{
+    MBJSFunctionDef *fd = s->cur_func;
+    int idx;
+    for (idx = fd->scopes[scope].first; idx >= 0;
+         idx = fd->vars[idx].scope_next) {
+        MBJSVarDef *vd = &fd->vars[idx];
+        if (vd->var_name == MBJS_ATOM__with_)
+            return false;
+        if (vd->var_name == name)
+            return vd->is_lexical ||
+                vd->var_kind == MBJS_VAR_FUNCTION_NAME;
+    }
+    if (fd->is_func_expr && fd->func_name == name)
+        return true;
+    /* parent scopes, stopping at eval (closure vars decide there) */
+    while (fd->parent) {
+        int sc = fd->parent_scope_level;
+        fd = fd->parent;
+        for (idx = fd->scopes[sc].first; idx >= 0;
+             idx = fd->vars[idx].scope_next) {
+            MBJSVarDef *vd = &fd->vars[idx];
+            if (vd->var_name == MBJS_ATOM__with_)
+                return false;
+            if (vd->var_name == name)
+                return vd->is_lexical ||
+                    vd->var_kind == MBJS_VAR_FUNCTION_NAME;
+        }
+        if (fd->is_func_expr && fd->func_name == name)
+            return true;
+        if (fd->is_eval)
+            break;
+    }
+    if (fd->is_eval) {
+        int i;
+        for (i = 0; i < fd->closure_var_count; i++) {
+            MBJSClosureVar *cv = &fd->closure_var[i];
+            if (cv->var_name == MBJS_ATOM__with_)
+                return false;
+            if (cv->var_name == name)
+                return cv->is_lexical ||
+                    cv->var_kind == MBJS_VAR_FUNCTION_NAME;
+        }
+    }
+    return false;
+}
+
 static __exception int get_lvalue(MBJSParseState *s, int *popcode, int *pscope,
                                   MBJSAtom *pname, int *plabel, int *pdepth, bool keep,
                                   int tok)
@@ -28768,7 +28943,15 @@ static __exception int get_lvalue(MBJSParseState *s, int *popcode, int *pscope,
             int declared_any = declared_inner;
             for (pfd = fd->parent; pfd && !declared_any; pfd = pfd->parent)
                 declared_any = find_var(s->ctx, pfd, name) >= 0;
-            if (has_with_scope(fd, scope) ||
+            if (tok >= TOK_LAND_ASSIGN &&
+                tok <= TOK_DOUBLE_QUESTION_MARK_ASSIGN &&
+                mbjs_resolves_to_lexical(s, name, scope)) {
+                /* Logical assignment only: direct get/put so a
+                   short-circuit does not capture/throw on a const.
+                   Other assignments must capture the reference
+                   before the RHS (eval may create a shadowing var). */
+                depth = 0;
+            } else if (has_with_scope(fd, scope) ||
                 (!declared_inner && !fd->is_strict_mode) ||
                 (!declared_any && fd->is_strict_mode)) {
                 depth = 2;  /* will generate OP_get_ref_value */
@@ -28826,6 +29009,13 @@ static __exception int get_lvalue(MBJSParseState *s, int *popcode, int *pscope,
     }
     /* remove the last opcode */
     fd->byte_code.size = fd->last_opcode_pos;
+    if (opcode == OP_get_super_value && !keep &&
+        fd->last_opcode_pos > 0 &&
+        fd->byte_code.buf[fd->last_opcode_pos - 1] == OP_to_propkey) {
+        /* super[key] = rhs: ToPropertyKey happens in PutValue,
+           after the right-hand side is evaluated. */
+        fd->byte_code.size = fd->last_opcode_pos - 1;
+    }
     fd->last_opcode_pos = -1;
 
     if (keep) {
@@ -30462,7 +30652,10 @@ static __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flag
             emit_u16(s, 0);
         } else {
             emit_source_loc(s);
-            if (mbjs_parse_postfix_expr(s, 0))
+            /* The operand of 'new' is a MemberExpression, which cannot
+               contain an optional chain: `new o?.C()` is a syntax
+               error (parenthesize: `new (o?.C)()`). */
+            if (mbjs_parse_postfix_expr(s, PF_NO_OPTIONAL_CHAIN))
                 return -1;
             accept_lparen = true;
             if (s->token.val != '(') {
@@ -30585,6 +30778,8 @@ static __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flag
         bool has_optional_chain = false;
 
         if (s->token.val == TOK_QUESTION_MARK_DOT) {
+            if (parse_flags & PF_NO_OPTIONAL_CHAIN)
+                return mbjs_parse_error(s, "optional chain cannot appear in the operand of 'new'");
             /* optional chaining */
             if (next_token(s))
                 return -1;
@@ -30913,6 +31108,16 @@ static __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flag
             if (has_optional_chain) {
                 optional_chain_test(s, &optional_chaining_label, 1);
             }
+            if (prev_op == OP_get_super) {
+                /* super[expr]: the key expression and ToPropertyKey run
+                   before GetSuperBase (unlike super.prop), so removing
+                   the prototype in the key expression is observed.
+                   Drop the OP_get_super emitted after 'super' and emit
+                   it after the key: this home key -> this key home ->
+                   this key superbase -> this superbase key. */
+                fd->byte_code.size = fd->last_opcode_pos;
+                fd->last_opcode_pos = -1;
+            }
             if (next_token(s))
                 return -1;
             if (mbjs_parse_expr(s))
@@ -30920,6 +31125,12 @@ static __exception int mbjs_parse_postfix_expr(MBJSParseState *s, int parse_flag
             if (mbjs_parse_expect(s, ']'))
                 return -1;
             if (prev_op == OP_get_super) {
+                /* this home key -> this key home -> this key
+                   superbase -> this superbase key -> ToPropertyKey */
+                emit_op(s, OP_swap);
+                emit_op(s, OP_get_super);
+                emit_op(s, OP_swap);
+                emit_op(s, OP_to_propkey);
                 emit_op(s, OP_get_super_value);
             } else {
                 emit_op(s, OP_get_array_el);
@@ -31026,7 +31237,19 @@ static __exception int mbjs_parse_delete(MBJSParseState *s)
     case OP_scope_get_private_field:
         return mbjs_parse_error(s, "cannot delete a private class field");
     case OP_get_super_value:
-        fd->byte_code.size = fd->last_opcode_pos;
+        /* delete super[expr] throws ReferenceError after evaluating
+           expr, without ToPropertyKey or GetSuperBase.  For a computed
+           key the emitted sequence is
+           key OP_swap OP_get_super OP_swap OP_to_propkey
+           OP_get_super_value; drop the conversion as well. */
+        if (fd->last_opcode_pos >= 4 &&
+            fd->byte_code.buf[fd->last_opcode_pos - 1] == OP_to_propkey &&
+            fd->byte_code.buf[fd->last_opcode_pos - 2] == OP_swap &&
+            fd->byte_code.buf[fd->last_opcode_pos - 3] == OP_get_super &&
+            fd->byte_code.buf[fd->last_opcode_pos - 4] == OP_swap)
+            fd->byte_code.size = fd->last_opcode_pos - 4;
+        else
+            fd->byte_code.size = fd->last_opcode_pos;
         fd->last_opcode_pos = -1;
         emit_op(s, OP_throw_error);
         emit_atom(s, MBJS_ATOM_NULL);
@@ -31630,6 +31853,7 @@ static __exception int mbjs_parse_assign_expr2(MBJSParseState *s, int parse_flag
         return 0;
     } else if (s->token.val == '(' &&
                mbjs_parse_skip_parens_token(s, NULL, true) == TOK_ARROW) {
+        s->arrow_in_accepted = (parse_flags & PF_IN_ACCEPTED) != 0;
         return mbjs_parse_function_decl(s, MBJS_PARSE_FUNC_ARROW,
                                       MBJS_FUNC_NORMAL, MBJS_ATOM_NULL,
                                       s->token.ptr, s->token.line_num,
@@ -31654,6 +31878,7 @@ static __exception int mbjs_parse_assign_expr2(MBJSParseState *s, int parse_flag
              mbjs_parse_skip_parens_token(s, NULL, true) == TOK_ARROW) ||
             (s->token.val == TOK_IDENT && !s->token.u.ident.is_reserved &&
              peek_token(s, true) == TOK_ARROW)) {
+            s->arrow_in_accepted = (parse_flags & PF_IN_ACCEPTED) != 0;
             return mbjs_parse_function_decl(s, MBJS_PARSE_FUNC_ARROW,
                                           MBJS_FUNC_ASYNC, MBJS_ATOM_NULL,
                                           source_ptr, source_line_num,
@@ -31665,6 +31890,7 @@ static __exception int mbjs_parse_assign_expr2(MBJSParseState *s, int parse_flag
         }
     } else if (s->token.val == TOK_IDENT &&
                peek_token(s, true) == TOK_ARROW) {
+        s->arrow_in_accepted = (parse_flags & PF_IN_ACCEPTED) != 0;
         return mbjs_parse_function_decl(s, MBJS_PARSE_FUNC_ARROW,
                                       MBJS_FUNC_NORMAL, MBJS_ATOM_NULL,
                                       s->token.ptr, s->token.line_num,
@@ -32743,6 +32969,9 @@ static __exception int mbjs_parse_for_in_of(MBJSParseState *s, int label_name,
             return -1;
         }
         if (var_name != MBJS_ATOM_NULL) {
+            /* Annex B for-in initializer: anonymous function/class
+               values get the variable name, as in a var declaration. */
+            set_object_name(s, var_name);
             emit_op(s, OP_scope_put_var);
             emit_atom(s, var_name);
             emit_u16(s, fd->scope_level);
@@ -33687,6 +33916,10 @@ static __exception int mbjs_parse_statement_or_decl(MBJSParseState *s,
                                  -1, -1, 1);
                 block_env.label_finally = label_finally;
 
+                /* The catch block completion replaces the try block
+                   completion, even when it is empty or breaks/continues
+                   without a value. */
+                set_eval_ret_undefined(s);
                 if (mbjs_parse_block(s))
                     goto fail;
 
@@ -37712,6 +37945,7 @@ static void mbjs_free_function_def(MBJSContext *ctx, MBJSFunctionDef *fd)
         MBJS_FreeAtom(ctx, fd->global_vars[i].var_name);
     }
     mbjs_free(ctx, fd->global_vars);
+    mbjs_free(ctx, fd->annex_puts);
 
     for(i = 0; i < fd->closure_var_count; i++) {
         MBJSClosureVar *cv = &fd->closure_var[i];
@@ -38493,6 +38727,9 @@ static int resolve_scope_var(MBJSContext *ctx, MBJSFunctionDef *s,
     bool is_pseudo_var, is_arg_scope;
 
     label_done = -1;
+    bool var_env_only = (scope_level == 0xffff);
+    if (var_env_only)
+        scope_level = 0;
 
     /* XXX: could be simpler to use a specific function to
        resolve the pseudo variables */
@@ -38670,6 +38907,12 @@ static int resolve_scope_var(MBJSContext *ctx, MBJSFunctionDef *s,
         fd = fd->parent;
         for (idx = fd->scopes[scope_level].first; idx >= 0;) {
             vd = &fd->vars[idx];
+            if (var_env_only && vd->var_name == var_name &&
+                vd->is_lexical &&
+                vd->var_kind == MBJS_VAR_FUNCTION_DECL) {
+                idx = vd->scope_next;
+                continue;
+            }
             if (vd->var_name == var_name) {
                 if (op == OP_scope_put_var || op == OP_scope_make_ref) {
                     if (vd->is_const) {
@@ -38681,7 +38924,8 @@ static int resolve_scope_var(MBJSContext *ctx, MBJSFunctionDef *s,
                 }
                 var_idx = idx;
                 break;
-            } else if (vd->var_name == MBJS_ATOM__with_ && !is_pseudo_var) {
+            } else if (vd->var_name == MBJS_ATOM__with_ && !is_pseudo_var &&
+                       !var_env_only) {
                 capture_var(fd, vd);
                 idx = get_closure_var(ctx, s, fd, MBJS_CLOSURE_LOCAL, idx, vd->var_name, false, false, MBJS_VAR_NORMAL);
                 if (idx >= 0) {
@@ -38752,6 +38996,10 @@ static int resolve_scope_var(MBJSContext *ctx, MBJSFunctionDef *s,
         int idx1;
         for (idx1 = 0; idx1 < fd->closure_var_count; idx1++) {
             MBJSClosureVar *cv = &fd->closure_var[idx1];
+            if (var_env_only && var_name == cv->var_name &&
+                cv->is_lexical &&
+                cv->var_kind == MBJS_VAR_FUNCTION_DECL)
+                continue;
             if (var_name == cv->var_name) {
                 if (fd != s) {
                     idx = get_closure_var(ctx, s, fd,
@@ -38765,7 +39013,8 @@ static int resolve_scope_var(MBJSContext *ctx, MBJSFunctionDef *s,
                 goto has_idx;
             } else if ((cv->var_name == MBJS_ATOM__var_ ||
                         cv->var_name == MBJS_ATOM__arg_var_ ||
-                        cv->var_name == MBJS_ATOM__with_) && !is_pseudo_var) {
+                        (cv->var_name == MBJS_ATOM__with_ && !var_env_only)) &&
+                       !is_pseudo_var) {
                 int is_with = (cv->var_name == MBJS_ATOM__with_);
                 if (fd != s) {
                     idx = get_closure_var(ctx, s, fd,
@@ -39174,11 +39423,21 @@ static void add_eval_variables(MBJSContext *ctx, MBJSFunctionDef *s)
     has_arguments_binding = s->has_arguments_binding;
     if (has_arguments_binding) {
         add_arguments_var(ctx, s);
-        /* also add an arguments binding in the argument scope to
-           raise an error if a direct eval in the argument scope tries
-           to redefine it */
-        if (s->has_parameter_expressions && !s->is_strict_mode)
-            add_arguments_arg(ctx, s);
+        if (s->has_parameter_expressions) {
+            /* Parameter expressions see the parameter environment's
+               own arguments binding, distinct from a body-level
+               `var arguments`.  Materialize it (unless a formal
+               parameter already binds the name) so body assignments
+               do not leak into parameter closures, and vice versa. */
+            int i2; bool has_param = false;
+            for (i2 = 0; i2 < s->arg_count; i2++)
+                if (s->args[i2].var_name == MBJS_ATOM_arguments)
+                    has_param = true;
+            if (!has_param &&
+                find_var_in_scope(ctx, s, MBJS_ATOM_arguments,
+                                  ARG_SCOPE_INDEX) < 0)
+                add_arguments_arg(ctx, s);
+        }
     }
     if (s->is_func_expr && s->func_name != MBJS_ATOM_NULL)
         add_func_var(ctx, s, s->func_name);
@@ -39568,7 +39827,12 @@ static void instantiate_hoisted_definitions(MBJSContext *ctx, MBJSFunctionDef *s
            create a property for the variable there */
         for(idx = 0; idx < s->closure_var_count; idx++) {
             MBJSClosureVar *cv = &s->closure_var[idx];
-            if (cv->var_name == hf->var_name) {
+            /* Annex B.3.5: a catch parameter is not the variable
+               environment binding; skip it so the var object (or a
+               real outer binding) is used.  Order otherwise matters:
+               the first of var-object / outer binding wins. */
+            if (cv->var_name == hf->var_name &&
+                cv->var_kind != MBJS_VAR_CATCH) {
                 has_closure = 2;
                 force_init = false;
                 break;
@@ -40543,7 +40807,45 @@ static __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
                         op2 = sop;
                         break;
                     }
-                    if (op2 == OP_return ||
+                    bool catch_tail = false;
+                    if (op2 == OP_nip_catch) {
+                        /* return in a catch block with no finally:
+                           call nip_catch gosub(empty-finally) return.
+                           The catch handler only rethrows, so this is
+                           a true tail position.  With a real finally
+                           the gosub target is not a bare OP_ret. */
+                        int scan2 = scan + 1, op3 = -1;
+                        while (scan2 < bc_len) {
+                            int sop = bc_buf[scan2];
+                            if (sop == OP_label || sop == OP_source_loc) {
+                                scan2 += opcode_info[sop].size;
+                                continue;
+                            }
+                            op3 = sop;
+                            break;
+                        }
+                        if (op3 == OP_return) {
+                            catch_tail = true;
+                        } else if (op3 == OP_gosub) {
+                            int scan3 = scan2 + opcode_info[OP_gosub].size;
+                            int op4 = -1, target_op = -1;
+                            find_jump_target(s, get_u32(bc_buf + scan2 + 1),
+                                             &target_op);
+                            while (scan3 < bc_len) {
+                                int sop = bc_buf[scan3];
+                                if (sop == OP_label ||
+                                    sop == OP_source_loc) {
+                                    scan3 += opcode_info[sop].size;
+                                    continue;
+                                }
+                                op4 = sop;
+                                break;
+                            }
+                            catch_tail = target_op == OP_ret &&
+                                op4 == OP_return;
+                        }
+                    }
+                    if (catch_tail || op2 == OP_return ||
                         (op2 == OP_goto &&
                          (find_jump_target(s, get_u32(bc_buf + scan + 1),
                                            &op2), op2 == OP_return))) {
@@ -41682,6 +41984,57 @@ static MBJSValue mbjs_create_function(MBJSContext *ctx, MBJSFunctionDef *fd)
     int function_size, byte_code_offset, cpool_offset;
     int closure_var_offset, vardefs_offset;
 
+    /* Annex B: suppress assignments disqualified by lexical decl in
+       enclosing block parsed after the function block. */
+    {
+        int ai;
+        for (ai = 0; ai < fd->annex_put_count; ai++) {
+            MBJSAtom name = fd->annex_puts[ai].name;
+            int sc = fd->annex_puts[ai].scope_level;
+            bool disqualified = false;
+            while (sc > 0 && sc < fd->scope_count && !disqualified) {
+                int vi;
+                for (vi = 0; vi < fd->var_count; vi++) {
+                    MBJSVarDef *vd = &fd->vars[vi];
+                    if (vd->scope_level == sc && vd->var_name == name &&
+                        vd->is_lexical &&
+                        vd->var_kind != MBJS_VAR_FUNCTION_DECL) {
+                        disqualified = true;
+                        break;
+                    }
+                }
+                if (!disqualified) {
+                    int gi;
+                    for (gi = 0; gi < fd->global_var_count; gi++) {
+                        MBJSGlobalVar *hf = &fd->global_vars[gi];
+                        if (hf->scope_level == sc &&
+                            hf->var_name == name && hf->is_lexical) {
+                            disqualified = true;
+                            break;
+                        }
+                    }
+                }
+                sc = fd->scopes[sc].parent;
+            }
+            if (disqualified) {
+                int pos = fd->annex_puts[ai].pos;
+                fd->byte_code.buf[pos] = OP_drop;
+                memset(fd->byte_code.buf + pos + 1, OP_nop, 6);
+                MBJS_FreeAtom(ctx, name);
+            }
+        }
+    }
+
+    if (fd->has_parameter_expressions && fd->has_arguments_binding &&
+        fd->arguments_var_idx >= 0 && fd->arguments_arg_idx < 0) {
+        int i2; bool has_param = false;
+        for (i2 = 0; i2 < fd->arg_count; i2++)
+            if (fd->args[i2].var_name == MBJS_ATOM_arguments)
+                has_param = true;
+        if (!has_param)
+            add_arguments_arg(ctx, fd);
+    }
+
     /* recompute scope linkage */
     for (scope = 0; scope < fd->scope_count; scope++) {
         fd->scopes[scope].first = -1;
@@ -42125,6 +42478,8 @@ static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
     int func_idx, lexical_func_idx = -1;
     bool has_opt_arg;
     bool create_func_var = false;
+    int arrow_in_accepted = s->arrow_in_accepted;
+    s->arrow_in_accepted = 1;
 
     is_expr = (func_type != MBJS_PARSE_FUNC_STATEMENT &&
                func_type != MBJS_PARSE_FUNC_VAR);
@@ -42149,16 +42504,28 @@ static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
         }
 
         if (s->token.val == TOK_IDENT) {
+            /* A function expression name is parsed in the enclosing
+               [Yield]/[Await] context as well as its own:
+               `(function* yield(){})` in a generator and
+               `(async function await(){})` in an async function are
+               syntax errors, while `(function yield(){})` in a
+               generator is not. */
             if (s->token.u.ident.is_reserved ||
                 (s->token.u.ident.atom == MBJS_ATOM_yield &&
                  func_type == MBJS_PARSE_FUNC_EXPR &&
                  (func_kind & MBJS_FUNC_GENERATOR)) ||
                 (s->token.u.ident.atom == MBJS_ATOM_await &&
                  ((func_type == MBJS_PARSE_FUNC_EXPR &&
-                   (func_kind & MBJS_FUNC_ASYNC)) ||
+                   ((func_kind & MBJS_FUNC_ASYNC) || s->is_module)) ||
                   func_type == MBJS_PARSE_FUNC_CLASS_STATIC_INIT))) {
                 return mbjs_parse_error_reserved_identifier(s);
             }
+        }
+        if ((s->token.val == TOK_YIELD && func_type == MBJS_PARSE_FUNC_EXPR &&
+             (func_kind & MBJS_FUNC_GENERATOR)) ||
+            (s->token.val == TOK_AWAIT && func_type == MBJS_PARSE_FUNC_EXPR &&
+             (func_kind & MBJS_FUNC_ASYNC))) {
+            return mbjs_parse_error_reserved_identifier(s);
         }
         if (s->token.val == TOK_IDENT ||
             (((s->token.val == TOK_YIELD && !fd->is_strict_mode) ||
@@ -42192,13 +42559,39 @@ static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
     }
 
     if (func_type == MBJS_PARSE_FUNC_VAR) {
-        if (!fd->is_strict_mode
-        && func_kind == MBJS_FUNC_NORMAL
-        &&  find_lexical_decl(ctx, fd, func_name, fd->scope_first, false) < 0
-        &&  !((func_idx = find_var(ctx, fd, func_name)) >= 0 && (func_idx & ARGUMENT_VAR_OFFSET))) {
-            /* annex B: block-level function "arguments" is eligible;
-               no new var binding, but assignment still runs */
+        if (!fd->is_strict_mode && func_kind == MBJS_FUNC_NORMAL &&
+            !((func_idx = find_var(ctx, fd, func_name)) >= 0 &&
+              (func_idx & ARGUMENT_VAR_OFFSET))) {
+            /* Annex B.3.3: assign var binding unless lexical decl
+               intervenes. Other block function declarations do not
+               disqualify (duplicates, if/else branches). Later
+               lexical decls checked in mbjs_create_function. */
+            int idx2;
             create_func_var = true;
+            for (idx2 = fd->scope_first; idx2 >= 0;
+                 idx2 = fd->vars[idx2].scope_next) {
+                MBJSVarDef *vd = &fd->vars[idx2];
+                if (vd->var_name == func_name && vd->is_lexical &&
+                    vd->var_kind != MBJS_VAR_FUNCTION_DECL) {
+                    create_func_var = false;
+                    break;
+                }
+            }
+            if (create_func_var && fd->is_eval) {
+                int i2;
+                for (i2 = 0; i2 < fd->closure_var_count; i2++) {
+                    MBJSClosureVar *cv = &fd->closure_var[i2];
+                    if (cv->var_name == func_name && cv->is_lexical &&
+                        cv->var_kind != MBJS_VAR_FUNCTION_DECL) {
+                        create_func_var = false;
+                        break;
+                    }
+                }
+                if (create_func_var &&
+                    fd->eval_type == MBJS_EVAL_TYPE_GLOBAL &&
+                    find_lexical_global_var(fd, func_name))
+                    create_func_var = false;
+            }
         }
         /* Create the lexical name here so that the function closure
            contains it */
@@ -42301,6 +42694,11 @@ static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
             goto fail;
         }
         name = s->token.u.ident.atom;
+        if ((name == MBJS_ATOM_await && (func_kind & MBJS_FUNC_ASYNC)) ||
+            (name == MBJS_ATOM_yield && (func_kind & MBJS_FUNC_GENERATOR))) {
+            mbjs_parse_error_reserved_identifier(s);
+            goto fail;
+        }
         if (add_arg(ctx, fd, name) < 0)
             goto fail;
         fd->defined_arg_count = 1;
@@ -42457,6 +42855,9 @@ static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
         }
     }
 
+    if (fd->parent && fd->parent->parent == NULL &&
+        s->token.val == ')' && !s->outer_param_close_ptr)
+        s->outer_param_close_ptr = s->token.ptr;
     if (fd->has_parameter_expressions) {
         int idx;
 
@@ -42507,6 +42908,9 @@ static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
     fd->body_scope = fd->scope_level;
 
     if (s->token.val == TOK_ARROW) {
+        /* Only arrow functions take '=>'; `{a() => 0}` is a syntax error. */
+        if (func_type != MBJS_PARSE_FUNC_ARROW)
+            return mbjs_parse_error(s, "unexpected token in function body");
         if (next_token(s))
             goto fail;
 
@@ -42514,7 +42918,9 @@ static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
             if (mbjs_parse_function_check_names(s, fd, func_name))
                 goto fail;
 
-            if (mbjs_parse_assign_expr(s))
+            /* Concise body inherits [In] from arrow context. */
+            if (mbjs_parse_assign_expr2(s, arrow_in_accepted ?
+                                        PF_IN_ACCEPTED : 0))
                 goto fail;
 
             if (func_kind != MBJS_FUNC_NORMAL)
@@ -42568,6 +42974,9 @@ static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
         if (!fd->source)
             goto fail;
 
+        if (fd->parent && fd->parent->parent == NULL &&
+            !s->outer_func_close_ptr)
+            s->outer_func_close_ptr = s->token.ptr;
         if (next_token(s)) {
             /* consume the '}' */
             goto fail;
@@ -42632,8 +43041,16 @@ done:
                 }
             }
         } else if (func_type == MBJS_PARSE_FUNC_VAR) {
-            emit_op(s, OP_fclosure);
-            emit_u32(s, idx);
+            if (create_func_var && lexical_func_idx >= 0) {
+                /* Annex B var binding gets the same function object
+                   as the lexical binding (initialized on scope entry),
+                   not a second closure. */
+                emit_op(s, OP_get_loc);
+                emit_u16(s, lexical_func_idx);
+            } else {
+                emit_op(s, OP_fclosure);
+                emit_u32(s, idx);
+            }
             if (create_func_var) {
                 if (s->cur_func->is_global_var) {
                     MBJSGlobalVar *hf;
@@ -42647,11 +43064,8 @@ done:
                        checks) */
                     hf->scope_level = 0;
                     hf->force_init = s->cur_func->is_strict_mode;
-                    /* store directly into global var, bypass lexical scope */
-                    emit_op(s, OP_dup);
-                    emit_op(s, OP_scope_put_var);
-                    emit_atom(s, func_name);
-                    emit_u16(s, 0);
+                    if (emit_annex_b_put(s, func_name))
+                        goto fail;
                 } else {
                     /* do not call define_var to bypass lexical scope check */
                     if (func_name == MBJS_ATOM_arguments &&
@@ -42667,11 +43081,8 @@ done:
                                 goto fail;
                         }
                     }
-                    /* store directly into local var, bypass lexical catch scope */
-                    emit_op(s, OP_dup);
-                    emit_op(s, OP_scope_put_var);
-                    emit_atom(s, func_name);
-                    emit_u16(s, 0);
+                    if (emit_annex_b_put(s, func_name))
+                        goto fail;
                 }
             }
             if (lexical_func_idx >= 0) {
@@ -42854,6 +43265,7 @@ static void mbjs_parse_init(MBJSContext *ctx, MBJSParseState *s,
     s->mark = s->buf_ptr + min_int(1, input_len);
     s->eol = s->buf_ptr;
     s->token.val = ' ';
+    s->arrow_in_accepted = 1;
     s->token.line_num = 1;
     s->token.col_num = 1;
 }
@@ -42983,7 +43395,14 @@ static MBJSValue __JS_EvalInternal(MBJSContext *ctx, MBJSValueConst this_obj,
     push_scope(s); /* body scope */
     fd->body_scope = fd->scope_level;
 
+    ctx->parse_outer_param_close_offset =
+        s->outer_param_close_ptr ? s->outer_param_close_ptr - s->buf_start : -1;
+    ctx->parse_outer_func_close_offset = -1;
     err = mbjs_parse_program(s);
+    ctx->parse_outer_param_close_offset =
+        s->outer_param_close_ptr ? s->outer_param_close_ptr - s->buf_start : -1;
+    ctx->parse_outer_func_close_offset =
+        s->outer_func_close_ptr ? s->outer_func_close_ptr - s->buf_start : -1;
     if (err) {
     fail:
         free_token(s, &s->token);
@@ -47439,6 +47858,7 @@ static MBJSValue mbjs_function_constructor(MBJSContext *ctx, MBJSValueConst new_
 {
     MBJSFunctionKindEnum func_kind = magic;
     int i, n, ret;
+    long expect_param_close = -1, expect_func_close = -1;
     MBJSValue s, proto, obj = MBJS_UNDEFINED;
     StringBuffer b_s, *b = &b_s;
 
@@ -47467,10 +47887,45 @@ static MBJSValue mbjs_function_constructor(MBJSContext *ctx, MBJSValueConst new_
         if (string_buffer_concat_value(b, argv[i]))
             goto fail;
     }
+    {
+        /* Snapshot prefix+params to measure the expected byte offset
+           of the template ')' without invoking user toString again.
+           CreateDynamicFunction parses params and body in separate
+           slots; a comment/template/regexp spanning the boundary
+           must be a SyntaxError, which the offset check enforces. */
+        MBJSValue snap = b->is_wide_char ?
+            mbjs_new_string16_len(ctx, str16(b->str), b->len) :
+            mbjs_new_string8_len(ctx, (const char *)str8(b->str), b->len);
+        size_t slen = 0;
+        const char *sc;
+        if (MBJS_IsException(snap))
+            goto fail;
+        sc = MBJS_ToCStringLen(ctx, &slen, snap);
+        MBJS_FreeValue(ctx, snap);
+        if (!sc)
+            goto fail;
+        expect_param_close = (long)slen + 1; /* after the \n */
+        MBJS_FreeCString(ctx, sc);
+    }
     string_buffer_puts8(b, "\n) {\n");
     if (n >= 0) {
         if (string_buffer_concat_value(b, argv[n]))
             goto fail;
+    }
+    {
+        MBJSValue snap = b->is_wide_char ?
+            mbjs_new_string16_len(ctx, str16(b->str), b->len) :
+            mbjs_new_string8_len(ctx, (const char *)str8(b->str), b->len);
+        size_t slen = 0;
+        const char *sc;
+        if (MBJS_IsException(snap))
+            goto fail;
+        sc = MBJS_ToCStringLen(ctx, &slen, snap);
+        MBJS_FreeValue(ctx, snap);
+        if (!sc)
+            goto fail;
+        expect_func_close = (long)slen + 1; /* after the \n */
+        MBJS_FreeCString(ctx, sc);
     }
     string_buffer_puts8(b, "\n})");
     s = string_buffer_end(b);
@@ -47491,6 +47946,14 @@ static MBJSValue mbjs_function_constructor(MBJSContext *ctx, MBJSValueConst new_
     MBJS_FreeValue(ctx, s);
     if (MBJS_IsException(obj))
         goto fail1;
+    if (!MBJS_IsFunction(ctx, obj) ||
+        ctx->parse_outer_param_close_offset != expect_param_close ||
+        ctx->parse_outer_func_close_offset != expect_func_close) {
+        MBJS_FreeValue(ctx, obj);
+        obj = MBJS_UNDEFINED;
+        MBJS_ThrowSyntaxError(ctx, "invalid function parameter or body");
+        goto fail1;
+    }
     MBJS_DefinePropertyValue(ctx, obj, MBJS_ATOM_name,
                              MBJS_NewString(ctx, "anonymous"),
                              MBJS_PROP_CONFIGURABLE);
