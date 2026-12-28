@@ -86154,19 +86154,33 @@ static void temporal_duration_format(const TemporalDurationFields *f,
                                      int precision, char *buf, size_t bufsize)
 {
     char frac[10];
-    long double secs_ld = fabsl((long double)f->v[TD_SECONDS]);
-    long double frac_ld = fabsl((long double)f->v[TD_MS]) * 1000000.0L +
-                          fabsl((long double)f->v[TD_US]) * 1000.0L +
-                          fabsl((long double)f->v[TD_NS]);
+    char secs_str[48];
+    __int128 secs_i = (__int128)fabsl((long double)f->v[TD_SECONDS]);
+    __int128 frac_total = (__int128)fabsl((long double)f->v[TD_MS]) * 1000000 +
+                          (__int128)fabsl((long double)f->v[TD_US]) * 1000 +
+                          (__int128)fabsl((long double)f->v[TD_NS]);
     int64_t frac_ns;
     int sign = temporal_duration_sign(f);
-    int nd, n;
+    int nd, n, si = 0;
     int secs_nonzero;
 
-    secs_ld += truncl(frac_ld / 1000000000.0L);
-    frac_ns = (int64_t)(frac_ld -
-                        truncl(frac_ld / 1000000000.0L) * 1000000000.0L);
-    secs_nonzero = secs_ld != 0;
+    secs_i += frac_total / 1000000000;
+    frac_ns = (int64_t)(frac_total % 1000000000);
+    secs_nonzero = secs_i != 0;
+    if (secs_i == 0)
+        secs_str[si++] = '0';
+    else {
+        char rev[48];
+        int ri = 0;
+        __int128 x = secs_i;
+        while (x > 0) {
+            rev[ri++] = (char)('0' + (int)(x % 10));
+            x /= 10;
+        }
+        while (ri > 0)
+            secs_str[si++] = rev[--ri];
+    }
+    secs_str[si] = '\0';
 
     snprintf(frac, sizeof(frac), "%09lld", (long long)frac_ns);
     if (precision == 0) {
@@ -86193,7 +86207,7 @@ static void temporal_duration_format(const TemporalDurationFields *f,
                       (long long)temporal_duration_abs_field(f, TD_DAYS));
     if (temporal_duration_abs_field(f, TD_HOURS) ||
         temporal_duration_abs_field(f, TD_MINUTES) || secs_nonzero ||
-        frac_ns || sign == 0) {
+        frac_ns || sign == 0 || precision != -2) {
         n += snprintf(buf + n, bufsize - n, "T");
         if (temporal_duration_abs_field(f, TD_HOURS))
             n += snprintf(buf + n, bufsize - n, "%lldH",
@@ -86205,9 +86219,9 @@ static void temporal_duration_format(const TemporalDurationFields *f,
             (!temporal_duration_abs_field(f, TD_HOURS) &&
              !temporal_duration_abs_field(f, TD_MINUTES))) {
             if (nd > 0)
-                n += snprintf(buf + n, bufsize - n, "%.0Lf.%.*sS", secs_ld, nd, frac);
+                n += snprintf(buf + n, bufsize - n, "%s.%.*sS", secs_str, nd, frac);
             else
-                n += snprintf(buf + n, bufsize - n, "%.0LfS", secs_ld);
+                n += snprintf(buf + n, bufsize - n, "%sS", secs_str);
         }
     }
     (void)n;
@@ -86256,14 +86270,21 @@ static MBJSValue temporal_duration_to_string(MBJSContext *ctx, MBJSValueConst th
                             unit == TD_MS ? 1000000 :
                             unit == TD_US ? 1000 : 1)
                          : temporal_pow10(9 - (precision > 0 ? precision : 0));
-        temporal_round_parts(&sec, &ns, inc, mode);
-        temporal_duration_balance_time(sec, ns,
-                                       d->v[TD_DAYS] != 0 ? TD_DAYS : TD_HOURS,
-                                       f.v);
-        f.v[TD_YEARS] = d->v[TD_YEARS];
-        f.v[TD_MONTHS] = d->v[TD_MONTHS];
-        f.v[TD_WEEKS] = d->v[TD_WEEKS];
+        if (inc != 1) {
+            int largest = d->v[TD_DAYS] != 0 ? TD_DAYS :
+                          d->v[TD_HOURS] != 0 ? TD_HOURS :
+                          d->v[TD_MINUTES] != 0 ? TD_MINUTES : TD_SECONDS;
+            temporal_round_parts(&sec, &ns, inc, mode);
+            temporal_duration_balance_time(sec, ns, largest, f.v);
+            f.v[TD_YEARS] = d->v[TD_YEARS];
+            f.v[TD_MONTHS] = d->v[TD_MONTHS];
+            f.v[TD_WEEKS] = d->v[TD_WEEKS];
+            if (largest > TD_DAYS)
+                f.v[TD_DAYS] = d->v[TD_DAYS];
+        }
     }
+    if (precision != -2 && temporal_validate_duration(ctx, &f))
+        return MBJS_EXCEPTION;
     temporal_duration_format(&f, precision, buf, sizeof(buf));
     return MBJS_NewString(ctx, buf);
 }
