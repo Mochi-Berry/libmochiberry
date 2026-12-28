@@ -88649,7 +88649,6 @@ static const MBJSCFunctionListEntry temporal_plaintime_proto_funcs[] = {
     MBJS_CFUNC_DEF("toString", 0, temporal_plaintime_to_string),
     MBJS_CFUNC_DEF("toLocaleString", 0, temporal_plaintime_to_locale_string),
     MBJS_CFUNC_DEF("toJSON", 0, temporal_plaintime_to_json),
-    MBJS_CFUNC_DEF("toPlainDateTime", 1, temporal_plaintime_to_plain_datetime),
     MBJS_CFUNC_DEF("valueOf", 0, temporal_plaintime_value_of),
     MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "Temporal.PlainTime",
                          MBJS_PROP_CONFIGURABLE),
