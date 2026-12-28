@@ -84782,6 +84782,104 @@ static bool temporal_in_range(int64_t sec, int32_t ns)
     return true;
 }
 
+/* Exact integer conversions. Duration fields are integer-valued doubles
+   whose exact values can exceed int64 (e.g. microseconds near 2^53
+   seconds), and long double does not have enough mantissa to split them
+   exactly, so the arithmetic below goes through __int128. */
+static __int128 temporal_double_to_i128(double x)
+{
+    int e, shift;
+    double m;
+    uint64_t mant;
+    __int128 v;
+
+    if (x == 0)
+        return 0;
+    m = frexp(fabs(x), &e); /* x = m * 2^e, m in [0.5, 1) */
+    mant = (uint64_t)ldexp(m, 53);
+    v = (__int128)mant;
+    shift = e - 53;
+    if (shift > 0)
+        v <<= shift;
+    else if (shift < 0)
+        v >>= -shift;
+    return x < 0 ? -v : v;
+}
+
+static double temporal_i128_to_double(__int128 x)
+{
+    unsigned __int128 a;
+    uint64_t mant;
+    int bits = 0, excess;
+    unsigned __int128 t;
+
+    if (x == 0)
+        return 0;
+    a = x < 0 ? (unsigned __int128)(-x) : (unsigned __int128)x;
+    for (t = a; t; t >>= 1)
+        bits++;
+    if (bits <= 53) {
+        double d = (double)(uint64_t)a;
+        return x < 0 ? -d : d;
+    }
+    excess = bits - 53;
+    mant = (uint64_t)(a >> excess);
+    {
+        unsigned __int128 dropped = a - ((unsigned __int128)mant << excess);
+        unsigned __int128 half = (unsigned __int128)1 << (excess - 1);
+        if (dropped > half || (dropped == half && (mant & 1))) {
+            mant++;
+            if (mant >> 53) {
+                mant >>= 1;
+                excess++;
+            }
+        }
+    }
+    {
+        double d = ldexp((double)mant, excess);
+        return x < 0 ? -d : d;
+    }
+}
+
+/* TimeDuration fdiv: decimal expansion truncated to 50 fractional digits,
+   then parsed as a Number. This is observably different from the correctly
+   rounded quotient at the last ulp. */
+static double temporal_fdiv_i128(__int128 num, __int128 den)
+{
+    char buf[160];
+    char qrev[48];
+    int qi = 0, n = 0, i;
+    unsigned __int128 a, b, q, r;
+    bool neg = (num < 0) != (den < 0);
+
+    if (num == 0)
+        return 0;
+    a = num < 0 ? (unsigned __int128)(-num) : (unsigned __int128)num;
+    b = den < 0 ? (unsigned __int128)(-den) : (unsigned __int128)den;
+    q = a / b;
+    r = a % b;
+    if (neg)
+        buf[n++] = '-';
+    if (q == 0)
+        qrev[qi++] = '0';
+    while (q) {
+        qrev[qi++] = (char)('0' + (int)(q % 10));
+        q /= 10;
+    }
+    while (qi > 0)
+        buf[n++] = qrev[--qi];
+    buf[n++] = '.';
+    for (i = 0; i < 50 && r; i++) {
+        r *= 10;
+        buf[n++] = (char)('0' + (int)(r / b));
+        r %= b;
+    }
+    if (buf[n - 1] == '.')
+        buf[n++] = '0';
+    buf[n] = '\0';
+    return strtod(buf, NULL);
+}
+
 static int64_t temporal_pow10(int n)
 {
     int64_t v = 1;
@@ -85087,7 +85185,7 @@ static int temporal_parse_iso(MBJSContext *ctx, const char *str,
                     if (temporal_read_digits(&p, 2, &os))
                         goto error;
                     if (*p == '.' || *p == ',') {
-                        if (temporal_read_fraction(&p, &ofrac, true))
+                        if (temporal_read_fraction(&p, &ofrac, false))
                             goto error;
                     }
                 }
@@ -85098,7 +85196,7 @@ static int temporal_parse_iso(MBJSContext *ctx, const char *str,
                     if (temporal_read_digits(&p, 2, &os))
                         goto error;
                     if (*p == '.' || *p == ',') {
-                        if (temporal_read_fraction(&p, &ofrac, true))
+                        if (temporal_read_fraction(&p, &ofrac, false))
                             goto error;
                     }
                 }
@@ -85674,21 +85772,38 @@ static int temporal_validate_duration(MBJSContext *ctx, TemporalDurationFields *
         return -1;
     }
     {
-        /* IsValidDuration: |total ns| <= (2^53-1) seconds + 999999999 ns.
-           Long double keeps the integer seconds exact at the boundary. */
-        long double sec_int = (long double)f->v[TD_DAYS] * 86400.0L +
-            (long double)f->v[TD_HOURS] * 3600.0L +
-            (long double)f->v[TD_MINUTES] * 60.0L +
-            (long double)f->v[TD_SECONDS];
-        long double frac_ns = (long double)f->v[TD_MS] * 1000000.0L +
-            (long double)f->v[TD_US] * 1000.0L + (long double)f->v[TD_NS];
-        long double carry = truncl(frac_ns / 1000000000.0L);
-        long double rem = frac_ns - carry * 1000000000.0L;
-        sec_int += carry;
-        (void)total_sec;
-        if (!(fabsl(sec_int) < 9007199254740992.0L) ||
-            (fabsl(sec_int) == 9007199254740991.0L &&
-             fabsl(rem) > 999999999.0L)) {
+        /* RejectDuration: the sub-second fields are split by exact
+           truncating division, then totalSec is a Number sum that must be
+           a safe integer. The floating-point rounding of that sum is
+           observable at the boundary, so replicate it in double. Fields
+           share a sign, so a field far beyond the limit cannot cancel. */
+        static const double caps[7] = {
+            4e11, 4e12, 4e14, 4e16, 4e19, 4e22, 4e25
+        }; /* days .. nanoseconds, comfortably past the limit */
+        __int128 ms = 0, us = 0, ns = 0;
+        double rem_ns, remainder_sec;
+        for (i = 0; i < 7; i++) {
+            if (fabs(f->v[TD_DAYS + i]) > caps[i]) {
+                MBJS_ThrowRangeError(ctx,
+                    "total of duration time units out of range");
+                return -1;
+            }
+        }
+        ms = temporal_double_to_i128(f->v[TD_MS]);
+        us = temporal_double_to_i128(f->v[TD_US]);
+        ns = temporal_double_to_i128(f->v[TD_NS]);
+        rem_ns = (double)(int64_t)(ms % 1000) * 1e6 +
+                 (double)(int64_t)(us % 1000000) * 1e3 +
+                 (double)(int64_t)(ns % 1000000000);
+        remainder_sec = trunc(rem_ns / 1e9);
+        total_sec = f->v[TD_DAYS] * 86400 + f->v[TD_HOURS] * 3600 +
+                    f->v[TD_MINUTES] * 60 + f->v[TD_SECONDS] +
+                    temporal_i128_to_double(ms / 1000) +
+                    temporal_i128_to_double(us / 1000000) +
+                    temporal_i128_to_double(ns / 1000000000) +
+                    remainder_sec;
+        if (!isfinite(total_sec) || trunc(total_sec) != total_sec ||
+            fabs(total_sec) > 9007199254740991.0) {
             MBJS_ThrowRangeError(ctx,
                 "total of duration time units out of range");
             return -1;
@@ -85869,21 +85984,19 @@ static void temporal_duration_time_parts(const TemporalDurationFields *f, int si
     __int128 sec = 0;
     int64_t ns = 0;
     int i;
-    static const struct { int idx; long double div; long double scale; } sub[3] = {
-        { TD_MS, 1000.0L, 1000000.0L },
-        { TD_US, 1000000.0L, 1000.0L },
-        { TD_NS, 1000000000.0L, 1.0L },
+    static const struct { int idx; int64_t div; int64_t scale; } sub[3] = {
+        { TD_MS, 1000, 1000000 },
+        { TD_US, 1000000, 1000 },
+        { TD_NS, 1000000000, 1 },
     };
 
-    sec += (__int128)(int64_t)f->v[TD_HOURS] * 3600;
-    sec += (__int128)(int64_t)f->v[TD_MINUTES] * 60;
-    sec += (int64_t)f->v[TD_SECONDS];
+    sec += temporal_double_to_i128(f->v[TD_HOURS]) * 3600;
+    sec += temporal_double_to_i128(f->v[TD_MINUTES]) * 60;
+    sec += temporal_double_to_i128(f->v[TD_SECONDS]);
     for (i = 0; i < 3; i++) {
-        long double v = (long double)f->v[sub[i].idx];
-        long double q = truncl(v / sub[i].div);
-        long double r = v - q * sub[i].div;
-        sec += (int64_t)q;
-        ns += (int64_t)(r * sub[i].scale);
+        __int128 v = temporal_double_to_i128(f->v[sub[i].idx]);
+        sec += v / sub[i].div;
+        ns += (int64_t)(v % sub[i].div) * sub[i].scale;
     }
     if (sign < 0) {
         sec = -sec;
@@ -86285,6 +86398,33 @@ typedef struct {
     char rule;
 } TemporalTimeZoneValue;
 
+/* GetTemporalRelativeToOption result: either a plain date (only the date
+   matters; the target is computed from its midnight) or a zoned date-time
+   with an exact epoch instant. */
+typedef struct {
+    bool zoned;
+    int64_t days;       /* plain date, or local date when zoned */
+    int64_t wall_sec;   /* seconds of day of the wall time */
+    int32_t wall_ns;
+    int64_t epoch_sec;  /* zoned only */
+    int32_t epoch_ns;
+    TemporalTimeZoneValue tz;
+} TemporalRelativeTo;
+
+static int temporal_parse_relative_to(MBJSContext *ctx, MBJSValueConst v,
+                                      TemporalRelativeTo *out);
+
+typedef struct {
+    int64_t sec;
+    int32_t ns;
+    TemporalTimeZoneValue tz;
+} TemporalZonedDateTimeValue;
+
+static MBJSValue temporal_zdt_diff_fields(MBJSContext *ctx,
+                                          const TemporalZonedDateTimeValue *d,
+                                          int64_t t_sec, int32_t t_ns,
+                                          int largest, double *fields);
+
 static void temporal_format_offset(char *buf, int off)
 {
     int a = off < 0 ? -off : off;
@@ -86301,8 +86441,33 @@ static int temporal_tz_parse_cstr(MBJSContext *ctx, const char *str,
                                   TemporalTimeZoneValue *out)
 {
     char lower[128];
-    int off = intl_dtf_fixed_offset(str);
-
+    int off;
+    if (str[0] == '+' || str[0] == '-') {
+        /* A time-zone identifier offset is +-HH:MM or +-HHMM; seconds and
+           sub-minute offsets are not accepted here. */
+        const char *p = str + 1;
+        int h, mi;
+        if (!isdigit((unsigned char)p[0]) || !isdigit((unsigned char)p[1]))
+            goto invalid_tz;
+        h = (p[0] - '0') * 10 + (p[1] - '0');
+        p += 2;
+        if (*p == '\0') {
+            if (h > 23)
+                goto invalid_tz;
+            off = intl_dtf_fixed_offset(str);
+            goto tz_offset_done;
+        }
+        if (*p == ':')
+            p++;
+        if (!isdigit((unsigned char)p[0]) || !isdigit((unsigned char)p[1]) ||
+            p[2] != '\0')
+            goto invalid_tz;
+        mi = (p[0] - '0') * 10 + (p[1] - '0');
+        if (h > 23 || mi > 59)
+            goto invalid_tz;
+    }
+    off = intl_dtf_fixed_offset(str);
+  tz_offset_done:
     if (off != -2147483647) {
         out->std_off = out->dst_off = off;
         out->rule = 0;
@@ -86325,6 +86490,7 @@ static int temporal_tz_parse_cstr(MBJSContext *ctx, const char *str,
             }
         }
         if (!z) {
+        invalid_tz:
             MBJS_ThrowRangeError(ctx, "unsupported time zone: %s", str);
             return -1;
         }
@@ -87113,21 +87279,19 @@ static void temporal_duration_balance_time(int64_t sec, int64_t ns, int largest,
         out[TD_US] = (double)((ans / 1000) % 1000);
         out[TD_NS] = (double)(ans % 1000);
     } else {
-        /* Exact total in long double; each field is the float64 rounding
-           of the exact truncated quotient, remainder stays exact. */
-        long double total = (long double)asec * 1000000000.0L +
-                            (long double)ans;
+        /* BalanceTimeDuration on exact mathematical values: each field is
+           the Number rounding of the exact truncated quotient, and the
+           remainder that feeds the next field stays exact. */
+        __int128 total = (__int128)asec * 1000000000 + ans;
         if (largest == TD_MS) {
-            long double q = truncl(total / 1000000.0L);
-            out[TD_MS] = (double)q;
-            total -= q * 1000000.0L;
+            out[TD_MS] = temporal_i128_to_double(total / 1000000);
+            total %= 1000000;
         }
         if (largest <= TD_US) {
-            long double q = truncl(total / 1000.0L);
-            out[TD_US] = (double)q;
-            total -= q * 1000.0L;
+            out[TD_US] = temporal_i128_to_double(total / 1000);
+            total %= 1000;
         }
-        out[TD_NS] = (double)total;
+        out[TD_NS] = temporal_i128_to_double(total);
     }
     if (sign < 0) {
         for (i = 0; i < 10; i++)
@@ -87316,6 +87480,10 @@ static int temporal_add_duration_iso(MBJSContext *ctx, int64_t days, int64_t sec
     temporal_date_fields_from_days(days, &y, &m, &dd);
     y2 = y + (int64_t)dur->v[TD_YEARS] * sign;
     m2 = temporal_balance_year_month(&y2, m + (int64_t)dur->v[TD_MONTHS] * sign);
+    if (y2 < -1000000 || y2 > 1000000) {
+        MBJS_ThrowRangeError(ctx, "date value is outside the supported range");
+        return -1;
+    }
     {
         int64_t maxday = temporal_days_in_month((int)y2, (int)m2);
         day2 = dd;
@@ -87357,114 +87525,92 @@ static int temporal_resolve_date_fields(MBJSContext *ctx, MBJSValueConst v,
                                         bool require_any, int64_t *py, int64_t *pm,
                                         int64_t *pd);
 
-static int temporal_parse_offset_ns(const char *s, int64_t *pns)
+/* ParseDateTimeUTCOffset: sign HH, optional MM, optional SS with optional
+   fraction; the separator style must be consistent. */
+static int temporal_parse_offset_ns_ex(const char *s, int64_t *pns,
+                                       bool *phas_seconds)
 {
-    int sign, i, n = 0, h = 0, mi = 0, se = 0;
+    int sign, h = 0, mi = 0, se = 0;
     int64_t frac = 0;
+    bool has_seconds = false;
 
-    if (*s == 'Z' || *s == 'z') {
-        *pns = 0;
-        return 0;
-    }
     if (*s != '+' && *s != '-')
         return -1;
     sign = *s == '-' ? -1 : 1;
     s++;
-    for (;;) {
-        int v = 0;
-        for (i = 0; i < 2; i++) {
-            if (s[i] < '0' || s[i] > '9')
-                return -1;
-            v = v * 10 + (s[i] - '0');
-        }
-        if (n == 0)
-            h = v;
-        else if (n == 1)
-            mi = v;
-        else if (n == 2)
-            se = v;
-        else
-            return -1;
-        n++;
-        s += 2;
-        if (*s != ':')
-            break;
-        s++;
-        if (n == 2 && *s == '.')
-            break;
-    }
-    if (n < 2 || h > 23 || mi > 59 || se > 59)
+    if (temporal_read_digits(&s, 2, &h))
         return -1;
-    if (*s == '.') {
-        int digits = 0;
+    if (*s == ':') {
         s++;
-        while (*s >= '0' && *s <= '9') {
-            if (digits < 9) {
-                frac = frac * 10 + (*s - '0');
-                digits++;
-            }
-            s++;
-        }
-        if (digits == 0)
+        if (temporal_read_digits(&s, 2, &mi))
             return -1;
-        while (digits < 9) {
-            frac *= 10;
-            digits++;
+        if (*s == ':') {
+            s++;
+            if (temporal_read_digits(&s, 2, &se))
+                return -1;
+            has_seconds = true;
+        }
+    } else if (*s >= '0' && *s <= '9') {
+        if (temporal_read_digits(&s, 2, &mi))
+            return -1;
+        if (*s >= '0' && *s <= '9') {
+            if (temporal_read_digits(&s, 2, &se))
+                return -1;
+            has_seconds = true;
         }
     }
-    if (*s)
+    if (has_seconds && (*s == '.' || *s == ',')) {
+        if (temporal_read_fraction(&s, &frac, false))
+            return -1;
+    }
+    if (*s || h > 23 || mi > 59 || se > 59)
         return -1;
     *pns = sign * ((int64_t)(h * 3600 + mi * 60 + se) * 1000000000LL + frac);
+    if (phas_seconds)
+        *phas_seconds = has_seconds;
     return 0;
+}
+
+static int temporal_parse_offset_ns(const char *s, int64_t *pns)
+{
+    return temporal_parse_offset_ns_ex(s, pns, NULL);
 }
 
 static int temporal_parse_time_part(const char *s, int64_t *psec, int32_t *pns)
 {
-    int h = 0, mi = 0, se = 0, i, n = 0;
+    int h = 0, mi = 0, se = 0;
     int64_t frac = 0;
+    bool has_seconds = false;
 
-    for (;;) {
-        int v = 0;
-        for (i = 0; i < 2; i++) {
-            if (s[i] < '0' || s[i] > '9')
-                return -1;
-            v = v * 10 + (s[i] - '0');
-        }
-        if (n == 0)
-            h = v;
-        else if (n == 1)
-            mi = v;
-        else if (n == 2)
-            se = v;
-        else
-            return -1;
-        n++;
-        s += 2;
-        if (*s != ':')
-            break;
-        s++;
-    }
-    if (h > 23 || mi > 59 || se > 59)
+    if (temporal_read_digits(&s, 2, &h))
         return -1;
-    if (*s == '.') {
-        int digits = 0;
+    if (*s == ':') {
         s++;
-        while (*s >= '0' && *s <= '9') {
-            if (digits < 9) {
-                frac = frac * 10 + (*s - '0');
-                digits++;
-            }
+        if (temporal_read_digits(&s, 2, &mi))
+            return -1;
+        if (*s == ':') {
             s++;
+            if (temporal_read_digits(&s, 2, &se))
+                return -1;
+            has_seconds = true;
         }
-        if (digits == 0)
+    } else if (*s >= '0' && *s <= '9') {
+        if (temporal_read_digits(&s, 2, &mi))
             return -1;
-        while (digits < 9) {
-            frac *= 10;
-            digits++;
+        if (*s >= '0' && *s <= '9') {
+            if (temporal_read_digits(&s, 2, &se))
+                return -1;
+            has_seconds = true;
         }
     }
-    if (*s)
+    if (has_seconds && (*s == '.' || *s == ',')) {
+        if (temporal_read_fraction(&s, &frac, false))
+            return -1;
+    }
+    if (*s || h > 23 || mi > 59 || se > 60)
         return -1;
+    if (se == 60)
+        se = 59; /* leap second */
     *psec = h * 3600 + mi * 60 + se;
     *pns = (int32_t)frac;
     return 0;
@@ -87773,27 +87919,17 @@ static int temporal_iso_ym_cursor(MBJSContext *ctx, int64_t base,
     return temporal_date_days_from_fields(ctx, y, m, bd, pdays);
 }
 
-/* ISO calendar date difference, matching the spec's DateUntil normalization:
-   raw component differences, then one month borrowed (with the day remainder
-   recomputed from a single-shot addition) when days has the opposite sign. */
+/* ISO calendar date difference: whole months (constraining the day like
+   dateAdd) plus the remaining days, so Jan 31 -> Feb 29 is one month. */
 static int temporal_until_iso(MBJSContext *ctx, int64_t base, int64_t tdays,
                               int largest, int64_t *out)
 {
-    int64_t by, bm, bd, ty, tm, td, cursor;
+    int64_t by, bm, bd, ty, tm, td;
     int i;
 
     for (i = 0; i < 10; i++)
         out[i] = 0;
-    temporal_date_fields_from_days(base, &by, &bm, &bd);
-    temporal_date_fields_from_days(tdays, &ty, &tm, &td);
-    if (largest == TD_YEARS) {
-        out[TD_YEARS] = ty - by;
-        out[TD_MONTHS] = tm - bm;
-        out[TD_DAYS] = td - bd;
-    } else if (largest == TD_MONTHS) {
-        out[TD_MONTHS] = (ty - by) * 12 + tm - bm;
-        out[TD_DAYS] = td - bd;
-    } else {
+    if (largest != TD_YEARS && largest != TD_MONTHS) {
         out[TD_DAYS] = tdays - base;
         if (largest == TD_WEEKS) {
             out[TD_WEEKS] = out[TD_DAYS] / 7;
@@ -87801,37 +87937,25 @@ static int temporal_until_iso(MBJSContext *ctx, int64_t base, int64_t tdays,
         }
         return 0;
     }
-    if ((tdays > base && (out[TD_MONTHS] < 0 || out[TD_DAYS] < 0)) ||
-        (tdays < base && (out[TD_MONTHS] > 0 || out[TD_DAYS] > 0))) {
-        for (i = 0; i < 8; i++) {
-            int changed = 0;
-            if (tdays > base) {
-                if (out[TD_MONTHS] < 0) {
-                    out[TD_YEARS] -= 1;
-                    out[TD_MONTHS] += 12;
-                    changed = 1;
-                }
-                if (out[TD_DAYS] < 0) {
-                    out[TD_MONTHS] -= 1;
-                    changed = 1;
-                }
-            } else {
-                if (out[TD_MONTHS] > 0) {
-                    out[TD_YEARS] += 1;
-                    out[TD_MONTHS] -= 12;
-                    changed = 1;
-                }
-                if (out[TD_DAYS] > 0) {
-                    out[TD_MONTHS] += 1;
-                    changed = 1;
-                }
-            }
-            if (!changed)
-                break;
-            if (temporal_iso_ym_cursor(ctx, base, out[TD_YEARS],
-                                       out[TD_MONTHS], &cursor))
+    temporal_date_fields_from_days(base, &by, &bm, &bd);
+    temporal_date_fields_from_days(tdays, &ty, &tm, &td);
+    {
+        int64_t total_months = (ty - by) * 12 + (tm - bm);
+        int64_t cursor;
+        int dir = tdays > base ? 1 : tdays < base ? -1 : 0;
+        if (temporal_iso_ym_cursor(ctx, base, 0, total_months, &cursor))
+            return -1;
+        if ((dir > 0 && cursor > tdays) || (dir < 0 && cursor < tdays)) {
+            total_months -= dir;
+            if (temporal_iso_ym_cursor(ctx, base, 0, total_months, &cursor))
                 return -1;
-            out[TD_DAYS] = tdays - cursor;
+        }
+        out[TD_DAYS] = tdays - cursor;
+        if (largest == TD_YEARS) {
+            out[TD_YEARS] = total_months / 12;
+            out[TD_MONTHS] = total_months % 12;
+        } else {
+            out[TD_MONTHS] = total_months;
         }
     }
     return 0;
@@ -88240,6 +88364,131 @@ static void temporal_duration_zero_sign(double *out, const TemporalDurationField
             out[i] = copysign(0.0, f->v[i]);
 }
 
+/* Plain relativeTo target: relative date at midnight plus the duration.
+   A zero duration returns early without the date-time range checks, so a
+   relativeTo at the very edge is accepted for it. */
+static int temporal_rel_plain_target(MBJSContext *ctx,
+                                     const TemporalRelativeTo *rel,
+                                     const TemporalDurationFields *f,
+                                     int64_t *ptdays, int64_t *ptsec,
+                                     int64_t *ptns)
+{
+    int32_t tns32;
+    if (temporal_duration_sign(f) == 0) {
+        *ptdays = rel->days;
+        *ptsec = 0;
+        *ptns = 0;
+        return 0;
+    }
+    if (rel->days == TEMPORAL_MIN_DAYS) {
+        MBJS_ThrowRangeError(ctx,
+            "relativeTo date-time is outside the supported range");
+        return -1;
+    }
+    if (temporal_add_duration_iso(ctx, rel->days, 0, 0, f, 1,
+                                  TEMPORAL_OVERFLOW_CONSTRAIN,
+                                  ptdays, ptsec, &tns32))
+        return -1;
+    *ptns = tns32;
+    if (*ptdays == TEMPORAL_MIN_DAYS && *ptsec == 0 && *ptns == 0) {
+        MBJS_ThrowRangeError(ctx,
+            "target date-time is outside the supported range");
+        return -1;
+    }
+    return 0;
+}
+
+/* AddZonedDateTime: date units are added to the wall clock, time units to
+   the exact epoch instant; the result must stay in epoch range. */
+static int temporal_rel_zoned_target(MBJSContext *ctx,
+                                     const TemporalRelativeTo *rel,
+                                     const TemporalDurationFields *f,
+                                     int64_t *pesec, int32_t *pens)
+{
+    TemporalDurationFields date_part;
+    int64_t wdays, wsec, mid, tsec, tns, sec, ns;
+    int32_t wns;
+    int i;
+
+    if (temporal_duration_sign(f) == 0) {
+        *pesec = rel->epoch_sec;
+        *pens = rel->epoch_ns;
+        return 0;
+    }
+    for (i = 0; i < 10; i++)
+        date_part.v[i] = i <= TD_DAYS ? f->v[i] : 0;
+    if (date_part.v[TD_YEARS] || date_part.v[TD_MONTHS] ||
+        date_part.v[TD_WEEKS] || date_part.v[TD_DAYS]) {
+        if (temporal_add_duration_iso(ctx, rel->days, rel->wall_sec,
+                                      rel->wall_ns, &date_part, 1,
+                                      TEMPORAL_OVERFLOW_CONSTRAIN,
+                                      &wdays, &wsec, &wns))
+            return -1;
+        if (temporal_zdt_resolve(ctx, &rel->tz,
+                                 wdays * TEMPORAL_DAY_SEC + wsec, 0, &mid))
+            return -1;
+        /* resolve works on whole seconds; the wall ns ride along */
+        ns = wns;
+    } else {
+        mid = rel->epoch_sec;
+        ns = rel->epoch_ns;
+    }
+    temporal_duration_time_parts(f, 1, &tsec, &tns);
+    sec = mid + tsec;
+    ns += tns;
+    {
+        int64_t carry = temporal_floor_div(ns, TEMPORAL_NS_PER_SEC);
+        sec += carry;
+        ns -= carry * TEMPORAL_NS_PER_SEC;
+    }
+    if ((tsec > 0 && sec < mid) || (tsec < 0 && sec > mid) ||
+        !temporal_in_range(sec, (int32_t)ns)) {
+        MBJS_ThrowRangeError(ctx,
+            "target instant is outside the supported range");
+        return -1;
+    }
+    *pesec = sec;
+    *pens = (int32_t)ns;
+    return 0;
+}
+
+/* Epoch instant of rel's wall time shifted by a date-only duration. */
+static int temporal_rel_zoned_shift(MBJSContext *ctx,
+                                    const TemporalRelativeTo *rel,
+                                    const TemporalDurationFields *date_part,
+                                    int64_t *pesec, int32_t *pens)
+{
+    int64_t wdays, wsec, mid;
+    int32_t wns;
+    int i;
+    bool any = false;
+
+    for (i = 0; i <= TD_DAYS; i++)
+        if (date_part->v[i])
+            any = true;
+    if (!any) {
+        *pesec = rel->epoch_sec;
+        *pens = rel->epoch_ns;
+        return 0;
+    }
+    if (temporal_add_duration_iso(ctx, rel->days, rel->wall_sec,
+                                  rel->wall_ns, date_part, 1,
+                                  TEMPORAL_OVERFLOW_CONSTRAIN,
+                                  &wdays, &wsec, &wns))
+        return -1;
+    if (temporal_zdt_resolve(ctx, &rel->tz,
+                             wdays * TEMPORAL_DAY_SEC + wsec, 0, &mid))
+        return -1;
+    if (!temporal_in_range(mid, wns)) {
+        MBJS_ThrowRangeError(ctx,
+            "instant is outside the supported range");
+        return -1;
+    }
+    *pesec = mid;
+    *pens = wns;
+    return 0;
+}
+
 static MBJSValue temporal_duration_round(MBJSContext *ctx, MBJSValueConst this_val,
                                          int argc, MBJSValueConst *argv)
 {
@@ -88352,11 +88601,14 @@ static MBJSValue temporal_duration_round(MBJSContext *ctx, MBJSValueConst this_v
         int64_t base, tdays, tsec, tns;
         int32_t tns32;
         int dmax = -1, largest_eff;
-        MBJSValue ret = temporal_relative_to_days(ctx, rel, &base);
+        TemporalRelativeTo relrec;
+        int parse_ret = temporal_parse_relative_to(ctx, rel, &relrec);
 
         MBJS_FreeValue(ctx, rel);
-        if (MBJS_IsException(ret))
+        if (parse_ret)
             return MBJS_EXCEPTION;
+        base = relrec.days;
+        rel_zoned = relrec.zoned;
         for (i = 0; i <= TD_NS; i++)
             if (f.v[i] != 0) {
                 dmax = i;
@@ -88377,11 +88629,47 @@ static MBJSValue temporal_duration_round(MBJSContext *ctx, MBJSValueConst this_v
             double b[10], rem_ns, span_ns, q, qr;
             int64_t t0, s0, n0, nxt, whole, dir;
 
-            if (temporal_add_duration_iso(ctx, base, 0, 0, &f, 1,
-                                          TEMPORAL_OVERFLOW_CONSTRAIN,
-                                          &tdays, &tsec, &tns32))
+            if (rel_zoned) {
+                int64_t esec, csec;
+                int32_t ens, cns;
+                TemporalZonedDateTimeValue relzdt;
+                MBJSValue diff_ret;
+                if (temporal_rel_zoned_target(ctx, &relrec, &f, &esec, &ens))
+                    return MBJS_EXCEPTION;
+                relzdt.sec = relrec.epoch_sec;
+                relzdt.ns = relrec.epoch_ns;
+                relzdt.tz = relrec.tz;
+                diff_ret = temporal_zdt_diff_fields(ctx, &relzdt, esec, ens,
+                                                    largest_eff, b);
+                if (MBJS_IsException(diff_ret))
+                    return diff_ret;
+                for (i = 0; i < 10; i++)
+                    coarse.v[i] = i <= smallest ? b[i] : 0;
+                if (temporal_rel_zoned_shift(ctx, &relrec, &coarse,
+                                             &csec, &cns))
+                    return MBJS_EXCEPTION;
+                rem_ns = (double)(esec - csec) * 1e9 + (double)(ens - cns);
+                dir = rem_ns > 0 ? 1 : rem_ns < 0 ? -1 : 0;
+                q = 0;
+                if (dir != 0) {
+                    TemporalDurationFields prev = coarse;
+                    int64_t psec;
+                    int32_t pns;
+                    prev.v[smallest] += dir;
+                    if (temporal_rel_zoned_shift(ctx, &relrec, &prev,
+                                                 &psec, &pns))
+                        return MBJS_EXCEPTION;
+                    span_ns = (double)(psec - csec) * 1e9 +
+                              (double)(pns - cns);
+                    if (span_ns < 0)
+                        span_ns = -span_ns;
+                    q = rem_ns / span_ns;
+                }
+                tdays = base; tsec = 0; tns = 0;
+            } else {
+            if (temporal_rel_plain_target(ctx, &relrec, &f,
+                                          &tdays, &tsec, &tns))
                 return MBJS_EXCEPTION;
-            tns = tns32;
             if (temporal_balance_range(ctx, base, tdays, tsec, tns, largest_eff, b))
                 return MBJS_EXCEPTION;
             for (i = 0; i < 10; i++)
@@ -88393,15 +88681,25 @@ static MBJSValue temporal_duration_round(MBJSContext *ctx, MBJSValueConst this_v
             n0 = tns32;
             rem_ns = (double)(tdays - t0) * 86400e9 +
                      (double)(tsec - s0) * 1e9 + (double)(tns - n0);
-            dir = temporal_cmp_target(t0, s0, n0, tdays, tsec, tns);
+            dir = -temporal_cmp_target(t0, s0, n0, tdays, tsec, tns);
             q = 0;
             if (dir != 0) {
-                if (temporal_add_unit_days(ctx, t0, smallest, -dir, &nxt))
+                /* Span of the unit interval ending at the coarse bound;
+                   at the edge of the range that interval may start
+                   outside it, where the nominal length is exact enough
+                   for days/weeks and the fraction is tiny for
+                   months/years. */
+                if (smallest == TD_DAYS || smallest == TD_WEEKS) {
+                    span_ns = (smallest == TD_DAYS ? 86400e9 : 604800e9);
+                } else if (temporal_add_unit_days(ctx, t0, smallest, dir, &nxt)) {
                     return MBJS_EXCEPTION;
-                span_ns = (double)(nxt - t0) * 86400e9;
-                if (span_ns < 0)
-                    span_ns = -span_ns;
+                } else {
+                    span_ns = (double)(nxt - t0) * 86400e9;
+                    if (span_ns < 0)
+                        span_ns = -span_ns;
+                }
                 q = rem_ns / span_ns;
+            }
             }
             qr = temporal_round_number((double)b[smallest] + q, (double)inc, mode);
             whole = (int64_t)qr - (int64_t)b[smallest];
@@ -88448,45 +88746,136 @@ static MBJSValue temporal_duration_round(MBJSContext *ctx, MBJSValueConst this_v
             }
             temporal_duration_zero_sign(out, &f, smallest, inc);
             return temporal_duration_new(ctx, out);
+        } else if (rel_zoned) {
+            int64_t esec;
+            int32_t ens;
+            TemporalZonedDateTimeValue relzdt;
+            MBJSValue diff_ret;
+            int iter;
+            if (temporal_rel_zoned_target(ctx, &relrec, &f, &esec, &ens))
+                return MBJS_EXCEPTION;
+            relzdt.sec = relrec.epoch_sec;
+            relzdt.ns = relrec.epoch_ns;
+            relzdt.tz = relrec.tz;
+            if (smallest == -1 && largest_eff <= TD_DAYS) {
+                diff_ret = temporal_zdt_diff_fields(ctx, &relzdt, esec, ens,
+                                                    largest_eff, out);
+                if (MBJS_IsException(diff_ret))
+                    return diff_ret;
+                temporal_duration_zero_sign(out, &f, smallest, inc);
+                return temporal_duration_new(ctx, out);
+            }
+            if (smallest == -1 || largest_eff >= TD_HOURS) {
+                int64_t dsec = esec - relrec.epoch_sec;
+                int64_t dns = (int64_t)ens - relrec.epoch_ns;
+                int64_t carry = temporal_floor_div(dns, TEMPORAL_NS_PER_SEC);
+                dsec += carry;
+                dns -= carry * TEMPORAL_NS_PER_SEC;
+                if (smallest != -1) {
+                    int64_t inc_ns = (int64_t)((double)temporal_unit_ns(smallest) *
+                                               (double)inc);
+                    temporal_round_parts(&dsec, &dns, inc_ns, mode);
+                }
+                for (i = 0; i < 10; i++)
+                    out[i] = 0;
+                temporal_duration_balance_time(dsec, dns, largest_eff, out);
+                temporal_duration_zero_sign(out, &f, smallest, inc);
+                return temporal_duration_new(ctx, out);
+            }
+            /* Largest unit is a date unit and smallest is a time unit:
+               NudgeToZonedTime.  The date part comes from the zoned
+               difference and only the time remainder is rounded, against
+               the exact length of the boundary day. */
+            for (iter = 0; iter < 4; iter++) {
+                double b[10], tmp[10];
+                TemporalDurationFields date_part, time_part;
+                int64_t rsec, rns, start_sec, bound_sec, span_sec;
+                int32_t start_ns, bound_ns;
+                int sign = temporal_duration_sign(&f);
+                int64_t inc_ns = (int64_t)((double)temporal_unit_ns(smallest) *
+                                           (double)inc);
+                __int128 rem_ns, span_ns;
+                if (sign == 0)
+                    sign = 1;
+                diff_ret = temporal_zdt_diff_fields(ctx, &relzdt, esec, ens,
+                                                    largest_eff, b);
+                if (MBJS_IsException(diff_ret))
+                    return diff_ret;
+                for (i = 0; i < 10; i++) {
+                    date_part.v[i] = i <= TD_DAYS ? b[i] : 0;
+                    time_part.v[i] = i >= TD_HOURS ? b[i] : 0;
+                }
+                temporal_duration_time_parts(&time_part, 1, &rsec, &rns);
+                temporal_round_parts(&rsec, &rns, inc_ns, mode);
+                if (temporal_rel_zoned_shift(ctx, &relrec, &date_part,
+                                             &start_sec, &start_ns))
+                    return MBJS_EXCEPTION;
+                date_part.v[TD_DAYS] += sign;
+                if (temporal_rel_zoned_shift(ctx, &relrec, &date_part,
+                                             &bound_sec, &bound_ns))
+                    return MBJS_EXCEPTION;
+                date_part.v[TD_DAYS] -= sign;
+                span_ns = (__int128)(bound_sec - start_sec) * 1000000000 +
+                          (bound_ns - start_ns);
+                rem_ns = (__int128)rsec * 1000000000 + rns;
+                if ((span_ns > 0 && rem_ns >= span_ns) ||
+                    (span_ns < 0 && rem_ns <= span_ns)) {
+                    /* Rounded up to/past the boundary day: move the
+                       target to the nudged instant and re-difference. */
+                    __int128 nudged = (__int128)start_sec * 1000000000 +
+                                      start_ns + rem_ns;
+                    esec = (int64_t)(nudged / 1000000000);
+                    ens = (int32_t)(nudged % 1000000000);
+                    if (ens < 0) {
+                        ens += 1000000000;
+                        esec--;
+                    }
+                    if (!temporal_in_range(esec, ens))
+                        return MBJS_ThrowRangeError(ctx,
+                            "rounded instant is outside the supported range");
+                    continue;
+                }
+                for (i = 0; i < 10; i++)
+                    out[i] = 0;
+                out[TD_YEARS] = b[TD_YEARS];
+                out[TD_MONTHS] = b[TD_MONTHS];
+                out[TD_WEEKS] = b[TD_WEEKS];
+                out[TD_DAYS] = b[TD_DAYS];
+                temporal_duration_balance_time(rsec, rns, TD_HOURS, tmp);
+                for (i = TD_HOURS; i <= TD_NS; i++)
+                    out[i] = tmp[i];
+                temporal_duration_zero_sign(out, &f, smallest, inc);
+                return temporal_duration_new(ctx, out);
+            }
+            return MBJS_ThrowRangeError(ctx, "rounding did not converge");
         } else if (smallest != -1) {
             int64_t inc_ns = (int64_t)((double)temporal_unit_ns(smallest) * (double)inc);
             int64_t sec2, ns2, dday;
 
-            if (temporal_add_duration_iso(ctx, base, 0, 0, &f, 1,
-                                          TEMPORAL_OVERFLOW_CONSTRAIN,
-                                          &tdays, &tsec, &tns32))
+            if (temporal_rel_plain_target(ctx, &relrec, &f,
+                                          &tdays, &tsec, &tns))
                 return MBJS_EXCEPTION;
             sec2 = (tdays - base) * 86400 + tsec;
-            ns2 = tns32;
+            ns2 = tns;
             temporal_normalize(&sec2, &ns2);
-            if (rel_zoned && smallest >= TD_HOURS) {
-                /* Round the time-of-day part relative to the day boundary. */
-                int64_t dd = temporal_floor_div(sec2, TEMPORAL_DAY_SEC);
-                int64_t tod = sec2 - dd * TEMPORAL_DAY_SEC;
-                temporal_round_parts(&tod, &ns2, inc_ns, mode);
-                if (tod >= TEMPORAL_DAY_SEC) {
-                    dd++;
-                    tod -= TEMPORAL_DAY_SEC;
-                }
-                sec2 = dd * TEMPORAL_DAY_SEC + tod;
-            } else {
-                temporal_round_parts(&sec2, &ns2, inc_ns, mode);
-            }
+            temporal_round_parts(&sec2, &ns2, inc_ns, mode);
             dday = temporal_floor_div(sec2, TEMPORAL_DAY_SEC);
             tdays = base + dday;
             tsec = sec2 - dday * TEMPORAL_DAY_SEC;
             tns = ns2;
-        } else {
-            if (temporal_add_duration_iso(ctx, base, 0, 0, &f, 1,
-                                          TEMPORAL_OVERFLOW_CONSTRAIN,
-                                          &tdays, &tsec, &tns32))
+            if (temporal_balance_range(ctx, base, tdays, tsec, tns, largest_eff, out))
                 return MBJS_EXCEPTION;
-            tns = tns32;
+            temporal_duration_zero_sign(out, &f, smallest, inc);
+            return temporal_duration_new(ctx, out);
+        } else {
+            if (temporal_rel_plain_target(ctx, &relrec, &f,
+                                          &tdays, &tsec, &tns))
+                return MBJS_EXCEPTION;
+            if (temporal_balance_range(ctx, base, tdays, tsec, tns, largest_eff, out))
+                return MBJS_EXCEPTION;
+            temporal_duration_zero_sign(out, &f, smallest, inc);
+            return temporal_duration_new(ctx, out);
         }
-        if (temporal_balance_range(ctx, base, tdays, tsec, tns, largest_eff, out))
-            return MBJS_EXCEPTION;
-        temporal_duration_zero_sign(out, &f, smallest, inc);
-        return temporal_duration_new(ctx, out);
     }
 }
 
@@ -88495,10 +88884,11 @@ static MBJSValue temporal_duration_total(MBJSContext *ctx, MBJSValueConst this_v
 {
     TemporalDurationFields *d = temporal_duration_opaque(ctx, this_val);
     MBJSValue options, rel;
-    int64_t sec, base;
-    int64_t ns;
     int unit;
-    double total_ns;
+    static const int64_t unit_ns_table[10] = {
+        0, 0, 604800000000000LL, 86400000000000LL, 3600000000000LL,
+        60000000000LL, 1000000000LL, 1000000LL, 1000LL, 1LL
+    };
 
     if (!d)
         return MBJS_EXCEPTION;
@@ -88523,23 +88913,142 @@ static MBJSValue temporal_duration_total(MBJSContext *ctx, MBJSValueConst this_v
         return MBJS_ThrowRangeError(ctx, "unit is required");
     }
     if (!MBJS_IsUndefined(rel)) {
-        MBJSValue ret = temporal_relative_to_days(ctx, rel, &base);
-
+        TemporalRelativeTo relrec;
+        int parse_ret = temporal_parse_relative_to(ctx, rel, &relrec);
+        int sign = temporal_duration_sign(d);
         MBJS_FreeValue(ctx, rel);
-        if (MBJS_IsException(ret))
+        if (parse_ret)
             return MBJS_EXCEPTION;
-        if (temporal_total_in_unit(ctx, base, d, unit, &total_ns))
-            return MBJS_EXCEPTION;
-        return MBJS_NewFloat64(ctx, total_ns);
+        if (sign == 0) {
+            if (relrec.zoned && unit <= TD_DAYS) {
+                TemporalDurationFields part;
+                int64_t bsec;
+                int32_t bns;
+                int i;
+                for (i = 0; i < 10; i++)
+                    part.v[i] = 0;
+                part.v[unit] = 1;
+                if (temporal_rel_zoned_shift(ctx, &relrec, &part,
+                                             &bsec, &bns))
+                    return MBJS_EXCEPTION;
+            }
+            return MBJS_NewFloat64(ctx, 0);
+        }
+        if (!relrec.zoned) {
+            int64_t tdays, tsec, tns;
+            if (temporal_rel_plain_target(ctx, &relrec, d,
+                                          &tdays, &tsec, &tns))
+                return MBJS_EXCEPTION;
+            if (unit >= TD_WEEKS) {
+                __int128 total_ns = (__int128)(tdays - relrec.days) *
+                                        86400000000000LL +
+                                    (__int128)tsec * 1000000000 + tns;
+                return MBJS_NewFloat64(ctx, temporal_fdiv_i128(
+                    total_ns, unit_ns_table[unit]));
+            }
+            {
+                int64_t count, cursor, next;
+                int64_t uf[10];
+                int i;
+                __int128 rem_ns, span_ns;
+                if (temporal_until_iso(ctx, relrec.days, tdays, unit, uf))
+                    return MBJS_EXCEPTION;
+                count = uf[unit];
+                if (temporal_add_unit_days(ctx, relrec.days, unit, count,
+                                           &cursor))
+                    return MBJS_EXCEPTION;
+                for (i = 0; i < 1000; i++) {
+                    if (temporal_add_unit_days(ctx, relrec.days, unit,
+                                               count + sign, &next))
+                        return MBJS_EXCEPTION;
+                    if (temporal_cmp_target(next, 0, 0, tdays, tsec, tns) *
+                            sign > 0)
+                        break;
+                    count += sign;
+                    cursor = next;
+                }
+                for (i = 0; i < 1000; i++) {
+                    if (temporal_cmp_target(cursor, 0, 0, tdays, tsec, tns) *
+                            sign <= 0)
+                        break;
+                    count -= sign;
+                    if (temporal_add_unit_days(ctx, relrec.days, unit, count,
+                                               &cursor))
+                        return MBJS_EXCEPTION;
+                }
+                if (temporal_add_unit_days(ctx, relrec.days, unit,
+                                           count + sign, &next))
+                    return MBJS_EXCEPTION;
+                rem_ns = (__int128)(tdays - cursor) * 86400000000000LL +
+                         (__int128)tsec * 1000000000 + tns;
+                span_ns = (__int128)(next - cursor) * 86400000000000LL;
+                if (span_ns < 0)
+                    span_ns = -span_ns;
+                return MBJS_NewFloat64(ctx, temporal_fdiv_i128(
+                    (__int128)count * span_ns + rem_ns, span_ns));
+            }
+        }
+        {
+            int64_t esec;
+            int32_t ens;
+            if (temporal_rel_zoned_target(ctx, &relrec, d, &esec, &ens))
+                return MBJS_EXCEPTION;
+            if (unit >= TD_HOURS) {
+                __int128 total_ns = (__int128)(esec - relrec.epoch_sec) *
+                                        1000000000 +
+                                    (ens - relrec.epoch_ns);
+                return MBJS_NewFloat64(ctx, temporal_fdiv_i128(
+                    total_ns, unit_ns_table[unit]));
+            }
+            {
+                TemporalZonedDateTimeValue relzdt;
+                TemporalDurationFields part;
+                double b[10];
+                MBJSValue diff_ret;
+                int64_t csec, nsec;
+                int32_t cns, nns;
+                __int128 rem_ns, span_ns;
+                int i;
+                relzdt.sec = relrec.epoch_sec;
+                relzdt.ns = relrec.epoch_ns;
+                relzdt.tz = relrec.tz;
+                diff_ret = temporal_zdt_diff_fields(ctx, &relzdt, esec, ens,
+                                                    unit, b);
+                if (MBJS_IsException(diff_ret))
+                    return diff_ret;
+                for (i = 0; i < 10; i++)
+                    part.v[i] = 0;
+                part.v[unit] = b[unit];
+                if (temporal_rel_zoned_shift(ctx, &relrec, &part,
+                                             &csec, &cns))
+                    return MBJS_EXCEPTION;
+                part.v[unit] = b[unit] + sign;
+                if (temporal_rel_zoned_shift(ctx, &relrec, &part,
+                                             &nsec, &nns))
+                    return MBJS_EXCEPTION;
+                rem_ns = (__int128)(esec - csec) * 1000000000 + (ens - cns);
+                span_ns = (__int128)(nsec - csec) * 1000000000 + (nns - cns);
+                if (span_ns < 0)
+                    span_ns = -span_ns;
+                return MBJS_NewFloat64(ctx, temporal_fdiv_i128(
+                    (__int128)(int64_t)b[unit] * span_ns + rem_ns, span_ns));
+            }
+        }
     }
     MBJS_FreeValue(ctx, rel);
     if (d->v[TD_YEARS] || d->v[TD_MONTHS] || d->v[TD_WEEKS] ||
         unit == TD_YEARS || unit == TD_MONTHS || unit == TD_WEEKS)
         return MBJS_ThrowRangeError(ctx,
             "calendar units are not supported without a relativeTo date");
-    temporal_duration_time_sec_ns(d, &sec, &ns);
-    total_ns = (double)sec * 1e9 + (double)ns;
-    return MBJS_NewFloat64(ctx, total_ns / temporal_unit_ns(unit));
+    {
+        int64_t tsec, tns;
+        __int128 total_ns;
+        temporal_duration_time_parts(d, 1, &tsec, &tns);
+        total_ns = ((__int128)(int64_t)d->v[TD_DAYS] * 86400 + tsec) *
+                       1000000000 + tns;
+        return MBJS_NewFloat64(ctx, temporal_fdiv_i128(
+            total_ns, unit_ns_table[unit]));
+    }
 }
 
 /* Temporal.PlainTime */
@@ -89382,7 +89891,7 @@ typedef struct {
     int64_t year, month, day;
     int64_t sec;
     int64_t ns;
-    bool has_time, has_z, has_offset;
+    bool has_time, has_z, has_offset, offset_has_seconds;
     int offset_sec;
     bool offset_minute_precision;
     int64_t offset_ns;
@@ -89509,6 +90018,7 @@ static int temporal_parse_date_time_fields(MBJSContext *ctx, const char *str,
         } else if (*p == '+' || *p == '-') {
             int oh = 0, om = 0, os = 0, has_os = 0, has_ofrac = 0;
             int64_t ofrac = 0;
+            bool ohas_seconds = false;
             int osign = *p == '-' ? -1 : 1;
             p++;
             if (temporal_read_digits(&p, 2, &oh))
@@ -89524,9 +90034,10 @@ static int temporal_parse_date_time_fields(MBJSContext *ctx, const char *str,
                     has_os = 1;
                     if (temporal_read_digits(&p, 2, &os))
                         goto error;
+                    ohas_seconds = true;
                     if (*p == '.' || *p == ',') {
                         has_ofrac = 1;
-                        if (temporal_read_fraction(&p, &ofrac, true))
+                        if (temporal_read_fraction(&p, &ofrac, false))
                             goto error;
                     }
                 }
@@ -89537,9 +90048,10 @@ static int temporal_parse_date_time_fields(MBJSContext *ctx, const char *str,
                     has_os = 1;
                     if (temporal_read_digits(&p, 2, &os))
                         goto error;
+                    ohas_seconds = true;
                     if (*p == '.' || *p == ',') {
                         has_ofrac = 1;
-                        if (temporal_read_fraction(&p, &ofrac, true))
+                        if (temporal_read_fraction(&p, &ofrac, false))
                             goto error;
                     }
                 }
@@ -89549,6 +90061,7 @@ static int temporal_parse_date_time_fields(MBJSContext *ctx, const char *str,
             out->has_offset = true;
             out->offset_sec = osign * (oh * 3600 + om * 60 + os);
             out->offset_minute_precision = !has_os && !has_ofrac;
+            out->offset_has_seconds = ohas_seconds;
             out->offset_ns = (int64_t)osign *
                 ((int64_t)(oh * 3600 + om * 60 + os) * 1000000000LL + ofrac);
         }
@@ -90360,8 +90873,7 @@ static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
             iday = ad;
             if (iday > temporal_days_in_month((int)iy, (int)im))
                 iday = temporal_days_in_month((int)iy, (int)im);
-            if (temporal_date_days_from_fields(ctx, iy, im, iday, &inter_days))
-                return MBJS_EXCEPTION;
+            inter_days = intl_days_from_civil((int)iy, (int)im, (int)iday);
             if ((dir > 0 && inter_days > b_days) ||
                 (dir < 0 && inter_days < b_days)) {
                 total_months -= dir;
@@ -90370,9 +90882,7 @@ static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
                 iday = ad;
                 if (iday > temporal_days_in_month((int)iy, (int)im))
                     iday = temporal_days_in_month((int)iy, (int)im);
-                if (temporal_date_days_from_fields(ctx, iy, im, iday,
-                                                   &inter_days))
-                    return MBJS_EXCEPTION;
+                inter_days = intl_days_from_civil((int)iy, (int)im, (int)iday);
             }
             days = b_days - inter_days;
             years = total_months / 12;
@@ -93423,12 +93933,24 @@ static int temporal_tz_disambiguation(MBJSContext *ctx, MBJSValueConst options,
     if (MBJS_IsException(v))
         return -1;
     if (!MBJS_IsUndefined(v)) {
-        s = MBJS_ToCString(ctx, v);
+        size_t len;
+        MBJSValue sv = MBJS_ToString(ctx, v);
+        if (MBJS_IsException(sv)) {
+            MBJS_FreeValue(ctx, v);
+            return -1;
+        }
+        s = MBJS_ToCStringLen(ctx, &len, sv);
+        MBJS_FreeValue(ctx, sv);
         if (!s) {
             MBJS_FreeValue(ctx, v);
             return -1;
         }
-        snprintf(buf, buflen, "%s", s);
+        /* An embedded NUL or an over-long value must not truncate into a
+           valid option string such as "reject\0". */
+        if (strlen(s) != len || len >= (size_t)buflen)
+            snprintf(buf, buflen, "\001invalid");
+        else
+            snprintf(buf, buflen, "%s", s);
         MBJS_FreeCString(ctx, s);
     }
     MBJS_FreeValue(ctx, v);
@@ -93725,12 +94247,6 @@ static const MBJSCFunctionListEntry temporal_timezone_proto_funcs[] = {
 
 /* ================= Temporal.ZonedDateTime ================= */
 
-typedef struct {
-    int64_t sec;
-    int32_t ns;
-    TemporalTimeZoneValue tz;
-} TemporalZonedDateTimeValue;
-
 enum {
     ZDT_YEAR, ZDT_MONTH, ZDT_MONTH_CODE, ZDT_DAY,
     ZDT_HOUR, ZDT_MINUTE, ZDT_SECOND,
@@ -93891,6 +94407,96 @@ static int temporal_zdt_match_offset(const TemporalTimeZoneValue *tz, int64_t wa
     return 0;
 }
 
+static int temporal_zdt_match_offset_ns(const TemporalTimeZoneValue *tz,
+                                        int64_t wall, int64_t offset_ns,
+                                        bool match_minute, int64_t *psec)
+{
+    int64_t out[2];
+    int count = temporal_tz_possible_instants(tz, wall, out), i;
+
+    for (i = 0; i < count; i++) {
+        int64_t candidate_ns = (wall - out[i]) * 1000000000LL;
+        if (candidate_ns == offset_ns) {
+            *psec = out[i];
+            return 1;
+        }
+        if (match_minute) {
+            /* RoundNumberToIncrement(candidate, minute, halfExpand) */
+            int64_t a = candidate_ns < 0 ? -candidate_ns : candidate_ns;
+            int64_t r = a % 60000000000LL;
+            int64_t rounded = a - r + (r >= 30000000000LL ? 60000000000LL : 0);
+            if (candidate_ns < 0)
+                rounded = -rounded;
+            if (rounded == offset_ns) {
+                *psec = out[i];
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* InterpretISODateTimeOffset for the offset modes of ZonedDateTime.from
+   and relativeTo parsing. offset_mode: 0 prefer, 1 use, 2 ignore,
+   3 reject. With no offset (or ignore) the wall time is resolved in the
+   zone; with use/exact the offset is applied directly. */
+static int temporal_interpret_offset(MBJSContext *ctx,
+                                     const TemporalTimeZoneValue *tz,
+                                     int64_t days, int64_t wall, int32_t ns,
+                                     bool has_offset, int64_t offset_ns,
+                                     bool match_minute, int offset_mode,
+                                     int disamb_mode,
+                                     int64_t *psec, int32_t *pns)
+{
+    int64_t sec;
+    int32_t out_ns = ns;
+
+    if (!has_offset || offset_mode == 2) {
+        if (temporal_zdt_resolve(ctx, tz, wall, disamb_mode, &sec))
+            return -1;
+    } else if (offset_mode == 1) {
+        int64_t off_sec = offset_ns / 1000000000LL;
+        int64_t off_rem = offset_ns % 1000000000LL;
+        int64_t total_ns = (int64_t)ns - off_rem;
+        int64_t carry = temporal_floor_div(total_ns, TEMPORAL_NS_PER_SEC);
+        int64_t balanced_days;
+
+        sec = wall - off_sec + carry;
+        out_ns = (int32_t)(total_ns - carry * TEMPORAL_NS_PER_SEC);
+        balanced_days = temporal_floor_div(sec, TEMPORAL_DAY_SEC);
+        if (balanced_days > TEMPORAL_MAX_DAYS ||
+            balanced_days < -TEMPORAL_MAX_DAYS) {
+            MBJS_ThrowRangeError(ctx,
+                "date/time value is outside the supported range");
+            return -1;
+        }
+    } else {
+        if (days > TEMPORAL_MAX_DAYS || days < -TEMPORAL_MAX_DAYS) {
+            MBJS_ThrowRangeError(ctx,
+                "wall-clock time is outside the representable range of ZonedDateTime");
+            return -1;
+        }
+        if (!temporal_zdt_match_offset_ns(tz, wall, offset_ns,
+                                          match_minute, &sec)) {
+            if (offset_mode == 0) {
+                if (temporal_zdt_resolve(ctx, tz, wall, disamb_mode, &sec))
+                    return -1;
+            } else {
+                MBJS_ThrowRangeError(ctx,
+                    "offset does not match time zone %s", tz->id);
+                return -1;
+            }
+        }
+    }
+    if (!temporal_in_range(sec, out_ns)) {
+        MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
+        return -1;
+    }
+    *psec = sec;
+    *pns = out_ns;
+    return 0;
+}
+
 static int temporal_zdt_disamb_mode(MBJSContext *ctx, MBJSValueConst options, int *pmode)
 {
     char disamb[16];
@@ -93933,12 +94539,22 @@ static int temporal_get_string_option(MBJSContext *ctx, MBJSValueConst options,
     if (MBJS_IsException(v))
         return -1;
     if (!MBJS_IsUndefined(v)) {
-        s = MBJS_ToCString(ctx, v);
+        size_t len;
+        MBJSValue sv = MBJS_ToString(ctx, v);
+        if (MBJS_IsException(sv)) {
+            MBJS_FreeValue(ctx, v);
+            return -1;
+        }
+        s = MBJS_ToCStringLen(ctx, &len, sv);
+        MBJS_FreeValue(ctx, sv);
         if (!s) {
             MBJS_FreeValue(ctx, v);
             return -1;
         }
-        snprintf(buf, buflen, "%s", s);
+        if (strlen(s) != len || len >= (size_t)buflen)
+            snprintf(buf, buflen, "\001invalid");
+        else
+            snprintf(buf, buflen, "%s", s);
         MBJS_FreeCString(ctx, s);
     }
     MBJS_FreeValue(ctx, v);
@@ -94091,73 +94707,276 @@ static int temporal_zdt_parse_options(MBJSContext *ctx, MBJSValueConst options,
     return 0;
 }
 
+typedef struct {
+    TemporalDateTimeFields f;
+    TemporalTimeZoneValue tz;
+    int64_t days, wall;
+} TemporalZdtParsed;
+
+/* Syntax phase of ToTemporalZonedDateTime for strings: parse and validate
+   the string and time zone, but do not yet interpret the offset, so the
+   caller can read options in between as the spec requires. */
+static int temporal_zdt_parse_string_syntax(MBJSContext *ctx, const char *str,
+                                            TemporalZdtParsed *out)
+{
+    char zone[128], clean[256];
+    int has_zone;
+
+    if (temporal_validate_annotations(ctx, str))
+        return -1;
+    has_zone = temporal_zdt_split_zone(str, zone, sizeof(zone),
+                                       clean, sizeof(clean));
+    memset(&out->f, 0, sizeof(out->f));
+    if (temporal_parse_date_time_fields(ctx, clean, &out->f))
+        return -1;
+    if (!has_zone) {
+        MBJS_ThrowRangeError(ctx,
+            "ZonedDateTime string must include a bracketed time zone annotation");
+        return -1;
+    }
+    if (temporal_tz_parse_cstr(ctx, zone, &out->tz))
+        return -1;
+    if (temporal_date_days_from_fields(ctx, out->f.year, out->f.month,
+                                       out->f.day, &out->days))
+        return -1;
+    out->wall = out->days * TEMPORAL_DAY_SEC + out->f.sec;
+    return 0;
+}
+
+static MBJSValue temporal_zdt_interpret_parsed(MBJSContext *ctx,
+                                               const TemporalZdtParsed *p,
+                                               const TemporalZdtOptions *opts)
+{
+    int64_t sec;
+    int32_t ns;
+    int offset_mode = p->f.has_z ? 1 : opts->offset_mode;
+    bool has_offset = p->f.has_z || p->f.has_offset;
+    int64_t offset_ns = p->f.has_z ? 0 : p->f.offset_ns;
+    bool match_minute = !p->f.offset_has_seconds;
+
+    if (!p->f.has_time && !has_offset) {
+        /* A date-only string means the start of that date in the
+           zone, which can differ from disambiguating wall midnight
+           when a DST gap crosses midnight (America/Toronto
+           1919-03-31 starts at 00:30). An explicit time, offset, or
+           Z designator does not get this treatment. */
+        sec = temporal_tz_day_start(&p->tz, p->days);
+        if (!temporal_in_range(sec, 0))
+            return MBJS_ThrowRangeError(ctx,
+                "Temporal.ZonedDateTime out of range");
+        return temporal_zdt_create(ctx, sec, 0, &p->tz);
+    }
+    if (temporal_interpret_offset(ctx, &p->tz, p->days, p->wall,
+                                  (int32_t)p->f.ns, has_offset, offset_ns,
+                                  match_minute, offset_mode,
+                                  opts->disamb_mode, &sec, &ns))
+        return MBJS_EXCEPTION;
+    return temporal_zdt_create(ctx, sec, ns, &p->tz);
+}
+
 static MBJSValue temporal_zdt_parse_string_opts(MBJSContext *ctx, const char *str,
                                                 const TemporalZdtOptions *opts)
 {
-    TemporalDateTimeFields f;
-    TemporalTimeZoneValue tz;
-    int64_t days, wall, sec;
-    int32_t ns;
-    char zone[128], clean[256];
-    int has_zone, has_offset, offset_sec;
+    TemporalZdtParsed p;
 
-    if (temporal_validate_annotations(ctx, str))
+    if (temporal_zdt_parse_string_syntax(ctx, str, &p))
         return MBJS_EXCEPTION;
-    has_zone = temporal_zdt_split_zone(str, zone, sizeof(zone), clean, sizeof(clean));
-    memset(&f, 0, sizeof(f));
-    if (temporal_parse_date_time_fields(ctx, clean, &f))
-        return MBJS_EXCEPTION;
-    if (!has_zone)
-        return MBJS_ThrowRangeError(ctx,
-            "ZonedDateTime string must include a bracketed time zone annotation");
-    if (temporal_tz_parse_cstr(ctx, zone, &tz))
-        return MBJS_EXCEPTION;
-    if (temporal_date_days_from_fields(ctx, f.year, f.month, f.day, &days))
-        return MBJS_EXCEPTION;
-    wall = days * TEMPORAL_DAY_SEC + f.sec;
-    ns = (int32_t)f.ns;
-    has_offset = f.has_offset;
-    offset_sec = f.offset_sec;
-    if (has_offset && !f.has_z &&
-        (opts->offset_mode == 0 || opts->offset_mode == 3) &&
-        wall < -TEMPORAL_MAX_SEC)
-        return MBJS_ThrowRangeError(ctx,
-            "wall-clock time is outside the representable range of ZonedDateTime");
-    if (f.has_z) {
-        sec = wall;
-    } else if (has_offset) {
-        if (opts->offset_mode == 1) {
-            sec = wall - offset_sec;
-        } else if (opts->offset_mode == 2) {
-            if (temporal_zdt_resolve(ctx, &tz, wall, opts->disamb_mode, &sec))
-                return MBJS_EXCEPTION;
-        } else if (!temporal_zdt_match_offset(&tz, wall, offset_sec,
-                                          f.offset_minute_precision, &sec)) {
-            if (opts->offset_mode == 0) {
-                if (temporal_zdt_resolve(ctx, &tz, wall, opts->disamb_mode, &sec))
-                    return MBJS_EXCEPTION;
-            } else {
-                return MBJS_ThrowRangeError(ctx,
-                    "offset %d does not match time zone %s",
-                    offset_sec, tz.id);
-            }
-        }
-    } else if (!f.has_time) {
-        sec = temporal_tz_day_start(&tz, days);
-        ns = 0;
-    } else {
-        if (temporal_zdt_resolve(ctx, &tz, wall, opts->disamb_mode, &sec))
-            return MBJS_EXCEPTION;
-    }
-    if (!temporal_in_range(sec, ns))
-        return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
-    return temporal_zdt_create(ctx, sec, ns, &tz);
+    return temporal_zdt_interpret_parsed(ctx, &p, opts);
 }
 
 static MBJSValue temporal_zdt_parse_string(MBJSContext *ctx, const char *str)
 {
     TemporalZdtOptions opts = { 0, 3, TEMPORAL_OVERFLOW_CONSTRAIN };
     return temporal_zdt_parse_string_opts(ctx, str, &opts);
+}
+
+/* GetTemporalRelativeToOption: a ZonedDateTime, a zoned string, or a bag
+   with a timeZone gives a zoned relativeTo (offset behaviour reject);
+   anything else date-like gives a plain relativeTo whose date alone is
+   used. */
+static int temporal_parse_relative_to(MBJSContext *ctx, MBJSValueConst v,
+                                      TemporalRelativeTo *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (MBJS_IsObject(v)) {
+        TemporalZonedDateTimeValue *z =
+            MBJS_GetOpaque(v, temporal_zoneddatetime_class_id);
+        TemporalPlainDateValue *pd;
+        TemporalPlainDateTimeValue *pdt;
+        int64_t wall;
+        if (z) {
+            out->zoned = true;
+            out->epoch_sec = z->sec;
+            out->epoch_ns = z->ns;
+            out->tz = z->tz;
+            wall = z->sec + temporal_tz_offset_sec(&z->tz, z->sec);
+            out->days = temporal_floor_div(wall, TEMPORAL_DAY_SEC);
+            out->wall_sec = wall - out->days * TEMPORAL_DAY_SEC;
+            out->wall_ns = z->ns;
+            return 0;
+        }
+        pd = MBJS_GetOpaque(v, temporal_plaindate_class_id);
+        if (pd) {
+            out->days = pd->days;
+            return 0;
+        }
+        pdt = MBJS_GetOpaque(v, temporal_plaindatetime_class_id);
+        if (pdt) {
+            out->days = pdt->days;
+            out->wall_sec = pdt->sec;
+            out->wall_ns = pdt->ns;
+            return 0;
+        }
+    }
+    if (MBJS_IsString(v)) {
+        const char *str = MBJS_ToCString(ctx, v);
+        char zone[128], clean[256];
+        int has_zone;
+        TemporalDateTimeFields f;
+        int64_t days, wall;
+        if (!str)
+            return -1;
+        if (temporal_validate_annotations(ctx, str)) {
+            MBJS_FreeCString(ctx, str);
+            return -1;
+        }
+        has_zone = temporal_zdt_split_zone(str, zone, sizeof(zone),
+                                           clean, sizeof(clean));
+        memset(&f, 0, sizeof(f));
+        if (temporal_parse_date_time_fields(ctx, clean, &f)) {
+            MBJS_FreeCString(ctx, str);
+            return -1;
+        }
+        MBJS_FreeCString(ctx, str);
+        if (temporal_date_days_from_fields(ctx, f.year, f.month, f.day,
+                                           &days))
+            return -1;
+        wall = days * TEMPORAL_DAY_SEC + f.sec;
+        out->days = days;
+        out->wall_sec = f.sec;
+        out->wall_ns = (int32_t)f.ns;
+        if (!has_zone) {
+            if (f.has_z) {
+                MBJS_ThrowRangeError(ctx,
+                    "UTC designator requires a time zone annotation");
+                return -1;
+            }
+            return 0;
+        }
+        out->zoned = true;
+        if (temporal_tz_parse_cstr(ctx, zone, &out->tz))
+            return -1;
+        if (!f.has_time && !f.has_z && !f.has_offset) {
+            /* Date-only zoned string: start of day, as in
+               ToTemporalZonedDateTime. */
+            out->epoch_sec = temporal_tz_day_start(&out->tz, days);
+            out->epoch_ns = 0;
+            if (!temporal_in_range(out->epoch_sec, 0)) {
+                MBJS_ThrowRangeError(ctx,
+                    "Temporal.ZonedDateTime out of range");
+                return -1;
+            }
+        } else {
+            bool has_offset = f.has_z || f.has_offset;
+            int64_t offset_ns = f.has_z ? 0 : f.offset_ns;
+            int offset_mode = f.has_z ? 1 : 3;
+            if (temporal_interpret_offset(ctx, &out->tz, days, wall,
+                                          (int32_t)f.ns, has_offset,
+                                          offset_ns, !f.offset_has_seconds,
+                                          offset_mode, 0,
+                                          &out->epoch_sec, &out->epoch_ns))
+                return -1;
+        }
+        {
+            int64_t local = out->epoch_sec +
+                            temporal_tz_offset_sec(&out->tz, out->epoch_sec);
+            out->days = temporal_floor_div(local, TEMPORAL_DAY_SEC);
+            out->wall_sec = local - out->days * TEMPORAL_DAY_SEC;
+            out->wall_ns = out->epoch_ns;
+        }
+        return 0;
+    }
+    if (MBJS_IsObject(v)) {
+        int64_t tf[6], y, m, dd, days, wall;
+        MBJSValue p;
+        bool has_tz = false, has_offset = false;
+        int64_t offset_ns = 0;
+
+        if (temporal_resolve_time_fields(ctx, v, TEMPORAL_OVERFLOW_CONSTRAIN,
+                                         NULL, tf) ||
+            temporal_resolve_date_fields(ctx, v, TEMPORAL_OVERFLOW_CONSTRAIN,
+                                         NULL, true, &y, &m, &dd))
+            return -1;
+        p = MBJS_GetPropertyStr(ctx, v, "calendar");
+        if (MBJS_IsException(p))
+            return -1;
+        if (!MBJS_IsUndefined(p)) {
+            int r = temporal_check_calendar(ctx, p);
+            MBJS_FreeValue(ctx, p);
+            if (r)
+                return -1;
+        } else {
+            MBJS_FreeValue(ctx, p);
+        }
+        p = MBJS_GetPropertyStr(ctx, v, "offset");
+        if (MBJS_IsException(p))
+            return -1;
+        if (!MBJS_IsUndefined(p)) {
+            const char *s;
+            MBJSValue sv;
+            if (!MBJS_IsString(p) && !MBJS_IsObject(p)) {
+                MBJS_FreeValue(ctx, p);
+                MBJS_ThrowTypeError(ctx, "offset must be a string");
+                return -1;
+            }
+            sv = MBJS_ToString(ctx, p);
+            MBJS_FreeValue(ctx, p);
+            if (MBJS_IsException(sv))
+                return -1;
+            s = MBJS_ToCString(ctx, sv);
+            MBJS_FreeValue(ctx, sv);
+            if (!s)
+                return -1;
+            if (temporal_parse_offset_ns(s, &offset_ns)) {
+                MBJS_FreeCString(ctx, s);
+                MBJS_ThrowRangeError(ctx, "invalid offset string");
+                return -1;
+            }
+            MBJS_FreeCString(ctx, s);
+            has_offset = true;
+        } else {
+            MBJS_FreeValue(ctx, p);
+        }
+        p = MBJS_GetPropertyStr(ctx, v, "timeZone");
+        if (MBJS_IsException(p))
+            return -1;
+        if (!MBJS_IsUndefined(p)) {
+            int r = temporal_tz_parse(ctx, p, &out->tz);
+            MBJS_FreeValue(ctx, p);
+            if (r)
+                return -1;
+            has_tz = true;
+        } else {
+            MBJS_FreeValue(ctx, p);
+        }
+        if (temporal_date_days_from_fields(ctx, y, m, dd, &days))
+            return -1;
+        out->days = days;
+        out->wall_sec = tf[0] * 3600 + tf[1] * 60 + tf[2];
+        out->wall_ns = (int32_t)(tf[3] * 1000000 + tf[4] * 1000 + tf[5]);
+        if (!has_tz)
+            return 0;
+        out->zoned = true;
+        wall = days * TEMPORAL_DAY_SEC + out->wall_sec;
+        if (temporal_interpret_offset(ctx, &out->tz, days, wall,
+                                      out->wall_ns, has_offset, offset_ns,
+                                      false, 3, 0,
+                                      &out->epoch_sec, &out->epoch_ns))
+            return -1;
+        return 0;
+    }
+    MBJS_ThrowTypeError(ctx, "invalid value for relativeTo");
+    return -1;
 }
 
 static MBJSValue temporal_zdt_from_bag_opts(MBJSContext *ctx, MBJSValueConst v,
@@ -94203,59 +95022,42 @@ static MBJSValue temporal_zdt_from_bag_opts(MBJSContext *ctx, MBJSValueConst v,
     offv = MBJS_GetPropertyStr(ctx, v, "offset");
     if (MBJS_IsException(offv))
         return offv;
-    if (!MBJS_IsUndefined(offv)) {
-        const char *s;
-        int off;
-        int64_t off_ns = 0;
-        if (!MBJS_IsString(offv) && !MBJS_IsObject(offv)) {
-            MBJS_FreeValue(ctx, offv);
-            return MBJS_ThrowTypeError(ctx, "offset must be a string");
-        }
-        s = MBJS_ToCString(ctx, offv);
-        if (!s) {
-            MBJS_FreeValue(ctx, offv);
-            return MBJS_EXCEPTION;
-        }
-        if (temporal_parse_offset_ns(s, &off_ns)) {
-            MBJS_FreeCString(ctx, s);
-            MBJS_FreeValue(ctx, offv);
-            return MBJS_ThrowRangeError(ctx, "invalid offset string");
-        }
-        off = (int)(off_ns / 1000000000LL);
-        MBJS_FreeCString(ctx, s);
-        if (opts->offset_mode == 1) {
-            int64_t total_ns = (int64_t)ns - (off_ns % 1000000000LL);
-            int64_t carry = temporal_floor_div(total_ns, TEMPORAL_NS_PER_SEC);
-            sec = wall - off + carry;
-            ns = (int32_t)(total_ns - carry * TEMPORAL_NS_PER_SEC);
-        } else if (opts->offset_mode == 2) {
-            if (temporal_zdt_resolve(ctx, &tz, wall, opts->disamb_mode, &sec)) {
+    {
+        bool has_offset = !MBJS_IsUndefined(offv);
+        int64_t offset_ns = 0;
+        int32_t out_ns = ns;
+        if (has_offset) {
+            const char *s;
+            MBJSValue sv;
+            if (!MBJS_IsString(offv) && !MBJS_IsObject(offv)) {
+                MBJS_FreeValue(ctx, offv);
+                return MBJS_ThrowTypeError(ctx, "offset must be a string");
+            }
+            sv = MBJS_ToString(ctx, offv);
+            if (MBJS_IsException(sv)) {
+                MBJS_FreeValue(ctx, offv);
+                return sv;
+            }
+            s = MBJS_ToCString(ctx, sv);
+            MBJS_FreeValue(ctx, sv);
+            if (!s) {
                 MBJS_FreeValue(ctx, offv);
                 return MBJS_EXCEPTION;
             }
-        } else if (off_ns % 1000000000LL != 0 ||
-                   !temporal_zdt_match_offset(&tz, wall, off, 0, &sec)) {
-            if (opts->offset_mode == 0) {
-                if (temporal_zdt_resolve(ctx, &tz, wall, opts->disamb_mode, &sec)) {
-                    MBJS_FreeValue(ctx, offv);
-                    return MBJS_EXCEPTION;
-                }
-            } else {
+            if (temporal_parse_offset_ns(s, &offset_ns)) {
+                MBJS_FreeCString(ctx, s);
                 MBJS_FreeValue(ctx, offv);
-                return MBJS_ThrowRangeError(ctx,
-                    "Offsets could not be determined without disambiguation");
+                return MBJS_ThrowRangeError(ctx, "invalid offset string");
             }
+            MBJS_FreeCString(ctx, s);
         }
-    } else {
-        if (temporal_zdt_resolve(ctx, &tz, wall, opts->disamb_mode, &sec)) {
-            MBJS_FreeValue(ctx, offv);
+        MBJS_FreeValue(ctx, offv);
+        if (temporal_interpret_offset(ctx, &tz, days, wall, ns, has_offset,
+                                      offset_ns, false, opts->offset_mode,
+                                      opts->disamb_mode, &sec, &out_ns))
             return MBJS_EXCEPTION;
-        }
+        return temporal_zdt_create(ctx, sec, out_ns, &tz);
     }
-    MBJS_FreeValue(ctx, offv);
-    if (!temporal_in_range(sec, ns))
-        return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
-    return temporal_zdt_create(ctx, sec, ns, &tz);
 }
 
 static MBJSValue temporal_zdt_from_value_opts(MBJSContext *ctx, MBJSValueConst v,
@@ -94317,18 +95119,29 @@ static MBJSValue temporal_zdt_from(MBJSContext *ctx, MBJSValueConst this_val,
                                    int argc, MBJSValueConst *argv)
 {
     TemporalZdtOptions opts;
+    MBJSValueConst item = argc > 0 ? argv[0] : MBJS_UNDEFINED;
     (void)this_val;
-    if (argc > 1 && !MBJS_IsUndefined(argv[1]) && !MBJS_IsObject(argv[1])) {
-        /* the item is processed before the options type is rejected */
-        MBJSValue probe = temporal_zdt_from_value(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED);
-        if (MBJS_IsException(probe))
-            return probe;
-        MBJS_FreeValue(ctx, probe);
-        return MBJS_ThrowTypeError(ctx, "options must be an object");
+    if (MBJS_IsString(item)) {
+        /* The string is parsed before the options are read; the offset is
+           interpreted only after both. */
+        const char *s = MBJS_ToCString(ctx, item);
+        TemporalZdtParsed p;
+        if (!s)
+            return MBJS_EXCEPTION;
+        if (temporal_zdt_parse_string_syntax(ctx, s, &p)) {
+            MBJS_FreeCString(ctx, s);
+            return MBJS_EXCEPTION;
+        }
+        MBJS_FreeCString(ctx, s);
+        if (temporal_zdt_parse_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED,
+                                       &opts))
+            return MBJS_EXCEPTION;
+        return temporal_zdt_interpret_parsed(ctx, &p, &opts);
     }
-    if (temporal_zdt_parse_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED, &opts))
+    if (temporal_zdt_parse_options(ctx, argc > 1 ? argv[1] : MBJS_UNDEFINED,
+                                   &opts))
         return MBJS_EXCEPTION;
-    return temporal_zdt_from_value_opts(ctx, argc > 0 ? argv[0] : MBJS_UNDEFINED, &opts);
+    return temporal_zdt_from_value_opts(ctx, item, &opts);
 }
 
 static MBJSValue temporal_zdt_compare(MBJSContext *ctx, MBJSValueConst this_val,
@@ -94872,107 +95685,100 @@ static MBJSValue temporal_zdt_diff_fields(MBJSContext *ctx,
         MBJS_FreeValue(ctx, rem);
         return MBJS_UNDEFINED;
     }
-    /* DifferenceZonedDateTime: day correction so the time remainder
-       has the same sign as the epoch difference, measuring the
-       remainder from an intermediate wall date-time at the start
-       wall time. This keeps DST day lengths exact (a 24h remainder
-       on a 25h day does not balance into a day). */
     {
-        int64_t adays, asod, tdays, tsod, epoch_diff_sec;
-        int64_t time_diff_sec, intermediate_days = 0, mid_sec = 0;
-        int32_t epoch_diff_ns;
-        int sign, correction, max_correction;
-        int64_t rsec;
+        /* DifferenceZonedDateTime: the date part is the calendar difference
+           to an intermediate date (the end date corrected by whole days so
+           the remaining time part has the sign of the whole difference),
+           and the time part is the exact epoch remainder. */
+        int64_t adays, asod, tdays, tsod;
+        int64_t dsec = t_sec - d->sec;
+        int64_t dns = (int64_t)t_ns - d->ns;
+        int sign, sign2, day_correction = 0, max_correction;
+        int64_t inter_days = 0, inter_sec = 0, rsec;
         int32_t rns;
+        MBJSValue pa, pb, popts, date_dur;
+        MBJSValueConst args[2];
+        TemporalDurationFields *df;
         double tmp[10];
 
-        epoch_diff_sec = t_sec - d->sec;
-        epoch_diff_ns = t_ns - d->ns;
-        if (epoch_diff_sec == 0 && epoch_diff_ns == 0)
+        if (dsec == 0 && dns == 0)
             return MBJS_UNDEFINED;
-        sign = (epoch_diff_sec > 0 ||
-                (epoch_diff_sec == 0 && epoch_diff_ns > 0)) ? 1 : -1;
+        sign = (dsec > 0 || (dsec == 0 && dns > 0)) ? 1 : -1;
+        sign2 = -sign;
         temporal_zdt_local(d, &adays, &asod);
         tsod = t_sec + temporal_tz_offset_sec(&d->tz, t_sec);
         tdays = temporal_floor_div(tsod, TEMPORAL_DAY_SEC);
         tsod -= tdays * TEMPORAL_DAY_SEC;
         if (adays == tdays) {
-            int64_t carry = temporal_floor_div(epoch_diff_ns,
-                                               TEMPORAL_NS_PER_SEC);
-            epoch_diff_sec += carry;
-            epoch_diff_ns = (int32_t)(epoch_diff_ns -
-                                      carry * TEMPORAL_NS_PER_SEC);
-            temporal_duration_balance_time(epoch_diff_sec, epoch_diff_ns,
-                                           TD_HOURS, fields);
+            int64_t carry = temporal_floor_div(dns, TEMPORAL_NS_PER_SEC);
+            rsec = dsec + carry;
+            rns = (int32_t)(dns - carry * TEMPORAL_NS_PER_SEC);
+            temporal_duration_balance_time(rsec, rns, TD_HOURS, tmp);
+            for (i = TD_HOURS; i <= TD_NS; i++)
+                fields[i] = tmp[i];
             return MBJS_UNDEFINED;
         }
-        time_diff_sec = tsod - asod;
+        /* DifferenceTime(start, end) has the sign of tsod - asod (with the
+           sub-second part of the end time included). */
         {
-            int64_t td_ns = (int64_t)(t_ns - d->ns);
-            int time_sign = time_diff_sec > 0 ||
-                            (time_diff_sec == 0 && td_ns > 0) ? 1 :
-                            time_diff_sec < 0 ||
-                            (time_diff_sec == 0 && td_ns < 0) ? -1 : 0;
-            correction = (time_sign == -sign) ? 1 : 0;
+            int64_t td = tsod - asod;
+            int tsign = td > 0 ? 1 : td < 0 ? -1 :
+                        (t_ns > d->ns ? 1 : t_ns < d->ns ? -1 : 0);
+            if (tsign == sign2)
+                day_correction++;
         }
-        max_correction = 2;
-        rsec = 0;
-        rns = 0;
-        for (; correction <= max_correction; correction++) {
-            int64_t wall, carry;
-            intermediate_days = tdays - (int64_t)correction * sign;
-            wall = intermediate_days * TEMPORAL_DAY_SEC + asod;
-            if (temporal_zdt_resolve(ctx, &d->tz, wall, 0, &mid_sec))
+        max_correction = sign2 == -1 ? 2 : 1;
+        for (; day_correction <= max_correction; day_correction++) {
+            int64_t wall;
+            inter_days = tdays + day_correction * sign2;
+            wall = inter_days * TEMPORAL_DAY_SEC + asod;
+            if (temporal_zdt_resolve(ctx, &d->tz, wall, 0, &inter_sec))
                 return MBJS_EXCEPTION;
-            rsec = t_sec - mid_sec;
-            rns = (int32_t)(t_ns - d->ns);
-            carry = temporal_floor_div(rns, TEMPORAL_NS_PER_SEC);
-            rsec += carry;
-            rns = (int32_t)(rns - carry * TEMPORAL_NS_PER_SEC);
-            if (rsec == 0 && rns == 0)
-                break;
-            if ((rsec > 0 || (rsec == 0 && rns > 0)) == (sign > 0))
-                break;
-        }
-        {
-            int64_t ay, am, ad, by, bm, bd;
-            int dir = intermediate_days < adays ? -1 : 1;
-            temporal_date_fields_from_days(adays, &ay, &am, &ad);
-            temporal_date_fields_from_days(intermediate_days, &by, &bm, &bd);
-            if (largest == TD_DAYS || largest == TD_WEEKS) {
-                fields[TD_DAYS] = (double)(intermediate_days - adays);
-                if (largest == TD_WEEKS) {
-                    fields[TD_WEEKS] = (double)((int64_t)fields[TD_DAYS] / 7);
-                    fields[TD_DAYS] = (double)((int64_t)fields[TD_DAYS] % 7);
-                }
-            } else {
-                int64_t total_months = (by - ay) * 12 + (bm - am);
-                int64_t iy = ay, im, iday, inter_days;
-                im = temporal_balance_year_month(&iy, am + total_months);
-                iday = ad;
-                if (iday > temporal_days_in_month((int)iy, (int)im))
-                    iday = temporal_days_in_month((int)iy, (int)im);
-                inter_days = intl_days_from_civil((int)iy, (int)im, (int)iday);
-                if ((dir > 0 && inter_days > intermediate_days) ||
-                    (dir < 0 && inter_days < intermediate_days)) {
-                    total_months -= dir;
-                    iy = ay;
-                    im = temporal_balance_year_month(&iy, am + total_months);
-                    iday = ad;
-                    if (iday > temporal_days_in_month((int)iy, (int)im))
-                        iday = temporal_days_in_month((int)iy, (int)im);
-                    inter_days = intl_days_from_civil((int)iy, (int)im,
-                                                      (int)iday);
-                }
-                fields[TD_DAYS] = (double)(intermediate_days - inter_days);
-                if (largest == TD_MONTHS) {
-                    fields[TD_MONTHS] = (double)total_months;
-                } else {
-                    fields[TD_YEARS] = (double)(total_months / 12);
-                    fields[TD_MONTHS] = (double)(total_months % 12);
-                }
+            if (!temporal_in_range(inter_sec, d->ns))
+                return MBJS_ThrowRangeError(ctx,
+                    "Temporal.ZonedDateTime out of range");
+            rsec = t_sec - inter_sec;
+            rns = (int32_t)((int64_t)t_ns - d->ns);
+            {
+                int64_t carry = temporal_floor_div(rns, TEMPORAL_NS_PER_SEC);
+                rsec += carry;
+                rns = (int32_t)(rns - carry * TEMPORAL_NS_PER_SEC);
             }
+            if ((rsec > 0 || (rsec == 0 && rns > 0) ? 1 :
+                 (rsec < 0 || (rsec == 0 && rns < 0) ? -1 : 0)) != sign2)
+                break;
         }
+        pa = temporal_plaindate_new(ctx, adays);
+        if (MBJS_IsException(pa))
+            return pa;
+        pb = temporal_plaindate_new(ctx, inter_days);
+        if (MBJS_IsException(pb)) {
+            MBJS_FreeValue(ctx, pa);
+            return pb;
+        }
+        popts = MBJS_NewObject(ctx);
+        if (MBJS_IsException(popts)) {
+            MBJS_FreeValue(ctx, pa);
+            MBJS_FreeValue(ctx, pb);
+            return popts;
+        }
+        MBJS_SetPropertyStr(ctx, popts, "largestUnit",
+                            MBJS_NewString(ctx,
+                                largest == TD_YEARS ? "year" :
+                                largest == TD_MONTHS ? "month" :
+                                largest == TD_WEEKS ? "week" : "day"));
+        args[0] = pb;
+        args[1] = popts;
+        date_dur = temporal_plaindate_until_since(ctx, pa, 2, args, 0);
+        MBJS_FreeValue(ctx, pa);
+        MBJS_FreeValue(ctx, pb);
+        MBJS_FreeValue(ctx, popts);
+        if (MBJS_IsException(date_dur))
+            return date_dur;
+        df = temporal_duration_opaque(ctx, date_dur);
+        for (i = 0; i < 10; i++)
+            fields[i] = df->v[i];
+        MBJS_FreeValue(ctx, date_dur);
         temporal_duration_balance_time(rsec, rns, TD_HOURS, tmp);
         for (i = TD_HOURS; i <= TD_NS; i++)
             fields[i] = tmp[i];
@@ -95037,6 +95843,7 @@ static MBJSValue temporal_zdt_until_since_impl(MBJSContext *ctx, MBJSValueConst 
     int64_t t_sec;
     int32_t t_ns;
     double fields[10];
+    int i;
 
     if (!d)
         return MBJS_EXCEPTION;
@@ -95083,150 +95890,185 @@ static MBJSValue temporal_zdt_until_since_impl(MBJSContext *ctx, MBJSValueConst 
             "time zones must be equal for date-unit difference: %s vs %s",
             d->tz.id, b->tz.id);
     }
-    if (since) {
-        /* since = negate(until) with the rounding mode negated;
-           diffing in reverse is not equivalent across DST. */
-        if (mode == TEMPORAL_ROUND_CEIL) mode = TEMPORAL_ROUND_FLOOR;
-        else if (mode == TEMPORAL_ROUND_FLOOR) mode = TEMPORAL_ROUND_CEIL;
-        else if (mode == TEMPORAL_ROUND_HALF_CEIL) mode = TEMPORAL_ROUND_HALF_FLOOR;
-        else if (mode == TEMPORAL_ROUND_HALF_FLOOR) mode = TEMPORAL_ROUND_HALF_CEIL;
-    }
+    /* since is the difference from the receiver to the other value, with
+       the rounding mode negated, and the result negated: rounding is
+       anchored at the receiver in both directions. */
+    if (since)
+        mode = temporal_negate_mode(mode);
     t_sec = b->sec;
     t_ns = b->ns;
-    if (smallest != -1) {
-        if (smallest >= TD_HOURS && largest <= TD_DAYS &&
-            (smallest_given || inc != 1)) {
-            /* NudgeToZonedTime: round the time remainder against the
-               actual length of the intermediate day. */
-            double bf[10], f0[10], tmp[10];
-            TemporalDurationFields part, one, remf;
-            MBJSValue mid, endv;
-            TemporalZonedDateTimeValue *md, *ed;
-            int64_t mid_sec, end_sec, day_span, rsec, rns;
-            int64_t beyond_sec, beyond_ns, nudged_sec;
-            int32_t nudged_ns;
-            int sign, k, did_beyond;
-            ret = temporal_zdt_diff_fields(ctx, d, t_sec, t_ns,
-                                           (int)largest, bf);
-            if (MBJS_IsException(ret)) {
-                MBJS_FreeValue(ctx, other);
-                return ret;
-            }
-            sign = 0;
-            for (k = 0; k < 10; k++)
-                if (bf[k] != 0) { sign = bf[k] > 0 ? 1 : -1; break; }
-            if (sign == 0) {
-                MBJS_FreeValue(ctx, other);
-                return temporal_duration_create(ctx, bf);
-            }
-            for (k = 0; k < 10; k++) {
-                part.v[k] = k <= TD_DAYS ? bf[k] : 0;
-                remf.v[k] = k >= TD_HOURS ? bf[k] : 0;
-                f0[k] = part.v[k];
-            }
-            mid = temporal_zdt_add_fields_ex(ctx, d, part.v, 1,
-                                             TEMPORAL_OVERFLOW_CONSTRAIN, 1);
-            if (MBJS_IsException(mid)) {
-                MBJS_FreeValue(ctx, other);
-                return mid;
-            }
-            md = MBJS_GetOpaque(mid, temporal_zoneddatetime_class_id);
-            mid_sec = md->sec;
-            for (k = 0; k < 10; k++)
-                one.v[k] = 0;
-            one.v[TD_DAYS] = sign;
-            endv = temporal_zdt_add_fields_ex(ctx, md, one.v, 1,
-                                              TEMPORAL_OVERFLOW_CONSTRAIN, 1);
-            MBJS_FreeValue(ctx, mid);
-            if (MBJS_IsException(endv)) {
-                MBJS_FreeValue(ctx, other);
-                return endv;
-            }
-            ed = MBJS_GetOpaque(endv, temporal_zoneddatetime_class_id);
-            end_sec = ed->sec;
-            MBJS_FreeValue(ctx, endv);
-            day_span = end_sec - mid_sec;
-            temporal_duration_time_parts(&remf, 1, &rsec, &rns);
-            temporal_round_parts(&rsec, &rns,
-                (int64_t)temporal_unit_ns(smallest) * inc, mode);
-            beyond_sec = rsec - day_span;
-            beyond_ns = rns;
-            {
-                int64_t carry = temporal_floor_div(beyond_ns,
-                                                   TEMPORAL_NS_PER_SEC);
-                beyond_sec += carry;
-                beyond_ns -= carry * TEMPORAL_NS_PER_SEC;
-            }
-            did_beyond = sign > 0
-                ? (beyond_sec > 0 || (beyond_sec == 0 && beyond_ns >= 0))
-                : (beyond_sec < 0 || (beyond_sec == 0 && beyond_ns <= 0));
-            if (did_beyond) {
-                temporal_round_parts(&beyond_sec, &beyond_ns,
-                    (int64_t)temporal_unit_ns(smallest) * inc, mode);
-                rsec = beyond_sec;
-                rns = beyond_ns;
-                f0[TD_DAYS] += sign;
-                nudged_sec = end_sec + rsec;
-            } else {
-                nudged_sec = mid_sec + rsec;
-            }
-            {
-                int64_t total_ns = (int64_t)d->ns + rns;
-                int64_t carry = temporal_floor_div(total_ns,
-                                                   TEMPORAL_NS_PER_SEC);
-                nudged_sec += carry;
-                nudged_ns = (int32_t)(total_ns - carry * TEMPORAL_NS_PER_SEC);
-            }
-            temporal_duration_balance_time(rsec, rns, TD_HOURS, tmp);
-            for (k = TD_HOURS; k <= TD_NS; k++)
-                f0[k] = tmp[k];
-            ret = temporal_zdt_bubble(ctx, d, f0, (int)largest, TD_DAYS,
-                                      sign, nudged_sec, nudged_ns);
-            MBJS_FreeValue(ctx, other);
-            if (MBJS_IsException(ret))
-                return ret;
-            return temporal_duration_create(ctx, f0);
-        }
-        if (smallest >= TD_HOURS) {
-            int64_t dsec = t_sec - d->sec;
-            int64_t dns = (int64_t)(t_ns - d->ns);
-            int64_t carry = temporal_floor_div(dns, TEMPORAL_NS_PER_SEC);
+    for (i = 0; i < 10; i++)
+        fields[i] = 0;
+    if (largest >= TD_HOURS) {
+        int64_t dsec = t_sec - d->sec;
+        int64_t dns = (int64_t)(t_ns - d->ns);
+        int64_t carry = temporal_floor_div(dns, TEMPORAL_NS_PER_SEC);
 
-            dsec += carry;
-            dns = (int32_t)(dns - carry * TEMPORAL_NS_PER_SEC);
+        dsec += carry;
+        dns = (int32_t)(dns - carry * TEMPORAL_NS_PER_SEC);
+        if (smallest_given || inc != 1)
             temporal_round_parts(&dsec, &dns,
-                (int64_t)temporal_unit_ns(smallest) * inc, mode);
-            t_sec = d->sec + dsec;
-            t_ns = (int32_t)(d->ns + dns);
-            carry = temporal_floor_div(t_ns, TEMPORAL_NS_PER_SEC);
-            t_sec += carry;
-            t_ns = (int32_t)(t_ns - carry * TEMPORAL_NS_PER_SEC);
-        } else {
-            double b[10], f0[10], q, qr;
+                (int64_t)temporal_unit_ns((int)smallest) * inc, mode);
+        ret = temporal_zdt_diff_fields(ctx, d, d->sec + dsec,
+                                       (int32_t)(d->ns + dns),
+                                       (int)largest, fields);
+        MBJS_FreeValue(ctx, other);
+        if (MBJS_IsException(ret))
+            return ret;
+    } else if (!smallest_given && inc == 1) {
+        ret = temporal_zdt_diff_fields(ctx, d, t_sec, t_ns,
+                                       (int)largest, fields);
+        MBJS_FreeValue(ctx, other);
+        if (MBJS_IsException(ret))
+            return ret;
+    } else if (smallest >= TD_HOURS) {
+        /* NudgeToZonedTime: round the time part separately from the date
+           part, against the length of the day it falls in. */
+        double bf[10], tmp[10];
+        TemporalDurationFields tf;
+        MBJSValue start;
+        TemporalZonedDateTimeValue *sd;
+        int64_t start_sec, end_sec, day_span, tsec, tns64, rounded_sec;
+        int64_t rounded_ns, beyond_sec, beyond_ns;
+        int32_t start_ns;
+        int sign, did_beyond = 0;
+
+        ret = temporal_zdt_diff_fields(ctx, d, t_sec, t_ns,
+                                       (int)largest, bf);
+        if (MBJS_IsException(ret)) {
+            MBJS_FreeValue(ctx, other);
+            return ret;
+        }
+        for (i = 0; i < 10; i++)
+            tf.v[i] = i <= TD_DAYS ? bf[i] : 0;
+        start = temporal_zdt_add_fields(ctx, d, tf.v, 1,
+                                        TEMPORAL_OVERFLOW_CONSTRAIN);
+        if (MBJS_IsException(start)) {
+            MBJS_FreeValue(ctx, other);
+            return start;
+        }
+        sd = MBJS_GetOpaque(start, temporal_zoneddatetime_class_id);
+        start_sec = sd->sec;
+        start_ns = sd->ns;
+        for (i = 0; i < 10; i++)
+            tf.v[i] = i > TD_DAYS ? bf[i] : 0;
+        temporal_duration_time_parts(&tf, 1, &tsec, &tns64);
+        sign = tsec > 0 || (tsec == 0 && tns64 > 0) ? 1 :
+               tsec < 0 || (tsec == 0 && tns64 < 0) ? -1 :
+               (bf[TD_DAYS] > 0 || bf[TD_WEEKS] > 0 ||
+                bf[TD_MONTHS] > 0 || bf[TD_YEARS] > 0) ? 1 :
+               (bf[TD_DAYS] < 0 || bf[TD_WEEKS] < 0 ||
+                bf[TD_MONTHS] < 0 || bf[TD_YEARS] < 0) ? -1 : 1;
+        {
+            double one[10] = { 0, 0, 0, (double)sign, 0, 0, 0, 0, 0, 0 };
+            MBJSValue end = temporal_zdt_add_fields(ctx, sd, one, 1,
+                                                    TEMPORAL_OVERFLOW_CONSTRAIN);
+            TemporalZonedDateTimeValue *ed;
+            if (MBJS_IsException(end)) {
+                MBJS_FreeValue(ctx, start);
+                MBJS_FreeValue(ctx, other);
+                return end;
+            }
+            ed = MBJS_GetOpaque(end, temporal_zoneddatetime_class_id);
+            end_sec = ed->sec;
+            MBJS_FreeValue(ctx, end);
+        }
+        day_span = end_sec - start_sec;
+        rounded_sec = tsec;
+        rounded_ns = tns64;
+        temporal_round_parts(&rounded_sec, &rounded_ns,
+                             (int64_t)temporal_unit_ns(smallest) * inc, mode);
+        beyond_sec = rounded_sec - day_span;
+        beyond_ns = rounded_ns;
+        temporal_normalize(&beyond_sec, &beyond_ns);
+        if ((beyond_sec > 0 || (beyond_sec == 0 && beyond_ns > 0) ? 1 :
+             beyond_sec < 0 || (beyond_sec == 0 && beyond_ns < 0) ? -1 : 0)
+            != -sign) {
+            did_beyond = 1;
+            rounded_sec = beyond_sec;
+            rounded_ns = beyond_ns;
+            temporal_round_parts(&rounded_sec, &rounded_ns,
+                                 (int64_t)temporal_unit_ns(smallest) * inc,
+                                 mode);
+        }
+        for (i = 0; i < 10; i++)
+            fields[i] = i <= TD_DAYS ? bf[i] : 0;
+        if (did_beyond)
+            fields[TD_DAYS] += sign;
+        temporal_duration_balance_time(rounded_sec, rounded_ns, TD_HOURS, tmp);
+        for (i = TD_HOURS; i <= TD_NS; i++)
+            fields[i] = tmp[i];
+        if (did_beyond && largest < TD_DAYS) {
+            /* BubbleRelativeDuration via a fresh difference to the nudged
+               instant, which is the day boundary plus the remainder. */
+            int64_t nudged_sec = end_sec + rounded_sec;
+            int64_t nudged_ns = (int64_t)start_ns + rounded_ns;
+            int64_t carry = temporal_floor_div(nudged_ns,
+                                               TEMPORAL_NS_PER_SEC);
+            double bf2[10];
+            nudged_sec += carry;
+            nudged_ns -= carry * TEMPORAL_NS_PER_SEC;
+            ret = temporal_zdt_diff_fields(ctx, d, nudged_sec,
+                                           (int32_t)nudged_ns,
+                                           (int)largest, bf2);
+            if (MBJS_IsException(ret)) {
+                MBJS_FreeValue(ctx, start);
+                MBJS_FreeValue(ctx, other);
+                return ret;
+            }
+            for (i = 0; i < 10; i++)
+                fields[i] = bf2[i];
+        }
+        MBJS_FreeValue(ctx, start);
+        MBJS_FreeValue(ctx, other);
+    } else {
+        /* NudgeToCalendarUnit: a window of `inc` smallest units around the
+           destination, anchored at the receiver. */
+        double bf[10];
+        int64_t r1, r2, dir;
+        int shift;
+        double qr = 0;
+        int expanded = 0;
+        int64_t end_sec = 0;
+        int32_t end_ns = 0;
+
+        ret = temporal_zdt_diff_fields(ctx, d, t_sec, t_ns,
+                                       (int)largest, bf);
+        if (MBJS_IsException(ret)) {
+            MBJS_FreeValue(ctx, other);
+            return ret;
+        }
+        dir = (t_sec > d->sec || (t_sec == d->sec && t_ns > d->ns)) ? 1 :
+              (t_sec < d->sec || (t_sec == d->sec && t_ns < d->ns)) ? -1 : 1;
+        r1 = (int64_t)(bf[smallest] / (double)inc) * inc;
+        for (shift = 0; shift < 3; shift++) {
+            TemporalDurationFields part, endf;
             MBJSValue mid, next;
             TemporalZonedDateTimeValue *md, *nd;
-            int64_t rsec, mid_sec, span_ns;
-            int32_t rns, mid_ns;
-            int dir, k;
-            TemporalDurationFields one, part;
+            int64_t mid_sec, rem_sec, span_sec;
+            int32_t mid_ns;
+            int64_t rem_ns, span_ns_total;
+            long double q_units;
 
-            if (!smallest_given && inc == 1) {
-                ret = temporal_zdt_diff_fields(ctx, d, t_sec, t_ns,
-                                               (int)largest, fields);
-                MBJS_FreeValue(ctx, other);
-                if (MBJS_IsException(ret))
-                    return ret;
-                return temporal_duration_create(ctx, fields);
+            r2 = r1 + inc * dir;
+            for (i = 0; i < 10; i++) {
+                part.v[i] = i < smallest ? bf[i] : 0;
+                endf.v[i] = part.v[i];
             }
-            ret = temporal_zdt_diff_fields(ctx, d, t_sec, t_ns, largest, b);
-            if (MBJS_IsException(ret)) {
-                MBJS_FreeValue(ctx, other);
-                return ret;
+            part.v[smallest] = (double)r1;
+            endf.v[smallest] = (double)r2;
+            if (smallest == TD_YEARS) {
+                part.v[TD_MONTHS] = part.v[TD_WEEKS] = part.v[TD_DAYS] = 0;
+                endf.v[TD_MONTHS] = endf.v[TD_WEEKS] = endf.v[TD_DAYS] = 0;
+            } else if (smallest == TD_MONTHS) {
+                part.v[TD_WEEKS] = part.v[TD_DAYS] = 0;
+                endf.v[TD_WEEKS] = endf.v[TD_DAYS] = 0;
+            } else if (smallest == TD_WEEKS) {
+                part.v[TD_DAYS] = 0;
+                endf.v[TD_DAYS] = 0;
             }
-            for (k = 0; k < 10; k++)
-                part.v[k] = k <= smallest ? b[k] : 0;
-            mid = temporal_zdt_add_fields_ex(ctx, d, part.v, 1,
-                                             TEMPORAL_OVERFLOW_CONSTRAIN, 1);
+            mid = temporal_zdt_add_fields(ctx, d, part.v, 1,
+                                          TEMPORAL_OVERFLOW_CONSTRAIN);
             if (MBJS_IsException(mid)) {
                 MBJS_FreeValue(ctx, other);
                 return mid;
@@ -95234,79 +96076,76 @@ static MBJSValue temporal_zdt_until_since_impl(MBJSContext *ctx, MBJSValueConst 
             md = MBJS_GetOpaque(mid, temporal_zoneddatetime_class_id);
             mid_sec = md->sec;
             mid_ns = md->ns;
-            rsec = t_sec - mid_sec;
-            rns = (int32_t)(t_ns - mid_ns);
-            {
-                int64_t carry = temporal_floor_div(rns, TEMPORAL_NS_PER_SEC);
-                rsec += carry;
-                rns = (int32_t)(rns - carry * TEMPORAL_NS_PER_SEC);
+            next = temporal_zdt_add_fields(ctx, d, endf.v, 1,
+                                           TEMPORAL_OVERFLOW_CONSTRAIN);
+            if (MBJS_IsException(next)) {
+                MBJS_FreeValue(ctx, mid);
+                MBJS_FreeValue(ctx, other);
+                return next;
             }
-            dir = rsec != 0 ? (rsec > 0 ? 1 : -1) :
-                  rns > 0 ? 1 : rns < 0 ? -1 : 0;
-            q = 0;
-            if (dir != 0) {
-                for (k = 0; k < 10; k++)
-                    one.v[k] = part.v[k];
-                one.v[smallest] += dir;
-                next = temporal_zdt_add_fields_ex(ctx, d, one.v, 1,
-                                                  TEMPORAL_OVERFLOW_CONSTRAIN, 1);
-                if (MBJS_IsException(next)) {
-                    MBJS_FreeValue(ctx, mid);
-                    MBJS_FreeValue(ctx, other);
-                    return next;
-                }
-                nd = MBJS_GetOpaque(next, temporal_zoneddatetime_class_id);
-                span_ns = nd->sec - mid_sec;
-                MBJS_FreeValue(ctx, next);
-                if (span_ns < 0)
-                    span_ns = -span_ns;
-                q = ((double)rsec * 1e9 + (double)rns) /
-                    ((double)span_ns * 1e9);
-            }
+            nd = MBJS_GetOpaque(next, temporal_zoneddatetime_class_id);
+            end_sec = nd->sec;
+            end_ns = nd->ns;
+            MBJS_FreeValue(ctx, next);
             MBJS_FreeValue(ctx, mid);
-            qr = temporal_round_number((double)b[smallest] + q,
+            rem_sec = t_sec - mid_sec;
+            rem_ns = (int64_t)t_ns - mid_ns;
+            span_sec = end_sec - mid_sec;
+            span_ns_total = (int64_t)end_ns - mid_ns;
+            /* Destination outside the window: shift it by one increment. */
+            if ((rem_sec < 0 || (rem_sec == 0 && rem_ns < 0)) == (dir > 0) &&
+                !(rem_sec == 0 && rem_ns == 0) && shift < 2 &&
+                ((dir > 0 && (rem_sec < 0 || (rem_sec == 0 && rem_ns < 0))) ||
+                 (dir < 0 && (rem_sec > 0 || (rem_sec == 0 && rem_ns > 0))))) {
+                r1 -= inc * dir;
+                continue;
+            }
+            if (((rem_sec > span_sec ||
+                  (rem_sec == span_sec && rem_ns > span_ns_total)) && dir > 0) ||
+                ((rem_sec < span_sec ||
+                  (rem_sec == span_sec && rem_ns < span_ns_total)) && dir < 0)) {
+                if (shift < 2) {
+                    r1 += inc * dir;
+                    continue;
+                }
+            }
+            q_units = ((long double)rem_sec * 1e9L + (long double)rem_ns) *
+                      (long double)inc /
+                      ((long double)span_sec * 1e9L +
+                       (long double)span_ns_total);
+            qr = temporal_round_number((double)r1 + dir * (double)q_units,
                                        (double)inc, mode);
-            for (k = 0; k < 10; k++)
-                f0[k] = k < smallest ? b[k] : 0;
-            f0[smallest] = qr;
-            if (smallest == TD_MONTHS && largest == TD_YEARS) {
-                int64_t total = (int64_t)f0[TD_YEARS] * 12 +
-                                (int64_t)f0[TD_MONTHS];
-                f0[TD_YEARS] = (double)(total / 12);
-                f0[TD_MONTHS] = (double)(total % 12);
+            expanded = (int64_t)qr == r2;
+            for (i = 0; i < 10; i++)
+                fields[i] = i < smallest ? bf[i] : 0;
+            fields[smallest] = qr;
+            if (smallest == TD_YEARS) {
+                fields[TD_MONTHS] = fields[TD_WEEKS] = fields[TD_DAYS] = 0;
+            } else if (smallest == TD_MONTHS) {
+                fields[TD_WEEKS] = fields[TD_DAYS] = 0;
+            } else if (smallest == TD_WEEKS) {
+                fields[TD_DAYS] = 0;
             }
-            {
-                int sign = 0, kk;
-                MBJSValue nudged;
-                TemporalZonedDateTimeValue *nd2;
-                for (kk = 0; kk < 10; kk++)
-                    if (f0[kk] != 0) { sign = f0[kk] > 0 ? 1 : -1; break; }
-                if (sign == 0 && dir != 0)
-                    sign = dir;
-                nudged = temporal_zdt_add_fields_ex(ctx, d, f0, 1,
-                                                    TEMPORAL_OVERFLOW_CONSTRAIN, 1);
-                if (MBJS_IsException(nudged)) {
-                    MBJS_FreeValue(ctx, other);
-                    return nudged;
-                }
-                nd2 = MBJS_GetOpaque(nudged, temporal_zoneddatetime_class_id);
-                ret = temporal_zdt_bubble(ctx, d, f0, (int)largest,
-                                          smallest, sign,
-                                          nd2->sec, nd2->ns);
-                MBJS_FreeValue(ctx, nudged);
-                if (MBJS_IsException(ret)) {
-                    MBJS_FreeValue(ctx, other);
-                    return ret;
-                }
-            }
-            MBJS_FreeValue(ctx, other);
-            return temporal_duration_create(ctx, f0);
+            break;
         }
+        if (expanded && largest < smallest && smallest != TD_WEEKS) {
+            double bf2[10];
+            ret = temporal_zdt_diff_fields(ctx, d, end_sec, end_ns,
+                                           (int)largest, bf2);
+            if (MBJS_IsException(ret)) {
+                MBJS_FreeValue(ctx, other);
+                return ret;
+            }
+            for (i = 0; i < 10; i++)
+                fields[i] = bf2[i];
+        }
+        MBJS_FreeValue(ctx, other);
     }
-    ret = temporal_zdt_diff_fields(ctx, d, t_sec, t_ns, (int)largest, fields);
-    MBJS_FreeValue(ctx, other);
-    if (MBJS_IsException(ret))
-        return ret;
+    if (since) {
+        for (i = 0; i < 10; i++)
+            if (fields[i] != 0)
+                fields[i] = -fields[i];
+    }
     return temporal_duration_create(ctx, fields);
 fail:
     MBJS_FreeValue(ctx, other);
@@ -95317,17 +96156,9 @@ fail:
 static MBJSValue temporal_zdt_until_since(MBJSContext *ctx, MBJSValueConst this_val,
                                           int argc, MBJSValueConst *argv, int since)
 {
-    MBJSValue ret = temporal_zdt_until_since_impl(ctx, this_val, argc, argv, since);
-    TemporalDurationFields *df;
-    double fields[10];
-    int i;
-    if (!since || MBJS_IsException(ret))
-        return ret;
-    df = temporal_duration_opaque(ctx, ret);
-    for (i = 0; i < 10; i++)
-        fields[i] = df->v[i] == 0 ? 0 : -df->v[i];
-    MBJS_FreeValue(ctx, ret);
-    return temporal_duration_create(ctx, fields);
+    /* The impl already negates the rounding mode and the result
+       for since, anchored at the receiver. */
+    return temporal_zdt_until_since_impl(ctx, this_val, argc, argv, since);
 }
 
 static MBJSValue temporal_zdt_until(MBJSContext *ctx, MBJSValueConst this_val,
@@ -95347,7 +96178,7 @@ static MBJSValue temporal_zdt_round(MBJSContext *ctx, MBJSValueConst this_val,
 {
     TemporalZonedDateTimeValue *d = temporal_zdt_opaque(ctx, this_val);
     MBJSValue options;
-    int64_t inc = 1, sec, ns64, wall, mid;
+    int64_t inc = 1, wall, mid, ns64;
     int32_t ns;
     int smallest = -1, mode = 0;
     static const int64_t unit_ns[] = { 0, 0, 0, 0,
@@ -95360,9 +96191,9 @@ static MBJSValue temporal_zdt_round(MBJSContext *ctx, MBJSValueConst this_val,
                                          "smallestUnit");
     if (MBJS_IsException(options))
         return options;
-    if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &smallest) ||
-        temporal_get_increment_option(ctx, options, &inc) ||
-        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_HALF_EXPAND, &mode)) {
+    if (temporal_get_increment_option(ctx, options, &inc) ||
+        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_HALF_EXPAND, &mode) ||
+        temporal_get_unit_option(ctx, options, "smallestUnit", false, &smallest)) {
         MBJS_FreeValue(ctx, options);
         return MBJS_EXCEPTION;
     }
@@ -95375,76 +96206,80 @@ static MBJSValue temporal_zdt_round(MBJSContext *ctx, MBJSValueConst this_val,
         MBJS_ThrowRangeError(ctx, "smallestUnit must be day or smaller for ZonedDateTime.round");
         return MBJS_EXCEPTION;
     }
+    if (smallest == TD_DAYS && inc != 1)
+        return MBJS_ThrowRangeError(ctx, "roundingIncrement must be 1 for day");
     if (temporal_validate_increment(ctx, smallest, inc))
         return MBJS_EXCEPTION;
+    if (smallest == TD_NS && inc == 1)
+        return temporal_zdt_create(ctx, d->sec, d->ns, &d->tz);
     if (smallest == TD_DAYS) {
-        /* Day length is the total duration of all instant segments
-           whose local date is this date (a date can start twice,
-           e.g. Antarctica/Casey 2010-03-04); progress is the total
-           segment duration before this instant. Truncation returns
-           the first start of the date, expansion the first start of
-           the next date. */
-        int64_t ddays, dsod, start, next_start, cur, limit;
-        int64_t total_sec = 0, progress_sec = 0;
-        int guard;
-        double ratio, qr;
+        /* Round within the actual length of this day, between the
+           start of this date and the start of the next (startOfDay
+           semantics: a date can start twice, e.g. Antarctica/Casey
+           2010-03-04, and the instant may lie past the next date's
+           first start, in which case it clamps to that boundary).
+           Both boundaries must be in the representable range. */
+        int64_t ddays, dsod, start_sec, end_sec, day_len, progress, rsec, rns;
+        int64_t this_sec = d->sec;
+        int32_t this_ns = d->ns;
+
         temporal_zdt_local(d, &ddays, &dsod);
         (void)dsod;
-        start = temporal_tz_day_start(&d->tz, ddays);
-        next_start = temporal_tz_day_start(&d->tz, ddays + 1);
-        cur = start;
-        limit = start + 4 * TEMPORAL_DAY_SEC;
-        for (guard = 0; guard < 64 && cur < limit; guard++) {
-            int64_t tt = temporal_tz_find_transition(&d->tz, cur, 1);
-            int64_t seg_end = (tt == INT64_MIN || tt > limit) ? limit : tt;
-            int64_t cand[2];
-            int ncand = temporal_tz_possible_instants(
-                &d->tz,
-                (temporal_tz_local_days(&d->tz, cur) + 1) * TEMPORAL_DAY_SEC,
-                cand);
-            int ci;
-            for (ci = 0; ci < ncand; ci++)
-                if (cand[ci] > cur && cand[ci] < seg_end)
-                    seg_end = cand[ci];
-            if (temporal_tz_local_days(&d->tz, cur) == ddays) {
-                total_sec += seg_end - cur;
-                if (d->sec > cur)
-                    progress_sec += (d->sec < seg_end ? d->sec : seg_end) - cur;
-            }
-            if (seg_end >= limit)
-                break;
-            cur = seg_end;
-            if (cur > next_start + TEMPORAL_DAY_SEC &&
-                temporal_tz_local_days(&d->tz, cur) > ddays)
-                break;
+        start_sec = temporal_tz_day_start(&d->tz, ddays);
+        if (!temporal_in_range(start_sec, 0))
+            return MBJS_ThrowRangeError(ctx,
+                "start of day is outside the representable range");
+        end_sec = temporal_tz_day_start(&d->tz, ddays + 1);
+        if (!temporal_in_range(end_sec, 0))
+            return MBJS_ThrowRangeError(ctx,
+                "start of next day is outside the representable range");
+        if (this_sec > end_sec || (this_sec == end_sec && this_ns >= 0)) {
+            this_sec = end_sec - 1;
+            this_ns = 999999999;
         }
-        if (total_sec <= 0) {
-            total_sec = next_start - start;
-            progress_sec = d->sec - start;
+        if (this_sec < start_sec) {
+            this_sec = start_sec;
+            this_ns = 0;
         }
-        ratio = ((double)progress_sec * 1e9 + (double)d->ns) /
-                ((double)total_sec * 1e9);
-        qr = temporal_round_number(ratio, 1.0, mode);
-        mid = qr >= 1.0 ? next_start : start;
-        if (!temporal_in_range(mid, 0))
+        day_len = end_sec - start_sec;
+        progress = this_sec - start_sec;
+        rsec = progress;
+        rns = this_ns;
+        temporal_round_parts_positive(&rsec, &rns,
+                                      day_len * TEMPORAL_NS_PER_SEC, mode);
+        mid = start_sec + rsec;
+        ns = (int32_t)rns;
+        if (!temporal_in_range(mid, ns))
             return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
-        return temporal_zdt_create(ctx, mid, 0, &d->tz);
+        return temporal_zdt_create(ctx, mid, ns, &d->tz);
     }
-    inc = inc * unit_ns[smallest];
-    sec = d->sec;
-    ns64 = d->ns;
-    temporal_round_parts_positive(&sec, &ns64, inc, mode);
-    ns = (int32_t)ns64;
-    wall = sec + temporal_tz_offset_sec(&d->tz, sec);
-    if (temporal_floor_div(wall, TEMPORAL_DAY_SEC) > TEMPORAL_MAX_DAYS ||
-        temporal_floor_div(wall, TEMPORAL_DAY_SEC) < TEMPORAL_MIN_DAYS)
-        return MBJS_ThrowRangeError(ctx,
-            "rounded date-time is outside the valid limits");
-    if (temporal_zdt_resolve(ctx, &d->tz, wall, 0, &mid))
-        return MBJS_EXCEPTION;
-    if (!temporal_in_range(mid, ns))
-        return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
-    return temporal_zdt_create(ctx, mid, ns, &d->tz);
+    /* Round the wall-clock time, then interpret it in the zone preferring
+       the original offset. */
+    {
+        int64_t ddays, dsod, rounded_wall;
+        int offset = temporal_tz_offset_sec(&d->tz, d->sec);
+
+        temporal_zdt_local(d, &ddays, &dsod);
+        wall = ddays * TEMPORAL_DAY_SEC + dsod;
+        rounded_wall = wall;
+        ns64 = d->ns;
+        temporal_round_parts_positive(&rounded_wall, &ns64,
+                                      inc * unit_ns[smallest], mode);
+        ns = (int32_t)ns64;
+        /* RejectDateTimeRange on the rounded ISO date-time. */
+        if (rounded_wall > (TEMPORAL_MAX_DAYS + 1) * TEMPORAL_DAY_SEC - 1 ||
+            rounded_wall < (TEMPORAL_MIN_DAYS) * TEMPORAL_DAY_SEC ||
+            (rounded_wall == TEMPORAL_MIN_DAYS * TEMPORAL_DAY_SEC && ns == 0))
+            return MBJS_ThrowRangeError(ctx,
+                "rounded date-time is outside the valid limits");
+        if (!temporal_zdt_match_offset(&d->tz, rounded_wall, offset, 0, &mid)) {
+            if (temporal_zdt_resolve(ctx, &d->tz, rounded_wall, 0, &mid))
+                return MBJS_EXCEPTION;
+        }
+        if (!temporal_in_range(mid, ns))
+            return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
+        return temporal_zdt_create(ctx, mid, ns, &d->tz);
+    }
 }
 
 static MBJSValue temporal_zdt_start_of_day(MBJSContext *ctx, MBJSValueConst this_val,
