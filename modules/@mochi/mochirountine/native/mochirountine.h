@@ -20,7 +20,7 @@ enum { MR_STACK_TINY = 16 * 1024, MR_STACK_SMALL = 32 * 1024,
 
 /* ---- fiber inti (manual resume/yield, tanpa scheduler) ---- */
 mr_fiber *mr_fiber_create(mr_fn fn, void *arg, size_t stack_size);
-void      mr_fiber_destroy(mr_fiber *f);            /* hanya bila done/belum jalan */
+void      mr_fiber_destroy(mr_fiber *f);            /* done/belum jalan; selain itu no-op (guard) */
 /* resume: kirim send, terima *recv nilai yield/return. MR_OK=yield, MR_DONE=selesai */
 int       mr_resume(mr_fiber *f, void *send, void **recv);
 /* dari dalam fiber: serahkan nilai, terima nilai resume berikutnya */
@@ -65,6 +65,7 @@ typedef struct mr_fast {
     void *arg;
     int done;
     void *stk;         /* internal: stack dinamis */
+    int started;       /* internal: entry sudah jalan (guard destroy) */
 } mr_fast;
 mr_fast *mr_fast_create(void (*entry)(void *arg), void *arg, size_t stack_size);
 void     mr_fast_destroy(mr_fast *c);   /* hanya bila done/belum jalan */
@@ -98,7 +99,7 @@ mr_fiber *mr_go(mr_sched *s, mr_fn fn, void *arg, size_t stack_size);
 int       mr_sched_run(mr_sched *s);                /* blokir sampai semua fiber selesai */
 void      mr_sleep_ms(int ms);                      /* di dalam fiber scheduler */
 int       mr_join(mr_fiber *f, void **result);      /* di dalam fiber / main sesudah run */
-int       mr_cancel(mr_fiber *f);                   /* kooperatif: yield/sleep/chan -> MR_CANCELLED */
+int       mr_cancel(mr_fiber *f);                   /* kooperatif + membangunkan blocked (sleep/chan/join) -> MR_CANCELLED */
 int       mr_cancelled(void);
 uint64_t  mr_switch_count(mr_sched *s);
 int       mr_worker_id(void);                 /* worker saat ini, -1 di luar scheduler */

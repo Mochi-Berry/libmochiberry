@@ -770,8 +770,10 @@ static MBJSValue js_pool_stats(MBJSContext *ctx, MBJSValueConst thisv,
     size_t pooled = 0, bytes = 0;
     mr_pool_stats(&pooled, &bytes);
     MBJSValue o = H.NewObject(ctx);
-    H.SetPropertyStr(ctx, o, "pooled", MBJS_NewInt32(ctx, (int32_t)pooled));
-    H.SetPropertyStr(ctx, o, "bytes", MBJS_NewInt32(ctx, (int32_t)bytes));
+    /* float64: bytes reservasi pool gampang lewat int32 (2000 stack x
+     * 1MiB reservasi = 2GiB) dan dulu terbaca 0/negatif di JS */
+    H.SetPropertyStr(ctx, o, "pooled", __JS_NewFloat64((double)pooled));
+    H.SetPropertyStr(ctx, o, "bytes", __JS_NewFloat64((double)bytes));
     return o;
 }
 

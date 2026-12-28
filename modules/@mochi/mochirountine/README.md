@@ -66,8 +66,14 @@ fiber), integrasi GC belum.
   (rsp-56..rsp-8), sekarang di bawah red zone (rsp-184..rsp-128).
 - Scheduler M:N work-stealing: deque per worker, steal dari tail,
   wake disebar round-robin (multicontext + migrasi), timer untuk sleep.
-- Channel/mailbox capacity 0 = rendezvous, >0 = buffered; close, try_*.
-- Cancellation kooperatif, join + result/error propagation lewat nilai.
+- Channel/mailbox capacity 0 = rendezvous, >0 = buffered; close
+  membangunkan receiver DAN sender blocked (`MR_DONE`), try_*.
+- Cancellation kooperatif yang membangunkan fiber blocked sekarang juga
+  (sleep/channel/join -> `MR_CANCELLED`, klaim wake anti-enqueue-ganda),
+  join + result/error propagation lewat nilai. Guard: destroy fiber
+  berjalan/ter-suspend, resume fiber berjalan/diri, dan self-join
+  ditolak/no-op, bukan crash/hang. Resume bersarang (fiber resume
+  fiber manual lain) didukung.
 - ABI versioned: `mr_abi_version()` / `MR_ABI_VERSION` (semi-permanen).
 
 ## Integrasi compiler Mochi (semi-permanen)
@@ -108,8 +114,15 @@ JS mbjs (`index.js`, ESM): closure JS jalan **di stack fiber native**
 (binding `native/mochirountine_mbjs.c` -> `mochirountine.so`, build
 `./build_js.sh`, butuh `mbjs.h` engine via `MBJS_INCLUDE`):
 `fiber/resume/yieldValue/go/run/chan/sleep`, `isNativeStackful: true`.
-Tes: `~/workspace/mbjs tests/test_mbjs.js`; bench:
-`~/workspace/mbjs bench/bench_js.js`. Batas: scheduler JS workers=1
-(satu MBJSContext), stack JS minimum 32KiB, JIT dimatikan binding
-(kode JIT segfault di stack fiber), specifier `@mochi:mochirountine`
-belum didukung loader mbjs (pakai `@mochi/mochirountine`).
+Tes: `~/workspace/mbjs tests/test_mbjs.js`. Batas: scheduler JS
+workers=1 (satu MBJSContext), stack JS minimum 32KiB. Alias
+`@mochi:mochirountine` = singleton yang sama dengan
+`@mochi/mochirountine` di resolver engine tree rehearsal
+(`mbjs-libc.c` normalizer + cache path hasil resolve), tapi binary
+`~/workspace/mbjs` lama (27 Des) belum memuat resolver itu sehingga
+bare specifier gagal di binary tersebut — terbukti gagal, belum
+terbukti singleton di binary; pakai import relatif/`@mochi/...` dari
+tree engine baru. Overhead struct per fiber 232 B (termasuk mutex
+klaim wake). Tes ekstrem regresi audit: `tests/test_extreme.c`
+(cancel/close/self-join/destroy/resume guard/stress, jalankan
+dengan timeout, ulangi berkali-kali untuk race).

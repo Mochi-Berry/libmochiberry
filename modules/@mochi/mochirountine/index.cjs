@@ -26,8 +26,9 @@ function pump() {
       const r = task.gen.next(task.send);
       if (r.done) task.resolve(r.value);
       else if (r.value && r.value.__mr_sleep) {
-        setTimeout(() => { task.send = undefined; queue.push(task); pump(); }, r.value.ms);
+        task.timer = setTimeout(() => { task.timer = null; task.send = undefined; queue.push(task); pump(); }, r.value.ms);
       } else if (r.value && r.value.__mr_chan_recv) {
+        task.waitChan = r.value.chan;
         r.value.chan._recv(task);
       } else { task.send = r.value; queue.push(task); running = false; setImmediate(pump); return; } /* yield: giliran task lain */
     } catch (e) { task.reject(e); }
@@ -40,25 +41,52 @@ function spawn(fn, ...args) {
   const gen = fn(...args);
   if (!gen || typeof gen.next !== 'function')
     throw new TypeError('spawn butuh generator function di JS fallback; native stackful via C/cmochicode');
-  return new Promise((resolve, reject) => {
-    const task = { gen, resolve, reject, send: undefined, cancelled: false };
-    task.cancel = () => { task.cancelled = true; };
+  let task;
+  const promise = new Promise((resolve, reject) => {
+    task = { gen, resolve, reject, send: undefined, cancelled: false, timer: null, waitChan: null };
     queue.push(task); setImmediate(pump);
   });
+  /* cancel membangunkan task yang tidur/menunggu channel SEKARANG
+   * (dulu flag saja dan cancel-nya bahkan tidak terekspos ke pemanggil) */
+  promise.cancel = () => {
+    if (task.cancelled) return;
+    task.cancelled = true;
+    if (task.timer) { clearTimeout(task.timer); task.timer = null; }
+    if (task.waitChan) {
+      const w = task.waitChan.waiters, i = w.indexOf(task);
+      if (i >= 0) w.splice(i, 1);
+      task.waitChan = null;
+    }
+    const qi = queue.indexOf(task);
+    if (qi >= 0) queue.splice(qi, 1);
+    try { task.gen.return(); } catch { /* abaikan */ }
+    task.reject(new Error('cancelled'));
+  };
+  return promise;
 }
 const yield_ = (v) => v;               /* yield mr.yield(v) di dalam generator */
 const sleep = (ms) => ({ __mr_sleep: true, ms });
 class Channel {
-  constructor(capacity = 0) { this.capacity = capacity; this.buf = []; this.waiters = []; this.sendWaiters = []; }
+  /* Fallback Node: send() sinkron tidak bisa blokir, jadi capacity
+   * bersifat advisory dan buffer tidak terbatas. Channel blokir
+   * beneran (rendezvous/buffered + close) ada di native/mbjs. */
+  constructor(capacity = 0) { this.capacity = capacity; this.buf = []; this.waiters = []; this.closed = false; }
   send(v) {
-    if (this.waiters.length) { const t = this.waiters.shift(); t.send = v; queue.push(t); pump(); return; }
+    if (this.closed) throw new Error('channel closed');
+    if (this.waiters.length) { const t = this.waiters.shift(); t.waitChan = null; t.send = v; queue.push(t); pump(); return; }
     this.buf.push(v);
   }
   *_recvGen() { return yield { __mr_chan_recv: true, chan: this }; }
   recv() { return this._recvGen(); }   /* yield* chan.recv() */
   _recv(task) {
-    if (this.buf.length) { task.send = this.buf.shift(); queue.push(task); }
+    if (this.buf.length) { task.waitChan = null; task.send = this.buf.shift(); queue.push(task); }
+    else if (this.closed) { task.waitChan = null; task.reject(new Error('channel closed')); }
     else this.waiters.push(task);
+  }
+  close() {
+    this.closed = true;
+    const w = this.waiters; this.waiters = [];
+    for (const t of w) { t.waitChan = null; t.reject(new Error('channel closed')); }
   }
 }
 const channel = (capacity) => new Channel(capacity);

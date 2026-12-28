@@ -142,7 +142,12 @@ struct mr_fiber {
     /* hot: satu cache line pertama, disentuh tiap switch */
     void *sp;
     void *yield_val, *send_val;
-    int state, started;
+    volatile int state; int started;
+    int running;               /* sedang dieksekusi thread mana pun */
+    int registered;            /* sudah masuk waitlist (timer/chan/join) */
+    int cancel_wake_pending;   /* cancel datang saat deferred belum terdaftar */
+    int block_kind; void *block_ptr;
+    pthread_mutex_t mu;        /* klaim wake: tepat satu pihak yang enqueue */
     mr_sched *sched;
     struct mr_stack *stk;
     size_t committed_cache, shrink_at; /* cermin stk->committed untuk cek shrink 1 cache line */
@@ -151,7 +156,7 @@ struct mr_fiber {
 #ifdef MR_UCONTEXT
     ucontext_t uc;
 #endif
-    int cancelled;
+    volatile int cancelled;
     mr_fiber *qnext;          /* antrian ready/wait/timer */
     mr_fiber *join_waiters;
     long wake_ms;
@@ -162,7 +167,7 @@ struct mr_fiber {
 struct mr_chan {
     size_t cap, head, count;
     void **buf;
-    int closed, ack_pending;
+    volatile int closed; int ack_pending;
     mr_fiber *send_wait, *recv_wait;
     pthread_mutex_t mu;
 };
@@ -203,9 +208,10 @@ static size_t class_of(size_t n) {
 }
 /* registry reservasi untuk SIGSEGV handler (baca tanpa lock di handler;
  * entri stabil, tambah/hapus di bawah mutex, count diterbitkan terakhir) */
-static struct mr_stack **reg_items;
+#define MR_REG_CAP 262144
+static struct mr_stack *reg_items[MR_REG_CAP]; /* tetap: handler baca tanpa lock,
+ * realloc lama bisa memindah array saat handler jalan (use-after-free) */
 static volatile size_t reg_count;
-static size_t reg_cap;
 static struct sigaction prev_segv;
 static void mr_segv_handler(int sig, siginfo_t *info, void *uctx) {
     char *addr = (char *)info->si_addr;
@@ -251,22 +257,22 @@ static void install_segv(void) {
 static MR_TLS __thread int tls_altstack_done;
 static void ensure_altstack(void) {
     if (tls_altstack_done) return;
-    tls_altstack_done = 1;
-    stack_t cur; if (sigaltstack(NULL, &cur) == 0 && !(cur.ss_flags & SS_DISABLE)) return;
-    void *mem = malloc(65536); if (!mem) return;
+    stack_t cur;
+    if (sigaltstack(NULL, &cur) == 0 && !(cur.ss_flags & SS_DISABLE) &&
+        cur.ss_size >= 32768) { tls_altstack_done = 1; return; }
+    void *mem = malloc(65536); if (!mem) return; /* coba lagi panggilan berikut */
     stack_t ss; ss.ss_sp = mem; ss.ss_size = 65536; ss.ss_flags = 0;
-    sigaltstack(&ss, NULL);   /* bocor per thread, disengaja: umur thread */
+    if (sigaltstack(&ss, NULL) == 0) tls_altstack_done = 1;
+    else free(mem);           /* bocor per thread bila sukses: umur thread */
 }
-static void reg_add(struct mr_stack *st) {
+static int reg_add(struct mr_stack *st) {
     pthread_mutex_lock(&pool_mu);
-    if (reg_count == reg_cap) {
-        reg_cap = reg_cap ? reg_cap * 2 : 256;
-        reg_items = realloc(reg_items, reg_cap * sizeof *reg_items);
-    }
+    if (reg_count >= MR_REG_CAP) { pthread_mutex_unlock(&pool_mu); return -1; }
     reg_items[reg_count] = st;
-    __sync_synchronize();
+    __sync_synchronize();              /* entri terlihat sebelum count naik */
     reg_count++;
     pthread_mutex_unlock(&pool_mu);
+    return 0;
 }
 static void stack_shrink_to(struct mr_stack *st, size_t target) {
     if (st->committed <= target) return;
@@ -298,10 +304,11 @@ static struct mr_stack *stack_acquire(size_t n) {
     if (!st) { munmap(base, map_size); return NULL; }
     st->map_base = base; st->map_size = map_size;
     st->committed = st->init_commit = pool_init[c];
-    reg_add(st);
+    if (reg_add(st) != 0) { free(st); munmap(base, map_size); return NULL; }
     return st;
 }
 static void stack_release(struct mr_stack *st) {
+    st->owner = NULL;
     size_t c = class_of(st->init_commit);
     stack_shrink_to(st, st->init_commit);            /* idle ringan sebelum pool */
     pthread_mutex_lock(&pool_mu);
@@ -333,8 +340,9 @@ mr_fiber *mr_fiber_create(mr_fn fn, void *arg, size_t stack_size) {
     mr_fiber *f = calloc(1, sizeof *f);
     if (!f) return NULL;
     f->fn = fn; f->arg = arg; f->state = FS_NEW;
+    pthread_mutex_init(&f->mu, NULL);
     f->stk = stack_acquire(stack_size ? stack_size : MR_STACK_SMALL);
-    if (!f->stk) { free(f); return NULL; }
+    if (!f->stk) { pthread_mutex_destroy(&f->mu); free(f); return NULL; }
     f->stk->owner = f; f->committed_cache = f->stk->committed;
     f->shrink_at = f->stk->init_commit * 2;
     f->stack = f->stk->map_base + 4096;
@@ -376,17 +384,31 @@ mr_fiber *mr_fiber_create(mr_fn fn, void *arg, size_t stack_size) {
 }
 void mr_fiber_destroy(mr_fiber *f) {
     if (!f) return;
+    /* Guard: destroy fiber berjalan/ter-suspend = stack dipakai ulang saat
+     * frame-nya masih hidup (terbukti segfault). No-op, bukan crash;
+     * selesaikan/cancel sampai done dulu. */
+    if (f->running || (f->started && f->state != FS_DONE)) return;
     if (f->stk) { f->stk->owner = NULL; stack_release(f->stk); }
+    pthread_mutex_destroy(&f->mu);
     free(f);
 }
 static inline void switch_to_fiber(mr_fiber *f) {
+    /* Simpan konteks pemanggil: mr_resume bersarang (fiber resume fiber
+     * manual lain) harus memulihkan tls_self/sp pemanggil, bukan NULL. */
+    mr_fiber *prev_self = tls_self;
+    f->running = 1;
     tls_self = f; f->state = FS_RUNNING;
 #ifdef MR_UCONTEXT
+    ucontext_t prev_uc = tls_worker_uc;
     swapcontext(&tls_worker_uc, &f->uc);
+    tls_worker_uc = prev_uc;
 #else
+    void *prev_sp = tls_worker_sp;
     mr_switch_inline(&tls_worker_sp, f->sp);
+    tls_worker_sp = prev_sp;
 #endif
-    tls_self = NULL;
+    f->running = 0;
+    tls_self = prev_self;
 }
 static inline void switch_to_worker(mr_fiber *f) {
 #ifdef MR_UCONTEXT
@@ -414,6 +436,7 @@ static void fiber_trampoline(void) {
 int mr_resume(mr_fiber *f, void *send, void **recv) {
     ensure_altstack();
     if (!f || f->state == FS_DONE) return MR_DONE;
+    if (f->running) return MR_ERR; /* resume diri/berjalan: korupsi stack */
     if (f->sched) return MR_ERR; /* fiber scheduler hanya jalan via scheduler */
     f->send_val = send;
     switch_to_fiber(f);
@@ -429,6 +452,7 @@ size_t mr_fast_stack_committed(mr_fast *c) {
     return c && c->stk ? ((struct mr_stack *)c->stk)->committed : 0;
 }
 __attribute__((used, visibility("hidden"))) void mr_fast_trampoline_c(mr_fast *c) {
+    c->started = 1;
     c->entry(c->arg);
     c->done = 1;
     for (;;) mr_fast_switch(&c->sp, c->caller_sp); /* jangan resume lagi */
@@ -458,6 +482,7 @@ mr_fast *mr_fast_create(void (*entry)(void *arg), void *arg, size_t stack_size) 
 }
 void mr_fast_destroy(mr_fast *c) {
     if (!c) return;
+    if (c->started && !c->done) return; /* guard sama: stack masih hidup */
     if (c->stk) stack_release((struct mr_stack *)c->stk); /* menyusut ke pool */
     free(c);
 }
@@ -530,6 +555,8 @@ mr_sched *mr_sched_create(int workers) {
 }
 void mr_sched_destroy(mr_sched *s) {
     if (!s) return;
+    pthread_mutex_lock(&s->mu); long act = s->active; pthread_mutex_unlock(&s->mu);
+    if (act > 0) return; /* fiber masih hidup: no-op, bukan use-after-free */
     for (int i = 0; i < s->workers; i++) pthread_mutex_destroy(&s->deques[i].mu);
     free(s->deques); free(s->threads); free(s);
 }
@@ -543,9 +570,53 @@ mr_fiber *mr_go(mr_sched *s, mr_fn fn, void *arg, size_t stack_size) {
 }
 uint64_t mr_switch_count(mr_sched *s) { return s ? s->switches : 0; }
 int mr_worker_id(void) { return tls_sched ? tls_worker_id : -1; }
+/* Klaim wake: tepat satu pihak (timer/chan/close/join/cancel) yang
+ * meng-enqueue fiber blocked. Tanpa ini cancel-wake vs wake normal
+ * bisa enqueue ganda = fiber jalan di dua worker sekaligus. */
+static int wake_claim(mr_fiber *f) {
+    pthread_mutex_lock(&f->mu);
+    int ok = (f->state == FS_BLOCKED && f->registered);
+    if (ok) { f->registered = 0; f->state = FS_READY; }
+    pthread_mutex_unlock(&f->mu);
+    return ok;
+}
+static void list_unlink(mr_fiber **list, mr_fiber *f) {
+    while (*list) { if (*list == f) { *list = f->qnext; f->qnext = NULL; return; }
+                    list = &(*list)->qnext; }
+}
+/* Cancel membangunkan fiber blocked SEKARANG (sleep/chan/join), bukan
+ * menunggu timeout/nilai datang. Dulu: flag saja, cancel saat sleep
+ * 5 detik baru terasa 5 detik kemudian, cancel saat chan = hang. */
 int mr_cancel(mr_fiber *f) {
     if (!f || f->state == FS_DONE) return MR_ERR;
     f->cancelled = 1;
+    if (!f->sched) return MR_OK; /* manual: resumer yang mengendalikan */
+    int claim = 0, kind = DEF_NONE; void *ptr = NULL;
+    pthread_mutex_lock(&f->mu);
+    if (f->state == FS_BLOCKED && f->registered) {
+        f->registered = 0; f->state = FS_READY;
+        claim = 1; kind = f->block_kind; ptr = f->block_ptr;
+    } else if (f->state == FS_BLOCKED) {
+        f->cancel_wake_pending = 1; /* worker cek sesudah deferred terdaftar */
+    }
+    pthread_mutex_unlock(&f->mu);
+    if (!claim) return MR_OK;
+    mr_sched *s = f->sched;
+    if (kind == DEF_TIMER) {
+        pthread_mutex_lock(&s->mu); list_unlink(&s->timers, f);
+        pthread_mutex_unlock(&s->mu);
+    } else if (kind == DEF_JOIN_WAIT) {
+        pthread_mutex_lock(&s->mu);
+        list_unlink(&((mr_fiber *)ptr)->join_waiters, f);
+        pthread_mutex_unlock(&s->mu);
+    } else if (kind == DEF_SEND_WAIT || kind == DEF_RECV_WAIT) {
+        mr_chan *c = ptr;
+        pthread_mutex_lock(&c->mu);
+        list_unlink(kind == DEF_SEND_WAIT ? &c->send_wait : &c->recv_wait, f);
+        pthread_mutex_unlock(&c->mu);
+    }
+    f->block_result = MR_CANCELLED;
+    sched_enqueue(s, f);
     return MR_OK;
 }
 static void fiber_finish(mr_sched *s, mr_fiber *f) {
@@ -554,7 +625,35 @@ static void fiber_finish(mr_sched *s, mr_fiber *f) {
     mr_fiber *w = f->join_waiters; f->join_waiters = NULL;
     pthread_cond_broadcast(&s->cond);
     pthread_mutex_unlock(&s->mu);
-    while (w) { mr_fiber *n = w->qnext; w->block_result = MR_OK; sched_enqueue(s, w); w = n; }
+    while (w) { mr_fiber *n = w->qnext; if (wake_claim(w)) { w->block_result = MR_OK; sched_enqueue(s, w); } w = n; }
+}
+/* Cancel datang saat fiber blocked tapi deferred belum terdaftar:
+ * worker yang mengklaim wake-nya di sini, bukan registrasi ke waitlist. */
+static int deferred_cancel_pending(mr_fiber *f) {
+    pthread_mutex_lock(&f->mu);
+    int p = f->cancel_wake_pending;
+    if (p) { f->cancel_wake_pending = 0; f->state = FS_READY; }
+    pthread_mutex_unlock(&f->mu);
+    return p;
+}
+/* Masuk waitlist (mu list TERPEGANG saat masuk, dilepas di sini supaya
+ * cek kondisi + registrasi atomik terhadap wake/close), lalu tandai
+ * registered; cancel yang menyelinap di antaranya diklaim di sini. */
+static int register_wait_locked(mr_fiber *f, mr_fiber **list, pthread_mutex_t *mu) {
+    /* Insert + registered=1 atomik di bawah mu list DAN f->mu. Versi
+     * sebelumnya registered diset sesudah lepas mu list: wake yang
+     * menyelinap di jendela itu meng-unlink waiter, wake_claim gagal
+     * (registered masih 0), fiber hilang dari list dan hang selamanya
+     * (terbukti stress 8 prod/4 cons/200 sleeper, hang ~40% run). */
+    pthread_mutex_lock(&f->mu);
+    f->qnext = *list; *list = f;
+    f->registered = 1;
+    int p = f->cancel_wake_pending;
+    if (p) { f->cancel_wake_pending = 0; f->registered = 0; f->state = FS_READY;
+             list_unlink(list, f); }
+    pthread_mutex_unlock(&f->mu);
+    pthread_mutex_unlock(mu);
+    return p;
 }
 static void *worker_main(void *arg) {
     mr_sched *s = tls_sched; int id = tls_worker_id; (void)arg;
@@ -566,8 +665,10 @@ static void *worker_main(void *arg) {
                       else pp = &(*pp)->qnext; }
         long done = (s->active == 0);
         pthread_mutex_unlock(&s->mu);
-        while (due) { mr_fiber *n = due->qnext; due->block_result = due->cancelled ? MR_CANCELLED : MR_OK;
-                      sched_enqueue(s, due); due = n; }
+        while (due) { mr_fiber *n = due->qnext;
+                      if (wake_claim(due)) { due->block_result = due->cancelled ? MR_CANCELLED : MR_OK;
+                                             sched_enqueue(s, due); }
+                      due = n; }
         if (done) break;
         mr_fiber *f = deque_pop(&s->deques[id]);
         if (!f && s->active > 0) { /* jeda steal: beri pemilik deque kesempatan, migrasi nyata */
@@ -586,7 +687,7 @@ static void *worker_main(void *arg) {
             pthread_mutex_unlock(&s->mu);
             continue;
         }
-        s->switches++;
+        __sync_fetch_and_add(&s->switches, 1);
         switch_to_fiber(f);
         int was_done = (f->state == FS_DONE); /* tangkap sebelum enqueue: worker lain bisa finish duluan */
         int def = f->deferred; void *defp = f->deferred_ptr;
@@ -595,15 +696,25 @@ static void *worker_main(void *arg) {
             f->state = FS_READY;
             deque_push(&s->deques[(id + 1) % s->workers], f);
             sched_wake(s);
-        }
-        else if (def == DEF_TIMER) {
-            pthread_mutex_lock(&s->mu); f->qnext = s->timers; s->timers = f;
-            pthread_mutex_unlock(&s->mu); sched_wake(s);
+        } else if (def != DEF_NONE && deferred_cancel_pending(f)) {
+            f->block_result = MR_CANCELLED;   /* cancel menyelinap sebelum terdaftar */
+            sched_enqueue(s, f);
+        } else if (def == DEF_TIMER) {
+            pthread_mutex_lock(&s->mu);
+            if (register_wait_locked(f, &s->timers, &s->mu)) {
+                f->block_result = MR_CANCELLED; sched_enqueue(s, f);
+            } else sched_wake(s);
         } else if (def == DEF_SEND_WAIT || def == DEF_RECV_WAIT) {
             mr_chan *c = defp;
             pthread_mutex_lock(&c->mu);
-            if (def == DEF_RECV_WAIT && c->count > 0) {
+            if (def == DEF_SEND_WAIT && c->closed) {
+                pthread_mutex_unlock(&c->mu);
+                f->block_result = MR_DONE; sched_enqueue(s, f); /* close sebelum terdaftar */
+            } else if (def == DEF_RECV_WAIT && c->count > 0) {
                 pthread_mutex_unlock(&c->mu); sched_enqueue(s, f); /* nilai datang sebelum wait terdaftar */
+            } else if (def == DEF_RECV_WAIT && c->closed) {
+                pthread_mutex_unlock(&c->mu);
+                f->block_result = MR_DONE; sched_enqueue(s, f);
             } else if (def == DEF_SEND_WAIT && !f->chan_slot && c->count < (c->cap ? c->cap : 1)) {
                 pthread_mutex_unlock(&c->mu); sched_enqueue(s, f); /* ruang bebas sebelum wait terdaftar */
             } else if (def == DEF_SEND_WAIT && c->ack_pending) {
@@ -613,14 +724,17 @@ static void *worker_main(void *arg) {
                 sched_enqueue(s, f);
             } else {
                 mr_fiber **list = def == DEF_SEND_WAIT ? &c->send_wait : &c->recv_wait;
-                f->qnext = *list; *list = f;
-                pthread_mutex_unlock(&c->mu);
+                if (register_wait_locked(f, list, &c->mu)) {
+                    f->block_result = MR_CANCELLED; sched_enqueue(s, f);
+                }
             }
         } else if (def == DEF_JOIN_WAIT) {
             mr_fiber *t = defp;
-            if (t->state == FS_DONE) sched_enqueue(s, f);
-            else { pthread_mutex_lock(&s->mu); f->qnext = t->join_waiters; t->join_waiters = f;
-                   pthread_mutex_unlock(&s->mu); }
+            pthread_mutex_lock(&s->mu);   /* cek done + registrasi atomik vs fiber_finish */
+            if (t->state == FS_DONE) { pthread_mutex_unlock(&s->mu); sched_enqueue(s, f); }
+            else if (register_wait_locked(f, &t->join_waiters, &s->mu)) {
+                f->block_result = MR_CANCELLED; sched_enqueue(s, f);
+            }
         }
         if (was_done) fiber_finish(s, f);
         /* READY sudah di-enqueue oleh yield; BLOCKED menunggu wake */
@@ -656,14 +770,17 @@ void mr_sleep_ms(int ms) {
     mr_fiber *f = tls_self;
     if (!f || !f->sched) { struct timespec ts = { ms/1000, (ms%1000)*1000000L }; nanosleep(&ts, NULL); return; }
     f->wake_ms = now_ms() + ms; f->state = FS_BLOCKED; f->deferred = DEF_TIMER;
+    f->block_kind = DEF_TIMER; f->block_ptr = NULL; f->registered = 0;
     switch_to_worker(f);
 }
 int mr_join(mr_fiber *f, void **result) {
-    if (!f) return MR_ERR;
+    if (!f || f == tls_self) return MR_ERR; /* self-join = deadlock */
     if (f->state != FS_DONE && tls_self && tls_self->sched) {
         mr_fiber *me = tls_self; me->state = FS_BLOCKED;
         me->deferred = DEF_JOIN_WAIT; me->deferred_ptr = f;
+        me->block_kind = DEF_JOIN_WAIT; me->block_ptr = f; me->registered = 0;
         switch_to_worker(me);
+        if (f->state != FS_DONE && me->cancelled) return MR_CANCELLED;
     }
     if (result) *result = f->result;
     return f->state == FS_DONE ? MR_OK : MR_ERR;
@@ -676,16 +793,31 @@ mr_chan *mr_chan_create(size_t cap) {
     pthread_mutex_init(&c->mu, NULL);
     return c;
 }
-void mr_chan_destroy(mr_chan *c) { if (c) { free(c->buf); free(c); } }
+void mr_chan_destroy(mr_chan *c) {
+    if (!c) return;
+    pthread_mutex_lock(&c->mu);
+    int busy = (c->send_wait || c->recv_wait);
+    pthread_mutex_unlock(&c->mu);
+    if (busy) return; /* waiter masih menunjuk chan ini: no-op, bukan UAF */
+    pthread_mutex_destroy(&c->mu);
+    free(c->buf); free(c);
+}
 void mr_chan_close(mr_chan *c) {
+    if (!c) return;
     pthread_mutex_lock(&c->mu); c->closed = 1;
     mr_fiber *w = c->recv_wait; c->recv_wait = NULL;
+    mr_fiber *sw = c->send_wait; c->send_wait = NULL; /* sender blocked juga dibangunkan:
+     * dulu hanya receiver, sender di chan penuh hang selamanya sesudah close */
     pthread_mutex_unlock(&c->mu);
-    while (w) { mr_fiber *n = w->qnext; w->block_result = MR_DONE; sched_enqueue(w->sched, w); w = n; }
+    while (w) { mr_fiber *n = w->qnext;
+                if (wake_claim(w)) { w->block_result = MR_DONE; sched_enqueue(w->sched, w); } w = n; }
+    while (sw) { mr_fiber *n = sw->qnext;
+                 if (wake_claim(sw)) { sw->block_result = MR_DONE; sched_enqueue(sw->sched, sw); } sw = n; }
 }
-static void chan_wake_one(mr_fiber **list) {
+static void chan_wake_one(mr_fiber **list) { /* c->mu terpegang pemanggil */
     if (!*list) return;
     mr_fiber *w = *list; *list = w->qnext; w->qnext = NULL;
+    if (!wake_claim(w)) return; /* cancel sudah mengklaim wake-nya */
     w->block_result = MR_OK;
     if (w->chan_slot) { *(int *)w->chan_slot = 1; w->chan_slot = NULL; }
     if (w->sched) sched_enqueue(w->sched, w);
@@ -716,16 +848,27 @@ int mr_chan_send(mr_chan *c, void *v) {
                 int ack = 0;
                 mr_fiber *me = tls_self; me->state = FS_BLOCKED; me->chan_slot = (void **)&ack;
                 me->deferred = DEF_SEND_WAIT; me->deferred_ptr = c;
+                me->block_kind = DEF_SEND_WAIT; me->block_ptr = c; me->registered = 0;
                 switch_to_worker(me);
-                if (!ack) continue; /* dibangunkan bukan ack: nilai belum diambil, coba lagi */
+                if (ack) return MR_OK; /* nilai sudah diambil receiver */
+                /* Nilai sudah terdeposit di buf: JANGAN kirim ulang (duplikat).
+                 * Cancel/close sesudah deposit: nilai tetap bisa diambil
+                 * receiver berikutnya, sender berhenti dengan kode ini. */
                 if (me->cancelled) return MR_CANCELLED;
+                if (c->closed) return MR_DONE;
+                return MR_OK; /* wake tak dikenal: deposit selesai, jangan duplikat */
+
             }
             return MR_OK;
         }
+        if (c->closed) return MR_DONE;
         if (!tls_self || !tls_self->sched) return MR_ERR;
         mr_fiber *me = tls_self; me->state = FS_BLOCKED;
         me->deferred = DEF_SEND_WAIT; me->deferred_ptr = c;
+        me->block_kind = DEF_SEND_WAIT; me->block_ptr = c; me->registered = 0;
         switch_to_worker(me);
+        if (me->cancelled) return MR_CANCELLED;
+        if (c->closed) return MR_DONE;
         /* dibangunkan: coba kirim lagi */
     }
 }
@@ -737,6 +880,7 @@ int mr_chan_recv(mr_chan *c, void **v) {
         if (!tls_self || !tls_self->sched) return MR_ERR;
         mr_fiber *me = tls_self; me->state = FS_BLOCKED;
         me->deferred = DEF_RECV_WAIT; me->deferred_ptr = c;
+        me->block_kind = DEF_RECV_WAIT; me->block_ptr = c; me->registered = 0;
         switch_to_worker(me);
         if (me->block_result == MR_DONE && !c->count) return MR_DONE;
     }
