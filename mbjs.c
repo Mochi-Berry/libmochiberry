@@ -46030,12 +46030,18 @@ static __exception int MBJS_ObjectDefineProperties(MBJSContext *ctx,
     if (MBJS_IsException(props))
         return -1;
     p = MBJS_VALUE_GET_OBJ(props);
-    if (MBJS_GetOwnPropertyNamesInternal(ctx, &atoms, &len, p, MBJS_GPN_ENUM_ONLY | MBJS_GPN_STRING_MASK | MBJS_GPN_SYMBOL_MASK) < 0)
+    if (MBJS_GetOwnPropertyNamesInternal(ctx, &atoms, &len, p, MBJS_GPN_STRING_MASK | MBJS_GPN_SYMBOL_MASK) < 0)
         goto exception;
     // XXX: ECMA specifies that all descriptions should be validated before
     //      modifying the object. This would require allocating an array
     //      MBJSPropertyDescriptor and use 2 separate loops.
     for(i = 0; i < len; i++) {
+        int prop_flags, has_prop;
+        has_prop = MBJS_GetOwnPropertyFlagsInternal(ctx, &prop_flags, p, atoms[i].atom);
+        if (has_prop < 0)
+            goto exception;
+        if (!has_prop || !(prop_flags & MBJS_PROP_ENUMERABLE))
+            continue;
         MBJS_FreeValue(ctx, desc);
         desc = MBJS_GetProperty(ctx, props, atoms[i].atom);
         if (MBJS_IsException(desc))
@@ -47020,16 +47026,16 @@ exception:
 static MBJSValue mbjs_object_propertyIsEnumerable(MBJSContext *ctx, MBJSValueConst this_val,
                                               int argc, MBJSValueConst *argv)
 {
-    MBJSValue obj, res = MBJS_EXCEPTION;
+    MBJSValue obj = MBJS_UNDEFINED, res = MBJS_EXCEPTION;
     MBJSAtom prop = MBJS_ATOM_NULL;
     int prop_flags;
     int has_prop;
 
-    obj = MBJS_ToObject(ctx, this_val);
-    if (MBJS_IsException(obj))
-        goto exception;
     prop = MBJS_ValueToAtom(ctx, argv[0]);
     if (unlikely(prop == MBJS_ATOM_NULL))
+        goto exception;
+    obj = MBJS_ToObject(ctx, this_val);
+    if (MBJS_IsException(obj))
         goto exception;
 
     has_prop = MBJS_GetOwnPropertyFlagsInternal(ctx, &prop_flags, MBJS_VALUE_GET_OBJ(obj), prop);
