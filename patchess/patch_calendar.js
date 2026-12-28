@@ -396,10 +396,13 @@
     function calDaysFromFields(calId, f, overflow) {
         var cal = CAL[calId];
         var year = f.year;
-        if ((f.era === undefined) !== (f.eraYear === undefined))
+        if (cal.eras && cal.eras.length > 0 &&
+            (f.era === undefined) !== (f.eraYear === undefined))
             throw new TypeError('era and eraYear must be provided together');
-        if (f.era !== undefined && (!cal.eras || cal.eras.length === 0))
-            throw new TypeError('era/eraYear are invalid for calendar ' + calId);
+        if (!cal.eras || cal.eras.length === 0) {
+            /* era/eraYear ignored for calendars without eras (from-bag) */
+            f = Object.assign({}, f, { era: undefined, eraYear: undefined });
+        }
         if (year === undefined) {
             if (f.era === undefined || f.eraYear === undefined)
                 throw new TypeError('year (or era and eraYear) are required');
@@ -1144,6 +1147,9 @@
         var f = { year: cur.year, era: cur.era, eraYear: cur.eraYear,
                   month: cur.month, monthCode: cur.monthCode, day: cur.day };
         if (has('era') || has('eraYear')) {
+            var calObj = CAL[cal];
+            if (!calObj.eras || calObj.eras.length === 0)
+                throw new TypeError('era/eraYear are invalid for calendar ' + cal);
             if (!has('era') || !has('eraYear'))
                 throw new TypeError('era and eraYear must be provided together');
             f.era = readField(fields, 'era'); f.eraYear = readField(fields, 'eraYear');
@@ -1963,6 +1969,9 @@
             if (!options || typeof options !== 'object') return null;
             var relValue = options.relativeTo;
             if (relValue === undefined) return null;
+            if (relValue !== null && typeof relValue === 'object' &&
+                relValue.calendar !== undefined)
+                calendarFromValue(relValue.calendar);
             var parsed = parseDateLike(relValue, 'constrain');
             /* options for native delegation: relativeTo bag with its
                timeZone/calendar reinterpreted, without re-reading it */
@@ -2361,6 +2370,9 @@
                 var rel = null, nativeOptions = options;
                 if (options && typeof options === 'object') {
                     var relValue = options.relativeTo;
+                    if (relValue !== undefined && relValue !== null &&
+                        typeof relValue === 'object' && relValue.calendar !== undefined)
+                        calendarFromValue(relValue.calendar);
                     if (relValue !== undefined) {
                         try {
                             rel = parseDateLike(relValue, 'constrain');
