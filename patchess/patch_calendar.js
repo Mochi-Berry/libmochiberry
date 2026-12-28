@@ -592,7 +592,8 @@
         ['disambiguation', 'offset', 'overflow'].forEach(function (k) {
             var v = options[k];
             if (v === undefined) return;
-            if (typeof v !== 'string') throw new TypeError(k + ' must be a string');
+            if (typeof v === 'symbol') throw new TypeError(k + ' must be a string');
+            v = String(v);
             if (sets[k].indexOf(v) < 0) throw new RangeError('invalid ' + k + ': ' + v);
         });
     }
@@ -2263,9 +2264,7 @@
         }, {
             from: function from(value, options) {
                 if (isIsoLikeValue(value)) {
-                    var r0 = nativeStatics.ZonedDateTime.from(bagWithTz(value));
-                    validateZdtOptions(options);
-                    return r0;
+                    return nativeStatics.ZonedDateTime.from(bagWithTz(value), options);
                 }
                 if (value instanceof NZDT) {
                     var copy = nativeMethod('ZonedDateTime', 'withCalendar').call(value, 'iso8601');
@@ -2274,8 +2273,7 @@
                 if (typeof value === 'string') {
                     var ex = extractCalendarAnnotation(value);
                     var cal = ex.calendar ? canonicalizeCalendar(ex.calendar, true) : 'iso8601';
-                    var rz = NZDT.from(ex.stripped);
-                    validateZdtOptions(options);
+                    var rz = NZDT.from(ex.stripped, options);
                     return tag(rz, cal);
                 }
                 if (value !== null && typeof value === 'object') {
