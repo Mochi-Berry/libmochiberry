@@ -242,7 +242,19 @@
             },
             ['meiji', 'taisho', 'showa', 'heisei', 'reiwa', 'ce', 'bce']),
         'coptic': copticFamily([284, 8, 29], 0, 'am'),
-        'ethiopic': copticFamily([8, 8, 27], 0, 'am'),
+        'ethiopic': (function () {
+            var c = copticFamily([8, 8, 27], 0, 'am');
+            /* two eras: aa (amete alem) ends where am begins;
+               arithmetic year = aa eraYear - 5500 = am eraYear */
+            c.era = function (y) { return y >= 1 ? ['am', y] : ['aa', y + 5500]; };
+            c.eraToYear = function (era, ey) {
+                if (era === 'am') return ey;
+                if (era === 'aa') return ey - 5500;
+                return null;
+            };
+            c.eras = ['aa', 'am'];
+            return c;
+        })(),
         'ethioaa': copticFamily([8, 8, 27], 5500, 'aa'),
         'indian': {
             months: function (y) {
