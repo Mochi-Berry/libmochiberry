@@ -87673,9 +87673,9 @@ static MBJSValue temporal_plaintime_until_since(MBJSContext *ctx, MBJSValueConst
     if (MBJS_IsException(options))
         return options;
     if (temporal_get_unit_option(ctx, options, "largestUnit", true, &largest) ||
-        temporal_get_unit_option(ctx, options, "smallestUnit", false, &smallest) ||
-        temporal_get_increment_option(ctx, options, &inc) ||
-        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_TRUNC, &mode)) {
+                temporal_get_increment_option(ctx, options, &inc) ||
+        temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_TRUNC, &mode) ||
+        temporal_get_unit_option(ctx, options, "smallestUnit", false, &smallest)) {
         MBJS_FreeValue(ctx, options);
         return MBJS_EXCEPTION;
     }
@@ -88813,10 +88813,7 @@ static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
         if (temporal_get_unit_option(ctx, options, "largestUnit", true, &u))
             goto fail;
         largest = u;
-        if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &u))
-            goto fail;
-        smallest = u;
-        if (temporal_get_increment_option(ctx, options, &inc))
+                if (temporal_get_increment_option(ctx, options, &inc))
             goto fail;
         {
             int md;
@@ -88824,6 +88821,9 @@ static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
                 goto fail;
             mode = md;
         }
+        if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &u))
+            goto fail;
+        smallest = u;
     }
     MBJS_FreeValue(ctx, options);
     (void)overflow;
@@ -89896,10 +89896,7 @@ static MBJSValue temporal_plaindatetime_until_since(MBJSContext *ctx,
         if (temporal_get_unit_option(ctx, options, "largestUnit", true, &u))
             goto fail;
         largest = u;
-        if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &u))
-            goto fail;
-        smallest = u;
-        if (temporal_get_increment_option(ctx, options, &inc))
+                if (temporal_get_increment_option(ctx, options, &inc))
             goto fail;
         {
             int md;
@@ -89907,6 +89904,9 @@ static MBJSValue temporal_plaindatetime_until_since(MBJSContext *ctx,
                 goto fail;
             mode = md;
         }
+        if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &u))
+            goto fail;
+        smallest = u;
     }
     MBJS_FreeValue(ctx, options);
     if (largest != -2 && (largest > TD_NS || largest < TD_YEARS))
@@ -91122,9 +91122,6 @@ static MBJSValue temporal_plainyearmonth_until_since(MBJSContext *ctx,
         if (temporal_get_unit_option(ctx, options, "largestUnit", true, &u))
             goto fail;
         largest = u == -2 ? TD_YEARS : u;
-        if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &u))
-            goto fail;
-        smallest = u;
         if (temporal_get_increment_option(ctx, options, &inc))
             goto fail;
         {
@@ -91133,6 +91130,9 @@ static MBJSValue temporal_plainyearmonth_until_since(MBJSContext *ctx,
                 goto fail;
             mode = md;
         }
+        if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &u))
+            goto fail;
+        smallest = u;
     }
     MBJS_FreeValue(ctx, options);
     if (largest < TD_YEARS || largest > TD_MONTHS)
@@ -93195,12 +93195,12 @@ static MBJSValue temporal_zdt_until_since(MBJSContext *ctx, MBJSValueConst this_
     if (temporal_get_unit_option(ctx, options, "largestUnit", true, &u))
         goto fail;
     largest = u;
-    if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &u))
-        goto fail;
-    smallest = u;
     if (temporal_get_increment_option(ctx, options, &inc) ||
         temporal_get_rounding_mode(ctx, options, TEMPORAL_ROUND_TRUNC, &mode))
         goto fail;
+    if (temporal_get_unit_option(ctx, options, "smallestUnit", false, &u))
+        goto fail;
+    smallest = u;
     smallest_given = smallest != -1;
     MBJS_FreeValue(ctx, options);
     options = MBJS_UNDEFINED;
