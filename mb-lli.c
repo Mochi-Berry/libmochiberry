@@ -413,6 +413,9 @@ static void lli_op_mod(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     if (b == 0) {
         tos_u = 0;
         tos_tag = MB_LLI_TAG_UNDEFINED;
+    } else if (a == INT32_MIN && b == -1) {
+        tos_u = 0; /* avoid C UB; JS result is -0, int lane keeps 0 */
+        tos_tag = MB_LLI_TAG_INT;
     } else {
         tos_u = (uint64_t)(uint32_t)(a % b);
         tos_tag = MB_LLI_TAG_INT;
@@ -665,20 +668,43 @@ static void lli_op_c_mul(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
     LLI_DISPATCH(pc + 1);
 }
 
+/* JS int32 remainder, all signs: C99 % truncates toward zero exactly
+ * like JS, sign of the dividend. Returns 0 (deopt) only where the JS
+ * result is not an int32: b == 0 -> NaN, exact division of a negative
+ * dividend -> -0 (incl. INT32_MIN % -1, also C UB). Power-of-two
+ * divisors strength-reduce to a mask on the magnitude. */
+static int lli_mod_i32(int32_t a, int32_t b, int32_t *out)
+{
+    uint32_t ua, ub, r;
+    if (b == 0)
+        return 0;
+    if (b == INT32_MIN) {
+        if (a == INT32_MIN)
+            return 0; /* -0 */
+        *out = a;
+        return 1;
+    }
+    ua = a < 0 ? (uint32_t)(-(int64_t)a) : (uint32_t)a;
+    ub = b < 0 ? (uint32_t)-b : (uint32_t)b;
+    r = (ub & (ub - 1)) == 0 ? ua & (ub - 1) : ua % ub;
+    if (r == 0 && a < 0)
+        return 0; /* -0 */
+    *out = a < 0 ? -(int32_t)r : (int32_t)r;
+    return 1;
+}
+
 static void lli_op_c_mod(const uint8_t *pc, MbLliVM *vm, uint64_t *sp,
                          uint64_t tos)
 {
     uint64_t tos_u = (uint64_t)(uint32_t)tos;
     int64_t tos_tag = (int64_t)(tos >> 32);
-    int32_t a, b;
+    int32_t a, b, r;
     sp--;
     if (LLI_UNLIKELY((tos_tag | LLI_PT(*sp)) != 0)) { lli_deopt(vm); return; }
     a = (int32_t)LLI_PU(*sp);
     b = (int32_t)tos_u;
-    /* Engine fast path: v1 >= 0 && v2 > 0; everything else is the slow
-     * path (negative operands, -0 results, division by zero). */
-    if (LLI_UNLIKELY(a < 0 || b <= 0)) { lli_deopt(vm); return; }
-    tos_u = (uint64_t)(uint32_t)(a % b);
+    if (LLI_UNLIKELY(!lli_mod_i32(a, b, &r))) { lli_deopt(vm); return; }
+    tos_u = (uint64_t)(uint32_t)r;
     tos_tag = MB_LLI_TAG_INT;
     LLI_DISPATCH(pc + 1);
 }
@@ -1194,7 +1220,10 @@ void mb_lli_exec_switch(MbLliVM *vm, const uint8_t *code)
                 int32_t b = (int32_t)tos.u;
                 sp--;
                 op1 = *sp;
-                tos = (b == 0) ? lli_undef() : lli_int(lli_as_i32(op1) % b);
+                tos = (b == 0) ? lli_undef()
+                      : (lli_as_i32(op1) == INT32_MIN && b == -1)
+                          ? lli_int(0) /* avoid C UB */
+                          : lli_int(lli_as_i32(op1) % b);
             } else if (op == MB_LLI_OP_lt) {
                 int32_t b = (int32_t)tos.u;
                 sp--;
@@ -1365,15 +1394,15 @@ void mb_lli_exec_switch(MbLliVM *vm, const uint8_t *code)
             break;
         }
         case MB_LLI_OP_checked_mod: {
-            int32_t a, b;
+            int32_t a, b, r;
             MbLliValue op1;
             if (tos.tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
             op1 = *--sp;
             if (op1.tag != MB_LLI_TAG_INT) { lli_deopt(vm); return; }
             a = (int32_t)op1.u;
             b = (int32_t)tos.u;
-            if (a < 0 || b <= 0) { lli_deopt(vm); return; }
-            tos = lli_int(a % b);
+            if (!lli_mod_i32(a, b, &r)) { lli_deopt(vm); return; }
+            tos = lli_int(r);
             pc += 1;
             break;
         }
