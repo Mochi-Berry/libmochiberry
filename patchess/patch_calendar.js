@@ -1586,17 +1586,18 @@
             var cal = calOf(this);
             if (fields === null || typeof fields !== 'object')
                 throw new TypeError('fields must be an object');
-            if (fields.day === undefined) throw new TypeError('day is required');
+            var dayVal = fields.day;
+            if (dayVal === undefined) throw new TypeError('day is required');
             var f = calFields(cal, isoDaysOf(this));
             var days = calDaysFromFields(cal,
-                { year: f.year, monthCode: f.monthCode, day: toIntegerOrInfinity(fields.day, 'day') },
+                { year: f.year, monthCode: f.monthCode, day: toIntegerOrInfinity(dayVal, 'day') },
                 'constrain');
             return makePlainDate(days, cal);
         }, 1);
         defineMethod(proto, 'toString', function (options) {
             var cal = calOf(this), opt = calendarNameOption(options);
             if (cal === 'iso8601' && (opt === 'auto' || opt === 'never'))
-                return nativeMethod('PlainYearMonth', 'toString').call(this, options);
+                return nativeMethod('PlainYearMonth', 'toString').call(this, { calendarName: opt });
             return isoDateString(isoDaysOf(this)) + annotation(cal, opt === 'auto' ? 'always' : opt);
         }, 0);
         defineMethod(proto, 'toJSON', function () { return proto.toString.call(this); }, 0);
@@ -1661,9 +1662,11 @@
             if (fields === null || typeof fields !== 'object')
                 throw new TypeError('fields must be an object');
             var cur = calFields(cal, isoDaysOf(this));
+            var yearVal = readField(fields, 'year');
             var f = {
-                year: readField(fields, 'year'), era: readField(fields, 'era'),
-                eraYear: readField(fields, 'eraYear'),
+                year: yearVal,
+                era: yearVal === undefined ? readField(fields, 'era') : undefined,
+                eraYear: yearVal === undefined ? readField(fields, 'eraYear') : undefined,
                 monthCode: cur.monthCode, day: cur.day
             };
             if (f.year === undefined && f.era === undefined)
@@ -1673,7 +1676,7 @@
         defineMethod(proto, 'toString', function (options) {
             var cal = calOf(this), opt = calendarNameOption(options);
             if (cal === 'iso8601' && (opt === 'auto' || opt === 'never'))
-                return nativeMethod('PlainMonthDay', 'toString').call(this, options);
+                return nativeMethod('PlainMonthDay', 'toString').call(this, { calendarName: opt });
             return isoDateString(isoDaysOf(this)) + annotation(cal, opt === 'auto' ? 'always' : opt);
         }, 0);
         defineMethod(proto, 'toJSON', function () { return proto.toString.call(this); }, 0);
