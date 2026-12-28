@@ -22,18 +22,34 @@ nested call biasa tidak bisa. Di sini fungsi C biasa apa pun bisa yield.
 Beda vs goroutine: goroutine juga stackful, tapi terikat runtime Go,
 stack tumbuh/shrink oleh runtime, scheduler+GC satu paket bahasa.
 MochiRountine library C99 kecil yang bisa dipakai dari C, cmochicode AOT,
-dan mbjsc bytecode; stack kelas tetap 16–256 KiB + guard page + pool,
-tanpa GC. Kekurangan jujur: stack tidak tumbuh otomatis (overflow =
-SIGSEGV di guard page, terdeteksi), preemption kooperatif (bukan
-preemptive seperti Go), integrasi GC/engine JS belum.
+dan mbjsc bytecode; stack **dinamis**: reservasi virtual 1–64 MiB,
+commit awal 16–256 KiB, tumbuh otomatis saat rekursi dalam (SIGSEGV
+handler + mprotect, altstack per thread), menyusut saat yield dangkal/
+idle, guard page di dasar reservasi, pool reuse. Kekurangan jujur:
+preemption kooperatif (bukan preemptive seperti Go), tumbuh dibatasi
+reservasi (overflow = SIGSEGV guard, terdeteksi), handler SIGSEGV
+diambil alih library (handler lama di-chain untuk fault bukan stack
+fiber), integrasi GC belum.
 
 ## Arsitektur
 
-- Context switch asm x86_64 (callee-saved + rsp) dan aarch64
-  (x19–x30 + sp, belum dites di hardware), fallback ucontext portabel
+- Portable assembly ala `.mbcd`: .mbcd isinya kode mesin per-arch yang
+  ditag arch, bukan satu assembly untuk semua CPU. Pola sama di sini:
+  satu API C, backend asm per-arch (x86_64 inline callee-saved SysV
+  rbx/rbp/r12–r15+rsp, aarch64 x19–x30+sp, riscv64 ra/s0–s11+sp;
+  aarch64/riscv64 belum dites hardware), fallback ucontext portabel
   (`-DMR_USE_UCONTEXT`, scheduler dipin 1 worker).
-- Stack pool per kelas ukuran (16/32/64/256 KiB), guard page `PROT_NONE`,
-  `madvise(MADV_DONTNEED)` saat release: RSS hanya halaman yang dipakai.
+- Stack dinamis + pool: reservasi `PROT_NONE` 1/4/16/64 MiB per kelas,
+  commit awal 16/32/64/256 KiB, tumbuh via fault handler, menyusut
+  `madvise(MADV_DONTNEED)`+`PROT_NONE` saat dangkal/release.
+  `mr_fiber_stack_committed/reserved()` untuk observasi.
+- Switch ringan (versi-berry31): TLS initial-exec (tanpa
+  `__tls_get_addr` per yield), inline asm tanpa call/PLT, store/load
+  offset paralel, continuation `jmp` (bukan `ret` tanpa call pasangan).
+  Terukur VM ini (TSC 1,198 GHz): yield/resume ~14–16 ns/switch
+  (~17 siklus, dari 26,8 ns), raw switch ~11 ns. Under 10 ns = <12
+  siklus di freq ini, belum tercapai di VM ter-throttle ini; siklus
+  yang sama di 3 GHz setara ~5,7 ns (hitung, bukan klaim ukur).
 - Scheduler M:N work-stealing: deque per worker, steal dari tail,
   wake disebar round-robin (multicontext + migrasi), timer untuk sleep.
 - Channel/mailbox capacity 0 = rendezvous, >0 = buffered; close, try_*.

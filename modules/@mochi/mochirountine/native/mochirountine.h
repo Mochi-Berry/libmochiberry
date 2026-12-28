@@ -29,6 +29,11 @@ mr_fiber *mr_self(void);                            /* NULL di luar fiber */
 int       mr_fiber_done(mr_fiber *f);
 void     *mr_fiber_result(mr_fiber *f);
 size_t    mr_fiber_stack_used(mr_fiber *f);         /* watermark kasar */
+/* stack DINAMIS: reservasi virtual besar, commit awal kecil, tumbuh saat
+ * rekursi dalam menyentuh halaman baru (SIGSEGV handler mprotect),
+ * menyusut saat yield dangkal/idle. stack_size di create = commit awal. */
+size_t    mr_fiber_stack_committed(mr_fiber *f);    /* byte ter-commit saat ini */
+size_t    mr_fiber_stack_reserved(mr_fiber *f);     /* batas tumbuh (reservasi) */
 
 /* ---- scheduler M:N work-stealing ---- */
 mr_sched *mr_sched_create(int workers);             /* 0 = jumlah CPU */

@@ -135,7 +135,7 @@ static void test_10k(void) {
     for (int i = 0; i < N; i++) mr_fiber_destroy(fs[i]);
     free(fs);
     size_t pooled, bytes; mr_pool_stats(&pooled, &bytes);
-    printf("10k fiber: OK, pool sesudah destroy=%zu stack (%zu KiB virtual)\n", pooled, bytes / 1024);
+    printf("10k fiber: OK, pool sesudah destroy=%zu stack (%zu MiB reservasi virtual)\n", pooled, bytes >> 20);
 }
 
 static volatile char sink;
@@ -155,9 +155,50 @@ static void test_guard(void) {
            WIFSIGNALED(st) ? WTERMSIG(st) : -1, SIGSEGV);
     CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
 }
+/* STACK DINAMIS: commit awal TINY 16KiB, rekursi dalam menyentuh ~512KiB
+ * -> tumbuh otomatis; balik dangkal + yield -> menyusut; idle ringan. */
+static volatile char dyn_sink;
+static long dyn_deep(int depth) {
+    char buf[4096]; memset(buf, depth & 0x7f, sizeof buf); dyn_sink = buf[depth & 1023];
+    if (depth == 0) { mr_yield((void *)(intptr_t)1234); return buf[0]; }
+    long r = dyn_deep(depth - 1);
+    return r + buf[1];
+}
+static void *dyn_fn(void *arg) {
+    (void)arg;
+    long r = dyn_deep(128);            /* ~128 frame x 4KiB = ~512KiB stack */
+    mr_yield((void *)(intptr_t)r);     /* yield dangkal: shrink di sini */
+    return (void *)(intptr_t)99;
+}
+static void test_dynamic_stack(void) {
+    mr_fiber *f = mr_fiber_create(dyn_fn, NULL, MR_STACK_TINY);
+    size_t c0 = mr_fiber_stack_committed(f), res = mr_fiber_stack_reserved(f);
+    void *v;
+    CHECK(mr_resume(f, NULL, &v) == MR_OK && (long)(intptr_t)v == 1234);
+    size_t c_deep = mr_fiber_stack_committed(f);
+    CHECK(mr_resume(f, NULL, &v) == MR_OK);
+    size_t c_shallow = mr_fiber_stack_committed(f);
+    printf("stack dinamis: commit awal=%zuKiB reservasi=%zuKiB tumbuh=%zuKiB menyusut=%zuKiB\n",
+           c0/1024, res/1024, c_deep/1024, c_shallow/1024);
+    CHECK(c0 == 16*1024 && res >= 1024*1024);
+    CHECK(c_deep >= 512*1024);                 /* tumbuh melewati commit awal */
+    CHECK(c_shallow <= 64*1024);               /* menyusut sesudah dangkal */
+    CHECK(mr_resume(f, NULL, &v) == MR_DONE && (long)(intptr_t)v == 99);
+    mr_fiber_destroy(f);
+    /* idle ringan: 1000 fiber TINY belum jalan, commit kecil per fiber */
+    enum { M = 1000 }; mr_fiber **fs = malloc(sizeof(void *) * M);
+    for (int i = 0; i < M; i++) fs[i] = mr_fiber_create(noop_fn, NULL, MR_STACK_TINY);
+    size_t tot = 0; for (int i = 0; i < M; i++) tot += mr_fiber_stack_committed(fs[i]);
+    printf("idle: %d fiber commit total=%zuKiB (%zuKiB/fiber, reservasi virtual saja)\n",
+           M, tot/1024, tot/M/1024);
+    CHECK(tot == (size_t)M * 16 * 1024);
+    for (int i = 0; i < M; i++) mr_fiber_destroy(fs[i]);
+    free(fs);
+}
 int main(void) {
     printf("backend=%s overhead/fiber=%zu B\n", mr_backend(), mr_fiber_overhead_bytes());
     test_stackful();
+    test_dynamic_stack();
     test_scheduler();
     test_10k();
     test_guard();

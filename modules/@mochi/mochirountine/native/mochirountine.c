@@ -6,34 +6,88 @@
 #define _GNU_SOURCE
 #include "mochirountine.h"
 #include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
-#if defined(MR_USE_UCONTEXT) || (!defined(__x86_64__) && !defined(__aarch64__))
+#if defined(MR_USE_UCONTEXT) || (!defined(__x86_64__) && !defined(__aarch64__) && !(defined(__riscv) && __riscv_xlen == 64))
 #define MR_UCONTEXT 1
 #include <ucontext.h>
 #endif
 
-/* ---------- context switch ---------- */
+/* ---------- context switch ----------
+ * Portable assembly ala .mbcd (mochijitty/docs/MBCD-FORMAT.md): .mbcd bukan
+ * bahasa assembly portabel, isinya kode mesin PIC per-arch yang ditag arch
+ * (1 x86_64, 2 aarch64, 3 riscv64, 4 arm) dan loader menolak mismatch.
+ * Pola yang sama dipakai di sini: satu API C portabel, backend asm kecil
+ * per-arch dipilih saat compile, fallback ucontext untuk arch lain.
+ * Switch TIDAK bisa satu assembly untuk semua arch: register callee-saved
+ * dan ABI tiap arch beda, jadi snippet per-arch adalah bentuk portabelnya.
+ *
+ * Optimasi under-10ns (versi-berry31), akar 26,8ns lama dari objdump:
+ *  1. __tls_get_addr dipanggil 2x per mr_yield (TLS global-dynamic di .so)
+ *     -> tls_model initial-exec, akses TLS jadi offset fs langsung.
+ *  2. call mr_ctx_switch@plt per switch -> inline asm di jalur yield/resume.
+ *  3. push/pop berantai dependensi rsp -> lea + store/load offset paralel.
+ * Yang disimpan hanya callee-saved wajib SysV: rbx,rbp,r12-r15 + rsp
+ * (rip hidup sebagai return address di stack). Caller-saved tidak disimpan:
+ * compiler sudah menganggapnya mati melewati call mr_yield/mr_resume. */
+#if defined(__GNUC__) && !defined(MR_UCONTEXT)
+#define MR_TLS __attribute__((tls_model("initial-exec")))
+#else
+#define MR_TLS
+#endif
 #if defined(MR_UCONTEXT)
 const char *mr_backend(void) { return "ucontext"; }
 #elif defined(__x86_64__)
 const char *mr_backend(void) { return "asm-x86_64"; }
-/* simpan callee-saved + rsp; frame fiber tetap utuh di stack-nya */
 __asm__(
 ".text\n.globl mr_ctx_switch\n.type mr_ctx_switch,@function\n"
 "mr_ctx_switch:\n"
-" push %rbx\n push %rbp\n push %r12\n push %r13\n push %r14\n push %r15\n"
+" lea -48(%rsp),%rsp\n"
+" mov %rbx,0(%rsp)\n mov %rbp,8(%rsp)\n mov %r12,16(%rsp)\n"
+" mov %r13,24(%rsp)\n mov %r14,32(%rsp)\n mov %r15,40(%rsp)\n"
 " mov %rsp,(%rdi)\n mov %rsi,%rsp\n"
-" pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %rbp\n pop %rbx\n ret\n"
+" mov 0(%rsp),%rbx\n mov 8(%rsp),%rbp\n mov 16(%rsp),%r12\n"
+" mov 24(%rsp),%r13\n mov 32(%rsp),%r14\n mov 40(%rsp),%r15\n"
+" lea 48(%rsp),%rsp\n ret\n"
 ".size mr_ctx_switch,.-mr_ctx_switch\n");
 extern void mr_ctx_switch(void **old_sp, void *new_sp);
+/* inline: tanpa call/PLT. Operand dipin rdi/rsi (caller-saved) supaya
+ * tidak dialokasikan ke callee-saved yang sedang disimpan. Callee-saved
+ * sengaja TIDAK di-clobber: nilainya dipulihkan dari stack konteks ini
+ * saat resume, jadi dari sisi compiler register itu utuh melewati asm. */
+static inline void mr_switch_inline(void **old_sp, void *new_sp) {
+    register void **old_r __asm__("rdi") = old_sp;
+    register void *new_r __asm__("rsi") = new_sp;
+    /* Blok simpan di rsp+128..183: red zone (128B di bawah rsp) tidak
+     * disentuh. Slot terakhir = continuation (label 1) supaya switch
+     * pertama ke fiber baru bisa ret ke trampoline, bukan fallthrough
+     * ke kode resume di stack yang salah. */
+    __asm__ volatile(
+        "lea -184(%%rsp),%%rsp\n\t"
+        "mov %%rbx,128(%%rsp)\n\tmov %%rbp,136(%%rsp)\n\tmov %%r12,144(%%rsp)\n\t"
+        "mov %%r13,152(%%rsp)\n\tmov %%r14,160(%%rsp)\n\tmov %%r15,168(%%rsp)\n\t"
+        "lea 1f(%%rip),%%rax\n\tmov %%rax,176(%%rsp)\n\t"
+        "mov %%rsp,(%%rdi)\n\tmov %%rsi,%%rsp\n\t"
+        "mov 128(%%rsp),%%rbx\n\tmov 136(%%rsp),%%rbp\n\tmov 144(%%rsp),%%r12\n\t"
+        "mov 152(%%rsp),%%r13\n\tmov 160(%%rsp),%%r14\n\tmov 168(%%rsp),%%r15\n\t"
+        "mov 176(%%rsp),%%rax\n\tlea 184(%%rsp),%%rsp\n\tjmp *%%rax\n\t"
+        "1:\n\t"
+        /* caller-saved WAJIB clobber: konteks lain bebas mengacaknya,
+         * sama seperti melewati call biasa. Callee-saved tidak: dipulihkan. */
+        : "+r"(old_r), "+r"(new_r)
+        : : "memory", "cc", "rax", "rcx", "rdx", "r8", "r9", "r10", "r11",
+            "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+            "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+}
 #elif defined(__aarch64__)
 const char *mr_backend(void) { return "asm-aarch64"; }
 __asm__(
-".text\n.globl mr_ctx_switch\n.type mr_ctx_switch,%function\n"
+".text\n.globl mr_ctx_switch\n.hidden mr_ctx_switch\n.type mr_ctx_switch,%function\n"
 "mr_ctx_switch:\n"
 " stp x19,x20,[sp,#-96]!\n stp x21,x22,[sp,#16]\n stp x23,x24,[sp,#32]\n"
 " stp x25,x26,[sp,#48]\n stp x27,x28,[sp,#64]\n stp x29,x30,[sp,#80]\n"
@@ -42,21 +96,59 @@ __asm__(
 " ldp x23,x24,[sp,#32]\n ldp x21,x22,[sp,#16]\n ldp x19,x20,[sp],#96\n ret\n"
 ".size mr_ctx_switch,.-mr_ctx_switch\n");
 extern void mr_ctx_switch(void **old_sp, void *new_sp);
+static inline void mr_switch_inline(void **old_sp, void *new_sp) {
+    mr_ctx_switch(old_sp, new_sp); /* hidden: call langsung, tanpa PLT */
+}
+#elif defined(__riscv) && __riscv_xlen == 64
+const char *mr_backend(void) { return "asm-riscv64"; }
+/* callee-saved riscv64: ra, s0-s11 + sp. Belum dites hardware. */
+__asm__(
+".text\n.globl mr_ctx_switch\n.hidden mr_ctx_switch\n.type mr_ctx_switch,@function\n"
+"mr_ctx_switch:\n"
+" addi sp,sp,-112\n"
+" sd ra,0(sp)\n sd s0,8(sp)\n sd s1,16(sp)\n sd s2,24(sp)\n sd s3,32(sp)\n"
+" sd s4,40(sp)\n sd s5,48(sp)\n sd s6,56(sp)\n sd s7,64(sp)\n sd s8,72(sp)\n"
+" sd s9,80(sp)\n sd s10,88(sp)\n sd s11,96(sp)\n"
+" sd sp,0(a0)\n mv sp,a1\n"
+" ld ra,0(sp)\n ld s0,8(sp)\n ld s1,16(sp)\n ld s2,24(sp)\n ld s3,32(sp)\n"
+" ld s4,40(sp)\n ld s5,48(sp)\n ld s6,56(sp)\n ld s7,64(sp)\n ld s8,72(sp)\n"
+" ld s9,80(sp)\n ld s10,88(sp)\n ld s11,96(sp)\n"
+" addi sp,sp,112\n ret\n"
+".size mr_ctx_switch,.-mr_ctx_switch\n");
+extern void mr_ctx_switch(void **old_sp, void *new_sp);
+static inline void mr_switch_inline(void **old_sp, void *new_sp) {
+    mr_ctx_switch(old_sp, new_sp); /* hidden: call langsung, tanpa PLT */
+}
 #endif
 
 /* ---------- fiber ---------- */
 enum { FS_NEW, FS_READY, FS_RUNNING, FS_BLOCKED, FS_DONE };
 enum { DEF_NONE, DEF_READY, DEF_TIMER, DEF_SEND_WAIT, DEF_RECV_WAIT, DEF_JOIN_WAIT };
+/* stack dinamis: reservasi virtual besar (PROT_NONE), commit awal kecil di
+ * ujung atas, tumbuh via SIGSEGV handler saat rekursi menyentuh halaman
+ * baru, menyusut saat yield dangkal. Idle ringan: RSS hanya halaman
+ * ter-commit yang disentuh, reservasi cuma virtual. */
+struct mr_stack {
+    char *map_base; size_t map_size;   /* mmap utuh, halaman pertama = guard */
+    volatile size_t committed;         /* byte RW dari ujung atas */
+    size_t init_commit;
+    struct mr_stack *pool_next;
+    mr_fiber *owner;
+};
 struct mr_fiber {
-    mr_fn fn; void *arg; void *result;
-    char *stack; size_t stack_size; /* stack = awal area usable (sesudah guard) */
+    /* hot: satu cache line pertama, disentuh tiap switch */
     void *sp;
+    void *yield_val, *send_val;
+    int state, started;
+    mr_sched *sched;
+    struct mr_stack *stk;
+    size_t committed_cache, shrink_at; /* cermin stk->committed untuk cek shrink 1 cache line */
+    mr_fn fn; void *arg; void *result;
+    char *stack; size_t stack_size; /* stack = awal area usable (sesudah guard), size = reservasi */
 #ifdef MR_UCONTEXT
     ucontext_t uc;
 #endif
-    int state, started, cancelled;
-    void *send_val, *yield_val;
-    mr_sched *sched;
+    int cancelled;
     mr_fiber *qnext;          /* antrian ready/wait/timer */
     mr_fiber *join_waiters;
     long wake_ms;
@@ -71,9 +163,9 @@ struct mr_chan {
     mr_fiber *send_wait, *recv_wait;
     pthread_mutex_t mu;
 };
-static __thread mr_fiber *tls_self;
+static MR_TLS __thread mr_fiber *tls_self;
 #ifndef MR_UCONTEXT
-static __thread void *tls_worker_sp;
+static MR_TLS __thread void *tls_worker_sp;
 #endif
 #ifdef MR_UCONTEXT
 static __thread ucontext_t tls_worker_uc;
@@ -85,41 +177,133 @@ int mr_fiber_done(mr_fiber *f) { return f && f->state == FS_DONE; }
 void *mr_fiber_result(mr_fiber *f) { return f ? f->result : NULL; }
 int mr_cancelled(void) { return tls_self && tls_self->cancelled; }
 size_t mr_fiber_stack_used(mr_fiber *f) {
-    if (!f || !f->stack) return 0;
-    const unsigned char *p = (const unsigned char *)f->stack;
-    size_t i = 0; while (i < f->stack_size && p[i] == 0) i++; /* halaman belum disentuh = nol */
-    return f->stack_size - i;
+    if (!f || !f->stk) return 0;
+    char *top = f->stk->map_base + f->stk->map_size;
+    const unsigned char *p = (const unsigned char *)(top - f->stk->committed);
+    size_t i = 0; while (i < f->stk->committed && p[i] == 0) i++;
+    return f->stk->committed - i;
 }
+size_t mr_fiber_stack_committed(mr_fiber *f) { return f && f->stk ? f->stk->committed : 0; }
+size_t mr_fiber_stack_reserved(mr_fiber *f) { return f ? f->stack_size : 0; }
 
-/* stack pool per kelas ukuran: mmap sekali, pakai ulang; guard page PROT_NONE */
+/* kelas: commit awal -> reservasi virtual (batas tumbuh). Pool dinamis:
+ * stack bekas menyusut ke commit awal lalu dipakai ulang, bukan bocor. */
 #define MR_POOL_CLASSES 4
-static const size_t pool_sizes[MR_POOL_CLASSES] = {16<<10, 32<<10, 64<<10, 256<<10};
-static char *pool_head[MR_POOL_CLASSES];
+static const size_t pool_init[MR_POOL_CLASSES] = {16<<10, 32<<10, 64<<10, 256<<10};
+static const size_t pool_reserve[MR_POOL_CLASSES] = {1<<20, 4<<20, 16<<20, 64<<20};
+static struct mr_stack *pool_head[MR_POOL_CLASSES];
 static pthread_mutex_t pool_mu = PTHREAD_MUTEX_INITIALIZER;
 static size_t pool_count, pool_bytes;
 static size_t class_of(size_t n) {
-    for (int i = 0; i < MR_POOL_CLASSES; i++) if (n <= pool_sizes[i]) return (size_t)i;
+    for (int i = 0; i < MR_POOL_CLASSES; i++) if (n <= pool_init[i]) return (size_t)i;
     return MR_POOL_CLASSES - 1;
 }
-static char *stack_acquire(size_t n, size_t *out_size) {
-    size_t c = class_of(n); *out_size = pool_sizes[c];
-    pthread_mutex_lock(&pool_mu);
-    char *s = pool_head[c];
-    if (s) { pool_head[c] = *(char **)s; pool_count--; pool_bytes -= pool_sizes[c]; }
-    pthread_mutex_unlock(&pool_mu);
-    if (s) return s;
-    long page = sysconf(_SC_PAGESIZE);
-    char *base = mmap(NULL, pool_sizes[c] + (size_t)page, PROT_READ|PROT_WRITE,
-                      MAP_PRIVATE|MAP_ANONYMOUS|MAP_STACK, -1, 0);
-    if (base == MAP_FAILED) return NULL;
-    mprotect(base, (size_t)page, PROT_NONE);          /* guard: overflow = SIGSEGV jelas */
-    return base + page;
+/* registry reservasi untuk SIGSEGV handler (baca tanpa lock di handler;
+ * entri stabil, tambah/hapus di bawah mutex, count diterbitkan terakhir) */
+static struct mr_stack **reg_items;
+static volatile size_t reg_count;
+static size_t reg_cap;
+static struct sigaction prev_segv;
+static void mr_segv_handler(int sig, siginfo_t *info, void *uctx) {
+    char *addr = (char *)info->si_addr;
+    size_t n = reg_count;
+    for (size_t i = 0; i < n; i++) {
+        struct mr_stack *st = reg_items[i];
+        char *lo = st->map_base + 4096;              /* sesudah guard */
+        char *hi = st->map_base + st->map_size;
+        if (addr < lo || addr >= hi) continue;
+        char *commit_bottom = hi - st->committed;
+        if (addr >= commit_bottom) break;            /* fault di area commit: bug asli */
+        /* tumbuh: commit sampai halaman fault, minimal dobel */
+        size_t step = st->committed / 2 > 65536 ? st->committed / 2 : 65536;
+        size_t want = st->committed + ((step + 4095) & ~(size_t)4095);
+        char *nb = hi - want;
+        char *fault_page = (char *)((uintptr_t)addr & ~(uintptr_t)4095);
+        if (fault_page < nb) nb = fault_page;
+        if (nb < lo) nb = lo;
+        if (mprotect(nb, (size_t)(commit_bottom - nb), PROT_READ|PROT_WRITE) == 0) {
+            st->committed = (size_t)(hi - nb);
+            if (st->owner) st->owner->committed_cache = st->committed;
+            return;                                  /* instruksi diulang, stack tumbuh */
+        }
+        break;
+    }
+    /* bukan stack kita / guard / reservasi habis: serahkan ke handler lama */
+    if (prev_segv.sa_flags & SA_SIGINFO) {
+        if (prev_segv.sa_sigaction) { prev_segv.sa_sigaction(sig, info, uctx); return; }
+    } else if (prev_segv.sa_handler && prev_segv.sa_handler != SIG_DFL &&
+               prev_segv.sa_handler != SIG_IGN) {
+        prev_segv.sa_handler(sig); return;
+    }
+    signal(SIGSEGV, SIG_DFL);                        /* fault ulang -> mati SIGSEGV */
 }
-static void stack_release(char *s, size_t n) {
-    size_t c = class_of(n);
-    madvise(s, pool_sizes[c], MADV_DONTNEED); /* kembalikan RSS, stack pool tetap virtual */
+static pthread_once_t segv_once = PTHREAD_ONCE_INIT;
+static void install_segv(void) {
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = mr_segv_handler; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, &prev_segv);
+}
+/* handler WAJIB di altstack: stack fiber sedang habis saat fault tumbuh */
+static MR_TLS __thread int tls_altstack_done;
+static void ensure_altstack(void) {
+    if (tls_altstack_done) return;
+    tls_altstack_done = 1;
+    stack_t cur; if (sigaltstack(NULL, &cur) == 0 && !(cur.ss_flags & SS_DISABLE)) return;
+    void *mem = malloc(65536); if (!mem) return;
+    stack_t ss; ss.ss_sp = mem; ss.ss_size = 65536; ss.ss_flags = 0;
+    sigaltstack(&ss, NULL);   /* bocor per thread, disengaja: umur thread */
+}
+static void reg_add(struct mr_stack *st) {
     pthread_mutex_lock(&pool_mu);
-    *(char **)s = pool_head[c]; pool_head[c] = s; pool_count++; pool_bytes += pool_sizes[c];
+    if (reg_count == reg_cap) {
+        reg_cap = reg_cap ? reg_cap * 2 : 256;
+        reg_items = realloc(reg_items, reg_cap * sizeof *reg_items);
+    }
+    reg_items[reg_count] = st;
+    __sync_synchronize();
+    reg_count++;
+    pthread_mutex_unlock(&pool_mu);
+}
+static void stack_shrink_to(struct mr_stack *st, size_t target) {
+    if (st->committed <= target) return;
+    char *hi = st->map_base + st->map_size;
+    char *old_bottom = hi - st->committed;
+    char *new_bottom = hi - target;
+    madvise(old_bottom, (size_t)(new_bottom - old_bottom), MADV_DONTNEED);
+    mprotect(old_bottom, (size_t)(new_bottom - old_bottom), PROT_NONE);
+    st->committed = target;
+    if (st->owner) st->owner->committed_cache = target;
+}
+static struct mr_stack *stack_acquire(size_t n) {
+    size_t c = class_of(n);
+    pthread_once(&segv_once, install_segv);
+    pthread_mutex_lock(&pool_mu);
+    struct mr_stack *st = pool_head[c];
+    if (st) { pool_head[c] = st->pool_next; pool_count--; pool_bytes -= pool_reserve[c]; }
+    pthread_mutex_unlock(&pool_mu);
+    if (st) return st;                               /* sudah menyusut ke init saat release */
+    long page = sysconf(_SC_PAGESIZE);
+    size_t map_size = pool_reserve[c] + (size_t)page;
+    char *base = mmap(NULL, map_size, PROT_NONE,
+                      MAP_PRIVATE|MAP_ANONYMOUS|MAP_STACK|MAP_NORESERVE, -1, 0);
+    if (base == MAP_FAILED) return NULL;
+    /* guard = halaman pertama tetap PROT_NONE; commit awal di ujung atas */
+    if (mprotect(base + map_size - pool_init[c], pool_init[c],
+                 PROT_READ|PROT_WRITE) != 0) { munmap(base, map_size); return NULL; }
+    st = calloc(1, sizeof *st);
+    if (!st) { munmap(base, map_size); return NULL; }
+    st->map_base = base; st->map_size = map_size;
+    st->committed = st->init_commit = pool_init[c];
+    reg_add(st);
+    return st;
+}
+static void stack_release(struct mr_stack *st) {
+    size_t c = class_of(st->init_commit);
+    stack_shrink_to(st, st->init_commit);            /* idle ringan sebelum pool */
+    pthread_mutex_lock(&pool_mu);
+    st->pool_next = pool_head[c]; pool_head[c] = st;
+    pool_count++; pool_bytes += pool_reserve[c];
     pthread_mutex_unlock(&pool_mu);
 }
 void mr_pool_stats(size_t *pooled, size_t *bytes) {
@@ -128,59 +312,83 @@ void mr_pool_stats(size_t *pooled, size_t *bytes) {
     if (bytes) *bytes = pool_bytes;
     pthread_mutex_unlock(&pool_mu);
 }
+/* menyusut saat yield dangkal: commit jauh di atas kebutuhan -> lepas.
+ * Cek cepat satu compare di jalur panas; kerja hanya bila memang membengkak. */
+__attribute__((noinline,cold)) static void stack_maybe_shrink_slow(mr_fiber *f) {
+    struct mr_stack *st = f->stk;
+    if (!st || st->committed <= st->init_commit * 2) return;
+    char *hi = st->map_base + st->map_size;
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    size_t used = (size_t)(hi - (char *)sp) + 16384; /* frame yield + margin */
+    size_t target = st->init_commit;
+    while (target < used) target *= 2;
+    if (target < st->committed / 2) stack_shrink_to(st, target);
+}
 
 static void fiber_trampoline(void);
 mr_fiber *mr_fiber_create(mr_fn fn, void *arg, size_t stack_size) {
     mr_fiber *f = calloc(1, sizeof *f);
     if (!f) return NULL;
     f->fn = fn; f->arg = arg; f->state = FS_NEW;
-    f->stack = stack_acquire(stack_size ? stack_size : MR_STACK_SMALL, &f->stack_size);
-    if (!f->stack) { free(f); return NULL; }
-    /* stack demand-paged: tidak di-memset, RSS hanya halaman yang dipakai */
+    f->stk = stack_acquire(stack_size ? stack_size : MR_STACK_SMALL);
+    if (!f->stk) { free(f); return NULL; }
+    f->stk->owner = f; f->committed_cache = f->stk->committed;
+    f->shrink_at = f->stk->init_commit * 2;
+    f->stack = f->stk->map_base + 4096;
+    f->stack_size = f->stk->map_size - 4096;   /* reservasi = batas tumbuh */
+    char *top0 = f->stk->map_base + f->stk->map_size;
 #ifdef MR_UCONTEXT
     getcontext(&f->uc);
-    f->uc.uc_stack.ss_sp = f->stack; f->uc.uc_stack.ss_size = f->stack_size;
+    f->uc.uc_stack.ss_sp = top0 - f->stk->init_commit;
+    f->uc.uc_stack.ss_size = f->stk->init_commit;
     f->uc.uc_link = NULL;
     makecontext(&f->uc, fiber_trampoline, 0);
 #elif defined(__x86_64__)
-    uintptr_t top = ((uintptr_t)(f->stack + f->stack_size)) & ~(uintptr_t)15;
-    uintptr_t *sp = (uintptr_t *)top;
-    *--sp = 0;                 /* pad: rsp%16==8 saat masuk trampoline (ABI) */
-    *--sp = (uintptr_t)fiber_trampoline;
-    *--sp = 0;                 /* rbx */
-    *--sp = 0;                 /* rbp */
-    *--sp = (uintptr_t)f;      /* r12 = fiber */
-    *--sp = 0; *--sp = 0; *--sp = 0;  /* r13 r14 r15 */
+    uintptr_t top = ((uintptr_t)top0) & ~(uintptr_t)15;
+    uintptr_t *sp = (uintptr_t *)(top - 192); /* blok simpan di sp+128 */
+    sp[16] = 0;                /* rbx */
+    sp[17] = 0;                /* rbp */
+    sp[18] = (uintptr_t)f;     /* r12 = fiber */
+    sp[19] = 0; sp[20] = 0; sp[21] = 0;  /* r13 r14 r15 */
+    sp[22] = (uintptr_t)fiber_trampoline;
+    sp[23] = 0;                /* pad: rsp%16==8 saat masuk trampoline (ABI) */
     f->sp = sp;
 #elif defined(__aarch64__)
-    uintptr_t top = ((uintptr_t)(f->stack + f->stack_size)) & ~(uintptr_t)15;
+    uintptr_t top = ((uintptr_t)top0) & ~(uintptr_t)15;
     uintptr_t *sp = (uintptr_t *)(top - 96);
     memset(sp, 0, 96);
     sp[0] = (uintptr_t)f;                 /* x19 = fiber */
     sp[11] = (uintptr_t)fiber_trampoline; /* x30 */
+    f->sp = sp;
+#elif defined(__riscv) && __riscv_xlen == 64
+    uintptr_t top = ((uintptr_t)top0) & ~(uintptr_t)15;
+    uintptr_t *sp = (uintptr_t *)(top - 112);
+    memset(sp, 0, 112);
+    sp[0] = (uintptr_t)fiber_trampoline;  /* ra */
+    sp[1] = (uintptr_t)f;                 /* s0 = fiber */
     f->sp = sp;
 #endif
     return f;
 }
 void mr_fiber_destroy(mr_fiber *f) {
     if (!f) return;
-    if (f->stack) stack_release(f->stack, f->stack_size);
+    if (f->stk) { f->stk->owner = NULL; stack_release(f->stk); }
     free(f);
 }
-static void switch_to_fiber(mr_fiber *f) {
+static inline void switch_to_fiber(mr_fiber *f) {
     tls_self = f; f->state = FS_RUNNING;
 #ifdef MR_UCONTEXT
     swapcontext(&tls_worker_uc, &f->uc);
 #else
-    mr_ctx_switch(&tls_worker_sp, f->sp);
+    mr_switch_inline(&tls_worker_sp, f->sp);
 #endif
     tls_self = NULL;
 }
-static void switch_to_worker(mr_fiber *f) {
+static inline void switch_to_worker(mr_fiber *f) {
 #ifdef MR_UCONTEXT
     swapcontext(&f->uc, &tls_worker_uc);
 #else
-    mr_ctx_switch(&f->sp, tls_worker_sp);
+    mr_switch_inline(&f->sp, tls_worker_sp);
 #endif
 }
 static void fiber_trampoline(void) {
@@ -188,6 +396,8 @@ static void fiber_trampoline(void) {
     register mr_fiber *f __asm__("r12");
 #elif !defined(MR_UCONTEXT) && defined(__aarch64__)
     register mr_fiber *f __asm__("x19");
+#elif !defined(MR_UCONTEXT) && defined(__riscv) && __riscv_xlen == 64
+    register mr_fiber *f __asm__("s0");
 #else
     mr_fiber *f = tls_self;
 #endif
@@ -198,6 +408,7 @@ static void fiber_trampoline(void) {
     abort();                     /* fiber done tidak pernah di-resume */
 }
 int mr_resume(mr_fiber *f, void *send, void **recv) {
+    ensure_altstack();
     if (!f || f->state == FS_DONE) return MR_DONE;
     if (f->sched) return MR_ERR; /* fiber scheduler hanya jalan via scheduler */
     f->send_val = send;
@@ -218,8 +429,8 @@ struct mr_sched {
     mr_fiber *timers;
     uint64_t switches; unsigned wake_rr;
 };
-static __thread mr_sched *tls_sched;
-static __thread int tls_worker_id;
+static MR_TLS __thread mr_sched *tls_sched;
+static MR_TLS __thread int tls_worker_id;
 static long now_ms(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
@@ -373,7 +584,7 @@ static void *worker_main(void *arg) {
 }
 typedef struct { mr_sched *s; int id; } worker_arg;
 static void *worker_entry(void *p) {
-    worker_arg *a = p; tls_sched = a->s; tls_worker_id = a->id;
+    worker_arg *a = p; tls_sched = a->s; tls_worker_id = a->id; ensure_altstack();
     return worker_main(NULL);
 }
 int mr_sched_run(mr_sched *s) {
@@ -390,6 +601,8 @@ void *mr_yield(void *value) {
     mr_fiber *f = tls_self;
     if (!f) return NULL;
     f->yield_val = value;
+    if (__builtin_expect(f->committed_cache > f->shrink_at, 0))
+        stack_maybe_shrink_slow(f);
     if (f->sched) { f->state = FS_READY; f->deferred = DEF_READY; } /* enqueue sesudah switch-out */
     switch_to_worker(f);
     return f->send_val;
