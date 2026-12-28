@@ -93061,6 +93061,10 @@ static MBJSValue temporal_zdt_from_bag_opts(MBJSContext *ctx, MBJSValueConst v,
     if (!MBJS_IsUndefined(offv)) {
         const char *s;
         int off;
+        if (!MBJS_IsString(offv) && !MBJS_IsObject(offv)) {
+            MBJS_FreeValue(ctx, offv);
+            return MBJS_ThrowTypeError(ctx, "offset must be a string");
+        }
         s = MBJS_ToCString(ctx, offv);
         if (!s) {
             MBJS_FreeValue(ctx, offv);
@@ -93366,7 +93370,7 @@ static MBJSValue temporal_zdt_get_time_zone_transition(MBJSContext *ctx,
             return dirv;
         if (MBJS_IsUndefined(dirv)) {
             MBJS_FreeValue(ctx, dirv);
-            return MBJS_ThrowTypeError(ctx, "direction option is required");
+            return MBJS_ThrowRangeError(ctx, "direction option is required");
         }
     } else {
         return MBJS_ThrowTypeError(ctx, "direction must be a string or options object");
@@ -93410,6 +93414,8 @@ static MBJSValue temporal_zdt_with(MBJSContext *ctx, MBJSValueConst this_val,
     int64_t ddef[3], tdef[6];
     int32_t ns;
     int overflow = TEMPORAL_OVERFLOW_CONSTRAIN, mode = 0, any = 0, i, y0, m0, d0;
+    int offset_mode = 0, has_offset = 0, offset_sec = 0;
+    char offbuf[16];
 
     if (!d)
         return MBJS_EXCEPTION;
@@ -93419,11 +93425,19 @@ static MBJSValue temporal_zdt_with(MBJSContext *ctx, MBJSValueConst this_val,
     if (MBJS_IsException(options))
         return options;
     if (temporal_get_overflow_option(ctx, options, &overflow) ||
-        temporal_zdt_disamb_mode(ctx, options, &mode)) {
+        temporal_zdt_disamb_mode(ctx, options, &mode) ||
+        temporal_get_string_option(ctx, options, "offset", "prefer",
+                                   offbuf, sizeof(offbuf))) {
         MBJS_FreeValue(ctx, options);
         return MBJS_EXCEPTION;
     }
     MBJS_FreeValue(ctx, options);
+    if (!strcmp(offbuf, "prefer")) offset_mode = 0;
+    else if (!strcmp(offbuf, "use")) offset_mode = 1;
+    else if (!strcmp(offbuf, "ignore")) offset_mode = 2;
+    else if (!strcmp(offbuf, "reject")) offset_mode = 3;
+    else
+        return MBJS_ThrowRangeError(ctx, "invalid offset option: %s", offbuf);
     for (i = 0; i < (int)countof(field_names); i++) {
         MBJSValue pv = MBJS_GetPropertyStr(ctx, bag, field_names[i]);
         if (MBJS_IsException(pv))
@@ -93431,6 +93445,35 @@ static MBJSValue temporal_zdt_with(MBJSContext *ctx, MBJSValueConst this_val,
         if (!MBJS_IsUndefined(pv))
             any = 1;
         MBJS_FreeValue(ctx, pv);
+    }
+    {
+        MBJSValue pv = MBJS_GetPropertyStr(ctx, bag, "offset");
+        if (MBJS_IsException(pv))
+            return pv;
+        if (!MBJS_IsUndefined(pv)) {
+            const char *s;
+            any = 1;
+            has_offset = 1;
+            if (!MBJS_IsString(pv)) {
+                MBJS_FreeValue(ctx, pv);
+                return MBJS_ThrowTypeError(ctx, "offset must be a string");
+            }
+            s = MBJS_ToCString(ctx, pv);
+            if (!s) {
+                MBJS_FreeValue(ctx, pv);
+                return MBJS_EXCEPTION;
+            }
+            if (!strcmp(s, "Z") || !strcmp(s, "z"))
+                offset_sec = 0;
+            else
+                offset_sec = intl_dtf_fixed_offset(s);
+            MBJS_FreeCString(ctx, s);
+            MBJS_FreeValue(ctx, pv);
+            if (offset_sec == -2147483647)
+                return MBJS_ThrowRangeError(ctx, "invalid offset string");
+        } else {
+            MBJS_FreeValue(ctx, pv);
+        }
     }
     if (!any)
         return MBJS_ThrowTypeError(ctx, "invalid bag: no supported fields");
@@ -93453,8 +93496,18 @@ static MBJSValue temporal_zdt_with(MBJSContext *ctx, MBJSValueConst this_val,
         return MBJS_EXCEPTION;
     wall = ndays * TEMPORAL_DAY_SEC + tf[0] * 3600 + tf[1] * 60 + tf[2];
     ns = (int32_t)(tf[3] * 1000000 + tf[4] * 1000 + tf[5]);
-    if (temporal_zdt_resolve(ctx, &d->tz, wall, mode, &sec))
-        return MBJS_EXCEPTION;
+    if (has_offset && offset_mode == 1) {
+        sec = wall - offset_sec;
+    } else if (has_offset && offset_mode != 2 &&
+               temporal_zdt_match_offset(&d->tz, wall, offset_sec, &sec)) {
+        /* matched */
+    } else if (has_offset && offset_mode == 3) {
+        return MBJS_ThrowRangeError(ctx,
+            "offset does not match time zone");
+    } else {
+        if (temporal_zdt_resolve(ctx, &d->tz, wall, mode, &sec))
+            return MBJS_EXCEPTION;
+    }
     if (!temporal_in_range(sec, ns))
         return MBJS_ThrowRangeError(ctx, "Temporal.ZonedDateTime out of range");
     return temporal_zdt_create(ctx, sec, ns, &d->tz);
