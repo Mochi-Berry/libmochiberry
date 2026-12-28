@@ -47857,21 +47857,35 @@ static MBJSValue mbjs_array_from(MBJSContext *ctx, MBJSValueConst this_val,
     iter = MBJS_GetProperty(ctx, items, MBJS_ATOM_Symbol_iterator);
     if (MBJS_IsException(iter))
         goto exception;
-    if (!MBJS_IsUndefined(iter)) {
-        MBJS_FreeValue(ctx, iter);
+    if (!MBJS_IsUndefined(iter) && !MBJS_IsNull(iter)) {
+        if (!MBJS_IsFunction(ctx, iter)) {
+            MBJS_FreeValue(ctx, iter);
+            MBJS_ThrowTypeError(ctx, "value is not iterable");
+            goto exception;
+        }
         if (MBJS_IsConstructor(ctx, this_val))
             r = MBJS_CallConstructor(ctx, this_val, 0, NULL);
         else
             r = MBJS_NewArray(ctx);
-        if (MBJS_IsException(r))
+        if (MBJS_IsException(r)) {
+            MBJS_FreeValue(ctx, iter);
             goto exception;
-        stack[0] = mbjs_dup(items);
-        if (mbjs_for_of_start(ctx, &stack[1], false))
+        }
+        stack[0] = MBJS_GetIterator2(ctx, items, iter);
+        MBJS_FreeValue(ctx, iter);
+        if (MBJS_IsException(stack[0])) {
+            stack[0] = MBJS_UNDEFINED;
             goto exception;
+        }
+        stack[1] = MBJS_GetProperty(ctx, stack[0], MBJS_ATOM_next);
+        if (MBJS_IsException(stack[1])) {
+            stack[1] = MBJS_UNDEFINED;
+            goto exception;
+        }
         for (k = 0;; k++) {
             v = MBJS_IteratorNext(ctx, stack[0], stack[1], 0, NULL, &done);
             if (MBJS_IsException(v))
-                goto exception_close;
+                goto exception;
             if (done)
                 break;
             if (mapping) {
@@ -47888,6 +47902,7 @@ static MBJSValue mbjs_array_from(MBJSContext *ctx, MBJSValueConst this_val,
                 goto exception_close;
         }
     } else {
+        MBJS_FreeValue(ctx, iter);
         arrayLike = MBJS_ToObject(ctx, items);
         if (MBJS_IsException(arrayLike))
             goto exception;
