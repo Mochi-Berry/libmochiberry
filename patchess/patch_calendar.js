@@ -215,8 +215,8 @@
         'iso8601': gregorianFamily(0, function () { return null; }, function () { return null; }, []),
         'gregory': gregorianFamily(0,
             function (y) { return y > 0 ? ['ce', y] : ['bce', 1 - y]; },
-            function (era, ey) { return era === 'ce' ? ey : (era === 'bce' ? 1 - ey : null); },
-            ['ce', 'bce']),
+            function (era, ey) { return (era === 'ce' || era === 'ad') ? ey : ((era === 'bce' || era === 'bc') ? 1 - ey : null); },
+            ['ce', 'bce', 'ad', 'bc']),
         'buddhist': gregorianFamily(-543,
             function (y) { return ['be', y]; },
             function (era, ey) { return era === 'be' ? ey : null; },
@@ -236,11 +236,11 @@
                 for (var i = 0; i < JP_ERAS.length; i++) {
                     if (JP_ERAS[i][0] === era) return ey + JP_ERAS[i][2];
                 }
-                if (era === 'ce') return ey;
-                if (era === 'bce') return 1 - ey;
+                if (era === 'ce' || era === 'ad') return ey;
+                if (era === 'bce' || era === 'bc') return 1 - ey;
                 return null;
             },
-            ['meiji', 'taisho', 'showa', 'heisei', 'reiwa', 'ce', 'bce']),
+            ['meiji', 'taisho', 'showa', 'heisei', 'reiwa', 'ce', 'bce', 'ad', 'bc']),
         'coptic': copticFamily([284, 8, 29], 0, 'am'),
         'ethiopic': (function () {
             var c = copticFamily([8, 8, 27], 0, 'am');
@@ -396,6 +396,10 @@
     function calDaysFromFields(calId, f, overflow) {
         var cal = CAL[calId];
         var year = f.year;
+        if ((f.era === undefined) !== (f.eraYear === undefined))
+            throw new TypeError('era and eraYear must be provided together');
+        if (f.era !== undefined && (!cal.eras || cal.eras.length === 0))
+            throw new TypeError('era/eraYear are invalid for calendar ' + calId);
         if (year === undefined) {
             if (f.era === undefined || f.eraYear === undefined)
                 throw new TypeError('year (or era and eraYear) are required');
@@ -1143,11 +1147,19 @@
             if (!has('era') || !has('eraYear'))
                 throw new TypeError('era and eraYear must be provided together');
             f.era = readField(fields, 'era'); f.eraYear = readField(fields, 'eraYear');
-            f.year = undefined;
+            if (!has('year')) f.year = undefined;
         }
-        if (has('year')) { f.year = readField(fields, 'year'); f.era = undefined; f.eraYear = undefined; }
-        if (has('month')) { f.month = readField(fields, 'month'); f.monthCode = undefined; }
-        if (has('monthCode')) { f.monthCode = readField(fields, 'monthCode'); f.month = undefined; }
+        if (has('year')) {
+            f.year = readField(fields, 'year');
+            if (!has('era')) { f.era = undefined; f.eraYear = undefined; }
+        }
+        if (!has('year') && !has('era')) { f.era = undefined; f.eraYear = undefined; }
+        if (has('month') && has('monthCode')) {
+            f.month = readField(fields, 'month');
+            f.monthCode = readField(fields, 'monthCode');
+        } else if (has('month')) { f.month = readField(fields, 'month'); f.monthCode = undefined; }
+        else if (has('monthCode')) { f.monthCode = readField(fields, 'monthCode'); f.month = undefined; }
+        else { f.month = undefined; /* monthCode from instance wins */ }
         if (has('day')) f.day = readField(fields, 'day');
         if (kind === 'yearmonth') f.day = 1;
         return calDaysFromFields(cal, f, overflow);
