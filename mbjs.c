@@ -29273,6 +29273,20 @@ static int mbjs_parse_destructuring_element(MBJSParseState *s, int tok,
                     var_name = mbjs_parse_destructuring_var(s, tok, is_arg);
                     if (var_name == MBJS_ATOM_NULL)
                         goto prop_error;
+                    if (tok != TOK_VAR) {
+                        /* Lexical binding declaration: the binding does not
+                           exist yet, so do not resolve/read it as an
+                           lvalue reference (that throws TDZ/read-only).
+                           Read the source value directly; set_val defines
+                           the binding and stores into it. */
+                        if (prop_name == MBJS_ATOM_NULL) {
+                            emit_op(s, OP_get_array_el2);
+                        } else {
+                            emit_op(s, OP_get_field2);
+                            emit_u32(s, prop_name);
+                        }
+                        goto set_val;
+                    }
                     emit_op(s, OP_scope_get_var);
                     emit_atom(s, var_name);
                     emit_u16(s, s->cur_func->scope_level);
