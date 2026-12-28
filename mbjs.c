@@ -94028,6 +94028,7 @@ enum {
     TL_KIND_TIME,
     TL_KIND_YM,
     TL_KIND_MD,
+    TL_KIND_ZDT,
 };
 
 static MBJSValue temporal_locale_dtf(MBJSContext *ctx, int argc, MBJSValueConst *argv,
@@ -94156,17 +94157,21 @@ static int temporal_locale_prepare(MBJSContext *ctx, MBJSValue fmt,
 {
     static const char *const names[] = { "dateStyle", "year", "month", "day",
                                         "weekday", "timeStyle", "hour", "minute",
-                                        "second", "fractionalSecondDigits" };
+                                        "second", "fractionalSecondDigits",
+                                        "dayPeriod", "era", "timeZoneName" };
     static const char *const props[] = { "_dstyle", "_year", "_month", "_day",
                                         "_wd", "_tstyle", "_hour", "_minute",
-                                        "_second", "_frac" };
+                                        "_second", "_frac",
+                                        "_dayPeriod", "_era", "_tzName" };
     static const int bits[] = { TL_F_DATE, TL_F_YEAR, TL_F_MONTH, TL_F_DAY,
                                 TL_F_WEEKDAY, TL_F_TIME, TL_F_TIME, TL_F_TIME,
-                                TL_F_TIME, TL_F_TIME };
+                                TL_F_TIME, TL_F_TIME,
+                                TL_F_TIME, TL_F_YEAR, TL_F_TIME };
     int allow, i, any = 0;
 
     switch (kind) {
     case TL_KIND_FULL:
+    case TL_KIND_ZDT:
         allow = TL_F_DATE | TL_F_TIME | TL_F_YEAR | TL_F_MONTH | TL_F_DAY | TL_F_WEEKDAY;
         break;
     case TL_KIND_DATE:
@@ -94222,13 +94227,13 @@ static int temporal_locale_prepare(MBJSContext *ctx, MBJSValue fmt,
         MBJS_FreeValue(ctx, v);
     }
     if (!any) {
-        if (kind == TL_KIND_FULL || kind == TL_KIND_DATE) {
+        if (kind == TL_KIND_FULL || kind == TL_KIND_ZDT || kind == TL_KIND_DATE) {
             if (temporal_locale_set_prop(ctx, fmt, "_year", MBJS_NewString(ctx, "numeric")) < 0 ||
                 temporal_locale_set_prop(ctx, fmt, "_month", MBJS_NewString(ctx, "numeric")) < 0 ||
                 temporal_locale_set_prop(ctx, fmt, "_day", MBJS_NewString(ctx, "numeric")) < 0)
                 return -1;
         }
-        if (kind == TL_KIND_FULL || kind == TL_KIND_TIME) {
+        if (kind == TL_KIND_FULL || kind == TL_KIND_ZDT || kind == TL_KIND_TIME) {
             if (temporal_locale_set_prop(ctx, fmt, "_hour", MBJS_NewString(ctx, "numeric")) < 0 ||
                 temporal_locale_set_prop(ctx, fmt, "_minute", MBJS_NewString(ctx, "numeric")) < 0 ||
                 temporal_locale_set_prop(ctx, fmt, "_second", MBJS_NewString(ctx, "numeric")) < 0)
@@ -94244,6 +94249,11 @@ static int temporal_locale_prepare(MBJSContext *ctx, MBJSValue fmt,
                 temporal_locale_set_prop(ctx, fmt, "_day", MBJS_NewString(ctx, "numeric")) < 0)
                 return -1;
         }
+    }
+    if (kind == TL_KIND_ZDT && !any) {
+        if (temporal_locale_set_prop(ctx, fmt, "_tzName",
+                                     MBJS_NewString(ctx, "short")) < 0)
+            return -1;
     }
     if (kind == TL_KIND_YM) {
         if (temporal_locale_set_prop(ctx, fmt, "_day", MBJS_UNDEFINED) < 0 ||
@@ -94284,7 +94294,12 @@ static MBJSValue temporal_locale_common(MBJSContext *ctx, int argc, MBJSValueCon
         return MBJS_EXCEPTION;
     }
     if (tz) {
-        if (!has_tz && temporal_locale_force_tz(ctx, fmt, tz)) {
+        if (has_tz) {
+            MBJS_FreeValue(ctx, fmt);
+            return MBJS_ThrowTypeError(ctx,
+                "timeZone option is not allowed for ZonedDateTime");
+        }
+        if (temporal_locale_force_tz(ctx, fmt, tz)) {
             MBJS_FreeValue(ctx, fmt);
             return MBJS_EXCEPTION;
         }
@@ -94317,7 +94332,7 @@ static MBJSValue temporal_zdt_to_locale_string(MBJSContext *ctx, MBJSValueConst 
 
     if (!d)
         return MBJS_EXCEPTION;
-    return temporal_locale_common(ctx, argc, argv, TL_KIND_FULL,
+    return temporal_locale_common(ctx, argc, argv, TL_KIND_ZDT,
                                   (double)d->sec * 1000.0 + d->ns / 1e6, 0, &d->tz);
 }
 
