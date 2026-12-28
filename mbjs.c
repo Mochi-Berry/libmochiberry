@@ -90834,11 +90834,14 @@ static MBJSValue temporal_plaindatetime_round(MBJSContext *ctx,
         return MBJS_ThrowRangeError(ctx, "smallestUnit is required");
     if (smallest > TD_NS || smallest < TD_DAYS)
         return MBJS_ThrowRangeError(ctx, "invalid smallestUnit for round");
-    if (temporal_validate_increment(ctx, (int)smallest, inc))
+    if (temporal_validate_increment(ctx, (int)smallest, inc) ||
+        (smallest == TD_DAYS && inc != 1 &&
+         (MBJS_ThrowRangeError(ctx, "roundingIncrement out of range"), 1)))
         return MBJS_EXCEPTION;
     sec = t->days * TEMPORAL_DAY_SEC + t->sec;
     ns = t->ns;
-    temporal_round_parts(&sec, &ns, (int64_t)temporal_unit_ns(smallest) * inc, mode);
+    temporal_round_parts_positive(&sec, &ns,
+                                  (int64_t)temporal_unit_ns(smallest) * inc, mode);
     {
         int64_t days = temporal_floor_div(sec, TEMPORAL_DAY_SEC);
         int64_t sod = sec - days * TEMPORAL_DAY_SEC;
