@@ -409,6 +409,15 @@
             if (ey !== year) throw new RangeError('era/eraYear does not match year');
         }
         var months = cal.months(year);
+        if (f.month !== undefined && f.monthCode !== undefined) {
+            var pc0 = parseMonthCode(f.monthCode);
+            if (validMonthCode(calId, pc0)) {
+                for (var ci = 0; ci < months.length; ci++) {
+                    if (months[ci][0] === pc0.code && ci + 1 !== f.month)
+                        throw new RangeError('month and monthCode conflict');
+                }
+            }
+        }
         var idx = -1;
         if (f.monthCode !== undefined) {
             var pc = parseMonthCode(f.monthCode);
@@ -436,13 +445,6 @@
         day = clamp(day, 1, months[idx][1]);
         var days = cal.start(year) + day - 1;
         for (var k = 0; k < idx; k++) days += months[k][1];
-        /* era must actually match the resulting date (japanese eras begin
-           mid-year; meiji 1-5 / ce overlap is the documented exception) */
-        if (f.era !== undefined && calId === 'japanese' && f.era !== 'meiji' && f.era !== 'ce') {
-            var got = cal.era(year, days);
-            if (!got || got[0] !== f.era)
-                throw new RangeError('era "' + f.era + '" does not match date');
-        }
         return days;
     }
     function calAddMonthsFields(calId, f, n, overflow) {
@@ -753,7 +755,21 @@
         return true;
     }
     var store = new WeakMap(); /* obj -> {cal, refDays} (non-iso only) */
-    function calOf(obj) { var s = store.get(obj); return s ? s.cal : 'iso8601'; }
+    var nativeCalIdGetters = {};
+    function calOf(obj) {
+        var s = store.get(obj);
+        if (s) return s.cal;
+        var k = kindOf(obj);
+        var g = k && nativeCalIdGetters[k];
+        if (g) {
+            try {
+                var id = g.call(obj);
+                if (typeof id === 'string' && id !== 'iso8601')
+                    return canonicalizeCalendar(id, true);
+            } catch (e) { /* fall through */ }
+        }
+        return 'iso8601';
+    }
     function tag(obj, cal, refDays) {
         if ((cal && cal !== 'iso8601') || refDays !== undefined)
             store.set(obj, { cal: cal || 'iso8601', refDays: refDays });
@@ -883,6 +899,10 @@
         }
         if (v !== null && typeof v === 'object') {
             if (isTemporalDate(v)) return calOf(v);
+            if (typeof Intl !== 'undefined' &&
+                ((Intl.Locale && v instanceof Intl.Locale) ||
+                 (Intl.DateTimeFormat && v instanceof Intl.DateTimeFormat)))
+                throw new TypeError('Intl object is not a calendar');
             if (typeof v.calendarId === 'string') return canonicalizeCalendar(v.calendarId, true);
             if (v.calendar !== undefined) return calendarFromValue(v.calendar);
             throw new TypeError('calendar property is required');
@@ -964,7 +984,7 @@
     }
     /* Parse a date-like value into {days, cal, time?, kind}.
        kindHint: 'date' | 'datetime' | 'yearmonth' | 'monthday' | 'zoned' */
-    function parseDateLike(value, overflow) {
+    function parseDateLike(value, overflow, requireDay) {
         if (isTemporalDate(value)) {
             return { days: isoDaysOf(value), cal: calOf(value), time: timeFieldsOf(value),
                      kind: kindOf(value), obj: value };
@@ -1011,7 +1031,10 @@
                 eraYear: readField(value, 'eraYear'), month: readField(value, 'month'),
                 monthCode: readField(value, 'monthCode'), day: readField(value, 'day')
             };
-            if (f.day === undefined) f.day = 1;
+            if (f.day === undefined) {
+                if (requireDay) throw new TypeError('day is required');
+                f.day = 1;
+            }
             var days = calDaysFromFields(cal2, f, overflow || 'constrain');
             var time = {
                 hour: readField(value, 'hour') || 0, minute: readField(value, 'minute') || 0,
@@ -1172,6 +1195,7 @@
          'weekOfYear','yearOfWeek','daysInWeek'].forEach(function (n) {
             nativeGetters[n] = nativeGetter(ctor, n);
         });
+        if (nativeGetters.calendarId) nativeCalIdGetters[kind] = nativeGetters.calendarId;
         var field = function (name) {
             return function () {
                 if (!isTemporalDate(this)) throw new TypeError('incompatible receiver');
@@ -2070,14 +2094,15 @@
             var y = intArg(year, 'year'), m = intArg(month, 'month'), d = intArg(day, 'day');
             var cal = calendar === undefined ? 'iso8601' : calendarFromValue(calendar, true);
             if (cal === 'iso8601') return new NPD(y, m, d);
-            var days = calDaysFromFields(cal, { year: y, month: m, day: d }, 'reject');
-            return makePlainDate(days, cal);
+            /* constructor fields are ISO year/month/day */
+            var isoCheck = new NPD(y, m, d);
+            return makePlainDate(isoToDays(y, m, d), cal);
         }, {
             from: function from(value, options) {
                 if (isIsoLikeValue(value) && !isTemporalDate(value)) return delegateFrom(nativeStatics.PlainDate.from, value, options);
-                checkOptionsAfter(options, function () { parseDateLike(value, 'constrain'); });
+                checkOptionsAfter(options, function () { parseDateLike(value, 'constrain', true); });
                 var overflow = getOverflow(options);
-                var parsed = parseDateLike(value, overflow);
+                var parsed = parseDateLike(value, overflow, true);
                 return makePlainDate(parsed.days, parsed.cal);
             },
             compare: function compare(a, b) {
@@ -2106,7 +2131,8 @@
             if (cal === 'iso8601')
                 return new NPDT(y, m, d, time.hour, time.minute, time.second,
                     time.millisecond, time.microsecond, time.nanosecond);
-            var days = calDaysFromFields(cal, { year: y, month: m, day: d }, 'reject');
+            var days = isoToDays(y, m, d);
+            var isoCheck2 = new NPD(y, m, d);
             /* validate time ranges via native */
             var check = makePlainDateTime(days, time, 'iso8601');
             var tf = timeFieldsOf(check);
@@ -2116,9 +2142,9 @@
         }, {
             from: function from(value, options) {
                 if (isIsoLikeValue(value) && !isTemporalDate(value)) return delegateFrom(nativeStatics.PlainDateTime.from, value, options);
-                checkOptionsAfter(options, function () { parseDateLike(value, 'constrain'); });
+                checkOptionsAfter(options, function () { parseDateLike(value, 'constrain', true); });
                 var overflow = getOverflow(options);
-                var parsed = parseDateLike(value, overflow);
+                var parsed = parseDateLike(value, overflow, true);
                 return makePlainDateTime(parsed.days, parsed.time, parsed.cal);
             },
             compare: function compare(a, b) {
@@ -2141,8 +2167,8 @@
                     ? new NPYM(y, m) : new NPYM(y, m, 'iso8601', refDay);
                 return tag(ymObj, 'iso8601', isoToDays(y, m, Math.min(refDay, isoMonthLen(y, m))));
             }
-            var days = calDaysFromFields(cal, { year: y, month: m, day: 1 }, 'reject');
-            return makeYearMonth(days, cal);
+            var isoCheck3 = new NPYM(y, m, 'iso8601', refDay);
+            return makeYearMonth(isoToDays(y, m, Math.min(refDay, isoMonthLen(y, m))), cal);
         }, {
             from: function from(value, options) {
                 if (isIsoLikeValue(value)) {
@@ -2207,9 +2233,8 @@
                 return tag(mdObj, 'iso8601',
                     isoToDays(refYear, m, Math.min(d, isoMonthLen(refYear, m))));
             }
-            var approx = calFields(cal, isoToDays(refYear, 6, 1));
-            var days = calDaysFromFields(cal, { year: approx.year, month: m, day: d }, 'reject');
-            return makeMonthDay(days, cal);
+            var isoCheck4 = new NPMD(m, d, 'iso8601', refYear);
+            return makeMonthDay(isoToDays(refYear, m, Math.min(d, isoMonthLen(refYear, m))), cal);
         }, {
             from: function from(value, options) {
                 if (isIsoLikeValue(value)) {
@@ -2292,7 +2317,7 @@
                     var cal2 = calendarFromValue(value.calendar) || 'iso8601';
                     var tz = tzFromValue(value.timeZone);
                     if (tz === undefined) throw new TypeError('timeZone is required');
-                    var parsed = parseDateLike(value, getOverflow(options));
+                    var parsed = parseDateLike(value, getOverflow(options), true);
                     var time = parsed.time;
                     var str = isoDateString(parsed.days) + 'T' + pad2(time.hour) + ':' +
                         pad2(time.minute) + ':' + pad2(time.second) + '[' + tz + ']';
