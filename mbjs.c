@@ -50859,6 +50859,10 @@ static MBJSValue mbjs_iterator_helper_next(MBJSContext *ctx, MBJSValueConst this
 close:
     *pdone = true;
     ret = MBJS_UNDEFINED;
+    /* generator state is completed before IteratorClose runs, so a
+       reentrant return()/next() from the underlying return() succeeds */
+    it->done = 1;
+    it->executing = 0;
     if (!MBJS_IsUndefined(it->inner)) {
         if (MBJS_IteratorClose(ctx, it->inner, false))
             ret = MBJS_EXCEPTION;
