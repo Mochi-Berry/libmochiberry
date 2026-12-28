@@ -301,7 +301,8 @@ function runOnce(fileAbs, meta, mode, workerId) {
     let timedOut = false;
     let child;
     try {
-      child = spawn(MBJS, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(MBJS, args, { stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, MBJS_NO_EXIT_ON_REJECTION: '1' } });
     } catch (e) {
       cleanup();
       return resolve({ ok: false, reason: 'spawn failed: ' + e.message, ms: 0, kind: 'crash' });
