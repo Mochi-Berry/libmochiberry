@@ -41985,12 +41985,17 @@ static MBJSValue mbjs_create_function(MBJSContext *ctx, MBJSFunctionDef *fd)
     int closure_var_offset, vardefs_offset;
 
     /* Annex B: suppress assignments disqualified by lexical decl in
-       enclosing block parsed after the function block. */
+       enclosing block parsed after the function block. A function
+       declaration in an enclosing block/case scope also disqualifies:
+       replacing this declaration with 'var name' would conflict with
+       that lexical name (B.3.3.1). Duplicates in the same scope and
+       a top-level function in the body scope do not. */
     {
         int ai;
         for (ai = 0; ai < fd->annex_put_count; ai++) {
             MBJSAtom name = fd->annex_puts[ai].name;
-            int sc = fd->annex_puts[ai].scope_level;
+            int own_scope = fd->annex_puts[ai].scope_level;
+            int sc = own_scope;
             bool disqualified = false;
             while (sc > 0 && sc < fd->scope_count && !disqualified) {
                 int vi;
@@ -41998,7 +42003,8 @@ static MBJSValue mbjs_create_function(MBJSContext *ctx, MBJSFunctionDef *fd)
                     MBJSVarDef *vd = &fd->vars[vi];
                     if (vd->scope_level == sc && vd->var_name == name &&
                         vd->is_lexical &&
-                        vd->var_kind != MBJS_VAR_FUNCTION_DECL) {
+                        (vd->var_kind != MBJS_VAR_FUNCTION_DECL ||
+                         (sc != own_scope && sc != fd->body_scope))) {
                         disqualified = true;
                         break;
                     }
@@ -42562,17 +42568,24 @@ static __exception int mbjs_parse_function_decl2(MBJSParseState *s,
         if (!fd->is_strict_mode && func_kind == MBJS_FUNC_NORMAL &&
             !((func_idx = find_var(ctx, fd, func_name)) >= 0 &&
               (func_idx & ARGUMENT_VAR_OFFSET))) {
-            /* Annex B.3.3: assign var binding unless lexical decl
-               intervenes. Other block function declarations do not
-               disqualify (duplicates, if/else branches). Later
-               lexical decls checked in mbjs_create_function. */
+            /* Annex B.3.3.1: assign var binding unless replacing this
+               declaration with 'var func_name' would be an early
+               error. A lexical decl in an enclosing scope intervenes,
+               including a block/case function declaration there: the
+               var name would conflict with its lexical name.
+               Duplicates in the same scope (incl. if/else branches,
+               which share a scope) and a top-level function in the
+               body scope do not disqualify. Later lexical decls are
+               checked in mbjs_create_function. */
             int idx2;
             create_func_var = true;
             for (idx2 = fd->scope_first; idx2 >= 0;
                  idx2 = fd->vars[idx2].scope_next) {
                 MBJSVarDef *vd = &fd->vars[idx2];
                 if (vd->var_name == func_name && vd->is_lexical &&
-                    vd->var_kind != MBJS_VAR_FUNCTION_DECL) {
+                    (vd->var_kind != MBJS_VAR_FUNCTION_DECL ||
+                     (vd->scope_level != fd->scope_level &&
+                      vd->scope_level != fd->body_scope))) {
                     create_func_var = false;
                     break;
                 }
