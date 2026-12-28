@@ -151,6 +151,8 @@
     },
     agent: agent
   };
+  if (typeof g.__mbjsIsHTMLDDA === 'function')
+    host.IsHTMLDDA = g.__mbjsIsHTMLDDA();
   if (typeof g.setTimeout !== 'function' && g.os && g.os.setTimeout) {
     g.setTimeout = function (cb, ms) { return g.os.setTimeout(cb, ms || 0); };
     g.clearTimeout = function (id) { if (g.os.clearTimeout) g.os.clearTimeout(id); };

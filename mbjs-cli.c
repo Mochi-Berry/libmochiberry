@@ -359,9 +359,25 @@ static MBJSValue mbjs_create_realm(MBJSContext *ctx, MBJSValueConst this_val,
     return MBJS_GetGlobalObject(rctx);
 }
 
+static MBJSValue mbjs_htmldda_call(MBJSContext *ctx, MBJSValueConst this_val,
+                                   int argc, MBJSValueConst *argv)
+{
+    return MBJS_UNDEFINED;
+}
+
+static MBJSValue mbjs_make_htmldda(MBJSContext *ctx, MBJSValueConst this_val,
+                                   int argc, MBJSValueConst *argv)
+{
+    MBJSValue obj = MBJS_NewCFunction(ctx, mbjs_htmldda_call, "all", 0);
+    if (!MBJS_IsException(obj))
+        MBJS_SetIsHTMLDDA(ctx, obj);
+    return obj;
+}
+
 static const MBJSCFunctionListEntry global_obj[] = {
     MBJS_CFUNC_DEF("gc", 0, mbjs_gc),
     MBJS_CFUNC_DEF("__mbjsCreateRealm", 0, mbjs_create_realm),
+    MBJS_CFUNC_DEF("__mbjsIsHTMLDDA", 0, mbjs_make_htmldda),
 };
 
 /* also used to initialize the worker context */
