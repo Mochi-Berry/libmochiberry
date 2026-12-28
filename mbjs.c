@@ -79781,6 +79781,7 @@ static int intl_dtf_time_ms(MBJSContext *ctx, MBJSValueConst value,
     /* ToNumber(value): strings are not parsed as dates */
     if (MBJS_ToFloat64(ctx, out, value))
         return -1;
+    *out = trunc(*out); /* TimeClip truncates toward zero */
     return 0;
 }
 
@@ -79860,6 +79861,10 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
             int explicit = intl_dtf_bool_prop(ctx, this_val, "_explicit", 1);
             int has_date = ys || ms || ds || wds || dstyle;
             int has_time = hs || mins || secs || tstyle || frac >= 0;
+            /* era/timeZoneName/dayPeriod alone do not suppress the
+               Temporal field defaults */
+            if (!has_date && !has_time && !dps)
+                explicit = 0;
             int fy = 1970, fmo = 1, fd = 1, fh = 0, fmi = 0, fs = 0, fms = 0;
             if (!explicit) {
                 if (ys) { MBJS_FreeCString(ctx, ys); ys = NULL; }
@@ -81120,6 +81125,11 @@ static MBJSValue intl_dtf_range_parts(MBJSContext *ctx, MBJSValueConst this_val,
         return MBJS_ThrowTypeError(ctx, "Invalid time value");
     {
         double ams, bms;
+        int ka = intl_temporal_kind(ctx, a);
+        int kb = intl_temporal_kind(ctx, b);
+        if ((ka || kb) && ka != kb)
+            return MBJS_ThrowTypeError(ctx,
+                "Intl.DateTimeFormat formatRange arguments must be the same Temporal type");
         if (intl_dtf_time_ms(ctx, a, &ams) || intl_dtf_time_ms(ctx, b, &bms))
             return MBJS_EXCEPTION;
         if (ams != ams || bms != bms)
