@@ -87178,6 +87178,12 @@ static MBJSValue temporal_duration_add_subtract(MBJSContext *ctx, MBJSValueConst
     if (largest != -1 && largest < chosen)
         chosen = largest;
     temporal_duration_balance_time(sec, ns, chosen, out);
+    {
+        TemporalDurationFields rf;
+        memcpy(rf.v, out, sizeof(out));
+        if (temporal_validate_duration(ctx, &rf))
+            return MBJS_EXCEPTION;
+    }
     return temporal_duration_new(ctx, out);
 }
 
@@ -87305,6 +87311,12 @@ static MBJSValue temporal_duration_round(MBJSContext *ctx, MBJSValueConst this_v
         out[TD_YEARS] = f.v[TD_YEARS];
         out[TD_MONTHS] = f.v[TD_MONTHS];
         out[TD_WEEKS] = f.v[TD_WEEKS];
+        {
+            TemporalDurationFields rf;
+            memcpy(rf.v, out, sizeof(out));
+            if (temporal_validate_duration(ctx, &rf))
+                return MBJS_EXCEPTION;
+        }
         temporal_duration_zero_sign(out, &f, smallest, inc);
         return temporal_duration_new(ctx, out);
     }
