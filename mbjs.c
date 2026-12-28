@@ -35580,6 +35580,22 @@ static void MBJS_LoadModuleInternal(MBJSContext *ctx, const char *basename,
         if (phase == MBJS_IMPORT_PHASE_DEFER) {
             result = MBJS_GetDeferredModuleNamespace(ctx, m);
         } else {
+            /* GetModuleSource: a source text module throws SyntaxError;
+               only typed modules (text/bytes) expose a module source. */
+            MBJSValue typev = MBJS_IsObject(attributes)
+                ? MBJS_GetPropertyStr(ctx, attributes, "type")
+                : MBJS_UNDEFINED;
+            const char *types = MBJS_IsString(typev)
+                ? MBJS_ToCString(ctx, typev) : NULL;
+            int has_source = types && (!strcmp(types, "text") ||
+                                       !strcmp(types, "bytes"));
+            if (types) MBJS_FreeCString(ctx, types);
+            MBJS_FreeValue(ctx, typev);
+            if (!has_source) {
+                MBJS_ThrowSyntaxError(ctx,
+                    "source phase import is not available for this module");
+                goto fail;
+            }
             result = mbjs_new_module_source_obj(ctx, m);
         }
         if (MBJS_IsException(result))
@@ -35654,12 +35670,7 @@ static MBJSValue mbjs_dynamic_import_job(MBJSContext *ctx,
     filename = MBJS_ToCString(ctx, specifier);
     if (!filename)
         goto exception;
-    if (rt->dynamic_import) {
-        if (phase != MBJS_IMPORT_PHASE_NORMAL) {
-            /* the host dynamic import token protocol has no phase field */
-            MBJS_ThrowTypeError(ctx, "import phase not supported by the host");
-            goto exception;
-        }
+    if (rt->dynamic_import && phase == MBJS_IMPORT_PHASE_NORMAL) {
         token = MBJS_NewObjectProto(ctx, MBJS_NULL);
         if (MBJS_IsException(token))
             goto exception;
