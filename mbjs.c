@@ -82152,28 +82152,78 @@ static int intl_dn_is_alnum(const char *s)
 
 static int intl_dn_valid_language(const char *s)
 {
-    int i = 0, sub;
-    while (s[i] && s[i] != '-') {
-        if (!((s[i] >= 'a' && s[i] <= 'z') ||
-              (s[i] >= 'A' && s[i] <= 'Z')))
-            return 0;
-        i++;
-    }
-    if (i < 2 || i > 8)
+    /* unicode_language_id: lang (alpha{2,3}|alpha{5,8})
+       (sep script alpha{4})? (sep region alpha{2}|digit{3})?
+       (sep variant alphanum{5,8}|digit alphanum{3})* , no dup variants */
+    const char *seg[32];
+    int seglen[32], nseg = 0, i, j, stage;
+    const char *p = s;
+    if (!*p)
         return 0;
-    while (s[i]) {
-        i++; /* skip '-' */
-        sub = 0;
-        while (s[i] && s[i] != '-') {
-            if (!((s[i] >= 'a' && s[i] <= 'z') ||
-                  (s[i] >= 'A' && s[i] <= 'Z') ||
-                  (s[i] >= '0' && s[i] <= '9')))
-                return 0;
-            sub++;
-            i++;
-        }
-        if (sub < 2 || sub > 8)
+    for (;;) {
+        const char *dash = strchr(p, '-');
+        int len = dash ? (int)(dash - p) : (int)strlen(p);
+        if (len <= 0 || len > 8 || nseg >= 32)
             return 0;
+        for (i = 0; i < len; i++) {
+            char c = p[i];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9')))
+                return 0;
+        }
+        seg[nseg] = p;
+        seglen[nseg] = len;
+        nseg++;
+        if (!dash)
+            break;
+        p = dash + 1;
+        if (!*p)
+            return 0;
+    }
+    /* language */
+    if (!((seglen[0] >= 2 && seglen[0] <= 3) ||
+          (seglen[0] >= 5 && seglen[0] <= 8)))
+        return 0;
+    for (i = 0; i < seglen[0]; i++)
+        if (!((seg[0][i] >= 'a' && seg[0][i] <= 'z') ||
+              (seg[0][i] >= 'A' && seg[0][i] <= 'Z')))
+            return 0;
+    stage = 0; /* 0 script/region/variant, 1 region/variant, 2 variant */
+    for (i = 1; i < nseg; i++) {
+        int len = seglen[i], alpha = 1, digit = 1;
+        for (j = 0; j < len; j++) {
+            char c = seg[i][j];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')))
+                alpha = 0;
+            if (!(c >= '0' && c <= '9'))
+                digit = 0;
+        }
+        if (stage == 0 && len == 4 && alpha) {
+            stage = 1;
+            continue;
+        }
+        if (stage <= 1 && ((len == 2 && alpha) || (len == 3 && digit))) {
+            stage = 2;
+            continue;
+        }
+        /* variant */
+        if (!((len >= 5 && len <= 8) ||
+              (len == 4 && seg[i][0] >= '0' && seg[i][0] <= '9')))
+            return 0;
+        for (j = 1; j < i; j++) {
+            int k, same = seglen[j] == len;
+            if (same) {
+                for (k = 0; k < len; k++) {
+                    char a = seg[j][k], b = seg[i][k];
+                    if (a >= 'A' && a <= 'Z') a += 32;
+                    if (b >= 'A' && b <= 'Z') b += 32;
+                    if (a != b) { same = 0; break; }
+                }
+            }
+            if (same)
+                return 0;
+        }
+        stage = 2;
     }
     return 1;
 }
@@ -82299,7 +82349,29 @@ static MBJSValue intl_displaynames_of(MBJSContext *ctx,
     } else if (!strcmp(type, "language")) {
         valid = intl_dn_valid_language(code);
     } else if (!strcmp(type, "calendar")) {
-        valid = n >= 3 && n <= 8 && intl_dn_is_alnum(code);
+        /* unicode_calendar_id: segments of alphanum{3,8} joined by '-' */
+        const char *p = code;
+        valid = 1;
+        if (!*p)
+            valid = 0;
+        while (valid && *p) {
+            int len = 0;
+            while (p[len] && p[len] != '-') {
+                char c = p[len];
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9')))
+                    valid = 0;
+                len++;
+            }
+            if (len < 3 || len > 8)
+                valid = 0;
+            p += len;
+            if (*p == '-') {
+                p++;
+                if (!*p)
+                    valid = 0;
+            }
+        }
     } else {
         for (i = 0; i < (int)countof(fields); i++)
             if (!strcmp(code, fields[i]))

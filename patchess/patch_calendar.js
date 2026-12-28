@@ -3121,6 +3121,11 @@
         var DNConstructor = function DisplayNames(locales, options) {
             if (!new.target) throw new TypeError("Constructor Intl.DisplayNames requires 'new'");
             var instance = new NativeDN(locales, options);
+            if (new.target !== DNConstructor &&
+                new.target.prototype !== null &&
+                (typeof new.target.prototype === 'object' ||
+                 typeof new.target.prototype === 'function'))
+                Object.setPrototypeOf(instance, new.target.prototype);
             dnStore.set(instance, {
                 type: options && options.type, locales: locales,
                 fallback: options && options.fallback
@@ -3153,6 +3158,8 @@
                 if (CALENDAR_DISPLAY_NAMES[canon]) return CALENDAR_DISPLAY_NAMES[canon];
                 if (lower === 'islamic' || lower === 'islamic-rgsa')
                     return 'Islamic Calendar';
+                if (/^[A-Za-z0-9]{3,8}(-[A-Za-z0-9]{3,8})*$/.test(code))
+                    return info.fallback === 'none' ? undefined : code;
                 throw new RangeError('Invalid code ' + code + ' for Intl.DisplayNames type calendar');
             }
             return nativeDNOf.call(this, code);
