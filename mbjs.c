@@ -18160,6 +18160,52 @@ static MBJSValue mbjs_build_mapped_arguments(MBJSContext *ctx, int argc,
     return MBJS_EXCEPTION;
 }
 
+static MBJSStackFrame *mbjs_find_func_frame(MBJSContext *ctx, MBJSValueConst func)
+{
+    MBJSStackFrame *sf;
+    for (sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame) {
+        if (mbjs_same_value(ctx, sf->cur_func, func))
+            return sf;
+    }
+    return NULL;
+}
+
+static MBJSValue mbjs_function_caller_get(MBJSContext *ctx, MBJSValueConst this_val,
+                                          int argc, MBJSValueConst *argv)
+{
+    MBJSFunctionBytecode *b = MBJS_GetFunctionBytecode(this_val);
+    MBJSStackFrame *sf, *prev;
+    MBJSFunctionBytecode *cb;
+    if (!b || b->is_strict_mode || !b->has_prototype)
+        return MBJS_ThrowTypeError(ctx, "invalid property access");
+    sf = mbjs_find_func_frame(ctx, this_val);
+    if (!sf)
+        return MBJS_NULL;
+    prev = sf->prev_frame;
+    while (prev && MBJS_IsUndefined(prev->cur_func))
+        prev = prev->prev_frame;
+    if (!prev)
+        return MBJS_NULL;
+    cb = MBJS_GetFunctionBytecode(prev->cur_func);
+    if (!cb || cb->is_strict_mode || !cb->has_prototype)
+        return MBJS_NULL;
+    return mbjs_dup(prev->cur_func);
+}
+
+static MBJSValue mbjs_function_arguments_get(MBJSContext *ctx, MBJSValueConst this_val,
+                                             int argc, MBJSValueConst *argv)
+{
+    MBJSFunctionBytecode *b = MBJS_GetFunctionBytecode(this_val);
+    MBJSStackFrame *sf;
+    if (!b || b->is_strict_mode || !b->has_prototype)
+        return MBJS_ThrowTypeError(ctx, "invalid property access");
+    sf = mbjs_find_func_frame(ctx, this_val);
+    if (!sf)
+        return MBJS_NULL;
+    return mbjs_build_mapped_arguments(ctx, sf->arg_count, sf->arg_buf,
+                                       sf, min_int(sf->arg_count, b->arg_count));
+}
+
 static MBJSValue build_for_in_iterator(MBJSContext *ctx, MBJSValue obj)
 {
     MBJSObject *p;
@@ -95255,17 +95301,29 @@ int MBJS_AddIntrinsicBaseObjects(MBJSContext *ctx)
     ctx->throw_type_error = MBJS_NewCFunction(ctx, mbjs_throw_type_error, NULL, 0);
     if (MBJS_IsException(ctx->throw_type_error))
         return -1;
-    /* add caller and arguments properties to throw a TypeError */
-    if (MBJS_DefineProperty(ctx, ctx->function_proto, MBJS_ATOM_caller, MBJS_UNDEFINED,
-                          ctx->throw_type_error, ctx->throw_type_error,
-                          MBJS_PROP_HAS_GET | MBJS_PROP_HAS_SET |
-                          MBJS_PROP_HAS_CONFIGURABLE | MBJS_PROP_CONFIGURABLE) < 0)
-        return -1;
-    if (MBJS_DefineProperty(ctx, ctx->function_proto, MBJS_ATOM_arguments, MBJS_UNDEFINED,
-                          ctx->throw_type_error, ctx->throw_type_error,
-                          MBJS_PROP_HAS_GET | MBJS_PROP_HAS_SET |
-                          MBJS_PROP_HAS_CONFIGURABLE | MBJS_PROP_CONFIGURABLE) < 0)
-        return -1;
+    /* legacy caller/arguments reflection for sloppy ordinary functions;
+       the setter (and getter for strict/builtin/bound) throws */
+    {
+        MBJSValue caller_get = MBJS_NewCFunction(ctx, mbjs_function_caller_get, NULL, 0);
+        MBJSValue arguments_get = MBJS_NewCFunction(ctx, mbjs_function_arguments_get, NULL, 0);
+        int res = 0;
+        if (MBJS_IsException(caller_get) || MBJS_IsException(arguments_get))
+            res = -1;
+        if (!res && MBJS_DefineProperty(ctx, ctx->function_proto, MBJS_ATOM_caller, MBJS_UNDEFINED,
+                              caller_get, ctx->throw_type_error,
+                              MBJS_PROP_HAS_GET | MBJS_PROP_HAS_SET |
+                              MBJS_PROP_HAS_CONFIGURABLE | MBJS_PROP_CONFIGURABLE) < 0)
+            res = -1;
+        if (!res && MBJS_DefineProperty(ctx, ctx->function_proto, MBJS_ATOM_arguments, MBJS_UNDEFINED,
+                              arguments_get, ctx->throw_type_error,
+                              MBJS_PROP_HAS_GET | MBJS_PROP_HAS_SET |
+                              MBJS_PROP_HAS_CONFIGURABLE | MBJS_PROP_CONFIGURABLE) < 0)
+            res = -1;
+        MBJS_FreeValue(ctx, caller_get);
+        MBJS_FreeValue(ctx, arguments_get);
+        if (res)
+            return -1;
+    }
     MBJS_FreeValue(ctx, mbjs_object_seal(ctx, MBJS_UNDEFINED, 1, vc(&ctx->throw_type_error), 1));
 
     /* Object */
