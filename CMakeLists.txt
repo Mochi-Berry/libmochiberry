@@ -407,14 +407,19 @@ if(MBJS_WITH_MOCHIOSSL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/moc
     find_package(OpenSSL QUIET)
     if(OPENSSL_FOUND)
         list(APPEND mbjs_sources mochi_modules/mochiossil/mochi_modules/src/mochiossil.c)
+        # mochitls: OpenSSL TLS + TCP transport (mbjs:mochitls) behind the
+        # mochitls (Node tls) and mochiws (ws) JS packages; needs libssl.
+        list(APPEND mbjs_sources mochi_modules/mochitls/mochi_modules/src/mochitls.c)
         list(APPEND mbjs_defines MBJS_BUILD_MOCHIOSSL)
-        list(APPEND mbjs_libs OpenSSL::Crypto)
-        include_directories(mochi_modules/mochiossil/mochi_modules/include)
+        list(APPEND mbjs_libs OpenSSL::SSL OpenSSL::Crypto)
+        include_directories(mochi_modules/mochiossil/mochi_modules/include
+                            mochi_modules/mochitls/mochi_modules/include)
         set_source_files_properties(
             mochi_modules/mochiossil/mochi_modules/src/mochiossil.c
+            mochi_modules/mochitls/mochi_modules/src/mochitls.c
             PROPERTIES COMPILE_DEFINITIONS "MBJS_RUNTIME_EMBEDDED"
-                       INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/libmochiberry/mochinode;${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/mochiossil/mochi_modules/include")
-        message(STATUS "mochiberry: fusing mochiossil OpenSSL crypto (${OPENSSL_VERSION})")
+                       INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/libmochiberry/mochinode;${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/mochiossil/mochi_modules/include;${CMAKE_CURRENT_SOURCE_DIR}/mochi_modules/mochitls/mochi_modules/include")
+        message(STATUS "mochiberry: fusing mochiossil OpenSSL crypto + mochitls TLS (${OPENSSL_VERSION})")
     else()
         message(STATUS "mochiberry: OpenSSL not found; building without mochiossil crypto")
     endif()

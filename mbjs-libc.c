@@ -1606,15 +1606,17 @@ static char *mbjs_pkg_json_exports_default(const char *path)
     return NULL;
 }
 
-/* Try to resolve <nmroot>/node_modules/<pkgdir> to a loadable file.
+/* Try to resolve <nmroot>/<moddir>/<pkgdir> to a loadable file, where
+   |moddir| is "mochi_modules" or "node_modules".
    If |sub| is non-NULL it is a subpath within the package (a file);
    otherwise resolve the package entry point (main/module/index). */
-static int mbjs_try_package(const char *nmroot, const char *pkgdir,
+static int mbjs_try_package(const char *nmroot, const char *moddir,
+                            const char *pkgdir,
                             const char *sub, char *out, size_t outsz)
 {
     char base[8192];
     int len;
-    len = snprintf(base, sizeof(base), "%s/node_modules/%s", nmroot, pkgdir);
+    len = snprintf(base, sizeof(base), "%s/%s/%s", nmroot, moddir, pkgdir);
     if (len < 0 || len >= (int)sizeof(base))
         return 0;
     if (sub) {
@@ -1696,6 +1698,9 @@ static char *mbjs_resolve_bare_specifier(const char *name)
 
     if (mbjs_name_is_path(name))
         return NULL;
+    /* 'node:crypto' / 'node:tls' spellings name the same core shim. */
+    if (!strncmp(name, "node:", 5))
+        name += 5;
     slash = strchr(name, '/');
     if (slash && name[0] == '@') {
         /* Scoped package: '@scope/name[/subpath]' */
@@ -1745,14 +1750,24 @@ static char *mbjs_resolve_bare_specifier(const char *name)
     if (!getcwd(cwd, sizeof(cwd)))
         return NULL;
     for (;;) {
-        if (is_core) {
-            char pkg[512];
-            snprintf(pkg, sizeof(pkg), "mochi%s", dir);
-            if (mbjs_try_package(cwd, pkg, sub, out, sizeof(out)))
+        /* MochiBerry packages live in mochi_modules/ and win over a
+           same-named node_modules/ copy (the connected shim, not a drift
+           duplicate); npm packages still resolve from node_modules/. */
+        static const char *const moddirs[2] = { "mochi_modules",
+                                                "node_modules" };
+        int mi;
+        for (mi = 0; mi < 2; mi++) {
+            if (is_core) {
+                char pkg[512];
+                snprintf(pkg, sizeof(pkg), "mochi%s", dir);
+                if (mbjs_try_package(cwd, moddirs[mi], pkg, sub,
+                                     out, sizeof(out)))
+                    return mbjs_dup_str(out);
+            }
+            if (mbjs_try_package(cwd, moddirs[mi], dir, sub,
+                                 out, sizeof(out)))
                 return mbjs_dup_str(out);
         }
-        if (mbjs_try_package(cwd, dir, sub, out, sizeof(out)))
-            return mbjs_dup_str(out);
         {
             char *ls = strrchr(cwd, '/');
             if (!ls)

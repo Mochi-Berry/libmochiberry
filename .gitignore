@@ -44,6 +44,10 @@ node_modules/*
 !node_modules/@mochi/
 !node_modules/@mochi/crypto/
 !node_modules/@mochi/mochicrypto/
+!node_modules/@mochi/tls/
+!node_modules/@mochi/mochitls/
+!node_modules/@mochi/ws/
+!node_modules/@mochi/mochiws/
 
 # Scratch one-off helpers & generated preludes (regenerable)
 scripts/_*.py

@@ -52,6 +52,7 @@
 #endif
 #if defined(MBJS_BUILD_MOCHIOSSL)
 #include "mochiossil.h"
+#include "mochitls.h"
 #endif
 
 #ifdef MBJS_USE_MIMALLOC
@@ -375,6 +376,8 @@ MBJSContext *MBJS_NewCustomContext(MBJSRuntime *rt)
        BCrypt original's name) so both shim names connect. */
     mbjs_init_module_mochiossil(ctx, "mbjs:mochiossil");
     mbjs_init_module_mochiossil(ctx, "mbjs:mochicrypto");
+    /* OpenSSL TLS + TCP transport behind mochitls (Node tls) / mochiws (ws). */
+    mbjs_init_module_mochitls(ctx, "mbjs:mochitls");
 #endif
 
     MBJSValue global = MBJS_GetGlobalObject(ctx);

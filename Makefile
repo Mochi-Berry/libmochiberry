@@ -199,11 +199,13 @@ MOCHINODE_LIBS = $(if $(filter Windows_NT,$(OS)),-lws2_32)
 MBJS_ENGINE_SRC += $(MOCHINODE_SRC)
 endif
 
-# mochiossil OpenSSL crypto, fused only when libcrypto is discoverable.
-MOCHIOSSL_SRC = mochi_modules/mochiossil/mochi_modules/src/mochiossil.c
-ifeq ($(shell pkg-config --exists libcrypto 2>/dev/null && echo yes),yes)
-MOCHINODE_DEFS += -DMBJS_BUILD_MOCHIOSSL -DMBJS_RUNTIME_EMBEDDED -Imochi_modules/libmochiberry/mochinode -Imochi_modules/mochiossil/mochi_modules/include $(shell pkg-config --cflags libcrypto)
-MOCHINODE_LIBS += $(shell pkg-config --libs libcrypto)
+# mochiossil OpenSSL crypto + mochitls TLS transport, fused only when
+# libssl/libcrypto are discoverable.
+MOCHIOSSL_SRC = mochi_modules/mochiossil/mochi_modules/src/mochiossil.c \
+                mochi_modules/mochitls/mochi_modules/src/mochitls.c
+ifeq ($(shell pkg-config --exists libssl libcrypto 2>/dev/null && echo yes),yes)
+MOCHINODE_DEFS += -DMBJS_BUILD_MOCHIOSSL -DMBJS_RUNTIME_EMBEDDED -Imochi_modules/libmochiberry/mochinode -Imochi_modules/mochiossil/mochi_modules/include -Imochi_modules/mochitls/mochi_modules/include $(shell pkg-config --cflags libssl libcrypto)
+MOCHINODE_LIBS += $(shell pkg-config --libs libssl libcrypto)
 MBJS_ENGINE_SRC += $(MOCHIOSSL_SRC)
 endif
 
