@@ -89560,58 +89560,41 @@ static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
         return MBJS_EXCEPTION;
     temporal_date_fields_from_days(d->days, &ay, &am, &ad);
     temporal_date_fields_from_days(other_days, &by, &bm, &bd);
-    if (since) {
-        int64_t t;
-        t = ay; ay = by; by = t;
-        t = am; am = bm; bm = t;
-        t = ad; ad = bd; bd = t;
-    }
     {
         int64_t a_days = d->days, b_days = other_days;
         int dir = 1;
-        if (since) {
-            int64_t t = a_days;
-            a_days = b_days;
-            b_days = t;
-        }
-        if (a_days > b_days) {
-            int64_t t;
-            t = ay; ay = by; by = t;
-            t = am; am = bm; bm = t;
-            t = ad; ad = bd; bd = t;
-            t = a_days; a_days = b_days; b_days = t;
-            dir = -1;
-        }
+        int eff_mode = since ?
+            temporal_negate_rounding_mode(eff_mode) : (int)mode;
+        dir = b_days < a_days ? -1 : 1;
         if (largest == TD_DAYS || largest == TD_WEEKS) {
             days = b_days - a_days;
         } else {
-            years = by - ay;
-            months = bm - am;
-            {
-                int64_t cy = ay + years, cm = am + months, cdays, cd;
-                cm = temporal_balance_year_month(&cy, cm);
-                cd = ad;
-                if (cd > temporal_days_in_month((int)cy, (int)cm))
-                    cd = temporal_days_in_month((int)cy, (int)cm);
-                if (temporal_date_days_from_fields(ctx, cy, cm, cd, &cdays))
+            int64_t total_months = (by - ay) * 12 + (bm - am);
+            int64_t iy, im, iday, inter_days;
+            iy = ay;
+            im = temporal_balance_year_month(&iy, am + total_months);
+            iday = ad;
+            if (iday > temporal_days_in_month((int)iy, (int)im))
+                iday = temporal_days_in_month((int)iy, (int)im);
+            if (temporal_date_days_from_fields(ctx, iy, im, iday, &inter_days))
+                return MBJS_EXCEPTION;
+            if ((dir > 0 && inter_days > b_days) ||
+                (dir < 0 && inter_days < b_days)) {
+                total_months -= dir;
+                iy = ay;
+                im = temporal_balance_year_month(&iy, am + total_months);
+                iday = ad;
+                if (iday > temporal_days_in_month((int)iy, (int)im))
+                    iday = temporal_days_in_month((int)iy, (int)im);
+                if (temporal_date_days_from_fields(ctx, iy, im, iday,
+                                                   &inter_days))
                     return MBJS_EXCEPTION;
-                if (cdays > b_days) {
-                    months--;
-                    cm = temporal_balance_year_month(&cy, am + months);
-                    cd = ad;
-                    if (cd > temporal_days_in_month((int)cy, (int)cm))
-                        cd = temporal_days_in_month((int)cy, (int)cm);
-                    if (temporal_date_days_from_fields(ctx, cy, cm, cd, &cdays))
-                        return MBJS_EXCEPTION;
-                }
-                days = b_days - cdays;
             }
-            if (months < 0) {
-                years--;
-                months += 12;
-            }
+            days = b_days - inter_days;
+            years = total_months / 12;
+            months = total_months % 12;
             if (largest == TD_MONTHS) {
-                months += years * 12;
+                months = total_months;
                 years = 0;
             }
         }
@@ -89619,94 +89602,74 @@ static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
             weeks = days / 7;
             days %= 7;
         }
-        if (smallest != -1) {
-            /* Round the positive magnitude; dir carries the sign, so a
-               negative result needs the negated rounding mode. The
-               fraction is measured against the actual span of one
-               smallest unit from the truncated intermediate date
-               (spec RoundDuration), not by rounding the truncated
-               component alone. */
-            int eff_mode = dir < 0 ?
-                temporal_negate_rounding_mode((int)mode) : (int)mode;
-            if (smallest == TD_YEARS || smallest == TD_MONTHS) {
-                int64_t total_months = years * 12 + months;
-                int64_t base = smallest == TD_YEARS ? years : total_months;
-                int64_t inter_m = smallest == TD_YEARS ? years * 12
-                                                       : total_months;
-                int64_t step_m = smallest == TD_YEARS ? 12 : 1;
-                int64_t iy = ay, im, iday, inter_days, ny = ay, nm, next_days;
-                double q = 0, rounded;
-                im = temporal_balance_year_month(&iy, am + inter_m);
+        if (smallest == TD_YEARS || smallest == TD_MONTHS) {
+            int64_t total_months = years * 12 + months;
+            int64_t inter_m = smallest == TD_YEARS ? years * 12 : total_months;
+            int64_t step_m = smallest == TD_YEARS ? 12 : 1;
+            int64_t iy = ay, im, iday, inter_days, ny = ay, nm, next_days;
+            double q = 0, value, rounded;
+            im = temporal_balance_year_month(&iy, am + inter_m);
+            iday = ad;
+            if (iday > temporal_days_in_month((int)iy, (int)im))
+                iday = temporal_days_in_month((int)iy, (int)im);
+            if (temporal_date_days_from_fields(ctx, iy, im, iday, &inter_days))
+                return MBJS_EXCEPTION;
+            nm = temporal_balance_year_month(&ny, am + inter_m + dir * step_m);
+            iday = ad;
+            if (iday > temporal_days_in_month((int)ny, (int)nm))
+                iday = temporal_days_in_month((int)ny, (int)nm);
+            if (temporal_date_days_from_fields(ctx, ny, nm, iday, &next_days))
+                return MBJS_EXCEPTION;
+            if (next_days != inter_days)
+                q = (double)(b_days - inter_days) /
+                    (double)(next_days - inter_days);
+            if (q < 0)
+                q = -q;
+            value = smallest == TD_YEARS
+                ? (double)years + dir * q
+                : (double)total_months + dir * q;
+            rounded = temporal_round_number(value, (double)inc, eff_mode);
+            if (smallest == TD_YEARS) {
+                years = (int64_t)rounded;
+                months = 0;
+            } else if (largest == TD_YEARS) {
+                years = (int64_t)rounded / 12;
+                months = (int64_t)rounded % 12;
+            } else {
+                years = 0;
+                months = (int64_t)rounded;
+            }
+            weeks = 0;
+            days = 0;
+        } else if (smallest == TD_WEEKS) {
+            double rounded;
+            if (largest == TD_WEEKS) {
+                rounded = temporal_round_number(
+                    (double)(b_days - a_days) / 7.0, (double)inc, eff_mode);
+                weeks = (int64_t)rounded;
+            } else {
+                int64_t iy = ay, im, iday, inter_days;
+                im = temporal_balance_year_month(&iy, am + years * 12 + months);
                 iday = ad;
                 if (iday > temporal_days_in_month((int)iy, (int)im))
                     iday = temporal_days_in_month((int)iy, (int)im);
                 if (temporal_date_days_from_fields(ctx, iy, im, iday,
                                                    &inter_days))
                     return MBJS_EXCEPTION;
-                nm = temporal_balance_year_month(&ny, am + inter_m + step_m);
-                iday = ad;
-                if (iday > temporal_days_in_month((int)ny, (int)nm))
-                    iday = temporal_days_in_month((int)ny, (int)nm);
-                if (temporal_date_days_from_fields(ctx, ny, nm, iday,
-                                                   &next_days))
-                    return MBJS_EXCEPTION;
-                if (next_days > inter_days)
-                    q = (double)(b_days - inter_days) /
-                        (double)(next_days - inter_days);
-                rounded = temporal_round_number((double)base + q,
-                                                (double)inc, eff_mode);
-                if (smallest == TD_YEARS) {
-                    years = (int64_t)rounded;
-                    months = 0;
-                } else if (largest == TD_YEARS) {
-                    years = (int64_t)rounded / 12;
-                    months = (int64_t)rounded % 12;
-                } else {
-                    years = 0;
-                    months = (int64_t)rounded;
-                }
-                weeks = 0;
-                days = 0;
-            } else if (smallest == TD_WEEKS) {
-                double rounded;
-                if (largest == TD_WEEKS) {
-                    rounded = temporal_round_number(
-                        (double)(b_days - a_days) / 7.0, (double)inc,
-                        eff_mode);
-                    weeks = (int64_t)rounded;
-                } else {
-                    /* intermediate = a + years/months + weeks */
-                    int64_t iy = ay, im, iday, inter_days;
-                    im = temporal_balance_year_month(&iy,
-                                                     am + years * 12 + months);
-                    iday = ad;
-                    if (iday > temporal_days_in_month((int)iy, (int)im))
-                        iday = temporal_days_in_month((int)iy, (int)im);
-                    if (temporal_date_days_from_fields(ctx, iy, im, iday,
-                                                       &inter_days))
-                        return MBJS_EXCEPTION;
-                    inter_days += weeks * 7;
-                    rounded = temporal_round_number(
-                        (double)weeks +
-                            (double)(b_days - inter_days) / 7.0,
-                        (double)inc, eff_mode);
-                    weeks = (int64_t)rounded;
-                }
-                days = 0;
-            } else { /* TD_DAYS: remainder is exact, round to increment */
-                days = (int64_t)temporal_round_number((double)days,
-                                                      (double)inc, eff_mode);
-                if (largest == TD_WEEKS) {
-                    weeks += days / 7;
-                    days %= 7;
-                }
+                inter_days += weeks * 7;
+                rounded = temporal_round_number(
+                    (double)weeks + (double)(b_days - inter_days) / 7.0,
+                    (double)inc, eff_mode);
+                weeks = (int64_t)rounded;
             }
-        }
-        if (dir < 0) {
-            years = -years;
-            months = -months;
-            weeks = -weeks;
-            days = -days;
+            days = 0;
+        } else {
+            days = (int64_t)temporal_round_number((double)days,
+                                                  (double)inc, eff_mode);
+            if (largest == TD_WEEKS) {
+                weeks += days / 7;
+                days %= 7;
+            }
         }
     }
     {
@@ -89714,10 +89677,10 @@ static MBJSValue temporal_plaindate_until_since(MBJSContext *ctx,
         int i;
         for (i = 0; i < 10; i++)
             out[i] = 0;
-        out[TD_YEARS] = (double)years;
-        out[TD_MONTHS] = (double)months;
-        out[TD_WEEKS] = (double)weeks;
-        out[TD_DAYS] = (double)days;
+        out[TD_YEARS] = (double)(since ? -years : years);
+        out[TD_MONTHS] = (double)(since ? -months : months);
+        out[TD_WEEKS] = (double)(since ? -weeks : weeks);
+        out[TD_DAYS] = (double)(since ? -days : days);
         return temporal_duration_new(ctx, out);
     }
 fail:
