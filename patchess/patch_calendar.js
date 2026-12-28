@@ -3560,11 +3560,13 @@
         var f = calFields(cal, days);
         var iso = daysToIso(days);
         var ms = Date.UTC(iso.year, iso.month - 1, iso.day,
-            time ? time.hour : 12, time ? time.minute : 0, time ? time.second : 0);
+            time ? time.hour : 12, time ? time.minute : 0, time ? time.second : 0,
+            time ? (time.millisecond || 0) : 0);
         if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) {
             var wd = mod(days + 4, 7);
             ms = Date.UTC(2021, 7, 1 + wd, time ? time.hour : 12,
-                time ? time.minute : 0, time ? time.second : 0);
+                time ? time.minute : 0, time ? time.second : 0,
+                time ? (time.millisecond || 0) : 0);
         }
         /* template in UTC so wall fields match exactly */
         var templateOpts = Object.create(null);
@@ -3775,7 +3777,16 @@
             if (kind === 'PlainTime') return { kind: kind, obj: value };
             if (kind === 'Instant' || kind === 'ZonedDateTime') {
                 var ms = value.epochMilliseconds;
-                return wallFromMs(dtf, ms, kind);
+                var wall = wallFromMs(dtf, ms, kind);
+                /* preserve sub-second precision: epochMilliseconds alone
+                   would drop micro/nanoseconds, and the wall helper only
+                   reads whole seconds */
+                var sub = Number(value.epochNanoseconds % 1000000000n);
+                if (sub < 0) sub += 1000000000;
+                wall.time.millisecond = Math.floor(sub / 1000000);
+                wall.time.microsecond = Math.floor(sub / 1000) % 1000;
+                wall.time.nanosecond = sub % 1000;
+                return wall;
             }
             return { days: isoDaysOf(value), time: timeFieldsOf(value), kind: kind, obj: value };
         }
@@ -3799,9 +3810,11 @@
         var v = Object.create(null);
         parts.forEach(function (p) { v[p.type] = p.value; });
         var days = isoToDays(parseInt(v.year, 10), parseInt(v.month, 10), parseInt(v.day, 10));
+        var msPart = ((ms % 1000) + 1000) % 1000;
         var time = {
             hour: parseInt(v.hour, 10) % 24, minute: parseInt(v.minute, 10),
-            second: parseInt(v.second, 10), millisecond: 0, microsecond: 0, nanosecond: 0
+            second: parseInt(v.second, 10),
+            millisecond: Math.floor(msPart), microsecond: 0, nanosecond: 0
         };
         return { days: days, time: time, kind: kind, ms: ms };
     }
@@ -4007,9 +4020,11 @@
         if (kind === 'ZonedDateTime')
             opts.timeZone = obj.timeZoneId;
         var dtf = new DTFConstructor(locales, opts);
-        /* DTF.format rejects ZonedDateTime; formatting its epoch in
-           the instance zone (set above) is equivalent. */
-        return dtf.format(kind === 'ZonedDateTime' ? obj.epochMilliseconds : obj);
+        /* DTF.format rejects ZonedDateTime; formatting its Instant in
+           the instance zone (set above) is equivalent and keeps the
+           exact nanosecond instant instead of truncating to
+           epochMilliseconds. */
+        return dtf.format(kind === 'ZonedDateTime' ? obj.toInstant() : obj);
     }
 
     /* Intl.supportedValuesOf('calendar') */
