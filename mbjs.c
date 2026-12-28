@@ -79169,7 +79169,7 @@ static const IntlDtfZoneAlias intl_dtf_zone_aliases[] = {
     { "europe/zaporozhye", "Europe/Kyiv" },
     { "gb", "Europe/London" },
     { "gb-eire", "Europe/London" },
-    { "gmt", "Etc/GMT" },
+    { "gmt", "GMT" },
     { "gmt+0", "Etc/GMT" },
     { "gmt-0", "Etc/GMT" },
     { "gmt0", "Etc/GMT" },
@@ -79215,7 +79215,7 @@ static const IntlDtfZoneAlias intl_dtf_zone_aliases[] = {
     { "us/mountain", "America/Denver" },
     { "us/pacific", "America/Los_Angeles" },
     { "us/samoa", "Pacific/Pago_Pago" },
-    { "utc", "Etc/UTC" },
+    { "utc", "UTC" },
     { "w-su", "Europe/Moscow" },
     { "zulu", "Etc/UTC" },
 };
@@ -79613,6 +79613,10 @@ static MBJSValue intl_dtf_build_parts(MBJSContext *ctx,
                         "Intl.DateTimeFormat: no overlap between options and Temporal value");
                     goto done;
                 }
+            }
+            if (tkind >= 1 && tkind <= 5 && tzns) {
+                /* plain Temporal types have no time zone name */
+                MBJS_FreeCString(ctx, tzns); tzns = NULL;
             }
             if (tkind == 6) {
                 MBJSValue ev = MBJS_GetPropertyStr(ctx, value,
