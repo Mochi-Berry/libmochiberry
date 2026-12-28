@@ -86835,7 +86835,7 @@ static MBJSValue temporal_relative_to_days(MBJSContext *ctx, MBJSValueConst v,
         buf[n] = '\0';
         {
             int64_t rel_tsec = 0, off_ns = 0;
-            int32_t rel_tns;
+            int32_t rel_tns = 0;
             int have_off = 0;
             char offbuf[40];
 
@@ -86851,15 +86851,28 @@ static MBJSValue temporal_relative_to_days(MBJSContext *ctx, MBJSValueConst v,
                         *p = '\0';
                 }
             }
-            if (has_ann && off_p && off_len > 0 &&
-                off_len < (int)sizeof(offbuf)) {
+            if (off_p && off_len > 0) {
                 const char *tp = strchr(buf, 'T');
+                if (off_len >= (int)sizeof(offbuf)) {
+                    MBJS_FreeCString(ctx, str);
+                    mbjs_free_rt(ctx->rt, buf);
+                    return MBJS_ThrowRangeError(ctx, "invalid offset string");
+                }
                 memcpy(offbuf, off_p, off_len);
                 offbuf[off_len] = '\0';
-                if (tp &&
-                    !temporal_parse_offset_ns(offbuf, &off_ns) &&
-                    !temporal_parse_time_part(tp + 1, &rel_tsec, &rel_tns))
+                if (!tp || temporal_parse_offset_ns(offbuf, &off_ns) ||
+                    temporal_parse_time_part(tp + 1, &rel_tsec, &rel_tns)) {
+                    MBJS_FreeCString(ctx, str);
+                    mbjs_free_rt(ctx->rt, buf);
+                    return MBJS_ThrowRangeError(ctx, "invalid offset string");
+                }
+                if (has_ann)
                     have_off = 1;
+            }
+            if (has_ann && !have_off) {
+                const char *tp = strchr(buf, 'T');
+                if (tp)
+                    temporal_parse_time_part(tp + 1, &rel_tsec, &rel_tns);
             }
             MBJS_FreeCString(ctx, str);
             sv = MBJS_NewString(ctx, buf);
@@ -86870,11 +86883,22 @@ static MBJSValue temporal_relative_to_days(MBJSContext *ctx, MBJSValueConst v,
                                                 TEMPORAL_OVERFLOW_CONSTRAIN,
                                                 pdays);
             MBJS_FreeValue(ctx, sv);
-            if (have_off && !MBJS_IsException(ret)) {
+            if (has_ann && !MBJS_IsException(ret)) {
                 TemporalTimeZoneValue tz;
                 if (!temporal_tz_parse_cstr(ctx, zone_ann, &tz)) {
                     int64_t wall = *pdays * 86400 + rel_tsec;
-                    if (off_ns != (int64_t)temporal_tz_offset_sec(&tz, wall) *
+                    int64_t exact = have_off
+                        ? wall - off_ns / 1000000000LL : wall;
+                    if (have_off && wall < -TEMPORAL_MAX_SEC)
+                        ret = MBJS_ThrowRangeError(ctx,
+                            "relativeTo wall-clock time is outside the representable range");
+                    else if (!temporal_in_range(exact, (int32_t)rel_tns))
+                        ret = MBJS_ThrowRangeError(ctx,
+                            "relativeTo is outside the representable range");
+                    else if (have_off &&
+                             off_ns != (int64_t)temporal_tz_offset_sec(&tz, wall) *
+                                      1000000000LL &&
+                             off_ns != (int64_t)temporal_tz_offset_sec(&tz, exact) *
                                       1000000000LL)
                         ret = MBJS_ThrowRangeError(ctx,
                             "offset does not match time zone");
@@ -87278,26 +87302,30 @@ static MBJSValue temporal_duration_compare(MBJSContext *ctx, MBJSValueConst this
         return MBJS_EXCEPTION;
     }
     {
-        int i, same = 1;
-        for (i = 0; i < 10; i++)
-            if (f1.v[i] != f2.v[i])
-                same = 0;
-        if (same) {
-            MBJS_FreeValue(ctx, rel);
-            return MBJS_NewInt32(ctx, 0);
+        int64_t base = 0;
+        int have_base = 0;
+        if (!MBJS_IsUndefined(rel)) {
+            MBJSValue ret = temporal_relative_to_days(ctx, rel, &base);
+            if (MBJS_IsException(ret)) {
+                MBJS_FreeValue(ctx, rel);
+                return MBJS_EXCEPTION;
+            }
+            have_base = 1;
         }
-    }
-    if (!MBJS_IsUndefined(rel)) {
-        int64_t base, d1, d2, s1, s2;
-        int32_t n1, n2;
-        MBJSValue ret;
-
-        ret = temporal_relative_to_days(ctx, rel, &base);
-        if (MBJS_IsException(ret)) {
-            MBJS_FreeValue(ctx, rel);
-            return MBJS_EXCEPTION;
+        {
+            int i, same = 1;
+            for (i = 0; i < 10; i++)
+                if (f1.v[i] != f2.v[i])
+                    same = 0;
+            if (same) {
+                MBJS_FreeValue(ctx, rel);
+                return MBJS_NewInt32(ctx, 0);
+            }
         }
-        MBJS_FreeValue(ctx, rel);
+        if (have_base) {
+            int64_t d1, d2, s1, s2;
+            int32_t n1, n2;
+            MBJS_FreeValue(ctx, rel);
         if (temporal_add_duration_iso(ctx, base, 0, 0, &f1, 1,
                                       TEMPORAL_OVERFLOW_CONSTRAIN, &d1, &s1, &n1) ||
             temporal_add_duration_iso(ctx, base, 0, 0, &f2, 1,
@@ -87307,9 +87335,10 @@ static MBJSValue temporal_duration_compare(MBJSContext *ctx, MBJSValueConst this
             return MBJS_NewInt32(ctx, d1 < d2 ? -1 : 1);
         if (s1 != s2)
             return MBJS_NewInt32(ctx, s1 < s2 ? -1 : 1);
-        if (n1 != n2)
-            return MBJS_NewInt32(ctx, n1 < n2 ? -1 : 1);
-        return MBJS_NewInt32(ctx, 0);
+            if (n1 != n2)
+                return MBJS_NewInt32(ctx, n1 < n2 ? -1 : 1);
+            return MBJS_NewInt32(ctx, 0);
+        }
     }
     MBJS_FreeValue(ctx, rel);
     if (f1.v[TD_YEARS] || f1.v[TD_MONTHS] || f1.v[TD_WEEKS] ||
