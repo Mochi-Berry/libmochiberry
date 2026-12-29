@@ -3956,7 +3956,7 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
 #define DEF(id, size, n_pop, n_push, f) && case_OP_ ## id,
 #define def(id, size, n_pop, n_push, f)
 #include "mbjs-opcode.h"
-        [ OP_COUNT ... 255 ] = &&case_default
+        /* OP_COUNT == 256: every slot is a real opcode, no default filler */
     };
 #define SWITCH(pc)      DUMP_BYTECODE_OR_DONT(pc) __extension__ ({ goto *dispatch_table[opcode = *pc++]; });
 #define CASE(op)        case_ ## op
@@ -5629,6 +5629,58 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                 }
                 MBJS_FreeValue(ctx, sp[-1]);
                 sp[-1] = val;
+            }
+            BREAK;
+
+        CASE(OP_get_loc_field):
+            {
+                MBJSValue val, obj;
+                MBJSAtom atom;
+                MBJSObject *p;
+                MBJSProperty *pr;
+                MBJSShapeProperty *prs;
+                atom = get_u32(pc);
+                {
+                    int idx = get_u16(pc + 4);
+                    obj = var_buf[idx & 0x7fff];
+                    pc += 6;
+                    if (unlikely((idx & 0x8000) &&
+                                 MBJS_IsUninitialized(obj))) {
+                        MBJS_ThrowReferenceErrorUninitialized2(caller_ctx, b,
+                                                               idx & 0x7fff,
+                                                               false);
+                        goto exception;
+                    }
+                }
+                if (likely(MBJS_VALUE_GET_TAG(obj) == MBJS_TAG_OBJECT)) {
+                    p = MBJS_VALUE_GET_OBJ(obj);
+                    for(;;) {
+                        prs = find_own_property(&pr, p, atom);
+                        if (prs) {
+                            if (unlikely(prs->flags & MBJS_PROP_TMASK))
+                                goto get_loc_field_slow_path;
+                            val = mbjs_dup(pr->u.value);
+                            break;
+                        }
+                        if (unlikely(p->is_exotic)) {
+                            obj = MBJS_MKPTR(MBJS_TAG_OBJECT, p);
+                            goto get_loc_field_slow_path;
+                        }
+                        p = p->shape->proto;
+                        if (!p) { val = MBJS_UNDEFINED; break; }
+                    }
+                } else {
+                get_loc_field_slow_path:
+                    sf->cur_pc = pc;
+                    {
+                        MBJSValue recv = mbjs_dup(var_buf[get_u16(pc - 2) & 0x7fff]);
+                        val = MBJS_GetPropertyInternal(ctx, obj, atom, recv, false);
+                        MBJS_FreeValue(ctx, recv);
+                    }
+                    if (unlikely(MBJS_IsException(val)))
+                        goto exception;
+                }
+                *sp++ = val;
             }
             BREAK;
 

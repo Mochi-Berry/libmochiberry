@@ -382,6 +382,7 @@ DEF( typeof_is_function, 1, 1, 1, none)
  * comparison kind is a small u16 operand instead of eight opcodes. */
 DEF(   cmp_if_false, 7, 2, 0, label_u16)    /* a b kind -> branch if !(a cmp b) */
 DEF(      add_loc_loc, 3, 0, 0, u16)        /* local[lo8] += local[hi8]        */
+DEF(    get_loc_field, 7, 0, 1, atom_u16)  /* -> local[u16][atom], no dup/free of the object; last free opcode slot (255) */
 
 #undef DEF
 #undef def

@@ -1847,6 +1847,44 @@ static void mbjs_mod_magic(uint32_t d, uint32_t *out_m, int *out_s)
  *    random + edge cases.
  * Everything else (NaN, d2 = +-0, d1 = +-Infinity, huge quotient)
  * falls back to fmod, which yields the spec NaN there. */
+/* Hardware FMA without requiring -march=fma for the whole build: on
+ * x86-64 GCC the remainder helper is target-cloned ("fma" + "default")
+ * and the IFUNC resolver picks the hardware clone only on FMA CPUs,
+ * so portable binaries stop paying the libm fma() libcall there and
+ * keep the exact libm path elsewhere. Clang x86-64 uses a runtime
+ * cpuid dispatch to a target("fma") helper. aarch64 with
+ * __ARM_FEATURE_FMA inlines directly. */
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__) && \
+    defined(__ELF__) && !defined(__FMA__)
+#define MBJS_FMOD_FAST_ATTR __attribute__((target_clones("fma", "default")))
+#define MBJS_FMA(a, b, c) __builtin_fma(a, b, c)
+#elif defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__)) && \
+    !defined(__FMA__)
+__attribute__((target("fma")))
+static double mbjs_fma_hw(double a, double b, double c)
+{
+    return __builtin_fma(a, b, c);
+}
+static double mbjs_fma_dispatch(double a, double b, double c)
+{
+    static int has_fma = -1;
+    if (has_fma < 0) {
+        __builtin_cpu_init();
+        has_fma = __builtin_cpu_supports("fma") ? 1 : 0;
+    }
+    return has_fma ? mbjs_fma_hw(a, b, c) : fma(a, b, c);
+}
+#define MBJS_FMOD_FAST_ATTR
+#define MBJS_FMA(a, b, c) mbjs_fma_dispatch(a, b, c)
+#elif defined(__FMA__) || defined(__ARM_FEATURE_FMA)
+#define MBJS_FMOD_FAST_ATTR
+#define MBJS_FMA(a, b, c) __builtin_fma(a, b, c)
+#else
+#define MBJS_FMOD_FAST_ATTR
+#define MBJS_FMA(a, b, c) fma(a, b, c)
+#endif
+
+MBJS_FMOD_FAST_ATTR
 static double mbjs_fmod_fast(double d1, double d2)
 {
     double q, r;
@@ -1906,11 +1944,7 @@ static double mbjs_fmod_fast(double d1, double d2)
     if (fabs(q) >= 9007199254740992.0)
         return fmod(d1, d2);
     q = (double)(int64_t)q; /* trunc toward zero, |q| < 2^53 */
-#if defined(__FMA__)
-    r = __builtin_fma(-q, d2, d1);
-#else
-    r = fma(-q, d2, d1);
-#endif
+    r = MBJS_FMA(-q, d2, d1);
     if (r != 0 && (r < 0) != (d1 < 0))
         r += d1 < 0 ? -fabs(d2) : fabs(d2);
     else if (fabs(r) >= fabs(d2))
@@ -19871,7 +19905,7 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
 #define DEF(id, size, n_pop, n_push, f) && case_OP_ ## id,
 #define def(id, size, n_pop, n_push, f)
 #include "mbjs-opcode.h"
-        [ OP_COUNT ... 255 ] = &&case_default
+        /* OP_COUNT == 256: every slot is a real opcode, no default filler */
     };
 #define SWITCH(pc)      DUMP_BYTECODE_OR_DONT(pc) __extension__ ({ goto *dispatch_table[opcode = *pc++]; });
 #define CASE(op)        case_ ## op
@@ -21746,6 +21780,71 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                 get_field2_slow_path:
                     sf->cur_pc = pc;
                     val = MBJS_GetPropertyInternal(ctx, obj, atom, sp[-1], false);
+                    if (unlikely(MBJS_IsException(val)))
+                        goto exception;
+                }
+                *sp++ = val;
+            }
+            BREAK;
+
+        CASE(OP_get_loc_field):
+            {
+                /* get_loc(n) get_field(atom) fused: the object stays owned
+                 * by the local slot, so the hot path pays no dup/free
+                 * refcount pair and one dispatch instead of two. The slow
+                 * path dups first: a getter may reassign the local and
+                 * drop the last other reference mid-call. */
+                MBJSValue val, obj;
+                MBJSAtom atom;
+                MBJSObject *p;
+                MBJSProperty *pr;
+                MBJSShapeProperty *prs;
+
+                atom = get_u32(pc);
+                {
+                    int idx = get_u16(pc + 4);
+                    obj = var_buf[idx & 0x7fff];
+                    pc += 6;
+                    if (unlikely((idx & 0x8000) &&
+                                 MBJS_IsUninitialized(obj))) {
+                        MBJS_ThrowReferenceErrorUninitialized2(caller_ctx, b,
+                                                               idx & 0x7fff,
+                                                               false);
+                        goto exception;
+                    }
+                }
+
+                if (likely(MBJS_VALUE_GET_TAG(obj) == MBJS_TAG_OBJECT)) {
+                    p = MBJS_VALUE_GET_OBJ(obj);
+                    for(;;) {
+                        prs = find_own_property_ic(rt, &pr, p, atom);
+                        if (prs) {
+                            if (unlikely(prs->flags & MBJS_PROP_TMASK))
+                                goto get_loc_field_slow_path;
+                            val = mbjs_dup(pr->u.value);
+                            break;
+                        }
+                        if (unlikely(p->is_exotic)) {
+                            obj = MBJS_MKPTR(MBJS_TAG_OBJECT, p);
+                            goto get_loc_field_slow_path;
+                        }
+                        p = p->shape->proto;
+                        if (!p) {
+                            val = MBJS_UNDEFINED;
+                            break;
+                        }
+                    }
+                } else {
+                get_loc_field_slow_path:
+                    sf->cur_pc = pc;
+                    {
+                        /* receiver is the local itself, not a proto the
+                         * walk stopped at */
+                        MBJSValue recv = mbjs_dup(var_buf[get_u16(pc - 2) & 0x7fff]);
+                        val = MBJS_GetPropertyInternal(ctx, obj, atom, recv,
+                                                       false);
+                        MBJS_FreeValue(ctx, recv);
+                    }
                     if (unlikely(MBJS_IsException(val)))
                         goto exception;
                 }
@@ -41481,6 +41580,7 @@ static __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
             goto no_change;
 
         case OP_get_loc:
+        case OP_get_loc_check:
             {
                 /* transformation:
                    get_loc(n) post_dec put_loc(n) drop -> dec_loc(n)
@@ -41490,7 +41590,23 @@ static __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
                  */
                 int idx;
                 idx = get_u16(bc_buf + pos + 1);
-                if (idx >= 256)
+                /* transformation:
+                   get_loc(n) get_field(atom) -> get_loc_field(atom, n)
+                   (object stays owned by the local: no dup/free pair) */
+                if (idx < 0x8000 &&
+                    code_match(&cc, pos_next, OP_get_field, -1)) {
+                    if (cc.line_num >= 0) line_num = cc.line_num;
+                    if (cc.col_num >= 0) col_num = cc.col_num;
+                    add_pc2line_info(s, bc_out.size, line_num, col_num);
+                    dbuf_putc(&bc_out, OP_get_loc_field);
+                    dbuf_put_u32(&bc_out, cc.atom);
+                    /* high bit: lexical local, TDZ-check before the load */
+                    dbuf_put_u16(&bc_out,
+                                 idx | (op == OP_get_loc_check ? 0x8000 : 0));
+                    pos_next = cc.pos;
+                    break;
+                }
+                if (idx >= 256 || op == OP_get_loc_check)
                     goto no_change;
                 if (code_match(&cc, pos_next, M2(OP_post_dec, OP_post_inc), OP_put_loc, idx, OP_drop, -1) ||
                     code_match(&cc, pos_next, M2(OP_dec, OP_inc), OP_dup, OP_put_loc, idx, OP_drop, -1)) {
