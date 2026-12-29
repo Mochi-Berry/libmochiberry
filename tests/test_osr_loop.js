@@ -123,4 +123,23 @@ function strLoop() {
 }
 assertEq(strLoop(), 100, "string loop");
 
+/* native-tier arithmetic: mul/mod/bitwise/shift guards and deopt */
+function nativeArith() {
+    var s = 0, i;
+    for (i = 1; i < 10000; i++)
+        s += (i * 3) % 97 + ((i << 1) & 15) - (i >> 2);
+    return s;
+}
+assertEq(nativeArith(), (() => { var s=0; for (var i=1;i<10000;i++) s += (i*3)%97 + ((i<<1)&15) - (i>>2); return s; })(), "native arith");
+
+/* native-tier field loop with shape-stable elements, many iterations */
+function nativeField() {
+    var a = [], s = 0, r, i;
+    for (i = 0; i < 100; i++) a.push({ x: i, y: 2 * i });
+    for (r = 0; r < 500; r++)
+        for (i = 0; i < a.length; i++) s += a[i].x + a[i].y;
+    return s;
+}
+assertEq(nativeField(), 500 * 3 * 4950, "native field");
+
 print("test_osr_loop OK");

@@ -589,6 +589,8 @@ MBJS_EXTERN void MBJS_SetMaxStackSize(MBJSRuntime *rt, size_t stack_size);
 MBJS_EXTERN void MBJS_UpdateStackTop(MBJSRuntime *rt);
 MBJS_EXTERN MBJSRuntime *MBJS_NewRuntime2(const MBJSMallocFunctions *mf, void *opaque);
 MBJS_EXTERN void MBJS_FreeRuntime(MBJSRuntime *rt);
+/* mb-osr.h: release native OSR code in a runtime OSR cache. */
+void mb_osr_free_cache(void *cache);
 MBJS_EXTERN void *MBJS_GetRuntimeOpaque(MBJSRuntime *rt);
 MBJS_EXTERN void MBJS_SetRuntimeOpaque(MBJSRuntime *rt, void *opaque);
 /* Exit interception for test hosts. With interception enabled, a script's
