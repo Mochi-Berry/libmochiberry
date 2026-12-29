@@ -29,6 +29,7 @@ class CGen {
     this.needMochiRountine = false; // intrinsic mr_* dipakai -> include header
     this.mrTrampolines = new Map(); // nama fn user -> nama trampoline fiber
     this.doubleVars = new Set();  // var int-init yang di-assign double (berry37)
+    this.doubleFields = new Set(); // field struct int yang di-assign double (berry38)
   }
 
   /* Pre-scan: `let s = 0; s += <double>` dulu deklarasi int -> truncasi
@@ -37,14 +38,60 @@ class CGen {
      unknown; deklarasinya dipromosikan ke double. Nama sama beda scope
      ikut naik -- aman, konteks int selalu cast eksplisit. */
   scanDoubleVars(prog) {
+    const isDoubleish = (t) => t === 'double' || t === 'mochi_val' || t === 'unknown';
+    /* Target pola destructuring: [s] = [s + 0.5] / ({v: s} = o) dulu
+       tidak ter-scan (left bukan Identifier) -> s tetap int. Pasangkan
+       target dengan tipe nilai pasangannya bila RHS literal; RHS lain
+       (identifier/call/unknown) promosikan semua target Identifier. */
+    const scanPattern = (pat, rhs) => {
+      if (!pat || typeof pat !== 'object') return;
+      if (pat.type === 'Identifier') {
+        if (!rhs || isDoubleish(this.inferExprType(rhs))) this.doubleVars.add(pat.name);
+      } else if (pat.type === 'AssignmentPattern') {
+        if (isDoubleish(this.inferExprType(pat.right))) scanPattern(pat.left, null);
+        else scanPattern(pat.left, rhs);
+      } else if (pat.type === 'ArrayPattern') {
+        pat.elements.forEach((el, i) => {
+          const v = rhs && rhs.type === 'ArrayExpression' ? rhs.elements[i] : null;
+          scanPattern(el, v || null);
+        });
+      } else if (pat.type === 'ObjectPattern') {
+        for (const prop of pat.properties) {
+          if (prop.type !== 'Property') continue;
+          let v = null;
+          if (rhs && rhs.type === 'ObjectExpression') {
+            const key = prop.key.name || prop.key.value;
+            const hit = rhs.properties.find(p => p.type === 'Property' &&
+              (p.key.name || p.key.value) === key);
+            if (hit) v = hit.value;
+          }
+          scanPattern(prop.value, v);
+        }
+      }
+      else if (pat.type === 'MemberExpression' && !pat.computed) {
+        // [o.x] = [0.5]: field tujuan ikut promosi double.
+        if (!rhs || isDoubleish(this.inferExprType(rhs)))
+          this.doubleFields.add(pat.property.name);
+      }
+      // RestElement: bukan var skalar, lewati.
+    };
     const walk = (n) => {
       if (!n || typeof n !== 'object') return;
       if (Array.isArray(n)) { n.forEach(walk); return; }
       if (n.type === 'AssignmentExpression' && n.left.type === 'Identifier' &&
-          ['=', '+=', '-=', '*=', '/=', '%=', '**='].includes(n.operator)) {
+          ['=', '+=', '-=', '*=', '/=', '%=', '**=', '||=', '&&=', '??='].includes(n.operator)) {
         const t = this.inferExprType(n.right);
-        if (t === 'double' || t === 'mochi_val' || t === 'unknown')
-          this.doubleVars.add(n.left.name);
+        if (isDoubleish(t)) this.doubleVars.add(n.left.name);
+      } else if (n.type === 'AssignmentExpression' && n.operator === '=' &&
+          (n.left.type === 'ArrayPattern' || n.left.type === 'ObjectPattern')) {
+        scanPattern(n.left, n.right);
+      } else if (n.type === 'AssignmentExpression' &&
+          n.left.type === 'MemberExpression' && !n.left.computed &&
+          ['=', '+=', '-=', '*=', '/=', '%=', '**=', '||=', '&&=', '??='].includes(n.operator)) {
+        // o.x += 0.5: field struct int truncasi tiap iterasi bila
+        // tidak dipromosikan (dan operator dulu diabaikan emit).
+        if (isDoubleish(this.inferExprType(n.right)))
+          this.doubleFields.add(n.left.property.name);
       }
       for (const k in n) {
         if (k !== 'loc' && k !== 'start' && k !== 'end') walk(n[k]);
@@ -363,6 +410,9 @@ class CGen {
       for (const k in n) { if (k !== 'loc' && k !== 'start' && k !== 'end') scanNew(n[k]); }
     };
     scanNew(prog.body);
+    // Scan promosi double sebelum class diemit: field class int yang
+    // di-assign double di luar ctor (c.n += 0.5) harus naik dulu.
+    this.scanDoubleVars(prog);
     const classLines = [];
     for (const st of prog.body) {
       if (st.type === 'ClassDeclaration') classLines.push(...this.emitClassDecl(st));
@@ -392,8 +442,6 @@ class CGen {
       }
     }
 
-    this.scanDoubleVars(prog);
-
     // Binding top-level tertangkap: cell global dideklarasikan sebelum
     // fungsi diemit supaya fungsi bisa membaca/menulis binding sama;
     // alokasi+init tetap saat deklarasi dieksekusi di main.
@@ -412,6 +460,7 @@ class CGen {
             if (prop.type !== 'Property') continue;
             let ft = this.inferExprType(prop.value);
             if (ft === 'unknown') ft = 'double';
+            if (ft === 'int' && this.doubleFields.has(prop.key.name)) ft = 'double';
             fields.push({ key: prop.key.name, type: ft });
           }
           const sig = fields.map(f => f.key + ':' + f.type).join(',');

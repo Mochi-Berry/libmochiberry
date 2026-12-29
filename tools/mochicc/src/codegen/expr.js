@@ -401,6 +401,48 @@ Object.assign(CGen.prototype, {
     return { code: `((${this.toBool(l.code, l.type)}) ? (${l.code}) : (${r.code}))`, type, pre };
   },
   emitAssign(node) {
+    // Elisi alokasi literal: [s] = [expr] / ({v: s} = {v: expr}) di
+    // konteks statement (nilai dibuang) tidak perlu membangun
+    // mochi_array/objek hanya untuk dibongkar lagi. Nilai tiap elemen
+    // dimaterialkan ke temp bertipe dulu (swap aman, call sekali).
+    if (this.discarded && node.operator === '=' &&
+        ((node.left.type === 'ArrayPattern' && node.right.type === 'ArrayExpression') ||
+         (node.left.type === 'ObjectPattern' && node.right.type === 'ObjectExpression'))) {
+      const pairs = [];
+      let ok = true;
+      if (node.left.type === 'ArrayPattern') {
+        node.left.elements.forEach((el, i) => {
+          if (!el) return;
+          if (el.type === 'RestElement' || !node.right.elements[i] ||
+              node.right.elements[i].type === 'SpreadElement') ok = false;
+          else pairs.push([el, node.right.elements[i]]);
+        });
+      } else {
+        for (const prop of node.left.properties) {
+          if (prop.type !== 'Property') { ok = false; break; }
+          const key = prop.key.name || prop.key.value;
+          const hit = node.right.properties.find(p => p.type === 'Property' &&
+            (p.key.name || p.key.value) === key);
+          if (!hit) { ok = false; break; }
+          pairs.push([prop.value, hit.value]);
+        }
+      }
+      if (ok) {
+        const pre = [];
+        const vals = pairs.map(([pat, vnode]) => {
+          const prev = this.discarded;
+          this.discarded = false;
+          const v = this.emitExpr(vnode);
+          this.discarded = prev;
+          pre.push(...(v.pre || []));
+          const tmp = this.temp('pel');
+          pre.push(`${this.cTypeName(v.type)} ${tmp} = ${v.code};`);
+          return [pat, tmp, v.type];
+        });
+        for (const [pat, tmp, t] of vals) this.emitPatternAssign(pat, tmp, t, pre);
+        return { code: '0', type: 'int', pre };
+      }
+    }
     const r = this.emitExpr(node.right);
     const pre = [...(r.pre || [])];
     if (node.left.type === 'Identifier') {
@@ -440,7 +482,89 @@ Object.assign(CGen.prototype, {
     if (node.left.type === 'MemberExpression') {
       return this.emitMemberAssign(node, r, pre);
     }
+    if ((node.left.type === 'ArrayPattern' || node.left.type === 'ObjectPattern') &&
+        node.operator === '=') {
+      // Dulu jatuh ke return di bawah: assignment dibuang diam-diam,
+      // [s] = [s + 0.5] tidak pernah mengubah s.
+      this.emitPatternAssign(node.left, r.code, r.type, pre);
+      return { code: r.code, type: r.type, pre };
+    }
     return { code: r.code, type: r.type, pre };
+  },
+  /* Assignment destructuring ke binding yang sudah ada. Nilai RHS
+     dimaterialkan ke temp dulu (swap [a,b]=[b,a] aman, call sekali),
+     lalu tiap target Identifier/Member di-assign dengan coerce ke
+     tipe bindingnya (double hasil promosi scanDoubleVars). */
+  emitPatternAssign(pat, code, type, pre) {
+    if (pat.type === 'Identifier') {
+      const s = this.lookup(pat.name);
+      const target = s ? s.cname : this.cName(pat.name);
+      const ttype = s ? s.type : type;
+      pre.push(`${target} = ${this.coerce(code, type, ttype)};`);
+      return;
+    }
+    if (pat.type === 'MemberExpression') {
+      const m = this.emitMemberAssign({ left: pat }, { code, type }, pre);
+      pre.push(`${m.code};`);
+      return;
+    }
+    if (pat.type === 'AssignmentPattern') {
+      const tmp = this.temp('dflt');
+      pre.push(`mochi_val ${tmp} = ${this.box(code, type)};`);
+      const d = this.emitExpr(pat.right);
+      pre.push(...(d.pre || []));
+      const val = `(${tmp}.kind == MOCHI_UNDEF ? ${this.box(d.code, d.type)} : ${tmp})`;
+      this.emitPatternAssign(pat.left, val, 'mochi_val', pre);
+      return;
+    }
+    if (pat.type === 'ArrayPattern') {
+      let arr = code;
+      if (type === 'mochi_val') {
+        const tmp = this.temp('darr');
+        pre.push(`mochi_val ${tmp} = ${code};`);
+        arr = `(${tmp}).v.arr`;
+      } else if (type !== 'arr') {
+        this.warnings.push('array destructuring assignment from non-array');
+        return;
+      }
+      pat.elements.forEach((el, i) => {
+        if (!el) return;
+        if (el.type === 'RestElement') {
+          this.warnings.push('rest element in destructuring assignment unsupported');
+          return;
+        }
+        this.emitPatternAssign(el, `mochi_array_get(${arr}, ${i})`, 'mochi_val', pre);
+      });
+      return;
+    }
+    if (pat.type === 'ObjectPattern') {
+      let obj = code;
+      if (type === 'mochi_val') {
+        const tmp = this.temp('dobj');
+        pre.push(`mochi_val ${tmp} = ${code};`);
+        obj = tmp;
+      } else if (!isObj(type)) {
+        this.warnings.push('object destructuring assignment from non-object');
+        return;
+      }
+      for (const prop of pat.properties) {
+        if (prop.type !== 'Property') {
+          this.warnings.push('rest element in destructuring assignment unsupported');
+          continue;
+        }
+        const key = prop.key.name || prop.key.value;
+        if (isObj(type)) {
+          const fields = this.structFields && this.structFields[type];
+          const ftype = fields && fields[key] ? fields[key].type : 'unknown';
+          this.emitPatternAssign(prop.value, `${obj}->${key}`, ftype, pre);
+        } else {
+          this.emitPatternAssign(prop.value,
+            `mochi_val_get(${obj}, ${cStr(key)})`, 'mochi_val', pre);
+        }
+      }
+      return;
+    }
+    this.warnings.push('unsupported destructuring assignment target: ' + pat.type);
   },
   emitUpdate(node) {
     const a = this.emitExpr(node.argument);
@@ -533,33 +657,75 @@ Object.assign(CGen.prototype, {
     return { code: `${o}->${prop}`, type: 'unknown', pre };
   },
   emitMemberAssign(node, rhs, pre) {
+    const op = node.operator || '=';
     const obj = this.emitExpr(node.left.object);
     pre.push(...(obj.pre || []));
-    const o = obj.code;
+    let o = obj.code;
+    // Compound/logical membaca target lalu menulis: objek ber-efek
+    // samping (call dsb) dimaterialkan sekali, jangan dievaluasi dua kali.
+    if (op !== '=' && /[()]/.test(o) && !/^\(\*?[A-Za-z_]\w*\)$/.test(o)) {
+      const tmp = this.temp('mobj');
+      pre.push(`${this.cTypeName(obj.type)} ${tmp} = ${o};`);
+      o = tmp;
+    }
+    // Nilai baru dari nilai lama + operator; ftype = tipe field/elemen.
+    const combine = (curCode, ftype) => {
+      if (op === '=') return this.coerce(rhs.code, rhs.type, ftype);
+      if (op === '||=' || op === '&&=' || op === '??=') {
+        const cond = op === '??='
+          ? (ftype === 'string' ? `((${curCode}) != NULL)` : `((${curCode}) != 0)`)
+          : this.toBool(curCode, ftype);
+        const keep = op === '&&=' ? this.coerce(rhs.code, rhs.type, ftype) : curCode;
+        const take = op === '&&=' ? curCode : this.coerce(rhs.code, rhs.type, ftype);
+        return `(${cond} ? ${keep} : ${take})`;
+      }
+      const cop = op.slice(0, -1);
+      if (ftype === 'string' && cop === '+')
+        return `mochi_concat(${this.toStr(curCode, ftype)}, ${this.toStr(rhs.code, rhs.type)})`;
+      const t = this.toNum(curCode, ftype);
+      const rt = this.toNum(rhs.code, rhs.type);
+      let expr;
+      if (cop === '/') expr = `(${t} / ${rt})`;
+      else if (cop === '%') { this.needMath = true; expr = `fmod(${t}, ${rt})`; }
+      else if (cop === '**') { this.needMath = true; expr = `pow(${t}, ${rt})`; }
+      else expr = `(${t} ${cop} ${rt})`;
+      return this.coerce(expr, promote(ftype, rhs.type), ftype);
+    };
     if (node.left.computed) {
       const idx = this.emitExpr(node.left.property);
       pre.push(...(idx.pre || []));
-      const val = this.box(rhs.code, rhs.type);
-      const set = `mochi_array_set(${o}, ${this.toInt(idx.code, idx.type)}, ${val})`;
-      return { code: set, type: 'mochi_val', pre };
+      let ix = this.toInt(idx.code, idx.type);
+      if (op !== '=' && /[()]/.test(ix)) {
+        const tmp = this.temp('midx');
+        pre.push(`int ${tmp} = ${ix};`);
+        ix = tmp;
+      }
+      if (op === '=') {
+        const val = this.box(rhs.code, rhs.type);
+        return { code: `mochi_array_set(${o}, ${ix}, ${val})`, type: 'mochi_val', pre };
+      }
+      // a[i] += v: baca numerik langsung, tulis boxed. Dulu operator
+      // diabaikan: a[0] += 0.5 menulis 0.5, bukan menambah.
+      const cur = `mochi_array_get_num(${o}, ${ix})`;
+      const val = this.box(combine(cur, 'double'), 'double');
+      return { code: `mochi_array_set(${o}, ${ix}, ${val})`, type: 'mochi_val', pre };
     }
     const prop = node.left.property.name;
     if (typeof obj.type === 'string' && obj.type.startsWith('class:')) {
       const fields = this.classes[obj.type.slice(6)] ? this.classes[obj.type.slice(6)].fields : {};
       const ftype = fields[prop] ? fields[prop].type : rhs.type;
-      return { code: `${o}->${prop} = ${this.coerce(rhs.code, rhs.type, ftype)}`, type: ftype, pre };
+      return { code: `${o}->${prop} = ${combine(`${o}->${prop}`, ftype)}`, type: ftype, pre };
     }
     if (isObj(obj.type)) {
       const fields = this.structFields[obj.type];
       const ftype = fields && fields[prop] ? fields[prop].type : rhs.type;
-      const coerced = this.coerce(rhs.code, rhs.type, ftype);
-      return { code: `${o}->${prop} = ${coerced}`, type: ftype, pre };
+      return { code: `${o}->${prop} = ${combine(`${o}->${prop}`, ftype)}`, type: ftype, pre };
     }
-    if (obj.type === 'arr' && prop === 'push') {
+    if (obj.type === 'arr' && prop === 'push' && op === '=') {
       const val = this.box(rhs.code, rhs.type);
       return { code: `mochi_array_push(${o}, ${val})`, type: 'int', pre };
     }
-    return { code: `${o}->${prop} = ${rhs.code}`, type: rhs.type, pre };
+    return { code: `${o}->${prop} = ${combine(`${o}->${prop}`, rhs.type)}`, type: rhs.type, pre };
   },
   emitArray(node) {
     const arr = this.temp('arr');
@@ -595,7 +761,8 @@ Object.assign(CGen.prototype, {
       }
       const key = prop.key.name;
       const e = this.emitExpr(prop.value);
-      const t = e.type === 'unknown' ? 'double' : e.type;
+      let t = e.type === 'unknown' ? 'double' : e.type;
+      if (t === 'int' && this.doubleFields && this.doubleFields.has(key)) t = 'double';
       fields.push({ key, type: t, e });
     }
     const sig = fields.map(f => f.key + ':' + f.type).join(',');

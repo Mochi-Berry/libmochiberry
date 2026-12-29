@@ -75,7 +75,10 @@ Object.assign(CGen.prototype, {
       const op = ex.operator === '++' ? '+' : '-';
       return ['    '.repeat(this.ind) + target + ' ' + op + '= 1;'];
     }
+    const prevDiscarded = this.discarded;
+    this.discarded = true;
     const e = this.emitExpr(node.expression);
+    this.discarded = prevDiscarded;
     if (e.pre && e.pre.length) {
       const out = [];
       for (const p of e.pre) out.push('    '.repeat(this.ind) + p);
@@ -391,7 +394,11 @@ Object.assign(CGen.prototype, {
           const tname = this.cName(target);
           const ftype = this.structFields[e.type] && this.structFields[e.type][key]
             ? this.structFields[e.type][key].type : 'double';
-          const decl = this.declareVarLines(target, ftype, null,
+          // Deklarasi lewat pola dulu bypass promosi berry37:
+          // let {x} = {x:0}; x += 0.5 -> int, truncasi tiap iterasi.
+          const dtype = (ftype === 'int' && this.doubleVars && this.doubleVars.has(target))
+            ? 'double' : ftype;
+          const decl = this.declareVarLines(target, dtype, null,
             `${e.code}->${key}`, ftype, { global: this.scopes.length === 1 });
           for (const l of decl.lines) out.push('    '.repeat(this.ind) + l);
         }

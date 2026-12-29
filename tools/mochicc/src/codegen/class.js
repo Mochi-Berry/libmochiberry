@@ -58,6 +58,9 @@ Object.assign(CGen.prototype, {
       for (const k in n) { if (k !== 'loc' && k !== 'start' && k !== 'end') scanThis(n[k]); }
     };
     scanThis(ctorFn.body);
+    for (const f of Object.keys(fields))
+      if (fields[f].type === 'int' && this.doubleFields && this.doubleFields.has(f))
+        fields[f] = { type: 'double' };
     const cls = { name, parent, fields, methods, ctorSym };
     this.classes[name] = cls;
     this.declare(name, { cname: name, type: 'classref:' + name });
