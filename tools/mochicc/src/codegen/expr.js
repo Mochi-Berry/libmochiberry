@@ -543,33 +543,142 @@ Object.assign(CGen.prototype, {
       return;
     }
     if (pat.type === 'ObjectPattern') {
-      let obj = code;
+      const picked = new Set();
+      for (const prop of pat.properties)
+        if (prop.type === 'Property') picked.add(prop.key.name || prop.key.value);
+      if (isObj(type) || (typeof type === 'string' && type.startsWith('class:'))) {
+        const fields = (this.structFields && this.structFields[type]) || {};
+        // Materialkan sekali: code bisa call/member, jangan dievaluasi
+        // ulang per field + rest (deklarasi stmt.js declarePattern sama).
+        const obj = this.temp('dobj');
+        pre.push(`${this.cTypeName(type)} ${obj} = ${code};`);
+        for (const prop of pat.properties) {
+          if (prop.type === 'RestElement') {
+            this.emitObjectRestAssign(prop.argument, obj, fields, picked, pre);
+            continue;
+          }
+          const key = prop.key.name || prop.key.value;
+          if (fields[key]) {
+            this.emitPatternAssign(prop.value, `${obj}->${key}`, fields[key].type, pre);
+          } else {
+            // Kunci tidak ada di shape: undefined -> default terpicu.
+            // Dulu emit obj->key buta -> gcc error member tidak ada.
+            this.emitPatternAssign(prop.value, 'mochi_undef()', 'mochi_val', pre);
+          }
+        }
+        return;
+      }
       if (type === 'mochi_val') {
         const tmp = this.temp('dobj');
         pre.push(`mochi_val ${tmp} = ${code};`);
-        obj = tmp;
-      } else if (!isObj(type)) {
-        this.warnings.push('object destructuring assignment from non-object');
+        for (const prop of pat.properties) {
+          if (prop.type === 'RestElement') {
+            // Nilai dinamis tidak punya metadata shape di runtime
+            // (struct ptr polos), enumerasi kunci sisa mustahil.
+            // Shape target yang diketahui tetap dimaterialkan dari
+            // mochi_val_get per field; kunci ekstra di luar shape
+            // target hilang, jadi warning tetap jujur.
+            this.warnings.push('object rest from dynamic value unsupported');
+            this.emitObjectRestAssign(prop.argument, tmp, null, picked, pre);
+            continue;
+          }
+          const key = prop.key.name || prop.key.value;
+          this.emitPatternAssign(prop.value,
+            `mochi_val_get(${tmp}, ${cStr(key)})`, 'mochi_val', pre);
+        }
         return;
       }
-      for (const prop of pat.properties) {
-        if (prop.type !== 'Property') {
-          this.warnings.push('rest element in destructuring assignment unsupported');
-          continue;
-        }
-        const key = prop.key.name || prop.key.value;
-        if (isObj(type)) {
-          const fields = this.structFields && this.structFields[type];
-          const ftype = fields && fields[key] ? fields[key].type : 'unknown';
-          this.emitPatternAssign(prop.value, `${obj}->${key}`, ftype, pre);
-        } else {
-          this.emitPatternAssign(prop.value,
-            `mochi_val_get(${obj}, ${cStr(key)})`, 'mochi_val', pre);
-        }
-      }
+      this.warnings.push('object destructuring assignment from non-object');
       return;
     }
     this.warnings.push('unsupported destructuring assignment target: ' + pat.type);
+  },
+  /* Rest objek assignment ({x, ...rest} = src): rest = objek BARU
+     berisi field yang tidak diambil (copy, bukan alias sumber).
+     Dulu warning-unsupported: binding rest diam-diam tetap nilai lama.
+     Target sudah terikat tipe sejak deklarasi, jadi dua jalur:
+     - shape target diketahui (seed let rest = {y:0,z:0}, member
+       holder.rest, class): alokasi struct target, copy per field
+       dengan coerce ke tipe field target (int sumber -> double
+       target tidak truncasi layout), field target yang tidak ada
+       di sisa = default deterministik (typed binding tidak bisa
+       undefined; mochi_alloc tidak zero-init, jangan sampah).
+     - shape target tidak diketahui: sintesis struct sisa + dedupe
+       per shape seperti deklarasi (stmt.js declarePattern), lalu
+       assign biasa (mochi_val/null target menerima pointer-nya).
+     srcFields null = sumber dinamis mochi_val: hanya jalur shape
+     target yang bisa jalan, per field lewat mochi_val_get. */
+  emitObjectRestAssign(target, obj, srcFields, picked, pre) {
+    let targetType = null;
+    if (target.type === 'Identifier') {
+      const s = this.lookup(target.name);
+      targetType = s ? s.type : null;
+    } else if (target.type === 'MemberExpression') {
+      targetType = this.inferExprType(target);
+    }
+    const targetFields = (isObj(targetType) ||
+      (typeof targetType === 'string' && targetType.startsWith('class:')))
+      ? (this.structFields && this.structFields[targetType]) : null;
+    if (targetFields) {
+      const structName = isObj(targetType) ? targetType.slice(4) : targetType.slice(6);
+      const rest = this.temp('rest');
+      pre.push(`struct ${structName} *${rest} = (struct ${structName} *)mochi_alloc(sizeof(struct ${structName}));`);
+      for (const k of Object.keys(targetFields)) {
+        const ftype = targetFields[k].type;
+        let val;
+        if (!picked.has(k) && srcFields && srcFields[k]) {
+          val = this.coerce(`${obj}->${k}`, srcFields[k].type, ftype);
+        } else if (!picked.has(k) && !srcFields &&
+            ftype !== 'arr' && !isObj(ftype) &&
+            !(typeof ftype === 'string' && ftype.startsWith('class:'))) {
+          val = this.coerce(`mochi_val_get(${obj}, ${cStr(k)})`, 'mochi_val', ftype);
+        } else if (ftype === 'arr') {
+          val = 'mochi_array_new()';
+        } else if (isObj(ftype) ||
+            (typeof ftype === 'string' && ftype.startsWith('class:')) ||
+            ftype === 'promise' || ftype === 'null') {
+          val = 'NULL';
+        } else {
+          // undefined yang ter-coerce: numerik/bool 0, string
+          // "undefined", mochi_val tetap undefined persis.
+          val = this.coerce('mochi_undef()', 'mochi_val', ftype);
+        }
+        pre.push(`${rest}->${k} = ${val};`);
+      }
+      this.emitPatternAssign(target, rest, targetType, pre);
+      return;
+    }
+    if (!srcFields) return; // dinamis + shape target tak diketahui
+    if (targetType && targetType !== 'mochi_val' && targetType !== 'null' &&
+        targetType !== 'unknown') {
+      // Binding skalar (let rest = "" / 0 / tanpa init = double):
+      // tipe C-nya sudah terkunci, objek sisa tidak muat. Seed
+      // shape dulu: let rest = {y: 0, z: 0} (seperti tail = [0]).
+      this.warnings.push('object rest assignment target has non-object type: ' +
+        targetType + ' (seed shape first)');
+    }
+    const restFields = Object.keys(srcFields).filter(k => !picked.has(k));
+    const sig = restFields.map(k => k + ':' + srcFields[k].type).join(',');
+    let structName = this.structs[sig];
+    if (!structName) {
+      structName = 'obj_' + (this.structCounter++);
+      this.structs[sig] = structName;
+      const def = ['struct ' + structName + ' {'];
+      if (!restFields.length) def.push('    int __empty;');
+      for (const k of restFields)
+        def.push('    ' + this.cTypeName(srcFields[k].type) + ' ' + k + ';');
+      def.push('};');
+      this.structDefs.push(def.join('\n'));
+      this.structFields = this.structFields || {};
+      this.structFields[structName] = {};
+      for (const k of restFields)
+        this.structFields[structName][k] = { type: srcFields[k].type };
+      this.structFields['obj:' + structName] = this.structFields[structName];
+    }
+    const rest = this.temp('rest');
+    pre.push(`struct ${structName} *${rest} = (struct ${structName} *)mochi_alloc(sizeof(struct ${structName}));`);
+    for (const k of restFields) pre.push(`${rest}->${k} = ${obj}->${k};`);
+    this.emitPatternAssign(target, rest, 'obj:' + structName, pre);
   },
   emitUpdate(node) {
     const a = this.emitExpr(node.argument);
