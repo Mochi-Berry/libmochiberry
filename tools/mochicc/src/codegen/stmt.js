@@ -382,44 +382,166 @@ Object.assign(CGen.prototype, {
   },
   emitPattern(d) {
     const out = [];
-    if (d.id.type === 'ObjectPattern') {
-      if (!d.init) return out;
-      const e = this.emitExpr(d.init);
-      if (e.pre) for (const p of e.pre) out.push('    '.repeat(this.ind) + p);
-      if (isObj(e.type)) {
-        for (const prop of d.id.properties) {
-          if (prop.type !== 'Property') continue;
-          const key = prop.key.name;
-          const target = prop.value.name;
-          const tname = this.cName(target);
-          const ftype = this.structFields[e.type] && this.structFields[e.type][key]
-            ? this.structFields[e.type][key].type : 'double';
-          // Deklarasi lewat pola dulu bypass promosi berry37:
-          // let {x} = {x:0}; x += 0.5 -> int, truncasi tiap iterasi.
-          const dtype = (ftype === 'int' && this.doubleVars && this.doubleVars.has(target))
-            ? 'double' : ftype;
-          const decl = this.declareVarLines(target, dtype, null,
-            `${e.code}->${key}`, ftype, { global: this.scopes.length === 1 });
-          for (const l of decl.lines) out.push('    '.repeat(this.ind) + l);
-        }
-      } else {
-        this.warnings.push('object destructuring from non-object');
-      }
-    } else if (d.id.type === 'ArrayPattern') {
-      if (!d.init) return out;
-      const e = this.emitExpr(d.init);
-      if (e.pre) for (const p of e.pre) out.push('    '.repeat(this.ind) + p);
-      const arr = this.temp('arr');
-      out.push('    '.repeat(this.ind) + `mochi_array *${arr} = ${e.code};`);
-      d.id.elements.forEach((el, i) => {
-        if (!el) return;
-        const name = el.name;
-        const decl = this.declareVarLines(name, 'mochi_val', null,
-          `mochi_array_get(${arr}, ${i})`, 'mochi_val', { global: this.scopes.length === 1 });
-        for (const l of decl.lines) out.push('    '.repeat(this.ind) + l);
-      });
-    }
+    if (!d.init) return out;
+    const e = this.emitExpr(d.init);
+    if (e.pre) for (const p of e.pre) out.push('    '.repeat(this.ind) + p);
+    this.declarePattern(d.id, e.code, e.type, out, this.scopes.length === 1);
     return out;
+  },
+  /* Deklarasi destructuring rekursif: Identifier / default
+     (AssignmentPattern) / nested Array+Object / RestElement.
+     Dulu emitPattern cuma membaca prop.value.name / el.name polos:
+     let {x=1}=o, let [a,...r]=arr, nested -> name undefined ->
+     codegen crash; rest objek diam-diam dilewati -> undeclared.
+     Nilai sumber dimaterialkan ke temp dulu (RHS call sekali,
+     default boleh merujuk binding sebelumnya: let [a,b=a+1]=[5]). */
+  declarePattern(pat, code, type, out, global) {
+    const ind = '    '.repeat(this.ind);
+    const push = (l) => out.push(ind + l);
+    if (pat.type === 'Identifier') {
+      let dtype = type;
+      // Binding pola dulu bypass promosi: let [s]=[0.5]; s+=0.5 ->
+      // mochi_val ditimpa double (gcc error), let {x}={x:0}; x+=0.5
+      // -> int truncasi. Nama di doubleVars naik ke double.
+      if ((dtype === 'int' || dtype === 'mochi_val' || dtype === 'unknown') &&
+          this.doubleVars && this.doubleVars.has(pat.name)) dtype = 'double';
+      if (dtype === 'unknown' || dtype === 'void') dtype = 'double';
+      if (dtype === 'undefined') { dtype = 'mochi_val'; code = 'mochi_undef()'; type = 'mochi_val'; }
+      const decl = this.declareVarLines(pat.name, dtype, null, code, type, { global });
+      for (const l of decl.lines) push(l);
+      return;
+    }
+    if (pat.type === 'AssignmentPattern') {
+      // Sumber bertipe konkret selalu defined di dunia typed ini:
+      // default tidak pernah terpicu dan tidak boleh dievaluasi.
+      if (type !== 'mochi_val' && type !== 'unknown' && type !== 'undefined') {
+        this.declarePattern(pat.left, code, type, out, global);
+        return;
+      }
+      const tmp = this.temp('dflt');
+      push(`mochi_val ${tmp} = ${type === 'undefined' ? 'mochi_undef()' : this.box(code, type)};`);
+      const d = this.emitExpr(pat.right);
+      if (d.pre) for (const p of d.pre) push(p);
+      if (pat.left.type === 'Identifier' && isNumeric(d.type)) {
+        // Default numerik -> binding double: nilai hadir bisa double
+        // ([x=1]=[0.5] -> 0.5, int akan truncasi), default double
+        // tidak hilang ({x=0.5}={} lalu x+=0.5 tetap double).
+        const decl = this.declareVarLines(pat.left.name, 'double', null,
+          `(${tmp}.kind == MOCHI_UNDEF ? ${this.toNum(d.code, d.type)} : mochi_val_num(${tmp}))`,
+          'double', { global });
+        for (const l of decl.lines) push(l);
+        return;
+      }
+      const val = `(${tmp}.kind == MOCHI_UNDEF ? ${this.box(d.code, d.type)} : ${tmp})`;
+      this.declarePattern(pat.left, val, 'mochi_val', out, global);
+      return;
+    }
+    if (pat.type === 'ArrayPattern') {
+      let arr = code;
+      if (type === 'mochi_val' || type === 'unknown') {
+        const tmp = this.temp('darr');
+        push(`mochi_val ${tmp} = ${this.box(code, type)};`);
+        arr = this.temp('arr');
+        push(`mochi_array *${arr} = (${tmp}.kind == MOCHI_ARR ? ${tmp}.v.arr : mochi_array_new());`);
+      } else if (type !== 'arr') {
+        this.warnings.push('array destructuring declaration from non-array');
+        arr = this.temp('arr');
+        push(`mochi_array *${arr} = mochi_array_new();`);
+      } else {
+        const tmp = this.temp('arr');
+        push(`mochi_array *${tmp} = ${code};`);
+        arr = tmp;
+      }
+      pat.elements.forEach((el, i) => {
+        if (!el) return;
+        if (el.type === 'RestElement') {
+          // Rest = array BARU berisi sisa (copy), bukan alias sumber.
+          const rest = this.temp('rest');
+          const ri = this.temp('ri');
+          push(`mochi_array *${rest} = mochi_array_new();`);
+          push(`for (size_t ${ri} = ${i}; ${ri} < ${arr}->len; ${ri}++) mochi_array_push(${rest}, ${arr}->items[${ri}]);`);
+          if (el.argument.type === 'Identifier') {
+            const decl = this.declareVarLines(el.argument.name, 'arr', 'mochi_val',
+              rest, 'arr', { global });
+            for (const l of decl.lines) push(l);
+          } else {
+            this.warnings.push('rest element target unsupported in declaration');
+          }
+          return;
+        }
+        this.declarePattern(el, `mochi_array_get(${arr}, ${i})`, 'mochi_val', out, global);
+      });
+      return;
+    }
+    if (pat.type === 'ObjectPattern') {
+      if (isObj(type) || (typeof type === 'string' && type.startsWith('class:'))) {
+        const fields = (this.structFields && this.structFields[type]) || {};
+        const obj = this.temp('dobj');
+        push(`${this.cTypeName(type)} ${obj} = ${code};`);
+        const picked = new Set();
+        for (const prop of pat.properties) {
+          if (prop.type === 'RestElement') {
+            // Rest objek: struct baru berisi field yang tidak diambil,
+            // disintesis + dedupe per shape seperti emitObject.
+            const restFields = Object.keys(fields).filter(k => !picked.has(k));
+            const sig = restFields.map(k => k + ':' + fields[k].type).join(',');
+            let structName = this.structs[sig];
+            if (!structName) {
+              structName = 'obj_' + (this.structCounter++);
+              this.structs[sig] = structName;
+              const def = ['struct ' + structName + ' {'];
+              if (!restFields.length) def.push('    int __empty;');
+              for (const k of restFields)
+                def.push('    ' + this.cTypeName(fields[k].type) + ' ' + k + ';');
+              def.push('};');
+              this.structDefs.push(def.join('\n'));
+              this.structFields = this.structFields || {};
+              this.structFields[structName] = {};
+              for (const k of restFields)
+                this.structFields[structName][k] = { type: fields[k].type };
+              this.structFields['obj:' + structName] = this.structFields[structName];
+            }
+            const rest = this.temp('rest');
+            push(`struct ${structName} *${rest} = (struct ${structName} *)mochi_alloc(sizeof(struct ${structName}));`);
+            for (const k of restFields) push(`${rest}->${k} = ${obj}->${k};`);
+            if (prop.argument.type === 'Identifier') {
+              const decl = this.declareVarLines(prop.argument.name,
+                'obj:' + structName, null, rest, 'obj:' + structName, { global });
+              for (const l of decl.lines) push(l);
+            } else {
+              this.warnings.push('rest element target unsupported in declaration');
+            }
+            continue;
+          }
+          const key = prop.key.name || prop.key.value;
+          picked.add(key);
+          if (fields[key]) {
+            this.declarePattern(prop.value, `${obj}->${key}`, fields[key].type, out, global);
+          } else {
+            // Kunci tidak ada di shape: undefined -> default terpicu.
+            this.declarePattern(prop.value, 'mochi_undef()', 'undefined', out, global);
+          }
+        }
+        return;
+      }
+      if (type === 'mochi_val' || type === 'unknown') {
+        const tmp = this.temp('dobj');
+        push(`mochi_val ${tmp} = ${this.box(code, type)};`);
+        for (const prop of pat.properties) {
+          if (prop.type !== 'Property') {
+            this.warnings.push('object rest from dynamic value unsupported');
+            continue;
+          }
+          const key = prop.key.name || prop.key.value;
+          this.declarePattern(prop.value,
+            `mochi_val_get(${tmp}, ${cStr(key)})`, 'mochi_val', out, global);
+        }
+        return;
+      }
+      this.warnings.push('object destructuring declaration from non-object');
+      return;
+    }
+    this.warnings.push('unsupported destructuring declaration target: ' + pat.type);
   },
   /* Async CPS: badan dipotong di titik await, sisa jadi continuation.
      Blok diratakan, if bercabang menduplikasi sisa, loop jadi fungsi

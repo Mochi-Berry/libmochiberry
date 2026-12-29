@@ -530,7 +530,12 @@ Object.assign(CGen.prototype, {
       pat.elements.forEach((el, i) => {
         if (!el) return;
         if (el.type === 'RestElement') {
-          this.warnings.push('rest element in destructuring assignment unsupported');
+          // Rest assignment: array baru berisi sisa, lalu assign biasa.
+          const rest = this.temp('rest');
+          const ri = this.temp('ri');
+          pre.push(`mochi_array *${rest} = mochi_array_new();`);
+          pre.push(`for (size_t ${ri} = ${i}; ${ri} < ${arr}->len; ${ri}++) mochi_array_push(${rest}, ${arr}->items[${ri}]);`);
+          this.emitPatternAssign(el.argument, rest, 'arr', pre);
           return;
         }
         this.emitPatternAssign(el, `mochi_array_get(${arr}, ${i})`, 'mochi_val', pre);
