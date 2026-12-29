@@ -1186,6 +1186,9 @@ typedef enum OPCodeEnum {
 #undef DEF
 #undef FMT
     OP_COUNT, /* excluding temporary opcodes */
+    /* parser sentinel "no opcode"; slot 0 itself is the real
+       OP_get_loc_array_field superinstruction (see mbjs-opcode.h) */
+    OP_invalid = OP_get_loc_array_field,
     /* temporary opcodes : overlap with the short opcodes */
     OP_TEMP_START = OP_nop + 1,
     OP___dummy = OP_TEMP_START - 1,

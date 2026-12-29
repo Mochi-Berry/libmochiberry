@@ -5684,6 +5684,105 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
             }
             BREAK;
 
+        CASE(OP_get_loc_array_field):
+            {
+                /* get_x(a) get_y(i) get_array_el get_field(atom) fused;
+                 * keep in sync with mbjs.c. Operand u16s: idx[12:0],
+                 * kind[14:13] (0 loc, 1 arg, 2 var_ref), TDZ bit 15.
+                 * Slow path dups a and i and redoes both gets. */
+                MBJSValue val, obj, idxv, elem;
+                MBJSAtom atom;
+                int a_op, i_op;
+                bool obj_owned = false;
+                atom = get_u32(pc);
+                a_op = get_u16(pc + 4);
+                i_op = get_u16(pc + 6);
+                pc += 12;
+                if ((a_op & 0x6000) == 0x6000) {
+                    sf->cur_pc = pc;
+                    obj = MBJS_GetGlobalVar(ctx, get_u32(pc - 4), true);
+                    if (unlikely(MBJS_IsException(obj)))
+                        goto exception;
+                    obj_owned = true;
+                } else {
+                    obj = (a_op & 0x6000) == 0 ? var_buf[a_op & 0x1fff] :
+                          (a_op & 0x6000) == 0x2000 ? arg_buf[a_op & 0x1fff] :
+                          *var_refs[a_op & 0x1fff]->pvalue;
+                    if (unlikely((a_op & 0x8000) &&
+                                 MBJS_IsUninitialized(obj))) {
+                        MBJS_ThrowReferenceErrorUninitialized2(
+                            (a_op & 0x6000) == 0x4000 ? ctx : caller_ctx, b,
+                            a_op & 0x1fff, (a_op & 0x6000) == 0x4000);
+                        goto exception;
+                    }
+                }
+                idxv = (i_op & 0x6000) == 0 ? var_buf[i_op & 0x1fff] :
+                       (i_op & 0x6000) == 0x2000 ? arg_buf[i_op & 0x1fff] :
+                       *var_refs[i_op & 0x1fff]->pvalue;
+                if (unlikely((i_op & 0x8000) &&
+                             MBJS_IsUninitialized(idxv))) {
+                    if (obj_owned)
+                        MBJS_FreeValue(ctx, obj);
+                    MBJS_ThrowReferenceErrorUninitialized2(
+                        (i_op & 0x6000) == 0x4000 ? ctx : caller_ctx, b,
+                        i_op & 0x1fff, (i_op & 0x6000) == 0x4000);
+                    goto exception;
+                }
+                if (likely(MBJS_VALUE_GET_TAG(obj) == MBJS_TAG_OBJECT &&
+                           MBJS_VALUE_GET_TAG(idxv) == MBJS_TAG_INT)) {
+                    MBJSObject *p = MBJS_VALUE_GET_OBJ(obj);
+                    uint32_t idx = MBJS_VALUE_GET_INT(idxv);
+                    if (likely(p->class_id == MBJS_CLASS_ARRAY &&
+                               idx < p->u.array.count)) {
+                        elem = p->u.array.u.values[idx];
+                        if (likely(MBJS_VALUE_GET_TAG(elem) ==
+                                   MBJS_TAG_OBJECT)) {
+                            MBJSObject *ep = MBJS_VALUE_GET_OBJ(elem);
+                            MBJSProperty *pr;
+                            MBJSShapeProperty *prs;
+                            for (;;) {
+                                prs = find_own_property(&pr, ep, atom);
+                                if (prs) {
+                                    if (unlikely(prs->flags &
+                                                 MBJS_PROP_TMASK))
+                                        goto get_loc_array_field_slow_path;
+                                    val = mbjs_dup(pr->u.value);
+                                    if (obj_owned)
+                                        MBJS_FreeValue(ctx, obj);
+                                    goto get_loc_array_field_done;
+                                }
+                                if (unlikely(ep->is_exotic))
+                                    goto get_loc_array_field_slow_path;
+                                ep = ep->shape->proto;
+                                if (!ep) {
+                                    val = MBJS_UNDEFINED;
+                                    if (obj_owned)
+                                        MBJS_FreeValue(ctx, obj);
+                                    goto get_loc_array_field_done;
+                                }
+                            }
+                        }
+                    }
+                }
+            get_loc_array_field_slow_path:
+                sf->cur_pc = pc;
+                {
+                    MBJSValue o = obj_owned ? obj : mbjs_dup(obj);
+                    elem = MBJS_GetPropertyValue(ctx, o, mbjs_dup(idxv));
+                    MBJS_FreeValue(ctx, o);
+                    if (unlikely(MBJS_IsException(elem)))
+                        goto exception;
+                    val = MBJS_GetPropertyInternal(ctx, elem, atom, elem,
+                                                   false);
+                    MBJS_FreeValue(ctx, elem);
+                    if (unlikely(MBJS_IsException(val)))
+                        goto exception;
+                }
+            get_loc_array_field_done:
+                *sp++ = val;
+            }
+            BREAK;
+
         CASE(OP_get_field2):
             {
                 MBJSValue val, obj;
@@ -6740,6 +6839,83 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
             OP_CMP(OP_strict_eq, ==, mbjs_strict_eq_slow(ctx, sp, 0));
             OP_CMP(OP_strict_neq, !=, mbjs_strict_eq_slow(ctx, sp, 1));
 
+        CASE(OP_cmp_if_false):
+            {
+                /* MochiBerry superinstruction, synced from mbjs.c:
+                 * compare and branch in one dispatch. Operand layout:
+                 * rel32 target, u16 cmp kind. */
+                MBJSValue op1, op2;
+                int res;
+                unsigned kind = get_u16(pc + 4);
+                int32_t rel = (int32_t)get_u32(pc);
+                op1 = sp[-2];
+                op2 = sp[-1];
+                if (likely(MBJS_VALUE_IS_BOTH_INT(op1, op2))) {
+                    int a = MBJS_VALUE_GET_INT(op1);
+                    int b = MBJS_VALUE_GET_INT(op2);
+                    switch (kind) {
+                    case 0: res = (a <  b); break;
+                    case 1: res = (a <= b); break;
+                    case 2: res = (a >  b); break;
+                    case 3: res = (a >= b); break;
+                    case 4: res = (a == b); break;
+                    case 5: res = (a != b); break;
+                    case 6: res = (a == b); break;
+                    default: res = (a != b); break;
+                    }
+                    sp -= 2;
+                } else {
+                    sf->cur_pc = pc;
+                    switch (kind) {
+                    case 0: if (mbjs_relational_slow(ctx, sp, OP_lt)) goto exception; break;
+                    case 1: if (mbjs_relational_slow(ctx, sp, OP_lte)) goto exception; break;
+                    case 2: if (mbjs_relational_slow(ctx, sp, OP_gt)) goto exception; break;
+                    case 3: if (mbjs_relational_slow(ctx, sp, OP_gte)) goto exception; break;
+                    case 4: if (mbjs_eq_slow(ctx, sp, 0)) goto exception; break;
+                    case 5: if (mbjs_eq_slow(ctx, sp, 1)) goto exception; break;
+                    case 6: if (mbjs_strict_eq_slow(ctx, sp, 0)) goto exception; break;
+                    default: if (mbjs_strict_eq_slow(ctx, sp, 1)) goto exception; break;
+                    }
+                    res = MBJS_VALUE_GET_INT(sp[-2]);
+                    sp -= 2;
+                }
+                if (!res)
+                    pc += rel;
+                else
+                    pc += 6;
+                if (unlikely(mbjs_poll_interrupts(ctx)))
+                    goto exception;
+            }
+            BREAK;
+
+        CASE(OP_add_loc_loc):
+            {
+                /* local[pc[0]] += local[pc[1]], synced from mbjs.c */
+                int dst = pc[0];
+                int src = pc[1];
+                MBJSValue *pv = &var_buf[dst];
+                MBJSValue *sv = &var_buf[src];
+                pc += 2;
+                if (likely(MBJS_VALUE_IS_BOTH_INT(*pv, *sv))) {
+                    int64_t r;
+                    r = (int64_t)MBJS_VALUE_GET_INT(*pv) +
+                        MBJS_VALUE_GET_INT(*sv);
+                    if (unlikely((int)r != r))
+                        *pv = __JS_NewFloat64((double)r);
+                    else
+                        *pv = mbjs_int32(r);
+                } else {
+                    MBJSValue ops[2];
+                    sf->cur_pc = pc;
+                    ops[0] = mbjs_dup(*pv);
+                    ops[1] = mbjs_dup(*sv);
+                    if (mbjs_add_slow(ctx, ops + 2))
+                        goto exception;
+                    set_value(ctx, pv, ops[0]);
+                }
+            }
+            BREAK;
+
         CASE(OP_in):
             sf->cur_pc = pc;
             if (mbjs_operator_in(ctx, sp))
@@ -7034,7 +7210,6 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
             MBJS_FreeValue(ctx, sp[-1]);
             sp[-1] = MBJS_FALSE;
             BREAK;
-        CASE(OP_invalid):
         DEFAULT:
             MBJS_ThrowInternalError(ctx, "invalid opcode: pc=%u opcode=0x%02x",
                                   (int)(pc - b->byte_code_buf - 1), opcode);

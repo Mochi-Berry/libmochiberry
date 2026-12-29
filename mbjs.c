@@ -1450,6 +1450,9 @@ typedef enum OPCodeEnum {
 #undef DEF
 #undef FMT
     OP_COUNT, /* excluding temporary opcodes */
+    /* parser sentinel "no opcode"; slot 0 itself is the real
+       OP_get_loc_array_field superinstruction (see mbjs-opcode.h) */
+    OP_invalid = OP_get_loc_array_field,
     /* temporary opcodes : overlap with the short opcodes */
     OP_TEMP_START = OP_nop + 1,
     OP___dummy = OP_TEMP_START - 1,
@@ -21852,6 +21855,116 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
             }
             BREAK;
 
+        CASE(OP_get_loc_array_field):
+            {
+                /* get_x(a) get_y(i) get_array_el get_field(atom) fused
+                 * (x = loc/arg/var_ref/global, y = slot, optional TDZ
+                 * check): a, i and
+                 * the element stay borrowed from their slots, so the
+                 * hot path pays one dispatch and no dup/free refcount
+                 * pairs. Operand u16s: idx[12:0], kind[14:13] (0 loc,
+                 * 1 arg, 2 var_ref, 3 global), TDZ-check bit 15; base
+                 * atom u32 trails the u16s. The slow path
+                 * dups a and i first: a getter/valueOf may reassign
+                 * the slots and drop the last other reference mid-call,
+                 * and it redoes both gets so semantics stay exact. */
+                MBJSValue val, obj, idxv, elem;
+                MBJSAtom atom;
+                int a_op, i_op;
+                bool obj_owned = false;
+
+                atom = get_u32(pc);
+                a_op = get_u16(pc + 4);
+                i_op = get_u16(pc + 6);
+                pc += 12;
+                if ((a_op & 0x6000) == 0x6000) {
+                    /* global var base: owned value, evaluated first
+                     * exactly like the unfused get_var */
+                    sf->cur_pc = pc;
+                    obj = MBJS_GetGlobalVar(ctx, get_u32(pc - 4), true);
+                    if (unlikely(MBJS_IsException(obj)))
+                        goto exception;
+                    obj_owned = true;
+                } else {
+                    obj = (a_op & 0x6000) == 0 ? var_buf[a_op & 0x1fff] :
+                          (a_op & 0x6000) == 0x2000 ? arg_buf[a_op & 0x1fff] :
+                          *var_refs[a_op & 0x1fff]->pvalue;
+                    if (unlikely((a_op & 0x8000) &&
+                                 MBJS_IsUninitialized(obj))) {
+                        MBJS_ThrowReferenceErrorUninitialized2(
+                            (a_op & 0x6000) == 0x4000 ? ctx : caller_ctx, b,
+                            a_op & 0x1fff, (a_op & 0x6000) == 0x4000);
+                        goto exception;
+                    }
+                }
+                idxv = (i_op & 0x6000) == 0 ? var_buf[i_op & 0x1fff] :
+                       (i_op & 0x6000) == 0x2000 ? arg_buf[i_op & 0x1fff] :
+                       *var_refs[i_op & 0x1fff]->pvalue;
+                if (unlikely((i_op & 0x8000) &&
+                             MBJS_IsUninitialized(idxv))) {
+                    if (obj_owned)
+                        MBJS_FreeValue(ctx, obj);
+                    MBJS_ThrowReferenceErrorUninitialized2(
+                        (i_op & 0x6000) == 0x4000 ? ctx : caller_ctx, b,
+                        i_op & 0x1fff, (i_op & 0x6000) == 0x4000);
+                    goto exception;
+                }
+                if (likely(MBJS_VALUE_GET_TAG(obj) == MBJS_TAG_OBJECT &&
+                           MBJS_VALUE_GET_TAG(idxv) == MBJS_TAG_INT)) {
+                    MBJSObject *p = MBJS_VALUE_GET_OBJ(obj);
+                    uint32_t idx = MBJS_VALUE_GET_INT(idxv);
+                    if (likely(p->class_id == MBJS_CLASS_ARRAY &&
+                               idx < p->u.array.count)) {
+                        elem = p->u.array.u.values[idx];
+                        if (likely(MBJS_VALUE_GET_TAG(elem) ==
+                                   MBJS_TAG_OBJECT)) {
+                            MBJSObject *ep = MBJS_VALUE_GET_OBJ(elem);
+                            MBJSProperty *pr;
+                            MBJSShapeProperty *prs;
+                            for (;;) {
+                                prs = find_own_property_ic(rt, &pr, ep,
+                                                           atom);
+                                if (prs) {
+                                    if (unlikely(prs->flags &
+                                                 MBJS_PROP_TMASK))
+                                        goto get_loc_array_field_slow_path;
+                                    val = mbjs_dup(pr->u.value);
+                                    if (obj_owned)
+                                        MBJS_FreeValue(ctx, obj);
+                                    goto get_loc_array_field_done;
+                                }
+                                if (unlikely(ep->is_exotic))
+                                    goto get_loc_array_field_slow_path;
+                                ep = ep->shape->proto;
+                                if (!ep) {
+                                    val = MBJS_UNDEFINED;
+                                    if (obj_owned)
+                                        MBJS_FreeValue(ctx, obj);
+                                    goto get_loc_array_field_done;
+                                }
+                            }
+                        }
+                    }
+                }
+            get_loc_array_field_slow_path:
+                sf->cur_pc = pc;
+                {
+                    MBJSValue o = obj_owned ? obj : mbjs_dup(obj);
+                    elem = MBJS_GetPropertyValue(ctx, o, mbjs_dup(idxv));
+                    MBJS_FreeValue(ctx, o);
+                    if (unlikely(MBJS_IsException(elem)))
+                        goto exception;
+                    val = MBJS_GetPropertyInternal(ctx, elem, atom, elem,
+                                                   false);
+                    MBJS_FreeValue(ctx, elem);
+                    if (unlikely(MBJS_IsException(val)))
+                        goto exception;
+                }
+            get_loc_array_field_done:
+                *sp++ = val;
+            }
+            BREAK;
+
         CASE(OP_put_field):
             {
                 int ret;
@@ -23385,7 +23498,6 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
             MBJS_FreeValue(ctx, sp[-1]);
             sp[-1] = MBJS_FALSE;
             BREAK;
-        CASE(OP_invalid):
         DEFAULT:
             MBJS_ThrowInternalError(ctx, "invalid opcode: pc=%u opcode=0x%02x",
                                   (int)(pc - b->byte_code_buf - 1), opcode);
@@ -38484,6 +38596,12 @@ static void dump_byte_code(MBJSContext *ctx, int pass,
             print_atom(ctx, get_u32(tab + pos));
             printf(",%d", get_u16(tab + pos + 4));
             break;
+        case OP_FMT_atom_u16_atom:
+            printf(" ");
+            print_atom(ctx, get_u32(tab + pos));
+            printf(",%d,%d,", get_u16(tab + pos + 4), get_u16(tab + pos + 6));
+            print_atom(ctx, get_u32(tab + pos + 8));
+            break;
         case OP_FMT_atom_label_u8:
         case OP_FMT_atom_label_u16:
             printf(" ");
@@ -40042,6 +40160,12 @@ static bool code_match(CodeContext *s, int pos, ...)
                 s->val = get_u16(tab + pos + 4);
                 break;
             }
+        case OP_FMT_atom_u16_atom:
+            {
+                s->atom = get_u32(tab + pos);
+                s->val = get_u16(tab + pos + 4);
+                break;
+            }
         case OP_FMT_atom_label_u8:
             {
                 s->atom = get_u32(tab + pos);
@@ -40721,6 +40845,67 @@ static void add_pc2line_info(MBJSFunctionDef *s, uint32_t pc,
     s->line_number_last_pc = pc;
     s->line_number_last = line_num;
     s->col_number_last = col_num;
+}
+
+/* Slot descriptor for OP_get_loc_array_field: kind 0 loc, 1 arg,
+ * 2 var_ref, 3 global var; -1 when op is not a plain slot load. */
+static int array_field_slot_kind(int op, int *ptdz)
+{
+    switch (op) {
+    case OP_get_loc:           *ptdz = 0; return 0;
+    case OP_get_loc_check:     *ptdz = 1; return 0;
+    case OP_get_arg:           *ptdz = 0; return 1;
+    case OP_get_var_ref:       *ptdz = 0; return 2;
+    case OP_get_var_ref_check: *ptdz = 1; return 2;
+    case OP_get_var:           *ptdz = 0; return 3;
+    default:                   *ptdz = 0; return -1;
+    }
+}
+
+/* Transformation:
+ *   get_x(a) get_y(i) get_array_el get_field(atom)
+ *     -> get_loc_array_field(atom, a, i)
+ * x/y are slot loads (loc/arg/var_ref, optional TDZ check). A label
+ * inside the pattern stops code_match, so branch targets into the
+ * middle of the sequence keep the unfused form. On success cc->pos is
+ * past the fused sequence. */
+static bool try_fuse_array_field(MBJSFunctionDef *s, CodeContext *cc,
+                                 DynBuf *bc_out, int pos_next,
+                                 int base_op, int base_idx,
+                                 MBJSAtom base_atom,
+                                 int *pline_num, int *pcol_num)
+{
+    int base_kind, base_tdz, idx_kind, idx_tdz, idx_op;
+    if (base_idx >= 8192)
+        return false;
+    base_kind = array_field_slot_kind(base_op, &base_tdz);
+    if (base_kind < 0)
+        return false;
+    if (code_match(cc, pos_next,
+                   M4(OP_get_loc, OP_get_loc_check, OP_get_arg,
+                      OP_get_var_ref), -1,
+                   OP_get_array_el, OP_get_field, -1)) {
+        idx_op = cc->op;
+    } else if (code_match(cc, pos_next, OP_get_var_ref_check, -1,
+                          OP_get_array_el, OP_get_field, -1)) {
+        idx_op = OP_get_var_ref_check;
+    } else {
+        return false;
+    }
+    if (cc->idx >= 8192)
+        return false;
+    idx_kind = array_field_slot_kind(idx_op, &idx_tdz);
+    if (cc->line_num >= 0) *pline_num = cc->line_num;
+    if (cc->col_num >= 0) *pcol_num = cc->col_num;
+    add_pc2line_info(s, bc_out->size, *pline_num, *pcol_num);
+    dbuf_putc(bc_out, OP_get_loc_array_field);
+    dbuf_put_u32(bc_out, cc->atom);
+    dbuf_put_u16(bc_out, base_idx | (base_kind << 13) | (base_tdz << 15));
+    dbuf_put_u16(bc_out, cc->idx | (idx_kind << 13) | (idx_tdz << 15));
+    /* base atom, only read for kind 3; keep a valid atom otherwise so
+     * serialization relocation never sees the null atom */
+    dbuf_put_u32(bc_out, base_kind == 3 ? base_atom : cc->atom);
+    return true;
 }
 
 static void compute_pc2line_info(MBJSFunctionDef *s)
@@ -41591,6 +41776,14 @@ static __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
                 int idx;
                 idx = get_u16(bc_buf + pos + 1);
                 /* transformation:
+                   get_loc(a) get_y(i) get_array_el get_field(atom)
+                     -> get_loc_array_field(atom, a, i) */
+                if (try_fuse_array_field(s, &cc, &bc_out, pos_next, op, idx, 0,
+                                         &line_num, &col_num)) {
+                    pos_next = cc.pos;
+                    break;
+                }
+                /* transformation:
                    get_loc(n) get_field(atom) -> get_loc_field(atom, n)
                    (object stays owned by the local: no dup/free pair) */
                 if (idx < 0x8000 &&
@@ -41692,11 +41885,35 @@ static __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
                 put_short_code(&bc_out, op, idx);
             }
             break;
+        case OP_get_var:
+            {
+                /* transformation:
+                   get_var(a) get_y(i) get_array_el get_field(atom)
+                     -> get_loc_array_field(atom, a, i) */
+                if (try_fuse_array_field(s, &cc, &bc_out, pos_next, op, 0,
+                                         get_u32(bc_buf + pos + 1),
+                                         &line_num, &col_num)) {
+                    pos_next = cc.pos;
+                    break;
+                }
+            }
+            goto no_change;
         case OP_get_arg:
         case OP_get_var_ref:
+        case OP_get_var_ref_check:
             {
                 int idx;
                 idx = get_u16(bc_buf + pos + 1);
+                /* transformation:
+                   get_arg/get_var_ref(a) get_y(i) get_array_el
+                     get_field(atom) -> get_loc_array_field(atom, a, i) */
+                if (try_fuse_array_field(s, &cc, &bc_out, pos_next, op, idx, 0,
+                                         &line_num, &col_num)) {
+                    pos_next = cc.pos;
+                    break;
+                }
+                if (op == OP_get_var_ref_check)
+                    goto no_change;
                 add_pc2line_info(s, bc_out.size, line_num, col_num);
                 put_short_code(&bc_out, op, idx);
             }
@@ -42060,7 +42277,9 @@ static __exception int compute_stack_size(MBJSContext *ctx,
         stack_len = s->stack_level_tab[pos];
         catch_pos = s->catch_pos_tab[pos];
         op = bc_buf[pos];
-        if (op == 0 || op >= OP_COUNT) {
+        /* op is a byte and OP_COUNT == 256, slot 0 included
+           (OP_get_loc_array_field); nothing to reject here */
+        if (op >= OP_COUNT) {
             MBJS_ThrowInternalError(ctx, "invalid opcode (op=%d, pc=%d)", op, pos);
             goto fail;
         }
@@ -44483,6 +44702,17 @@ static int MBJS_WriteFunctionBytecode(BCWriterState *s,
                 goto fail;
             put_u32(bc_buf + pos + 1, val);
             break;
+        case OP_FMT_atom_u16_atom:
+            /* get_loc_array_field: field atom at +1, base atom at +9 */
+            atom = get_u32(bc_buf + pos + 1);
+            if (bc_atom_to_idx(s, &val, atom))
+                goto fail;
+            put_u32(bc_buf + pos + 1, val);
+            atom = get_u32(bc_buf + pos + 9);
+            if (bc_atom_to_idx(s, &val, atom))
+                goto fail;
+            put_u32(bc_buf + pos + 9, val);
+            break;
         default:
             break;
         }
@@ -45399,6 +45629,20 @@ static int MBJS_ReadFunctionBytecode(BCReaderState *s, MBJSFunctionBytecode *b,
                 return -1;
             }
             put_u32(bc_buf + pos + 1, atom);
+            break;
+        case OP_FMT_atom_u16_atom:
+            idx = get_u32(bc_buf + pos + 1);
+            if (bc_idx_to_atom(s, &atom, idx)) {
+                b->byte_code_len = pos;
+                return -1;
+            }
+            put_u32(bc_buf + pos + 1, atom);
+            idx = get_u32(bc_buf + pos + 9);
+            if (bc_idx_to_atom(s, &atom, idx)) {
+                b->byte_code_len = pos;
+                return -1;
+            }
+            put_u32(bc_buf + pos + 9, atom);
             break;
         default:
             break;

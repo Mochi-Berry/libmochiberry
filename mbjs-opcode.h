@@ -54,6 +54,7 @@ FMT(atom_u16)
 FMT(atom_label_u8)
 FMT(atom_label_u16)
 FMT(label_u16)
+FMT(atom_u16_atom)
 #undef FMT
 #endif /* FMT */
 
@@ -63,7 +64,17 @@ FMT(label_u16)
 #define def(id, size, n_pop, n_push, f) DEF(id, size, n_pop, n_push, f)
 #endif
 
-DEF(invalid, 1, 0, 0, none) /* never emitted */
+/* Slot 0 was OP_invalid, never emitted in final bytecode (only a parser
+ * sentinel, kept as an alias in mbjs-internal.h), so it is recycled for
+ * this superinstruction without renumbering any existing opcode: valid
+ * old bytecode, the boot prelude and .mbc/.mbcc images never contain a
+ * 0 opcode byte. Operands: field atom u32, two u16 slot descriptors
+ * (idx[12:0], kind[14:13]: 0 loc, 1 arg, 2 var_ref, 3 global var,
+ * TDZ-check bit 15) for the array base and the index, then the base
+ * atom u32 (only used when the base kind is 3). Generic bytecode
+ * walkers keep working off the size field; the atom_u16_atom fmt tells
+ * serialization/dump about both atoms. */
+DEF(get_loc_array_field, 13, 0, 1, atom_u16_atom) /* -> base[idx][atom], no dup/free of base/index/element */
 
 /* push values */
 DEF(       push_i32, 5, 0, 1, i32)

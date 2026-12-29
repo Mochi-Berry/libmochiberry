@@ -562,6 +562,17 @@ int MBJS_WriteFunctionBytecode(BCWriterState *s,
                 goto fail;
             put_u32(bc_buf + pos + 1, val);
             break;
+        case OP_FMT_atom_u16_atom:
+            /* get_loc_array_field: field atom at +1, base atom at +9 */
+            atom = get_u32(bc_buf + pos + 1);
+            if (bc_atom_to_idx(s, &val, atom))
+                goto fail;
+            put_u32(bc_buf + pos + 1, val);
+            atom = get_u32(bc_buf + pos + 9);
+            if (bc_atom_to_idx(s, &val, atom))
+                goto fail;
+            put_u32(bc_buf + pos + 9, val);
+            break;
         default:
             break;
         }
@@ -1455,6 +1466,20 @@ int MBJS_ReadFunctionBytecode(BCReaderState *s, MBJSFunctionBytecode *b,
                 return -1;
             }
             put_u32(bc_buf + pos + 1, atom);
+            break;
+        case OP_FMT_atom_u16_atom:
+            idx = get_u32(bc_buf + pos + 1);
+            if (bc_idx_to_atom(s, &atom, idx)) {
+                b->byte_code_len = pos;
+                return -1;
+            }
+            put_u32(bc_buf + pos + 1, atom);
+            idx = get_u32(bc_buf + pos + 9);
+            if (bc_idx_to_atom(s, &atom, idx)) {
+                b->byte_code_len = pos;
+                return -1;
+            }
+            put_u32(bc_buf + pos + 9, atom);
             break;
         default:
             break;

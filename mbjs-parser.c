@@ -11206,6 +11206,12 @@ void dump_byte_code(MBJSContext *ctx, int pass,
             print_atom(ctx, get_u32(tab + pos));
             printf(",%d", get_u16(tab + pos + 4));
             break;
+        case OP_FMT_atom_u16_atom:
+            printf(" ");
+            print_atom(ctx, get_u32(tab + pos));
+            printf(",%d,%d,", get_u16(tab + pos + 4), get_u16(tab + pos + 6));
+            print_atom(ctx, get_u32(tab + pos + 8));
+            break;
         case OP_FMT_atom_label_u8:
         case OP_FMT_atom_label_u16:
             printf(" ");
@@ -12727,6 +12733,12 @@ bool code_match(CodeContext *s, int pos, ...)
                 s->val = get_u16(tab + pos + 4);
                 break;
             }
+        case OP_FMT_atom_u16_atom:
+            {
+                s->atom = get_u32(tab + pos);
+                s->val = get_u16(tab + pos + 4);
+                break;
+            }
         case OP_FMT_atom_label_u8:
             {
                 s->atom = get_u32(tab + pos);
@@ -13389,6 +13401,59 @@ void add_pc2line_info(MBJSFunctionDef *s, uint32_t pc,
     s->line_number_last_pc = pc;
     s->line_number_last = line_num;
     s->col_number_last = col_num;
+}
+
+/* Slot descriptor for OP_get_loc_array_field; keep in sync with mbjs.c. */
+static int array_field_slot_kind(int op, int *ptdz)
+{
+    switch (op) {
+    case OP_get_loc:           *ptdz = 0; return 0;
+    case OP_get_loc_check:     *ptdz = 1; return 0;
+    case OP_get_arg:           *ptdz = 0; return 1;
+    case OP_get_var_ref:       *ptdz = 0; return 2;
+    case OP_get_var_ref_check: *ptdz = 1; return 2;
+    case OP_get_var:           *ptdz = 0; return 3;
+    default:                   *ptdz = 0; return -1;
+    }
+}
+
+/* get_x(a) get_y(i) get_array_el get_field(atom)
+ *   -> get_loc_array_field(atom, a, i); keep in sync with mbjs.c. */
+static bool try_fuse_array_field(MBJSFunctionDef *s, CodeContext *cc,
+                                 DynBuf *bc_out, int pos_next,
+                                 int base_op, int base_idx,
+                                 MBJSAtom base_atom,
+                                 int *pline_num, int *pcol_num)
+{
+    int base_kind, base_tdz, idx_kind, idx_tdz, idx_op;
+    if (base_idx >= 8192)
+        return false;
+    base_kind = array_field_slot_kind(base_op, &base_tdz);
+    if (base_kind < 0)
+        return false;
+    if (code_match(cc, pos_next,
+                   M4(OP_get_loc, OP_get_loc_check, OP_get_arg,
+                      OP_get_var_ref), -1,
+                   OP_get_array_el, OP_get_field, -1)) {
+        idx_op = cc->op;
+    } else if (code_match(cc, pos_next, OP_get_var_ref_check, -1,
+                          OP_get_array_el, OP_get_field, -1)) {
+        idx_op = OP_get_var_ref_check;
+    } else {
+        return false;
+    }
+    if (cc->idx >= 8192)
+        return false;
+    idx_kind = array_field_slot_kind(idx_op, &idx_tdz);
+    if (cc->line_num >= 0) *pline_num = cc->line_num;
+    if (cc->col_num >= 0) *pcol_num = cc->col_num;
+    add_pc2line_info(s, bc_out->size, *pline_num, *pcol_num);
+    dbuf_putc(bc_out, OP_get_loc_array_field);
+    dbuf_put_u32(bc_out, cc->atom);
+    dbuf_put_u16(bc_out, base_idx | (base_kind << 13) | (base_tdz << 15));
+    dbuf_put_u16(bc_out, cc->idx | (idx_kind << 13) | (idx_tdz << 15));
+    dbuf_put_u32(bc_out, base_kind == 3 ? base_atom : cc->atom);
+    return true;
 }
 
 void compute_pc2line_info(MBJSFunctionDef *s)
@@ -14217,6 +14282,11 @@ __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
                  */
                 int idx;
                 idx = get_u16(bc_buf + pos + 1);
+                if (try_fuse_array_field(s, &cc, &bc_out, pos_next, op, idx, 0,
+                                         &line_num, &col_num)) {
+                    pos_next = cc.pos;
+                    break;
+                }
                 if (idx >= 256)
                     goto no_change;
                 if (code_match(&cc, pos_next, M2(OP_post_dec, OP_post_inc), OP_put_loc, idx, OP_drop, -1) ||
@@ -14289,11 +14359,30 @@ __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
                 put_short_code(&bc_out, op, idx);
             }
             break;
+        case OP_get_var:
+            {
+                if (try_fuse_array_field(s, &cc, &bc_out, pos_next, op, 0,
+                                         get_u32(bc_buf + pos + 1),
+                                         &line_num, &col_num)) {
+                    pos_next = cc.pos;
+                    break;
+                }
+            }
+            goto no_change;
         case OP_get_arg:
         case OP_get_var_ref:
+        case OP_get_loc_check:
+        case OP_get_var_ref_check:
             {
                 int idx;
                 idx = get_u16(bc_buf + pos + 1);
+                if (try_fuse_array_field(s, &cc, &bc_out, pos_next, op, idx, 0,
+                                         &line_num, &col_num)) {
+                    pos_next = cc.pos;
+                    break;
+                }
+                if (op == OP_get_loc_check || op == OP_get_var_ref_check)
+                    goto no_change;
                 add_pc2line_info(s, bc_out.size, line_num, col_num);
                 put_short_code(&bc_out, op, idx);
             }
@@ -14611,7 +14700,8 @@ __exception int compute_stack_size(MBJSContext *ctx,
         stack_len = s->stack_level_tab[pos];
         catch_pos = s->catch_pos_tab[pos];
         op = bc_buf[pos];
-        if (op == 0 || op >= OP_COUNT) {
+        /* slot 0 is OP_get_loc_array_field; OP_COUNT == 256 */
+        if (op >= OP_COUNT) {
             MBJS_ThrowInternalError(ctx, "invalid opcode (op=%d, pc=%d)", op, pos);
             goto fail;
         }
