@@ -2462,6 +2462,7 @@ MBJSValue MBJS_NewCClosure(MBJSContext *ctx, MBJSCClosure *func, const char *nam
 void free_property(MBJSRuntime *rt, MBJSProperty *pr, int prop_flags);
 MBJSShapeProperty *find_own_property1(MBJSObject *p, MBJSAtom atom);
 MBJSShapeProperty *find_own_property(MBJSProperty **ppr, MBJSObject *p, MBJSAtom atom);
+MBJSShapeProperty *find_own_property_ic(MBJSRuntime *rt, MBJSProperty **ppr, MBJSObject *p, MBJSAtom atom);
 void mbjs_release_coro(MBJSRuntime *rt, MBJSGCObjectHeader *coro);
 void free_var_ref(MBJSRuntime *rt, MBJSVarRef *var_ref);
 void mbjs_array_finalizer(MBJSRuntime *rt, MBJSValueConst val);

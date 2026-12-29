@@ -13372,9 +13372,12 @@ static MBJSValue MBJS_GetGlobalVar(MBJSContext *ctx, MBJSAtom prop,
     MBJSShapeProperty *prs;
     MBJSProperty *pr;
 
-    /* no exotic behavior is possible in global_var_obj */
+    /* no exotic behavior is possible in global_var_obj. Both lookups go
+     * through the shape+atom inline cache: a global read in a loop
+     * (a.length, a[i].x) otherwise pays two hash-chain walks per
+     * iteration, the lexical miss plus the global-object hit. */
     p = MBJS_VALUE_GET_OBJ(ctx->global_var_obj);
-    prs = find_own_property(&pr, p, prop);
+    prs = find_own_property_ic(ctx->rt, &pr, p, prop);
     if (prs) {
         /* XXX: should handle MBJS_PROP_TMASK properties */
         if (unlikely(MBJS_IsUninitialized(pr->u.value)))
@@ -13384,7 +13387,7 @@ static MBJSValue MBJS_GetGlobalVar(MBJSContext *ctx, MBJSAtom prop,
 
     /* fast path */
     p = MBJS_VALUE_GET_OBJ(ctx->global_obj);
-    prs = find_own_property(&pr, p, prop);
+    prs = find_own_property_ic(ctx->rt, &pr, p, prop);
     if (prs) {
         if (likely((prs->flags & MBJS_PROP_TMASK) == 0))
             return mbjs_dup(pr->u.value);
@@ -20195,6 +20198,18 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                 obj = sp[-1];
                 if (likely(MBJS_VALUE_GET_TAG(obj) == MBJS_TAG_OBJECT)) {
                     p = MBJS_VALUE_GET_OBJ(obj);
+                    if (likely(p->class_id == MBJS_CLASS_ARRAY)) {
+                        /* Array length is always the first own property
+                         * (see MBJS_NewObjectFromShape and the set-length
+                         * path, which both address it as prop[0]); it is a
+                         * plain data property, never an accessor, so the
+                         * hash/IC walk can be skipped entirely. This is
+                         * the a.length loop-condition hot path. */
+                        val = mbjs_dup(p->prop[0].u.value);
+                        MBJS_FreeValue(ctx, sp[-1]);
+                        sp[-1] = val;
+                        BREAK;
+                    }
                     for(;;) {
                         prs = find_own_property_ic(rt, &pr, p, atom);
                         if (prs) {
@@ -40970,6 +40985,157 @@ static bool try_fuse_array_field(MBJSFunctionDef *s, CodeContext *cc,
     return true;
 }
 
+/* Compound-add fusion for field terms:
+ *   get_loc(dst) <term> add dup put_loc(dst) drop
+ *     -> <term> add_loc(dst)
+ *   get_loc(dst) <term> <term> add add dup put_loc(dst) drop
+ *     -> <term> <term> add add_loc(dst)
+ * where <term> is a[i].field or o.field (the existing superinstructions).
+ * This drops the get_loc/add/dup/put_loc/drop dispatches around the
+ * fused field load(s) -- the s += a[i].x + a[i].y loop shape -- with no
+ * new opcode, so old bytecode and .mbc/.mbcc images are unaffected.
+ *
+ * Semantics: the unfused form snapshots dst before evaluating the RHS,
+ * add_loc reads dst after. They agree only if nothing during RHS
+ * evaluation can reassign dst, so dst must be a plain local that is not
+ * captured by any closure and the function must have no var object
+ * (direct eval): then no getter/valueOf/Proxy trap reachable from the
+ * RHS can name dst. TDZ is excluded by requiring OP_get_loc (a lexical
+ * dst would load with OP_get_loc_check and throw before the RHS). */
+typedef struct CompoundAddTerm {
+    int is_array;
+    int base_op, base_idx;
+    MBJSAtom base_atom;
+    int idx_op, idx_idx;
+    MBJSAtom field_atom;
+    int end_pos;
+} CompoundAddTerm;
+
+static bool scan_slot_load(CodeContext *cc, int pos, int *pop, int *pidx,
+                           MBJSAtom *patom, int *pend)
+{
+    static const int slot_ops[] = {
+        OP_get_loc, OP_get_loc_check, OP_get_arg,
+        OP_get_var_ref, OP_get_var_ref_check
+    };
+    CodeContext m = *cc;
+    size_t i;
+    for (i = 0; i < sizeof(slot_ops) / sizeof(slot_ops[0]); i++) {
+        if (code_match(&m, pos, slot_ops[i], -1, -1)) {
+            *pop = slot_ops[i];
+            *pidx = m.idx;
+            *patom = 0;
+            *pend = m.pos;
+            return true;
+        }
+    }
+    if (code_match(&m, pos, OP_get_var, -1)) {
+        *pop = OP_get_var;
+        *pidx = 0;
+        *patom = m.atom;
+        *pend = m.pos;
+        return true;
+    }
+    return false;
+}
+
+static bool scan_compound_add_term(CodeContext *cc, int pos,
+                                   CompoundAddTerm *term)
+{
+    CodeContext m = *cc;
+    int end;
+    /* a[i].field */
+    if (scan_slot_load(cc, pos, &term->base_op, &term->base_idx,
+                       &term->base_atom, &end) &&
+        scan_slot_load(cc, end, &term->idx_op, &term->idx_idx,
+                       &term->field_atom, &end) &&
+        term->idx_op != OP_get_var &&
+        code_match(&m, end, OP_get_array_el, OP_get_field, -1)) {
+        term->is_array = 1;
+        term->field_atom = m.atom;
+        term->end_pos = m.pos;
+        return term->base_idx < 8192 && term->idx_idx < 8192;
+    }
+    /* o.field with o a local (OP_get_loc_field form) */
+    if (scan_slot_load(cc, pos, &term->base_op, &term->base_idx,
+                       &term->base_atom, &end) &&
+        (term->base_op == OP_get_loc ||
+         term->base_op == OP_get_loc_check) &&
+        term->base_idx < 0x8000 &&
+        code_match(&m, end, OP_get_field, -1)) {
+        term->is_array = 0;
+        term->field_atom = m.atom;
+        term->end_pos = m.pos;
+        return true;
+    }
+    return false;
+}
+
+static void emit_compound_add_term(DynBuf *bc_out,
+                                   const CompoundAddTerm *term)
+{
+    int base_kind, base_tdz, idx_kind, idx_tdz;
+    if (!term->is_array) {
+        dbuf_putc(bc_out, OP_get_loc_field);
+        dbuf_put_u32(bc_out, term->field_atom);
+        dbuf_put_u16(bc_out, term->base_idx |
+                     (term->base_op == OP_get_loc_check ? 0x8000 : 0));
+        return;
+    }
+    base_kind = array_field_slot_kind(term->base_op, &base_tdz);
+    idx_kind = array_field_slot_kind(term->idx_op, &idx_tdz);
+    dbuf_putc(bc_out, OP_get_loc_array_field);
+    dbuf_put_u32(bc_out, term->field_atom);
+    dbuf_put_u16(bc_out, term->base_idx | (base_kind << 13) |
+                 (base_tdz << 15));
+    dbuf_put_u16(bc_out, term->idx_idx | (idx_kind << 13) |
+                 (idx_tdz << 15));
+    dbuf_put_u32(bc_out, base_kind == 3 ? term->base_atom
+                                        : term->field_atom);
+}
+
+static bool try_fuse_compound_add(MBJSFunctionDef *s, CodeContext *cc,
+                                  DynBuf *bc_out, int pos_next, int dst,
+                                  int *pline_num, int *pcol_num)
+{
+    CompoundAddTerm term1, term2;
+    CodeContext m = *cc;
+    if (dst >= 256 || dst >= s->var_count ||
+        s->vars[dst].is_captured ||
+        s->var_object_idx >= 0 || s->arg_var_object_idx >= 0)
+        return false;
+    if (!scan_compound_add_term(cc, pos_next, &term1))
+        return false;
+    /* two terms: s += a[i].x + a[i].y */
+    if (scan_compound_add_term(cc, term1.end_pos, &term2) &&
+        code_match(&m, term2.end_pos, OP_add, OP_add, OP_dup,
+                   OP_put_loc, dst, OP_drop, -1)) {
+        if (m.line_num >= 0) *pline_num = m.line_num;
+        if (m.col_num >= 0) *pcol_num = m.col_num;
+        add_pc2line_info(s, bc_out->size, *pline_num, *pcol_num);
+        emit_compound_add_term(bc_out, &term1);
+        emit_compound_add_term(bc_out, &term2);
+        dbuf_putc(bc_out, OP_add);
+        dbuf_putc(bc_out, OP_add_loc);
+        dbuf_putc(bc_out, dst);
+        cc->pos = m.pos;
+        return true;
+    }
+    /* one term: s += a[i].x */
+    if (code_match(&m, term1.end_pos, OP_add, OP_dup,
+                   OP_put_loc, dst, OP_drop, -1)) {
+        if (m.line_num >= 0) *pline_num = m.line_num;
+        if (m.col_num >= 0) *pcol_num = m.col_num;
+        add_pc2line_info(s, bc_out->size, *pline_num, *pcol_num);
+        emit_compound_add_term(bc_out, &term1);
+        dbuf_putc(bc_out, OP_add_loc);
+        dbuf_putc(bc_out, dst);
+        cc->pos = m.pos;
+        return true;
+    }
+    return false;
+}
+
 static void compute_pc2line_info(MBJSFunctionDef *s)
 {
     if (s->source_loc_slots) {
@@ -41837,6 +42003,16 @@ static __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
                  */
                 int idx;
                 idx = get_u16(bc_buf + pos + 1);
+                /* transformation:
+                   get_loc(dst) <field term(s)> add... dup put_loc(dst)
+                   drop -> <field term(s)> add_loc(dst), uncaptured dst
+                   only (see try_fuse_compound_add) */
+                if (op == OP_get_loc &&
+                    try_fuse_compound_add(s, &cc, &bc_out, pos_next, idx,
+                                          &line_num, &col_num)) {
+                    pos_next = cc.pos;
+                    break;
+                }
                 /* transformation:
                    get_loc(a) get_y(i) get_array_el get_field(atom)
                      -> get_loc_array_field(atom, a, i) */

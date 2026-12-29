@@ -4128,6 +4128,18 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                 obj = sp[-1];
                 if (likely(MBJS_VALUE_GET_TAG(obj) == MBJS_TAG_OBJECT)) {
                     p = MBJS_VALUE_GET_OBJ(obj);
+                    if (likely(p->class_id == MBJS_CLASS_ARRAY)) {
+                        /* Array length is always the first own property
+                         * (see MBJS_NewObjectFromShape and the set-length
+                         * path, which both address it as prop[0]); it is a
+                         * plain data property, never an accessor, so the
+                         * hash/IC walk can be skipped entirely. This is
+                         * the a.length loop-condition hot path. */
+                        val = mbjs_dup(p->prop[0].u.value);
+                        MBJS_FreeValue(ctx, sp[-1]);
+                        sp[-1] = val;
+                        BREAK;
+                    }
                     for(;;) {
                         prs = find_own_property(&pr, p, atom);
                         if (prs) {

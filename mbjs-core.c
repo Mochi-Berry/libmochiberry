@@ -11217,6 +11217,32 @@ int MBJS_DefineGlobalFunction(MBJSContext *ctx, MBJSAtom prop,
     return 0;
 }
 
+/* Own-property lookup through the shape+atom inline cache (split-TU
+ * twin of the monolith helper in mbjs.c). Entries hold no shape
+ * reference; they are invalidated when a shape is freed or moved. */
+MBJSShapeProperty *find_own_property_ic(MBJSRuntime *rt,
+                                        MBJSProperty **ppr,
+                                        MBJSObject *p, MBJSAtom atom)
+{
+    struct MBJSFieldIC *e =
+        &rt->field_ic[(((uintptr_t)p->shape >> 4) ^ (atom * 2654435761u >> 26)) & 63];
+    MBJSShapeProperty *prs;
+    if (likely(e->shape == p->shape && e->atom == atom)) {
+        prs = &get_shape_prop(p->shape)[e->offset];
+        if (likely(prs->atom == atom)) {
+            *ppr = &p->prop[e->offset];
+            return prs;
+        }
+    }
+    prs = find_own_property(ppr, p, atom);
+    if (prs) {
+        e->shape = p->shape;
+        e->atom = atom;
+        e->offset = (int)(prs - get_shape_prop(p->shape));
+    }
+    return prs;
+}
+
 MBJSValue MBJS_GetGlobalVar(MBJSContext *ctx, MBJSAtom prop,
                                bool throw_ref_error)
 {
@@ -11224,9 +11250,10 @@ MBJSValue MBJS_GetGlobalVar(MBJSContext *ctx, MBJSAtom prop,
     MBJSShapeProperty *prs;
     MBJSProperty *pr;
 
-    /* no exotic behavior is possible in global_var_obj */
+    /* no exotic behavior is possible in global_var_obj; both lookups
+     * go through the shape+atom inline cache (loop global reads). */
     p = MBJS_VALUE_GET_OBJ(ctx->global_var_obj);
-    prs = find_own_property(&pr, p, prop);
+    prs = find_own_property_ic(ctx->rt, &pr, p, prop);
     if (prs) {
         /* XXX: should handle MBJS_PROP_TMASK properties */
         if (unlikely(MBJS_IsUninitialized(pr->u.value)))
@@ -11236,7 +11263,7 @@ MBJSValue MBJS_GetGlobalVar(MBJSContext *ctx, MBJSAtom prop,
 
     /* fast path */
     p = MBJS_VALUE_GET_OBJ(ctx->global_obj);
-    prs = find_own_property(&pr, p, prop);
+    prs = find_own_property_ic(ctx->rt, &pr, p, prop);
     if (prs) {
         if (likely((prs->flags & MBJS_PROP_TMASK) == 0))
             return mbjs_dup(pr->u.value);
