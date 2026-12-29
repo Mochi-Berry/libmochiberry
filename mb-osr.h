@@ -23,7 +23,13 @@
  *     deopt/poll rollback restores the exact loop-head heap state)
  *   - guarded int element reads/writes on fast arrays (in-bounds
  *     own int32 element; holes, accessors, frozen/sealed-converted
- *     and append writes deopt; writes logged like field writes)
+ *     and append writes deopt; writes logged like field writes) and
+ *     on integer typed arrays (in-bounds element, exact wrap/clamp
+ *     conversion on write, immutable/detached/OOB deopt), with an
+ *     optional constant index offset (a[i+1], a[i-1], a[1+i])
+ *   - length reads (OP_get_length / .length) on arrays and typed
+ *     arrays, shape-guarded against an own "length" shadow; this is
+ *     what lets global/arg base loops (i < a.length) tier up at all
  *   - structured branches whose targets stay inside the slice, or exit
  *     it with an empty operand stack
  *
@@ -116,7 +122,10 @@ enum {
     MB_OSR_OP_PUSH_ELEM_REF,  /* a = base cell, b = index cell, push obj idx */
     MB_OSR_OP_ELEM_READ,      /* obj idx -> int (guarded) */
     MB_OSR_OP_ELEM_WRITE,     /* obj idx int -> (guarded, logged) */
-    MB_OSR_OP_ELEM_ADD_IMM    /* a[b] += imm (guarded, logged) */
+    MB_OSR_OP_ELEM_ADD_IMM,   /* a[b+imm2] += imm (guarded, logged) */
+    MB_OSR_OP_ADD_ELEM2_CELL, /* c += a[b+imm] + a2[b2+imm2] */
+    MB_OSR_OP_SET_CELL_IMM,   /* a = imm (global reset through ref) */
+    MB_OSR_OP_COPY_CELL       /* a = b */
 };
 
 enum {
@@ -135,7 +144,9 @@ typedef struct MBOSRInstr {
     int32_t b2;
     uint32_t atom;
     uint32_t atom2;
-    int64_t imm;
+    int64_t imm;        /* constant index offset for element ops */
+    int64_t imm2;       /* second index offset (field2/elem2/add-imm) */
+    int32_t t;          /* assignment-value temp cell, or -1 */
     int32_t target;     /* IR index, or -1 when target_exit is set */
     int32_t target_exit; /* bytecode offset to resume, or -1 */
 } MBOSRInstr;
@@ -318,6 +329,58 @@ static int mb_osr_decode_get(MBJSFunctionBytecode *b, int pc,
     }
 }
 
+/* Decode a constant push (small int forms + integral const pool).
+ * Used for the constant index offset in a[i+1] / a[1+i]. Offsets are
+ * restricted to int32 range: anything larger is always out of bounds
+ * and the slice simply stays with the interpreter. */
+static int mb_osr_decode_push_imm(MBJSFunctionBytecode *b, int pc, int end,
+                                  int64_t *imm, int *size)
+{
+    const uint8_t *bc = b->byte_code_buf;
+    int op;
+    if (pc < 0 || pc >= end)
+        return 0;
+    op = bc[pc];
+    if (op >= OP_push_minus1 && op <= OP_push_7) {
+        *imm = op - OP_push_0; *size = 1; return 1;
+    }
+    switch (op) {
+    case OP_push_i8:
+        if (pc + 2 > end) return 0;
+        *imm = (int8_t)bc[pc + 1]; *size = 2; return 1;
+    case OP_push_i16:
+        if (pc + 3 > end) return 0;
+        *imm = (int16_t)mb_osr_rd16(bc + pc + 1); *size = 3; return 1;
+    case OP_push_i32:
+        if (pc + 5 > end) return 0;
+        *imm = (int32_t)mb_osr_rd32(bc + pc + 1); *size = 5; return 1;
+    case OP_push_const: case OP_push_const8: {
+        int idx = (op == OP_push_const)
+                      ? (int)mb_osr_rd32(bc + pc + 1) : bc[pc + 1];
+        MBJSValue v;
+        *size = (op == OP_push_const) ? 5 : 2;
+        if (pc + *size > end || idx < 0 || idx >= b->cpool_count)
+            return 0;
+        v = b->cpool[idx];
+        if (MBJS_VALUE_GET_TAG(v) == MBJS_TAG_INT) {
+            *imm = MBJS_VALUE_GET_INT(v);
+            return 1;
+        }
+        if (MBJS_TAG_IS_FLOAT64(MBJS_VALUE_GET_TAG(v))) {
+            double d = MBJS_VALUE_GET_FLOAT64(v);
+            if (d != (double)(int64_t)d || d > 2147483647.0 ||
+                d < -2147483648.0 || (d == 0 && signbit(d)))
+                return 0;
+            *imm = (int64_t)d;
+            return 1;
+        }
+        return 0;
+    }
+    default:
+        return 0;
+    }
+}
+
 /* Decode one subset opcode for lookahead scans (element-write RHS and
  * object-vs-int element use). Returns the opcode, or -1 when the op is
  * outside the scannable subset. Only size/stack effect are reported;
@@ -440,7 +503,8 @@ static int mb_osr_scan_elem_object(const uint8_t *bc, int pc, int end)
                                                  &size, &pop, &push);
         if (op < 0)
             return 0;
-        if ((op == OP_get_field || op == OP_get_field2) && depth == 1)
+        if ((op == OP_get_field || op == OP_get_field2 ||
+             op == OP_get_length) && depth == 1)
             return 1;
         if (op == OP_put_field)
             return depth == 2;
@@ -483,6 +547,7 @@ static int mb_osr_translate(MBJSFunctionBytecode *b, int head, int end,
         in = &ir[n];
         memset(in, 0, sizeof(*in));
         in->c = -1; /* no assignment-value temp cell unless fused */
+        in->t = -1;
         in->target = -1;
         in->target_exit = -1;
         offsets[n] = pc;
@@ -501,12 +566,46 @@ static int mb_osr_translate(MBJSFunctionBytecode *b, int head, int end,
         {
             int k1, i1, sz1, k2, i2, sz2;
             uint32_t at1, at2;
-            if (mb_osr_decode_get(b, pc, &k1, &i1, &at1, &sz1) &&
-                mb_osr_decode_get(b, pc + sz1, &k2, &i2, &at2, &sz2) &&
-                pc + sz1 + sz2 < end &&
-                (bc[pc + sz1 + sz2] == OP_get_array_el ||
-                 bc[pc + sz1 + sz2] == OP_to_propkey2 ||
-                 mb_osr_scan_elem_write(bc, pc + sz1 + sz2, end))) {
+            /* Element access with an optional constant index offset:
+             * get base, get idx [, push k, add/sub | inc | dec] and
+             * the reversed get base, push k, get idx, add (a[1+i]).
+             * The offset rides in in->imm; every guard then checks
+             * idx+imm exactly like a plain index. */
+            int term_pc = -1;
+            int64_t idx_off = 0;
+            if (mb_osr_decode_get(b, pc, &k1, &i1, &at1, &sz1)) {
+                int q = pc + sz1;
+                if (mb_osr_decode_get(b, q, &k2, &i2, &at2, &sz2)) {
+                    int r = q + sz2;
+                    int64_t kimm; int ksz;
+                    term_pc = r;
+                    if (r < end && (bc[r] == OP_inc || bc[r] == OP_dec)) {
+                        idx_off = bc[r] == OP_inc ? 1 : -1;
+                        term_pc = r + 1;
+                    } else if (mb_osr_decode_push_imm(b, r, end,
+                                                      &kimm, &ksz) &&
+                               r + ksz < end &&
+                               (bc[r + ksz] == OP_add ||
+                                bc[r + ksz] == OP_sub)) {
+                        idx_off = bc[r + ksz] == OP_add ? kimm : -kimm;
+                        term_pc = r + ksz + 1;
+                    }
+                } else {
+                    int64_t kimm; int ksz;
+                    if (mb_osr_decode_push_imm(b, q, end, &kimm, &ksz) &&
+                        mb_osr_decode_get(b, q + ksz, &k2, &i2, &at2,
+                                          &sz2) &&
+                        q + ksz + sz2 < end &&
+                        bc[q + ksz + sz2] == OP_add) {
+                        idx_off = kimm;
+                        term_pc = q + ksz + sz2 + 1;
+                    }
+                }
+            }
+            if (term_pc > 0 && term_pc < end &&
+                (bc[term_pc] == OP_get_array_el ||
+                 bc[term_pc] == OP_to_propkey2 ||
+                 mb_osr_scan_elem_write(bc, term_pc, end))) {
                 int base_cell = mb_osr_cell_id(cells, &n_cells, k1, i1,
                                                at1, 0);
                 int idx_cell = mb_osr_cell_id(cells, &n_cells, k2, i2,
@@ -515,26 +614,27 @@ static int mb_osr_translate(MBJSFunctionBytecode *b, int head, int end,
                     return 0;
                 in->a = base_cell;
                 in->b = idx_cell;
-                if (bc[pc + sz1 + sz2] == OP_get_array_el) {
+                in->imm = idx_off;
+                if (bc[term_pc] == OP_get_array_el) {
                     /* a[i].field / a[i][j] keep the object element;
                      * every other use reads an int element (deopt
                      * when the element is not an own int32). */
                     in->op = mb_osr_scan_elem_object(
-                                 bc, pc + sz1 + sz2 + 1, end)
+                                 bc, term_pc + 1, end)
                                  ? MB_OSR_OP_ARRAY_ELEM
                                  : MB_OSR_OP_ARRAY_ELEM_INT;
-                    size = sz1 + sz2 + 1;
-                } else if (bc[pc + sz1 + sz2] == OP_to_propkey2) {
+                    size = term_pc - pc + 1;
+                } else if (bc[term_pc] == OP_to_propkey2) {
                     /* a[i] op= rhs: to_propkey2 on an int index is
                      * the identity; out-of-range/non-array deopts in
                      * the element guard before any observable use. */
                     in->op = MB_OSR_OP_PUSH_ELEM_REF;
-                    size = sz1 + sz2 + 1;
+                    size = term_pc - pc + 1;
                 } else {
                     /* a[i] = rhs: push the (obj, idx) pair, the RHS
                      * translates normally, put_array_el writes. */
                     in->op = MB_OSR_OP_PUSH_ELEM_REF;
-                    size = sz1 + sz2;
+                    size = term_pc - pc;
                 }
                 if (pc + size > end)
                     return 0;
@@ -547,6 +647,7 @@ static int mb_osr_translate(MBJSFunctionBytecode *b, int head, int end,
                 (bc[pc + sz1] == OP_get_field2 ||
                  bc[pc + sz1] == OP_put_field ||
                  bc[pc + sz1] == OP_get_field ||
+                 bc[pc + sz1] == OP_get_length ||
                  (mb_osr_decode_get(b, pc + sz1, &k2, &i2, &at2, &sz2) &&
                   pc + sz1 + sz2 < end &&
                   bc[pc + sz1 + sz2] == OP_put_field) ||
@@ -587,6 +688,16 @@ static int mb_osr_translate(MBJSFunctionBytecode *b, int head, int end,
             in->op = MB_OSR_OP_FIELD_READ;
             in->atom = mb_osr_rd32(bc + pc + 1);
             size = 5;
+            break;
+        case OP_get_length:
+            /* obj -> int length; the field-read guard resolves the
+             * own length property (arrays/objects) or the typed-array
+             * element count, and deopts on getters/shadows it cannot
+             * prove. This is the form i < a.length takes when the
+             * base is a global or an argument. */
+            in->op = MB_OSR_OP_FIELD_READ;
+            in->atom = MBJS_ATOM_length;
+            size = 1;
             break;
         case OP_put_field:
             in->op = MB_OSR_OP_FIELD_WRITE;
@@ -1342,6 +1453,7 @@ static int mb_osr_peephole(MBOSRInstr *ir, int *offsets, int n)
         MBOSRInstr f;
         memset(&f, 0, sizeof(f));
         f.c = -1;
+        f.t = -1;
         f.target = -1;
         f.target_exit = -1;
         if (i + 5 < n && ir[i].op == MB_OSR_OP_PUSH_REF &&
@@ -1431,16 +1543,170 @@ static int mb_osr_peephole(MBOSRInstr *ir, int *offsets, int n)
             f.a = ir[i].a;
             fused = 6;
         }
-        if (!fused && i + 3 < n && ir[i].op == MB_OSR_OP_ARRAY_FIELD &&
-            ir[i + 1].op == MB_OSR_OP_ARRAY_FIELD &&
-            ir[i + 2].op == MB_OSR_OP_ADD &&
-            ir[i + 3].op == MB_OSR_OP_ADD_CELL &&
-            !targeted[i + 1] && !targeted[i + 2] && !targeted[i + 3]) {
-            f.op = MB_OSR_OP_ADD_FIELD2_CELL;
-            f.a = ir[i].a; f.b = ir[i].b; f.atom = ir[i].atom;
-            f.a2 = ir[i + 1].a; f.b2 = ir[i + 1].b; f.atom2 = ir[i + 1].atom;
-            f.c = ir[i + 3].a;
-            fused = 4;
+        /* Global reset through a reference: make_ref i, push 0,
+         * put_ref (the inner-loop counter reset in nested loops).
+         * Without this the outer slice keeps a ref op and stays on
+         * the IR tier, pre-empting the native inner loop. */
+        if (!fused && i + 2 < n && ir[i].op == MB_OSR_OP_PUSH_REF &&
+            ir[i + 2].op == MB_OSR_OP_PUT_REF &&
+            !targeted[i + 1] && !targeted[i + 2]) {
+            if (ir[i + 1].op == MB_OSR_OP_PUSH) {
+                f.op = MB_OSR_OP_SET_CELL_IMM;
+                f.a = ir[i].a;
+                f.imm = ir[i + 1].imm;
+                fused = 3;
+            } else if (ir[i + 1].op == MB_OSR_OP_GET) {
+                f.op = MB_OSR_OP_COPY_CELL;
+                f.a = ir[i].a;
+                f.b = ir[i + 1].a;
+                fused = 3;
+            }
+        }
+        /* Global compound assignment with a field/element rhs:
+         * make_ref s, get_ref, <rhs>, add, insert3, put_ref,
+         * put temp. This is s += a[i].x + a[i].y / s += a[i] at
+         * top level; without the fusion the ref/permute ops keep
+         * the whole loop on the IR tier. The assignment-value temp
+         * rides in f.t. */
+        if (!fused && i + 6 < n && ir[i].op == MB_OSR_OP_PUSH_REF &&
+            ir[i + 1].op == MB_OSR_OP_GET_REF &&
+            !targeted[i + 1]) {
+            int j = i + 2, rl = 0, k;
+            MBOSRInstr *g1 = NULL, *g2 = NULL;
+            uint32_t gat1 = 0, gat2 = 0;
+            int rhs_op = 0;
+            /* field / field2 rhs */
+            {
+                int fl1 = 0, fl2 = 0;
+                if (ir[j].op == MB_OSR_OP_ARRAY_FIELD) {
+                    fl1 = 1; g1 = &ir[j]; gat1 = ir[j].atom;
+                } else if (j + 1 < n &&
+                           ir[j].op == MB_OSR_OP_ARRAY_ELEM &&
+                           ir[j + 1].op == MB_OSR_OP_FIELD_READ) {
+                    fl1 = 2; g1 = &ir[j]; gat1 = ir[j + 1].atom;
+                }
+                if (fl1) {
+                    int q = j + fl1;
+                    if (q < n && ir[q].op == MB_OSR_OP_ARRAY_FIELD) {
+                        fl2 = 1; g2 = &ir[q]; gat2 = ir[q].atom;
+                    } else if (q + 1 < n &&
+                               ir[q].op == MB_OSR_OP_ARRAY_ELEM &&
+                               ir[q + 1].op == MB_OSR_OP_FIELD_READ) {
+                        fl2 = 2; g2 = &ir[q]; gat2 = ir[q + 1].atom;
+                    }
+                    if (fl2 && q + fl2 < n &&
+                        ir[q + fl2].op == MB_OSR_OP_ADD) {
+                        rhs_op = MB_OSR_OP_ADD_FIELD2_CELL;
+                        rl = fl1 + fl2 + 1;
+                    } else {
+                        rhs_op = MB_OSR_OP_ADD_FIELD_CELL;
+                        rl = fl1;
+                    }
+                }
+            }
+            if (!rhs_op && ir[j].op == MB_OSR_OP_ARRAY_ELEM_INT) {
+                if (j + 2 < n &&
+                    ir[j + 1].op == MB_OSR_OP_ARRAY_ELEM_INT &&
+                    ir[j + 2].op == MB_OSR_OP_ADD) {
+                    rhs_op = MB_OSR_OP_ADD_ELEM2_CELL;
+                    g1 = &ir[j]; g2 = &ir[j + 1];
+                    rl = 3;
+                } else {
+                    rhs_op = MB_OSR_OP_ADD_ELEM_CELL;
+                    g1 = &ir[j];
+                    rl = 1;
+                }
+            }
+            if (!rhs_op && ir[j].op == MB_OSR_OP_LOC_FIELD) {
+                rhs_op = MB_OSR_OP_ADD_LOCFIELD_CELL;
+                g1 = &ir[j]; gat1 = ir[j].atom;
+                rl = 1;
+            }
+            if (!rhs_op && j + 1 < n && ir[j].op == MB_OSR_OP_GET_OBJ &&
+                ir[j + 1].op == MB_OSR_OP_FIELD_READ) {
+                rhs_op = MB_OSR_OP_ADD_LOCFIELD_CELL;
+                g1 = &ir[j]; gat1 = ir[j + 1].atom;
+                rl = 2;
+            }
+            if (rhs_op && j + rl + 1 < n &&
+                ir[j + rl].op == MB_OSR_OP_ADD &&
+                ((j + rl + 3 < n &&
+                  ir[j + rl + 1].op == MB_OSR_OP_PERM &&
+                  ir[j + rl + 1].a == OP_insert3 &&
+                  ir[j + rl + 2].op == MB_OSR_OP_PUT_REF &&
+                  (ir[j + rl + 3].op == MB_OSR_OP_PUT ||
+                   ir[j + rl + 3].op == MB_OSR_OP_DROP)) ||
+                 ir[j + rl + 1].op == MB_OSR_OP_PUT_REF)) {
+                int with_perm = ir[j + rl + 1].op == MB_OSR_OP_PERM;
+                int total = 2 + rl + (with_perm ? 4 : 2);
+                int ok = 1;
+                for (k = 2; k < total; k++)
+                    if (targeted[i + k])
+                        ok = 0;
+                if (ok) {
+                    f.op = (uint8_t)rhs_op;
+                    f.c = ir[i].a;          /* accumulator cell */
+                    f.t = with_perm &&
+                          ir[j + rl + 3].op == MB_OSR_OP_PUT
+                              ? ir[j + rl + 3].a : -1;
+                    f.a = g1->a; f.b = g1->b; f.atom = gat1;
+                    f.imm = g1->imm;
+                    if (g2) {
+                        f.a2 = g2->a; f.b2 = g2->b; f.atom2 = gat2;
+                        f.imm2 = g2->imm;
+                    }
+                    if (rhs_op == MB_OSR_OP_ADD_LOCFIELD_CELL)
+                        f.b = 0;
+                    fused = total;
+                }
+            }
+        }
+        /* Field-read forms: ARRAY_FIELD (superinstruction, exact
+         * index) or ARRAY_ELEM + FIELD_READ (offset index a[i+1].x,
+         * or a[i].length through OP_get_length). Fuse one or two of
+         * them into the accumulator cell. */
+        if (!fused) {
+            int fl1 = 0, fl2 = 0, j;
+            MBOSRInstr *g1 = NULL, *g2 = NULL;
+            uint32_t gat1 = 0, gat2 = 0;
+            if (i < n && ir[i].op == MB_OSR_OP_ARRAY_FIELD) {
+                fl1 = 1; g1 = &ir[i]; gat1 = ir[i].atom;
+            } else if (i + 1 < n && ir[i].op == MB_OSR_OP_ARRAY_ELEM &&
+                       ir[i + 1].op == MB_OSR_OP_FIELD_READ &&
+                       !targeted[i + 1]) {
+                fl1 = 2; g1 = &ir[i]; gat1 = ir[i + 1].atom;
+            }
+            if (fl1) {
+                j = i + fl1;
+                if (j < n && ir[j].op == MB_OSR_OP_ARRAY_FIELD &&
+                    !targeted[j]) {
+                    fl2 = 1; g2 = &ir[j]; gat2 = ir[j].atom;
+                } else if (j + 1 < n &&
+                           ir[j].op == MB_OSR_OP_ARRAY_ELEM &&
+                           ir[j + 1].op == MB_OSR_OP_FIELD_READ &&
+                           !targeted[j] && !targeted[j + 1]) {
+                    fl2 = 2; g2 = &ir[j]; gat2 = ir[j + 1].atom;
+                }
+                if (fl2 && j + fl2 + 1 < n &&
+                    ir[j + fl2].op == MB_OSR_OP_ADD &&
+                    ir[j + fl2 + 1].op == MB_OSR_OP_ADD_CELL &&
+                    !targeted[j + fl2] && !targeted[j + fl2 + 1]) {
+                    f.op = MB_OSR_OP_ADD_FIELD2_CELL;
+                    f.a = g1->a; f.b = g1->b; f.atom = gat1;
+                    f.imm = g1->imm;
+                    f.a2 = g2->a; f.b2 = g2->b; f.atom2 = gat2;
+                    f.imm2 = g2->imm;
+                    f.c = ir[j + fl2 + 1].a;
+                    fused = fl1 + fl2 + 2;
+                } else if (j < n && ir[j].op == MB_OSR_OP_ADD_CELL &&
+                           !targeted[j]) {
+                    f.op = MB_OSR_OP_ADD_FIELD_CELL;
+                    f.a = g1->a; f.b = g1->b; f.atom = gat1;
+                    f.imm = g1->imm;
+                    f.c = ir[j].a;
+                    fused = fl1 + 1;
+                }
+            }
         }
         if (!fused && i + 3 < n && ir[i].op == MB_OSR_OP_LOC_FIELD &&
             ir[i + 1].op == MB_OSR_OP_LOC_FIELD &&
@@ -1453,14 +1719,6 @@ static int mb_osr_peephole(MBOSRInstr *ir, int *offsets, int n)
             f.c = ir[i + 3].a;
             fused = 4;
         }
-        if (!fused && i + 2 < n && ir[i].op == MB_OSR_OP_ARRAY_FIELD &&
-            ir[i + 1].op == MB_OSR_OP_ADD_CELL &&
-            !targeted[i + 1]) {
-            f.op = MB_OSR_OP_ADD_FIELD_CELL;
-            f.a = ir[i].a; f.b = ir[i].b; f.atom = ir[i].atom;
-            f.c = ir[i + 1].a;
-            fused = 2;
-        }
         if (!fused && i + 2 < n && ir[i].op == MB_OSR_OP_LOC_FIELD &&
             ir[i + 1].op == MB_OSR_OP_ADD_CELL &&
             !targeted[i + 1]) {
@@ -1468,6 +1726,33 @@ static int mb_osr_peephole(MBOSRInstr *ir, int *offsets, int n)
             f.a = ir[i].a; f.atom = ir[i].atom;
             f.c = ir[i + 1].a;
             fused = 2;
+        }
+        /* s += a[i] + a[i+1] stencil, statement and add_loc forms */
+        if (!fused && i + 5 < n && ir[i].op == MB_OSR_OP_GET &&
+            ir[i + 1].op == MB_OSR_OP_ARRAY_ELEM_INT &&
+            ir[i + 2].op == MB_OSR_OP_ARRAY_ELEM_INT &&
+            ir[i + 3].op == MB_OSR_OP_ADD &&
+            ir[i + 4].op == MB_OSR_OP_ADD &&
+            ir[i + 5].op == MB_OSR_OP_PUT && ir[i + 5].a == ir[i].a &&
+            !targeted[i + 1] && !targeted[i + 2] && !targeted[i + 3] &&
+            !targeted[i + 4] && !targeted[i + 5]) {
+            f.op = MB_OSR_OP_ADD_ELEM2_CELL;
+            f.a = ir[i + 1].a; f.b = ir[i + 1].b; f.imm = ir[i + 1].imm;
+            f.a2 = ir[i + 2].a; f.b2 = ir[i + 2].b; f.imm2 = ir[i + 2].imm;
+            f.c = ir[i].a;
+            fused = 6;
+        }
+        if (!fused && i + 3 < n &&
+            ir[i].op == MB_OSR_OP_ARRAY_ELEM_INT &&
+            ir[i + 1].op == MB_OSR_OP_ARRAY_ELEM_INT &&
+            ir[i + 2].op == MB_OSR_OP_ADD &&
+            ir[i + 3].op == MB_OSR_OP_ADD_CELL &&
+            !targeted[i + 1] && !targeted[i + 2] && !targeted[i + 3]) {
+            f.op = MB_OSR_OP_ADD_ELEM2_CELL;
+            f.a = ir[i].a; f.b = ir[i].b; f.imm = ir[i].imm;
+            f.a2 = ir[i + 1].a; f.b2 = ir[i + 1].b; f.imm2 = ir[i + 1].imm;
+            f.c = ir[i + 3].a;
+            fused = 4;
         }
         /* s += a[i] (statement form: get s, elem, add, put s) and
          * the add_loc form (elem, add_loc s). */
@@ -1477,18 +1762,21 @@ static int mb_osr_peephole(MBOSRInstr *ir, int *offsets, int n)
             ir[i + 3].op == MB_OSR_OP_PUT && ir[i + 3].a == ir[i].a &&
             !targeted[i + 1] && !targeted[i + 2] && !targeted[i + 3]) {
             f.op = MB_OSR_OP_ADD_ELEM_CELL;
-            f.a = ir[i + 1].a; f.b = ir[i + 1].b; f.c = ir[i].a;
+            f.a = ir[i + 1].a; f.b = ir[i + 1].b; f.imm = ir[i + 1].imm;
+            f.c = ir[i].a;
             fused = 4;
         }
         if (!fused && i + 1 < n &&
             ir[i].op == MB_OSR_OP_ARRAY_ELEM_INT &&
             ir[i + 1].op == MB_OSR_OP_ADD_CELL && !targeted[i + 1]) {
             f.op = MB_OSR_OP_ADD_ELEM_CELL;
-            f.a = ir[i].a; f.b = ir[i].b; f.c = ir[i + 1].a;
+            f.a = ir[i].a; f.b = ir[i].b; f.imm = ir[i].imm;
+            f.c = ir[i + 1].a;
             fused = 2;
         }
         /* a[i] += imm / a[i]++ : push ref, dup2, read, push imm,
-         * add, write (inc/dec forms fold to +-1). */
+         * add, write (inc/dec forms fold to +-1). The index offset
+         * from the ref rides in imm2. */
         if (!fused && i + 5 < n && ir[i].op == MB_OSR_OP_PUSH_ELEM_REF &&
             ir[i + 1].op == MB_OSR_OP_PERM && ir[i + 1].a == OP_dup2 &&
             ir[i + 2].op == MB_OSR_OP_ELEM_READ &&
@@ -1499,6 +1787,7 @@ static int mb_osr_peephole(MBOSRInstr *ir, int *offsets, int n)
             !targeted[i + 4] && !targeted[i + 5]) {
             f.op = MB_OSR_OP_ELEM_ADD_IMM;
             f.a = ir[i].a; f.b = ir[i].b; f.imm = ir[i + 3].imm;
+            f.imm2 = ir[i].imm;
             fused = 6;
         }
         if (!fused && i + 4 < n && ir[i].op == MB_OSR_OP_PUSH_ELEM_REF &&
@@ -1512,7 +1801,23 @@ static int mb_osr_peephole(MBOSRInstr *ir, int *offsets, int n)
             f.op = MB_OSR_OP_ELEM_ADD_IMM;
             f.a = ir[i].a; f.b = ir[i].b;
             f.imm = ir[i + 3].op == MB_OSR_OP_INC ? 1 : -1;
+            f.imm2 = ir[i].imm;
             fused = 5;
+        }
+        if (!fused && i + 3 < n && ir[i].op == MB_OSR_OP_GET &&
+            ir[i + 1].op == MB_OSR_OP_GET_OBJ &&
+            ir[i + 2].op == MB_OSR_OP_FIELD_READ &&
+            ir[i + 3].op == MB_OSR_OP_CMP_IF_FALSE &&
+            !targeted[i + 1] && !targeted[i + 2] && !targeted[i + 3]) {
+            /* i < a.length with a global/arg base */
+            f.op = MB_OSR_OP_CMP_CELL_FIELD_IF_FALSE;
+            f.a = ir[i].a;
+            f.b = ir[i + 1].a;
+            f.atom = ir[i + 2].atom;
+            f.c = ir[i + 3].a;
+            f.target = ir[i + 3].target;
+            f.target_exit = ir[i + 3].target_exit;
+            fused = 4;
         }
         if (!fused && i + 2 < n && ir[i].op == MB_OSR_OP_GET &&
             ir[i + 1].op == MB_OSR_OP_LOC_FIELD &&
@@ -1670,6 +1975,28 @@ static int mb_osr_cmp(int kind, int64_t a, int64_t b)
     }
 }
 
+/* Integer typed arrays in the OSR subset (BigInt and float typed
+ * arrays deopt: their values are not exact int64 element loads). */
+static int mb_osr_is_typed_int(int class_id)
+{
+    return class_id >= MBJS_CLASS_UINT8C_ARRAY &&
+           class_id <= MBJS_CLASS_UINT32_ARRAY;
+}
+static int mb_osr_is_typed_array(int class_id)
+{
+    return class_id >= MBJS_CLASS_UINT8C_ARRAY &&
+           class_id <= MBJS_CLASS_FLOAT64_ARRAY;
+}
+/* Immutable backing buffer: element writes must deopt so the
+ * interpreter produces the exact sloppy no-op / strict throw. */
+static int mb_osr_typed_immutable(MBJSObject *p)
+{
+    MBJSTypedArray *ta = p->u.typed_array;
+    if (!ta || !ta->buffer)
+        return 1;
+    return ta->buffer->u.array_buffer->immutable;
+}
+
 /* Read-only own-data int field with a shape+offset guard. The guard is
  * resolved on first use in this OSR entry and checked by shape pointer
  * afterwards; no JS runs inside the executor, so a shape cannot change
@@ -1682,10 +2009,21 @@ static int mb_osr_field_read(MBJSContext *ctx, MBJSObject *p,
     MBJSProperty *pr;
     MBJSShapeProperty *prs;
     MBJSValue v;
+    if (*guard_shape == p->shape && *guard_offset == -2) {
+        /* Typed-array length guard: resolved earlier for this shape
+         * (no own "length" shadow); count is maintained across
+         * resize/detach by the buffer update path, 0 when OOB. */
+        if (!mb_osr_is_typed_array(p->class_id))
+            return 0;
+        *out = (int64_t)p->u.array.count;
+        return 1;
+    }
     /* Arrays are exotic (length/index semantics) but an own data
-     * property read (length) is plain; other exotic classes (proxy,
-     * typed arrays, ...) deopt. */
-    if (p->is_exotic && p->class_id != MBJS_CLASS_ARRAY)
+     * property read (length) is plain; typed arrays only expose
+     * length here; other exotic classes (proxy, ...) deopt. */
+    if (p->is_exotic && p->class_id != MBJS_CLASS_ARRAY &&
+        !(atom == MBJS_ATOM_length &&
+          mb_osr_is_typed_array(p->class_id)))
         return 0;
     if (*guard_shape == p->shape && *guard_offset >= 0) {
         v = p->prop[*guard_offset].u.value;
@@ -1695,7 +2033,19 @@ static int mb_osr_field_read(MBJSContext *ctx, MBJSObject *p,
         return 1;
     }
     prs = find_own_property_ic(ctx->rt, &pr, p, atom);
-    if (!prs || (prs->flags & MBJS_PROP_TMASK))
+    if (!prs) {
+        if (atom == MBJS_ATOM_length &&
+            mb_osr_is_typed_array(p->class_id)) {
+            /* No own shadow: the prototype length accessor returns
+             * the element count. Cache shape + -2 sentinel. */
+            *guard_shape = p->shape;
+            *guard_offset = -2;
+            *out = (int64_t)p->u.array.count;
+            return 1;
+        }
+        return 0;
+    }
+    if (prs->flags & MBJS_PROP_TMASK)
         return 0;
     v = pr->u.value;
     if (MBJS_VALUE_GET_TAG(v) != MBJS_TAG_INT)
@@ -1716,7 +2066,7 @@ static int mb_osr_field_write(MBJSContext *ctx, MBJSObject *p,
                               uint32_t atom, MBJSShape **guard_shape,
                               int *guard_offset, int64_t value,
                               MBJSValue **log_slot, int64_t *log_old,
-                              int *log_n)
+                              uint8_t *log_size, int *log_n)
 {
     MBJSProperty *pr;
     MBJSShapeProperty *prs;
@@ -1743,29 +2093,38 @@ static int mb_osr_field_write(MBJSContext *ctx, MBJSObject *p,
         return 0;
     log_slot[*log_n] = &pr->u.value;
     log_old[*log_n] = MBJS_VALUE_GET_INT(pr->u.value);
+    log_size[*log_n] = 0; /* dword MBJSValue payload */
     (*log_n)++;
     pr->u.value.u.uint64 = (uint32_t)(int32_t)value;
     return 1;
 }
 
+/* Restore logged heap writes in reverse. log_size 0/4 is a dword
+ * payload (field / plain element / Int32 element); 1 and 2 are the
+ * narrow typed-array element widths. */
 static void mb_osr_log_restore(MBJSValue **log_slot, int64_t *log_old,
-                               int log_n)
+                               uint8_t *log_size, int log_n)
 {
     int i;
-    for (i = log_n - 1; i >= 0; i--)
-        log_slot[i]->u.uint64 = (uint32_t)(int32_t)log_old[i];
+    for (i = log_n - 1; i >= 0; i--) {
+        if (log_size[i] == 1)
+            *(uint8_t *)log_slot[i] = (uint8_t)log_old[i];
+        else if (log_size[i] == 2)
+            *(uint16_t *)log_slot[i] = (uint16_t)log_old[i];
+        else
+            log_slot[i]->u.uint64 = (uint32_t)(int32_t)log_old[i];
+    }
 }
 
 static int mb_osr_array_field_read(MBJSContext *ctx, MBOSRCellState *cells,
-                                   int base_cell, int idx_cell,
+                                   int base_cell, int64_t idx,
                                    uint32_t atom, MBJSShape **guard_shape,
                                    int *guard_offset, int64_t *out)
 {
     MBJSObject *base = cells[base_cell].obj;
-    int64_t idx = cells[idx_cell].v;
     MBJSValue elem;
     MBJSObject *ep;
-    if (!cells[base_cell].is_obj || cells[idx_cell].is_obj || !base ||
+    if (!cells[base_cell].is_obj || !base ||
         base->class_id != MBJS_CLASS_ARRAY || idx < 0 ||
         idx >= (int64_t)base->u.array.count)
         return 0;
@@ -1773,7 +2132,7 @@ static int mb_osr_array_field_read(MBJSContext *ctx, MBOSRCellState *cells,
     if (MBJS_VALUE_GET_TAG(elem) != MBJS_TAG_OBJECT)
         return 0;
     ep = MBJS_VALUE_GET_OBJ(elem);
-    if (likely(*guard_shape == ep->shape)) {
+    if (likely(*guard_shape == ep->shape && *guard_offset >= 0)) {
         MBJSValue fv = ep->prop[*guard_offset].u.value;
         if (MBJS_VALUE_GET_TAG(fv) != MBJS_TAG_INT)
             return 0;
@@ -1785,49 +2144,141 @@ static int mb_osr_array_field_read(MBJSContext *ctx, MBOSRCellState *cells,
 
 
 
-/* Guarded int element read on a fast array. Anything else (slow
- * array after hole/accessor/freeze conversion, out of bounds, non-int
- * element, prototype element) deopts: the interpreter then runs the
- * exact [[Get]] including getters and prototype lookup. */
+/* Guarded int element read on a fast array or an integer typed
+ * array. Anything else (slow array after hole/accessor/freeze
+ * conversion, out of bounds, non-int element, prototype element,
+ * detached/OOB typed array whose count was zeroed) deopts: the
+ * interpreter then runs the exact [[Get]] including getters and
+ * prototype lookup. */
 static int mb_osr_elem_read(MBJSObject *base, int64_t idx, int64_t *out)
 {
     MBJSValue elem;
-    if (!base || base->class_id != MBJS_CLASS_ARRAY ||
-        !base->fast_array || idx < 0 ||
-        idx >= (int64_t)base->u.array.count)
+    if (!base || idx < 0 || idx >= (int64_t)base->u.array.count)
         return 0;
-    elem = base->u.array.u.values[idx];
-    if (MBJS_VALUE_GET_TAG(elem) != MBJS_TAG_INT)
+    switch (base->class_id) {
+    case MBJS_CLASS_ARRAY:
+        if (!base->fast_array)
+            return 0;
+        elem = base->u.array.u.values[idx];
+        if (MBJS_VALUE_GET_TAG(elem) != MBJS_TAG_INT)
+            return 0;
+        *out = MBJS_VALUE_GET_INT(elem);
+        return 1;
+    case MBJS_CLASS_UINT8C_ARRAY:
+    case MBJS_CLASS_UINT8_ARRAY:
+        *out = base->u.array.u.uint8_ptr[idx];
+        return 1;
+    case MBJS_CLASS_INT8_ARRAY:
+        *out = base->u.array.u.int8_ptr[idx];
+        return 1;
+    case MBJS_CLASS_UINT16_ARRAY:
+        *out = base->u.array.u.uint16_ptr[idx];
+        return 1;
+    case MBJS_CLASS_INT16_ARRAY:
+        *out = base->u.array.u.int16_ptr[idx];
+        return 1;
+    case MBJS_CLASS_INT32_ARRAY:
+        *out = base->u.array.u.int32_ptr[idx];
+        return 1;
+    case MBJS_CLASS_UINT32_ARRAY:
+        *out = (int64_t)base->u.array.u.uint32_ptr[idx];
+        return 1;
+    default:
         return 0;
-    *out = MBJS_VALUE_GET_INT(elem);
-    return 1;
+    }
 }
 
-/* Guarded int element write: in-bounds own int32 element of a fast
- * array only (append, hole, accessor, frozen/non-writable all either
- * converted the array to slow form or fail the tag/bounds guard and
- * deopt to the exact [[Set]]). Old payload logged like field writes
- * so deopt/poll rollback restores the loop-head heap state. */
+/* Guarded int element write. Plain arrays: in-bounds own int32
+ * element of a fast array only (append, hole, accessor,
+ * frozen/non-writable all either converted the array to slow form or
+ * fail the tag/bounds guard and deopt to the exact [[Set]]).
+ * Integer typed arrays: in-bounds element of a mutable buffer, with
+ * the exact JS conversion applied here (modulo wrap, Uint8Clamped
+ * clamp) so out-of-range values never need a deopt. Old payload
+ * logged (with its byte width) like field writes so deopt/poll
+ * rollback restores the loop-head heap state. */
 static int mb_osr_elem_write(MBJSObject *base, int64_t idx, int64_t value,
                              MBJSValue **log_slot, int64_t *log_old,
-                             int *log_n)
+                             uint8_t *log_size, int *log_n)
 {
     MBJSValue *slot;
-    if (!base || base->class_id != MBJS_CLASS_ARRAY ||
-        !base->fast_array || idx < 0 ||
-        idx >= (int64_t)base->u.array.count ||
-        value < INT32_MIN || value > INT32_MAX)
+    int64_t old;
+    uint8_t width;
+    if (!base || idx < 0 || idx >= (int64_t)base->u.array.count ||
+        *log_n >= MB_OSR_MAX_WRITE_LOG)
         return 0;
-    slot = &base->u.array.u.values[idx];
-    if (MBJS_VALUE_GET_TAG(*slot) != MBJS_TAG_INT)
+    switch (base->class_id) {
+    case MBJS_CLASS_ARRAY:
+        if (!base->fast_array || value < INT32_MIN || value > INT32_MAX)
+            return 0;
+        slot = &base->u.array.u.values[idx];
+        if (MBJS_VALUE_GET_TAG(*slot) != MBJS_TAG_INT)
+            return 0;
+        old = MBJS_VALUE_GET_INT(*slot);
+        width = 0;
+        log_slot[*log_n] = slot;
+        log_old[*log_n] = old;
+        log_size[*log_n] = width;
+        (*log_n)++;
+        slot->u.uint64 = (uint32_t)(int32_t)value;
+        return 1;
+    case MBJS_CLASS_UINT8C_ARRAY:
+    case MBJS_CLASS_UINT8_ARRAY:
+    case MBJS_CLASS_INT8_ARRAY:
+    case MBJS_CLASS_UINT16_ARRAY:
+    case MBJS_CLASS_INT16_ARRAY:
+    case MBJS_CLASS_INT32_ARRAY:
+    case MBJS_CLASS_UINT32_ARRAY:
+        if (mb_osr_typed_immutable(base))
+            return 0;
+        break;
+    default:
         return 0;
-    if (*log_n >= MB_OSR_MAX_WRITE_LOG)
-        return 0;
-    log_slot[*log_n] = slot;
-    log_old[*log_n] = MBJS_VALUE_GET_INT(*slot);
-    (*log_n)++;
-    slot->u.uint64 = (uint32_t)(int32_t)value;
-    return 1;
+    }
+    /* Typed store: log the old element at its native width, then
+     * store the converted value. Conversion of an exact int64 is
+     * ToIntegerOrInfinity followed by the per-type modulo/clamp. */
+    switch (base->class_id) {
+    case MBJS_CLASS_UINT8C_ARRAY: {
+        uint8_t *q = &base->u.array.u.uint8_ptr[idx];
+        int64_t v = value < 0 ? 0 : value > 255 ? 255 : value;
+        log_slot[*log_n] = (MBJSValue *)q;
+        log_old[*log_n] = *q;
+        log_size[*log_n] = 1;
+        (*log_n)++;
+        *q = (uint8_t)v;
+        return 1;
+    }
+    case MBJS_CLASS_UINT8_ARRAY:
+    case MBJS_CLASS_INT8_ARRAY: {
+        uint8_t *q = &base->u.array.u.uint8_ptr[idx];
+        log_slot[*log_n] = (MBJSValue *)q;
+        log_old[*log_n] = *q;
+        log_size[*log_n] = 1;
+        (*log_n)++;
+        *q = (uint8_t)value;
+        return 1;
+    }
+    case MBJS_CLASS_UINT16_ARRAY:
+    case MBJS_CLASS_INT16_ARRAY: {
+        uint16_t *q = &base->u.array.u.uint16_ptr[idx];
+        log_slot[*log_n] = (MBJSValue *)q;
+        log_old[*log_n] = *q;
+        log_size[*log_n] = 2;
+        (*log_n)++;
+        *q = (uint16_t)value;
+        return 1;
+    }
+    default: { /* INT32 / UINT32 */
+        uint32_t *q = &base->u.array.u.uint32_ptr[idx];
+        log_slot[*log_n] = (MBJSValue *)q;
+        log_old[*log_n] = (int32_t)*q;
+        log_size[*log_n] = 0; /* dword restore */
+        (*log_n)++;
+        *q = (uint32_t)value;
+        return 1;
+    }
+    }
 }
 
 /* ---- Native OSR tier (x86-64 POSIX) ----------------------------------
@@ -1869,6 +2320,7 @@ typedef struct MBOSRNativeState {
     MBJSObject *objstack[MB_OSR_MAX_STACK];
     MBJSValue *log_slot[MB_OSR_MAX_WRITE_LOG];
     int64_t log_old[MB_OSR_MAX_WRITE_LOG];
+    uint8_t log_size[MB_OSR_MAX_WRITE_LOG];
     int64_t log_n;
     MBJSObject *helper_obj;
     int64_t helper_idx; /* element index for stack-form element ops */
@@ -1893,8 +2345,8 @@ static int mb_osr_native_field(MBOSRNativeState *st, int ip)
     MBOSRInstr *in = &e->ir[ip];
     int64_t out;
     if (in->op == MB_OSR_OP_ARRAY_FIELD) {
-        st->cells[in->b].v = st->vals[in->b];
-        if (!mb_osr_array_field_read(st->ctx, st->cells, in->a, in->b,
+        if (!mb_osr_array_field_read(st->ctx, st->cells, in->a,
+                                     st->vals[in->b] + in->imm,
                                      in->atom, &st->guard_shape[ip],
                                      &st->guard_offset[ip], &out))
             return 0;
@@ -1913,12 +2365,12 @@ static int mb_osr_native_field(MBOSRNativeState *st, int ip)
     }
     if (in->op == MB_OSR_OP_ADD_FIELD2_CELL) {
         int64_t x, y, r;
-        st->cells[in->b].v = st->vals[in->b];
-        st->cells[in->b2].v = st->vals[in->b2];
-        if (!mb_osr_array_field_read(st->ctx, st->cells, in->a, in->b,
+        if (!mb_osr_array_field_read(st->ctx, st->cells, in->a,
+                                     st->vals[in->b] + in->imm,
                                      in->atom, &st->guard_shape[ip],
                                      &st->guard_offset[ip], &x) ||
-            !mb_osr_array_field_read(st->ctx, st->cells, in->a2, in->b2,
+            !mb_osr_array_field_read(st->ctx, st->cells, in->a2,
+                                     st->vals[in->b2] + in->imm2,
                                      in->atom2, &st->guard2_shape[ip],
                                      &st->guard2_offset[ip], &y) ||
             __builtin_add_overflow(st->vals[in->c], x + y, &r) ||
@@ -1931,6 +2383,14 @@ static int mb_osr_native_field(MBOSRNativeState *st, int ip)
         st->vals[in->c] = r;
         st->dirty[in->c] = 1;
         st->dirty_changed = 1;
+        if (in->t >= 0) {
+            if (!st->logged[in->t]) {
+                st->logged[in->t] = 1;
+                st->save[in->t] = st->vals[in->t];
+            }
+            st->vals[in->t] = r;
+            st->dirty[in->t] = 1;
+        }
         return 1;
     }
     if (in->op == MB_OSR_OP_ADD_FIELD_CELL ||
@@ -1938,8 +2398,8 @@ static int mb_osr_native_field(MBOSRNativeState *st, int ip)
         in->op == MB_OSR_OP_ADD_LOCFIELD2_CELL) {
         int64_t x, y = 0, r;
         if (in->op == MB_OSR_OP_ADD_FIELD_CELL) {
-            st->cells[in->b].v = st->vals[in->b];
-            if (!mb_osr_array_field_read(st->ctx, st->cells, in->a, in->b,
+            if (!mb_osr_array_field_read(st->ctx, st->cells, in->a,
+                                         st->vals[in->b] + in->imm,
                                          in->atom, &st->guard_shape[ip],
                                          &st->guard_offset[ip], &x))
                 return 0;
@@ -1966,6 +2426,14 @@ static int mb_osr_native_field(MBOSRNativeState *st, int ip)
         st->vals[in->c] = r;
         st->dirty[in->c] = 1;
         st->dirty_changed = 1;
+        if (in->t >= 0) {
+            if (!st->logged[in->t]) {
+                st->logged[in->t] = 1;
+                st->save[in->t] = st->vals[in->t];
+            }
+            st->vals[in->t] = r;
+            st->dirty[in->t] = 1;
+        }
         return 1;
     }
     if (in->op == MB_OSR_OP_GET_OBJ) {
@@ -1976,7 +2444,7 @@ static int mb_osr_native_field(MBOSRNativeState *st, int ip)
     }
     if (in->op == MB_OSR_OP_ARRAY_ELEM) {
         MBJSObject *base = st->cells[in->a].obj;
-        int64_t idx = st->vals[in->b];
+        int64_t idx = st->vals[in->b] + in->imm;
         MBJSValue elem;
         if (!st->cells[in->a].is_obj || !base ||
             base->class_id != MBJS_CLASS_ARRAY || idx < 0 ||
@@ -2005,22 +2473,52 @@ static int mb_osr_native_field(MBOSRNativeState *st, int ip)
             !mb_osr_field_write(st->ctx, st->helper_obj, in->atom,
                                 &st->guard_shape[ip],
                                 &st->guard_offset[ip], st->helper_out,
-                                st->log_slot, st->log_old, &log_n))
+                                st->log_slot, st->log_old, st->log_size,
+                                &log_n))
             return 0;
         st->log_n = log_n;
         return 1;
     }
     if (in->op == MB_OSR_OP_ARRAY_ELEM_INT) {
         if (!st->cells[in->a].is_obj ||
-            !mb_osr_elem_read(st->cells[in->a].obj, st->vals[in->b], &out))
+            !mb_osr_elem_read(st->cells[in->a].obj,
+                              st->vals[in->b] + in->imm, &out))
             return 0;
         st->helper_out = out;
+        return 1;
+    }
+    if (in->op == MB_OSR_OP_ADD_ELEM2_CELL) {
+        int64_t x, y, r;
+        if (!st->cells[in->a].is_obj || !st->cells[in->a2].is_obj ||
+            !mb_osr_elem_read(st->cells[in->a].obj,
+                              st->vals[in->b] + in->imm, &x) ||
+            !mb_osr_elem_read(st->cells[in->a2].obj,
+                              st->vals[in->b2] + in->imm2, &y) ||
+            __builtin_add_overflow(st->vals[in->c], x + y, &r) ||
+            r > MB_OSR_SAFE_MAX || r < -MB_OSR_SAFE_MAX)
+            return 0;
+        if (!st->logged[in->c]) {
+            st->logged[in->c] = 1;
+            st->save[in->c] = st->vals[in->c];
+        }
+        st->vals[in->c] = r;
+        st->dirty[in->c] = 1;
+        st->dirty_changed = 1;
+        if (in->t >= 0) {
+            if (!st->logged[in->t]) {
+                st->logged[in->t] = 1;
+                st->save[in->t] = st->vals[in->t];
+            }
+            st->vals[in->t] = r;
+            st->dirty[in->t] = 1;
+        }
         return 1;
     }
     if (in->op == MB_OSR_OP_ADD_ELEM_CELL) {
         int64_t r;
         if (!st->cells[in->a].is_obj ||
-            !mb_osr_elem_read(st->cells[in->a].obj, st->vals[in->b], &out) ||
+            !mb_osr_elem_read(st->cells[in->a].obj,
+                              st->vals[in->b] + in->imm, &out) ||
             __builtin_add_overflow(st->vals[in->c], out, &r) ||
             r > MB_OSR_SAFE_MAX || r < -MB_OSR_SAFE_MAX)
             return 0;
@@ -2031,13 +2529,21 @@ static int mb_osr_native_field(MBOSRNativeState *st, int ip)
         st->vals[in->c] = r;
         st->dirty[in->c] = 1;
         st->dirty_changed = 1;
+        if (in->t >= 0) {
+            if (!st->logged[in->t]) {
+                st->logged[in->t] = 1;
+                st->save[in->t] = st->vals[in->t];
+            }
+            st->vals[in->t] = r;
+            st->dirty[in->t] = 1;
+        }
         return 1;
     }
     if (in->op == MB_OSR_OP_PUSH_ELEM_REF) {
         if (!st->cells[in->a].is_obj || !st->cells[in->a].obj)
             return 0;
         st->helper_obj = st->cells[in->a].obj;
-        st->helper_out = st->vals[in->b];
+        st->helper_out = st->vals[in->b] + in->imm;
         return 1;
     }
     if (in->op == MB_OSR_OP_ELEM_READ) {
@@ -2050,7 +2556,7 @@ static int mb_osr_native_field(MBOSRNativeState *st, int ip)
         int log_n = (int)st->log_n;
         if (!mb_osr_elem_write(st->helper_obj, st->helper_idx,
                                st->helper_out, st->log_slot,
-                               st->log_old, &log_n))
+                               st->log_old, st->log_size, &log_n))
             return 0;
         st->log_n = log_n;
         return 1;
@@ -2059,12 +2565,16 @@ static int mb_osr_native_field(MBOSRNativeState *st, int ip)
         int log_n = (int)st->log_n;
         int64_t r;
         if (!st->cells[in->a].is_obj ||
-            !mb_osr_elem_read(st->cells[in->a].obj, st->vals[in->b], &out))
+            !mb_osr_elem_read(st->cells[in->a].obj,
+                              st->vals[in->b] + in->imm2, &out))
             return 0;
         r = out + in->imm;
-        if (r < INT32_MIN || r > INT32_MAX ||
-            !mb_osr_elem_write(st->cells[in->a].obj, st->vals[in->b], r,
-                               st->log_slot, st->log_old, &log_n))
+        /* plain arrays deopt out of int32 inside elem_write; typed
+         * arrays convert (wrap/clamp) exactly there */
+        if (!mb_osr_elem_write(st->cells[in->a].obj,
+                               st->vals[in->b] + in->imm2, r,
+                               st->log_slot, st->log_old, st->log_size,
+                               &log_n))
             return 0;
         st->log_n = log_n;
         return 1;
@@ -2218,6 +2728,8 @@ static void osr_emit_guard_value(MBOSREmit *em, int ip, int guard2,
                                  : offsetof(MBOSRNativeState, guard_offset)));
     osr_e(em,0x8B); osr_e(em,0x92); osr_e32(em,(uint32_t)(ip * 4));
     /* mov edx, [rdx+ip*4] */
+    osr_e(em,0x85); osr_e(em,0xD2); /* test edx, edx */
+    osr_jump(em, CC_L, stub_label); /* -2 typed-length sentinel */
     osr_emit_prop_scale(em);
     osr_e(em,0x48); osr_e(em,0x8B); osr_e(em,0x88);
     osr_e32(em,(uint32_t)offsetof(MBJSObject, prop)); /* mov rcx,[rax+prop] */
@@ -2229,8 +2741,196 @@ static void osr_emit_guard_value(MBOSREmit *em, int ip, int guard2,
     osr_e(em,0x48); osr_e(em,0x63); osr_e(em,0x04); osr_e(em,0x11);
     /* movsxd rax, dword [rcx+rdx] */
 }
+/* rcx = vals[idx_cell] + off (off is an int32-range constant) */
+static void osr_emit_idx_rcx(MBOSREmit *em, int idx_cell, int64_t off)
+{
+    osr_e(em,0x48); osr_e(em,0x8B); osr_e(em,0x8B);
+    osr_e32(em,(uint32_t)NAT_VALS(idx_cell)); /* mov rcx, vals[idx] */
+    if (off) {
+        osr_e(em,0x48); osr_e(em,0x81); osr_e(em,0xC1);
+        osr_e32(em,(uint32_t)(int32_t)off); /* add rcx, off */
+    }
+}
+/* Local rel32 jump patching inside one emit helper. */
+static int osr_emit_local_jcc(MBOSREmit *em, int cc)
+{
+    int at;
+    osr_e(em,0x0F); osr_e(em,(uint8_t)(0x80 + cc));
+    at = em->pos;
+    osr_e32(em,0);
+    return at;
+}
+static int osr_emit_local_jmp(MBOSREmit *em)
+{
+    int at;
+    osr_e(em,0xE9);
+    at = em->pos;
+    osr_e32(em,0);
+    return at;
+}
+static void osr_patch_local(MBOSREmit *em, int at)
+{
+    int32_t rel = em->pos - (at + 4);
+    memcpy(em->buf + at, &rel, 4);
+}
+/* rax = object, rcx = index. Leaves rax = int element (when
+ * load_value), r8 = element slot, r10d = class_id; jumps to the
+ * helper stub on any guard miss. Plain fast arrays and integer
+ * typed arrays are inline; write_mode restricts the inline typed
+ * path to Int32Array (wrap store, immutable checked) and sends the
+ * narrow/clamped conversions to the C helper, which logs the exact
+ * element width. Unsigned bounds catch negative indices too; a
+ * slow/detached/OOB array has count 0 and misses to the stub. */
+static void osr_emit_elem_dispatch(MBOSREmit *em, int stub_label,
+                                   int write_mode, int load_value)
+{
+    int to_plain, to_i32, to_u8 = -1, to_u8c = -1, to_i8 = -1;
+    int to_u16 = -1, to_i16 = -1, to_u32 = -1;
+    int done[8], n_done = 0, k;
+    osr_e(em,0x48); osr_e(em,0x85); osr_e(em,0xC0);
+    osr_jump(em, CC_E, stub_label); /* test rax, rax */
+    osr_e(em,0x49); osr_e(em,0x89); osr_e(em,0xC1); /* mov r9, rax */
+    osr_e(em,0x44); osr_e(em,0x0F); osr_e(em,0xB7); osr_e(em,0x90);
+    osr_e32(em,(uint32_t)offsetof(MBJSObject, class_id));
+    /* movzx r10d, word [rax+class_id] */
+    osr_e(em,0x41); osr_e(em,0x81); osr_e(em,0xFA);
+    osr_e32(em,(uint32_t)MBJS_CLASS_ARRAY); /* cmp r10d, ARRAY */
+    to_plain = osr_emit_local_jcc(em, CC_E);
+    osr_e(em,0x41); osr_e(em,0x81); osr_e(em,0xFA);
+    osr_e32(em,(uint32_t)MBJS_CLASS_INT32_ARRAY);
+    to_i32 = osr_emit_local_jcc(em, CC_E);
+    if (!write_mode) {
+        osr_e(em,0x41); osr_e(em,0x81); osr_e(em,0xFA);
+        osr_e32(em,(uint32_t)MBJS_CLASS_UINT8_ARRAY);
+        to_u8 = osr_emit_local_jcc(em, CC_E);
+        osr_e(em,0x41); osr_e(em,0x81); osr_e(em,0xFA);
+        osr_e32(em,(uint32_t)MBJS_CLASS_UINT8C_ARRAY);
+        to_u8c = osr_emit_local_jcc(em, CC_E);
+        osr_e(em,0x41); osr_e(em,0x81); osr_e(em,0xFA);
+        osr_e32(em,(uint32_t)MBJS_CLASS_INT8_ARRAY);
+        to_i8 = osr_emit_local_jcc(em, CC_E);
+        osr_e(em,0x41); osr_e(em,0x81); osr_e(em,0xFA);
+        osr_e32(em,(uint32_t)MBJS_CLASS_UINT16_ARRAY);
+        to_u16 = osr_emit_local_jcc(em, CC_E);
+        osr_e(em,0x41); osr_e(em,0x81); osr_e(em,0xFA);
+        osr_e32(em,(uint32_t)MBJS_CLASS_INT16_ARRAY);
+        to_i16 = osr_emit_local_jcc(em, CC_E);
+        osr_e(em,0x41); osr_e(em,0x81); osr_e(em,0xFA);
+        osr_e32(em,(uint32_t)MBJS_CLASS_UINT32_ARRAY);
+        to_u32 = osr_emit_local_jcc(em, CC_E);
+    }
+    osr_jump(em, -1, stub_label);
+#define OSR_BOUNDS_PTR()                                                \
+    do {                                                                \
+        osr_e(em,0x41); osr_e(em,0x8B); osr_e(em,0x91);                 \
+        osr_e32(em,(uint32_t)offsetof(MBJSObject, u.array.count));      \
+        /* mov edx, [r9+count] */                                       \
+        osr_e(em,0x48); osr_e(em,0x39); osr_e(em,0xD1);                 \
+        /* cmp rcx, rdx */                                              \
+        osr_jump(em, CC_AE, stub_label);                                \
+        osr_e(em,0x49); osr_e(em,0x8B); osr_e(em,0x91);                 \
+        osr_e32(em,(uint32_t)offsetof(MBJSObject, u.array.u.ptr));      \
+        /* mov rdx, [r9+ptr] */                                         \
+    } while (0)
+    /* plain fast array */
+    osr_patch_local(em, to_plain);
+    OSR_BOUNDS_PTR();
+    osr_e(em,0x48); osr_e(em,0xC1); osr_e(em,0xE1); osr_e(em,4);
+    /* shl rcx, 4 (sizeof(MBJSValue) == 16) */
+    osr_e(em,0x4C); osr_e(em,0x8D); osr_e(em,0x04); osr_e(em,0x0A);
+    /* lea r8, [rdx+rcx] slot */
+    osr_e(em,0x49); osr_e(em,0x83); osr_e(em,0x78);
+    osr_e(em,8); osr_e(em,0); /* cmp qword [r8+8], 0 (int tag) */
+    osr_jump(em, CC_NE, stub_label);
+    if (load_value) {
+        osr_e(em,0x49); osr_e(em,0x63); osr_e(em,0x00);
+        /* movsxd rax, dword [r8] */
+    }
+    done[n_done++] = osr_emit_local_jmp(em);
+    /* Int32Array */
+    osr_patch_local(em, to_i32);
+    if (write_mode) {
+        /* immutable buffer -> stub (exact sloppy/strict semantics) */
+        osr_e(em,0x49); osr_e(em,0x8B); osr_e(em,0x91);
+        osr_e32(em,(uint32_t)offsetof(MBJSObject, u.typed_array));
+        osr_e(em,0x48); osr_e(em,0x85); osr_e(em,0xD2);
+        osr_jump(em, CC_E, stub_label);
+        osr_e(em,0x48); osr_e(em,0x8B); osr_e(em,0x92);
+        osr_e32(em,(uint32_t)offsetof(MBJSTypedArray, buffer));
+        osr_e(em,0x48); osr_e(em,0x85); osr_e(em,0xD2);
+        osr_jump(em, CC_E, stub_label);
+        osr_e(em,0x48); osr_e(em,0x8B); osr_e(em,0x92);
+        osr_e32(em,(uint32_t)offsetof(MBJSObject, u.array_buffer));
+        osr_e(em,0x80); osr_e(em,0xBA);
+        osr_e32(em,(uint32_t)offsetof(MBJSArrayBuffer, immutable));
+        osr_e(em,0); /* cmp byte [rdx+immutable], 0 */
+        osr_jump(em, CC_NE, stub_label);
+    }
+    OSR_BOUNDS_PTR();
+    osr_e(em,0x4C); osr_e(em,0x8D); osr_e(em,0x04); osr_e(em,0x8A);
+    /* lea r8, [rdx+rcx*4] */
+    if (load_value) {
+        osr_e(em,0x49); osr_e(em,0x63); osr_e(em,0x00);
+        /* movsxd rax, dword [r8] */
+    }
+    done[n_done++] = osr_emit_local_jmp(em);
+    if (!write_mode) {
+        /* Uint8 / Uint8Clamped */
+        osr_patch_local(em, to_u8);
+        osr_patch_local(em, to_u8c);
+        OSR_BOUNDS_PTR();
+        osr_e(em,0x4C); osr_e(em,0x8D); osr_e(em,0x04); osr_e(em,0x0A);
+        osr_e(em,0x41); osr_e(em,0x0F); osr_e(em,0xB6); osr_e(em,0x00);
+        /* movzx eax, byte [r8] */
+        done[n_done++] = osr_emit_local_jmp(em);
+        /* Int8 */
+        osr_patch_local(em, to_i8);
+        OSR_BOUNDS_PTR();
+        osr_e(em,0x4C); osr_e(em,0x8D); osr_e(em,0x04); osr_e(em,0x0A);
+        osr_e(em,0x49); osr_e(em,0x0F); osr_e(em,0xBE); osr_e(em,0x00);
+        /* movsx rax, byte [r8] (64-bit sign extension) */
+        done[n_done++] = osr_emit_local_jmp(em);
+        /* Uint16 */
+        osr_patch_local(em, to_u16);
+        OSR_BOUNDS_PTR();
+        osr_e(em,0x4C); osr_e(em,0x8D); osr_e(em,0x04); osr_e(em,0x4A);
+        /* lea r8, [rdx+rcx*2] */
+        osr_e(em,0x41); osr_e(em,0x0F); osr_e(em,0xB7); osr_e(em,0x00);
+        /* movzx eax, word [r8] */
+        done[n_done++] = osr_emit_local_jmp(em);
+        /* Int16 */
+        osr_patch_local(em, to_i16);
+        OSR_BOUNDS_PTR();
+        osr_e(em,0x4C); osr_e(em,0x8D); osr_e(em,0x04); osr_e(em,0x4A);
+        osr_e(em,0x49); osr_e(em,0x0F); osr_e(em,0xBF); osr_e(em,0x00);
+        /* movsx rax, word [r8] (64-bit sign extension) */
+        done[n_done++] = osr_emit_local_jmp(em);
+        /* Uint32 */
+        osr_patch_local(em, to_u32);
+        OSR_BOUNDS_PTR();
+        osr_e(em,0x4C); osr_e(em,0x8D); osr_e(em,0x04); osr_e(em,0x8A);
+        osr_e(em,0x41); osr_e(em,0x8B); osr_e(em,0x00);
+        /* mov eax, [r8] (zero-extended) */
+        done[n_done++] = osr_emit_local_jmp(em);
+    }
+    for (k = 0; k < n_done; k++)
+        osr_patch_local(em, done[k]);
+#undef OSR_BOUNDS_PTR
+}
+/* Cell form: rax = objs[base], rcx = vals[idx]+off, then dispatch. */
+static void osr_emit_elem_int_cell_fast(MBOSREmit *em, int base_cell,
+                                        int idx_cell, int64_t off,
+                                        int stub_label, int write_mode)
+{
+    osr_e(em,0x48); osr_e(em,0x8B); osr_e(em,0x83);
+    osr_e32(em,(uint32_t)((int)offsetof(MBOSRNativeState, objs) +
+                          base_cell * 8)); /* mov rax, objs[base] */
+    osr_emit_idx_rcx(em, idx_cell, off);
+    osr_emit_elem_dispatch(em, stub_label, write_mode, 1);
+}
 static void osr_emit_array_elem_fast_tag(MBOSREmit *em, int base_cell,
-                                         int idx_cell, int stub_label,
+                                         int idx_cell, int64_t off,
+                                         int stub_label,
                                          int want_object)
 {
     osr_e(em,0x48); osr_e(em,0x8B); osr_e(em,0x83);
@@ -2242,8 +2942,7 @@ static void osr_emit_array_elem_fast_tag(MBOSREmit *em, int base_cell,
     osr_e32(em,(uint32_t)offsetof(MBJSObject, class_id));
     osr_e(em,(uint8_t)MBJS_CLASS_ARRAY); osr_e(em,0);
     osr_jump(em, CC_NE, stub_label);
-    osr_e(em,0x48); osr_e(em,0x8B); osr_e(em,0x8B);
-    osr_e32(em,(uint32_t)NAT_VALS(idx_cell)); /* mov rcx, vals[idx] */
+    osr_emit_idx_rcx(em, idx_cell, off);
     /* unsigned bounds below also catch negative idx (huge uint64) */
     osr_e(em,0x8B); osr_e(em,0x90);
     osr_e32(em,(uint32_t)offsetof(MBJSObject, u.array.count));
@@ -2268,32 +2967,11 @@ static void osr_emit_array_elem_fast_tag(MBOSREmit *em, int base_cell,
     }
 }
 static void osr_emit_array_elem_fast(MBOSREmit *em, int base_cell,
-                                     int idx_cell, int stub_label)
+                                     int idx_cell, int64_t off,
+                                     int stub_label)
 {
-    osr_emit_array_elem_fast_tag(em, base_cell, idx_cell, stub_label, 1);
-}
-/* rax = base object, rcx = idx (already loaded); leaves rax = int
- * element, rdx = values, rcx = idx*16, or jumps to stub. */
-static void osr_emit_elem_int_stack_fast(MBOSREmit *em, int stub_label)
-{
-    osr_e(em,0x48); osr_e(em,0x85); osr_e(em,0xC0);
-    osr_jump(em, CC_E, stub_label);
-    osr_e(em,0x66); osr_e(em,0x81); osr_e(em,0xB8);
-    osr_e32(em,(uint32_t)offsetof(MBJSObject, class_id));
-    osr_e(em,(uint8_t)MBJS_CLASS_ARRAY); osr_e(em,0);
-    osr_jump(em, CC_NE, stub_label);
-    osr_e(em,0x8B); osr_e(em,0x90);
-    osr_e32(em,(uint32_t)offsetof(MBJSObject, u.array.count));
-    osr_e(em,0x48); osr_e(em,0x39); osr_e(em,0xD1); /* cmp rcx, rdx */
-    osr_jump(em, CC_AE, stub_label);
-    osr_e(em,0x48); osr_e(em,0x8B); osr_e(em,0x90);
-    osr_e32(em,(uint32_t)offsetof(MBJSObject, u.array.u.values));
-    osr_e(em,0x48); osr_e(em,0xC1); osr_e(em,0xE1); osr_e(em,4);
-    osr_e(em,0x48); osr_e(em,0x83); osr_e(em,0x7C); osr_e(em,0x0A);
-    osr_e(em,8); osr_e(em,0); /* cmp qword [rdx+rcx+8], 0 (int) */
-    osr_jump(em, CC_NE, stub_label);
-    osr_e(em,0x48); osr_e(em,0x63); osr_e(em,0x04); osr_e(em,0x0A);
-    /* movsxd rax, dword [rdx+rcx] */
+    osr_emit_array_elem_fast_tag(em, base_cell, idx_cell, off,
+                                 stub_label, 1);
 }
 /* Log old payload at slot r8 and store eax there (transactional
  * element write tail). Log-full jumps to stub, whose helper deopts
@@ -2315,6 +2993,10 @@ static void osr_emit_log_store_eax(MBOSREmit *em, int stub_label)
     osr_e32(em,(uint32_t)offsetof(MBOSRNativeState, log_old));
     osr_e(em,0x49); osr_e(em,0x89); osr_e(em,0x14);
     osr_e(em,0xC9); /* mov [r9+rcx*8], rdx */
+    osr_e(em,0x48); osr_e(em,0x8D); osr_e(em,0x93);
+    osr_e32(em,(uint32_t)offsetof(MBOSRNativeState, log_size));
+    osr_e(em,0xC6); osr_e(em,0x04); osr_e(em,0x0A); osr_e(em,0);
+    /* mov byte [rdx+rcx], 0 (dword restore width) */
     osr_e(em,0x48); osr_e(em,0xFF); osr_e(em,0x83);
     osr_e32(em,(uint32_t)offsetof(MBOSRNativeState, log_n));
     osr_e(em,0x41); osr_e(em,0x89); osr_e(em,0x00);
@@ -2328,12 +3010,55 @@ static void osr_emit_int32_rax(MBOSREmit *em, int stub_label)
     osr_e(em,0x48); osr_e(em,0x39); osr_e(em,0xC8);
     osr_jump(em, CC_NE, stub_label);
 }
+/* rax = object, atom is "length": when the guard resolved to the
+ * typed-array length sentinel (-2) for this shape, load the element
+ * count inline; otherwise fall through to the shape-guarded field
+ * read (own length property on arrays/objects, helper resolve). */
+static void osr_emit_length_fast(MBOSREmit *em, int ip, int guard2,
+                                 int stub_label)
+{
+    int to_guard, done;
+    osr_e(em,0x48); osr_e(em,0x8B); osr_e(em,0x93);
+    osr_e32(em,(uint32_t)(guard2 ? offsetof(MBOSRNativeState, guard2_offset)
+                                 : offsetof(MBOSRNativeState, guard_offset)));
+    osr_e(em,0x83); osr_e(em,0xBA); osr_e32(em,(uint32_t)(ip * 4));
+    osr_e(em,0xFE); /* cmp dword [rdx+ip*4], -2 */
+    to_guard = osr_emit_local_jcc(em, CC_NE);
+    osr_e(em,0x48); osr_e(em,0x8B); osr_e(em,0x88);
+    osr_e32(em,(uint32_t)offsetof(MBJSObject, shape));
+    osr_e(em,0x48); osr_e(em,0x8B); osr_e(em,0x93);
+    osr_e32(em,(uint32_t)(guard2 ? offsetof(MBOSRNativeState, guard2_shape)
+                                 : offsetof(MBOSRNativeState, guard_shape)));
+    osr_e(em,0x48); osr_e(em,0x3B); osr_e(em,0x8A);
+    osr_e32(em,(uint32_t)(ip * 8)); /* cmp rcx, [rdx+ip*8] */
+    osr_jump(em, CC_NE, stub_label);
+    osr_e(em,0x0F); osr_e(em,0xB7); osr_e(em,0x88);
+    osr_e32(em,(uint32_t)offsetof(MBJSObject, class_id));
+    /* movzx ecx, word [rax+class_id] */
+    osr_e(em,0x81); osr_e(em,0xF9);
+    osr_e32(em,(uint32_t)MBJS_CLASS_UINT8C_ARRAY);
+    osr_jump(em, CC_B, stub_label);
+    osr_e(em,0x81); osr_e(em,0xF9);
+    osr_e32(em,(uint32_t)MBJS_CLASS_FLOAT64_ARRAY);
+    osr_jump(em, CC_A, stub_label);
+    osr_e(em,0x8B); osr_e(em,0x80);
+    osr_e32(em,(uint32_t)offsetof(MBJSObject, u.array.count));
+    /* mov eax, [rax+count] */
+    done = osr_emit_local_jmp(em);
+    osr_patch_local(em, to_guard);
+    osr_emit_guard_value(em, ip, guard2, stub_label);
+    osr_patch_local(em, done);
+}
 static void osr_emit_array_field_fast(MBOSREmit *em, int base_cell,
-                                      int idx_cell, int ip, int guard2,
+                                      int idx_cell, int64_t off, int ip,
+                                      int guard2, uint32_t atom,
                                       int stub_label)
 {
-    osr_emit_array_elem_fast(em, base_cell, idx_cell, stub_label);
-    osr_emit_guard_value(em, ip, guard2, stub_label);
+    osr_emit_array_elem_fast(em, base_cell, idx_cell, off, stub_label);
+    if (atom == MBJS_ATOM_length)
+        osr_emit_length_fast(em, ip, guard2, stub_label);
+    else
+        osr_emit_guard_value(em, ip, guard2, stub_label);
 }
 /* rax = object; leaves r8 = field1, rax = field2, checking
  * both shape guards against one shape load. Miss -> stub. */
@@ -2356,6 +3081,8 @@ static void osr_emit_dual_field_fast(MBOSREmit *em, int ip, int stub_label)
         osr_e32(em,(uint32_t)(g ? offsetof(MBOSRNativeState, guard2_offset)
                                 : offsetof(MBOSRNativeState, guard_offset)));
         osr_e(em,0x8B); osr_e(em,0x92); osr_e32(em,(uint32_t)(ip * 4));
+        osr_e(em,0x85); osr_e(em,0xD2); /* test edx, edx */
+        osr_jump(em, CC_L, stub_label); /* length sentinel -> helper */
         osr_emit_prop_scale(em);
         osr_e(em,0x49); osr_e(em,0x8B); osr_e(em,0x8C); osr_e(em,0x24);
         osr_e32(em,(uint32_t)offsetof(MBJSObject, prop));
@@ -2379,14 +3106,17 @@ static void osr_emit_loc_obj_fast(MBOSREmit *em, int obj_cell,
     osr_jump(em, CC_E, stub_label);
 }
 static void osr_emit_loc_field_fast(MBOSREmit *em, int obj_cell, int ip,
-                                    int stub_label)
+                                    uint32_t atom, int stub_label)
 {
     osr_e(em,0x48); osr_e(em,0x8B); osr_e(em,0x83);
     osr_e32(em,(uint32_t)((int)offsetof(MBOSRNativeState, objs) +
                           obj_cell * 8));
     osr_e(em,0x48); osr_e(em,0x85); osr_e(em,0xC0);
     osr_jump(em, CC_E, stub_label);
-    osr_emit_guard_value(em, ip, 0, stub_label);
+    if (atom == MBJS_ATOM_length)
+        osr_emit_length_fast(em, ip, 0, stub_label);
+    else
+        osr_emit_guard_value(em, ip, 0, stub_label);
 }
 #else
 #define MB_OSR_NATIVE_FIELD_FAST 0
@@ -2563,6 +3293,14 @@ static int mb_osr_native_compile(MBOSREntry *e)
             osr_safe_rax(&em, deopt_label);
             osr_write_cell(&em, in->a);
             break;
+        case MB_OSR_OP_SET_CELL_IMM:
+            osr_mov_rax_imm(&em, in->imm);
+            osr_write_cell(&em, in->a);
+            break;
+        case MB_OSR_OP_COPY_CELL:
+            osr_ld_rax(&em, NAT_VALS(in->b));
+            osr_write_cell(&em, in->a);
+            break;
         case MB_OSR_OP_ADD_CELL_CELL: case MB_OSR_OP_SUB_CELL_CELL:
             osr_ld_rax(&em, NAT_VALS(in->a));
             osr_op_rax_mem(&em, in->op == MB_OSR_OP_ADD_CELL_CELL ? 0x03 : 0x2B,
@@ -2597,7 +3335,7 @@ static int mb_osr_native_compile(MBOSREntry *e)
             if (in->op == MB_OSR_OP_MUL) {
                 /* -0: result 0 with opposite-sign operands */
                 osr_e(&em,0x48); osr_e(&em,0x85); osr_e(&em,0xC0);
-                osr_e(&em,0x75); osr_e(&em,20); /* jne ok */
+                osr_e(&em,0x75); osr_e(&em,22); /* jne ok (skip -0 check) */
                 osr_ld_rax(&em, NAT_STK(d - 2));
                 osr_e(&em,0x48); osr_e(&em,0x33); osr_e(&em,0x83);
                 osr_e32(&em,(uint32_t)NAT_STK(d - 1)); /* xor rax, b */
@@ -2689,6 +3427,7 @@ static int mb_osr_native_compile(MBOSREntry *e)
         case MB_OSR_OP_FIELD2_READ: case MB_OSR_OP_FIELD_READ:
         case MB_OSR_OP_FIELD_WRITE:
         case MB_OSR_OP_ARRAY_ELEM_INT: case MB_OSR_OP_ADD_ELEM_CELL:
+        case MB_OSR_OP_ADD_ELEM2_CELL:
         case MB_OSR_OP_PUSH_ELEM_REF: case MB_OSR_OP_ELEM_READ:
         case MB_OSR_OP_ELEM_WRITE: case MB_OSR_OP_ELEM_ADD_IMM:
         case MB_OSR_OP_CMP_CELL_FIELD_IF_FALSE: {
@@ -2699,28 +3438,34 @@ static int mb_osr_native_compile(MBOSREntry *e)
                 getenv("MBJS_OSR_NATIVE_FIELD")[0] == '0') {
                 /* helper-only path */
             } else if (in->op == MB_OSR_OP_ARRAY_FIELD) {
-                osr_emit_array_field_fast(&em, in->a, in->b, i, 0,
-                                          stub_label);
+                osr_emit_array_field_fast(&em, in->a, in->b, in->imm, i,
+                                          0, in->atom, stub_label);
                 osr_st_rax(&em, NAT_STK(d));
                 osr_jump(&em, -1, done_label);
             } else if (in->op == MB_OSR_OP_LOC_FIELD) {
-                osr_emit_loc_field_fast(&em, in->a, i, stub_label);
+                osr_emit_loc_field_fast(&em, in->a, i, in->atom,
+                                        stub_label);
                 osr_st_rax(&em, NAT_STK(d));
                 osr_jump(&em, -1, done_label);
             } else if (in->op == MB_OSR_OP_ADD_FIELD_CELL) {
-                osr_emit_array_field_fast(&em, in->a, in->b, i, 0,
-                                          stub_label);
+                osr_emit_array_field_fast(&em, in->a, in->b, in->imm, i,
+                                          0, in->atom, stub_label);
                 osr_op_rax_mem(&em, 0x03, NAT_VALS(in->c));
                 osr_jump(&em, CC_O, deopt_label);
                 osr_safe_rax(&em, deopt_label);
                 osr_write_cell(&em, in->c);
+                if (in->t >= 0)
+                    osr_write_cell(&em, in->t);
                 osr_jump(&em, -1, done_label);
             } else if (in->op == MB_OSR_OP_ADD_LOCFIELD_CELL) {
-                osr_emit_loc_field_fast(&em, in->a, i, stub_label);
+                osr_emit_loc_field_fast(&em, in->a, i, in->atom,
+                                        stub_label);
                 osr_op_rax_mem(&em, 0x03, NAT_VALS(in->c));
                 osr_jump(&em, CC_O, deopt_label);
                 osr_safe_rax(&em, deopt_label);
                 osr_write_cell(&em, in->c);
+                if (in->t >= 0)
+                    osr_write_cell(&em, in->t);
                 osr_jump(&em, -1, done_label);
             } else if (in->op == MB_OSR_OP_ADD_LOCFIELD2_CELL) {
                 if (in->a == in->a2) {
@@ -2737,22 +3482,26 @@ static int mb_osr_native_compile(MBOSREntry *e)
                 osr_jump(&em, CC_O, deopt_label);
                 osr_safe_rax(&em, deopt_label);
                 osr_write_cell(&em, in->c);
+                if (in->t >= 0)
+                    osr_write_cell(&em, in->t);
                 osr_jump(&em, -1, done_label);
             } else if (in->op == MB_OSR_OP_ADD_FIELD2_CELL &&
                        !(getenv("MBJS_OSR_NATIVE_FIELD") &&
                          getenv("MBJS_OSR_NATIVE_FIELD")[0] == '1')) {
-                if (in->a == in->a2 && in->b == in->b2) {
-                    osr_emit_array_elem_fast(&em, in->a, in->b,
+                if (in->a == in->a2 && in->b == in->b2 &&
+                    in->imm == in->imm2) {
+                    osr_emit_array_elem_fast(&em, in->a, in->b, in->imm,
                                              stub_label);
                     osr_emit_dual_field_fast(&em, i, stub_label);
                     osr_e(&em,0x4C); osr_e(&em,0x01); osr_e(&em,0xC0);
                     /* add rax, r8 (field1 from dual fast path) */
                 } else {
-                    osr_emit_array_field_fast(&em, in->a, in->b, i, 0,
-                                              stub_label);
+                    osr_emit_array_field_fast(&em, in->a, in->b, in->imm,
+                                              i, 0, in->atom, stub_label);
                     osr_st_rax(&em,
                                (int)offsetof(MBOSRNativeState, helper_out));
-                    osr_emit_array_field_fast(&em, in->a2, in->b2, i, 1,
+                    osr_emit_array_field_fast(&em, in->a2, in->b2,
+                                              in->imm2, i, 1, in->atom2,
                                               stub_label);
                     osr_op_rax_mem(&em, 0x03,
                                    (int)offsetof(MBOSRNativeState,
@@ -2762,6 +3511,8 @@ static int mb_osr_native_compile(MBOSREntry *e)
                 osr_jump(&em, CC_O, deopt_label);
                 osr_safe_rax(&em, deopt_label);
                 osr_write_cell(&em, in->c);
+                if (in->t >= 0)
+                    osr_write_cell(&em, in->t);
                 osr_jump(&em, -1, done_label);
             } else if (in->op == MB_OSR_OP_GET_OBJ) {
                 osr_emit_loc_obj_fast(&em, in->a, stub_label);
@@ -2769,7 +3520,8 @@ static int mb_osr_native_compile(MBOSREntry *e)
                                               objstack) + d * 8);
                 osr_jump(&em, -1, done_label);
             } else if (in->op == MB_OSR_OP_ARRAY_ELEM) {
-                osr_emit_array_elem_fast(&em, in->a, in->b, stub_label);
+                osr_emit_array_elem_fast(&em, in->a, in->b, in->imm,
+                                         stub_label);
                 osr_st_rax(&em, (int)offsetof(MBOSRNativeState,
                                               objstack) + d * 8);
                 osr_jump(&em, -1, done_label);
@@ -2779,7 +3531,10 @@ static int mb_osr_native_compile(MBOSREntry *e)
                                               objstack) + (d - 1) * 8);
                 osr_e(&em,0x48); osr_e(&em,0x85); osr_e(&em,0xC0);
                 osr_jump(&em, CC_E, stub_label);
-                osr_emit_guard_value(&em, i, 0, stub_label);
+                if (in->atom == MBJS_ATOM_length)
+                    osr_emit_length_fast(&em, i, 0, stub_label);
+                else
+                    osr_emit_guard_value(&em, i, 0, stub_label);
                 osr_st_rax(&em, NAT_STK(in->op == MB_OSR_OP_FIELD2_READ
                                        ? d : d - 1));
                 osr_jump(&em, -1, done_label);
@@ -2801,6 +3556,8 @@ static int mb_osr_native_compile(MBOSREntry *e)
                                                guard_offset));
                 osr_e(&em,0x8B); osr_e(&em,0x92);
                 osr_e32(&em,(uint32_t)(i * 4));
+                osr_e(&em,0x85); osr_e(&em,0xD2);
+                osr_jump(&em, CC_L, stub_label);
                 osr_emit_prop_scale(&em);
                 osr_e(&em,0x48); osr_e(&em,0x8B); osr_e(&em,0x88);
                 osr_e32(&em,(uint32_t)offsetof(MBJSObject, prop));
@@ -2829,29 +3586,58 @@ static int mb_osr_native_compile(MBOSREntry *e)
                                                log_old));
                 osr_e(&em,0x49); osr_e(&em,0x89); osr_e(&em,0x14);
                 osr_e(&em,0xC9); /* mov [r9+rcx*8], rdx */
+                osr_e(&em,0x48); osr_e(&em,0x8D); osr_e(&em,0x93);
+                osr_e32(&em,(uint32_t)offsetof(MBOSRNativeState,
+                                               log_size));
+                osr_e(&em,0xC6); osr_e(&em,0x04); osr_e(&em,0x0A);
+                osr_e(&em,0); /* mov byte [rdx+rcx], 0 */
                 osr_e(&em,0x48); osr_e(&em,0xFF); osr_e(&em,0x83);
                 osr_e32(&em,(uint32_t)offsetof(MBOSRNativeState, log_n));
                 osr_e(&em,0x41); osr_e(&em,0x89); osr_e(&em,0x00);
                 /* mov [r8], eax */
                 osr_jump(&em, -1, done_label);
             } else if (in->op == MB_OSR_OP_ARRAY_ELEM_INT) {
-                osr_emit_array_elem_fast_tag(&em, in->a, in->b,
-                                             stub_label, 0);
+                osr_emit_elem_int_cell_fast(&em, in->a, in->b, in->imm,
+                                            stub_label, 0);
                 osr_st_rax(&em, NAT_STK(d));
                 osr_jump(&em, -1, done_label);
-            } else if (in->op == MB_OSR_OP_ADD_ELEM_CELL) {
-                osr_emit_array_elem_fast_tag(&em, in->a, in->b,
-                                             stub_label, 0);
+            } else if (in->op == MB_OSR_OP_ADD_ELEM2_CELL) {
+                osr_emit_elem_int_cell_fast(&em, in->a, in->b, in->imm,
+                                            stub_label, 0);
+                osr_st_rax(&em,
+                           (int)offsetof(MBOSRNativeState, helper_out));
+                osr_emit_elem_int_cell_fast(&em, in->a2, in->b2, in->imm2,
+                                            stub_label, 0);
+                osr_op_rax_mem(&em, 0x03,
+                               (int)offsetof(MBOSRNativeState,
+                                             helper_out));
                 osr_op_rax_mem(&em, 0x03, NAT_VALS(in->c));
                 osr_jump(&em, CC_O, deopt_label);
                 osr_safe_rax(&em, deopt_label);
                 osr_write_cell(&em, in->c);
+                if (in->t >= 0)
+                    osr_write_cell(&em, in->t);
+                osr_jump(&em, -1, done_label);
+            } else if (in->op == MB_OSR_OP_ADD_ELEM_CELL) {
+                osr_emit_elem_int_cell_fast(&em, in->a, in->b, in->imm,
+                                            stub_label, 0);
+                osr_op_rax_mem(&em, 0x03, NAT_VALS(in->c));
+                osr_jump(&em, CC_O, deopt_label);
+                osr_safe_rax(&em, deopt_label);
+                osr_write_cell(&em, in->c);
+                if (in->t >= 0)
+                    osr_write_cell(&em, in->t);
                 osr_jump(&em, -1, done_label);
             } else if (in->op == MB_OSR_OP_PUSH_ELEM_REF) {
                 osr_emit_loc_obj_fast(&em, in->a, stub_label);
                 osr_st_rax(&em, (int)offsetof(MBOSRNativeState,
                                               objstack) + d * 8);
                 osr_ld_rax(&em, NAT_VALS(in->b));
+                if (in->imm) {
+                    osr_e(&em,0x48); osr_e(&em,0x81); osr_e(&em,0xC0);
+                    osr_e32(&em,(uint32_t)(int32_t)in->imm);
+                    /* add rax, imm (index offset) */
+                }
                 osr_st_rax(&em, NAT_STK(d + 1));
                 osr_jump(&em, -1, done_label);
             } else if (in->op == MB_OSR_OP_ELEM_READ) {
@@ -2860,7 +3646,7 @@ static int mb_osr_native_compile(MBOSREntry *e)
                 osr_e(&em,0x48); osr_e(&em,0x8B); osr_e(&em,0x8B);
                 osr_e32(&em,(uint32_t)NAT_STK(d - 1));
                 /* mov rcx, stack[idx] */
-                osr_emit_elem_int_stack_fast(&em, stub_label);
+                osr_emit_elem_dispatch(&em, stub_label, 0, 1);
                 osr_st_rax(&em, NAT_STK(d - 2));
                 osr_jump(&em, -1, done_label);
             } else if (in->op == MB_OSR_OP_ELEM_WRITE) {
@@ -2868,18 +3654,20 @@ static int mb_osr_native_compile(MBOSREntry *e)
                                               objstack) + (d - 3) * 8);
                 osr_e(&em,0x48); osr_e(&em,0x8B); osr_e(&em,0x8B);
                 osr_e32(&em,(uint32_t)NAT_STK(d - 2));
-                osr_emit_elem_int_stack_fast(&em, stub_label);
-                osr_e(&em,0x4C); osr_e(&em,0x8D); osr_e(&em,0x04);
-                osr_e(&em,0x0A); /* lea r8, [rdx+rcx] slot */
+                osr_emit_elem_dispatch(&em, stub_label, 1, 0);
+                /* r8 = slot, r10d = class (plain or Int32 inline) */
                 osr_ld_rax(&em, NAT_STK(d - 1));
+                osr_e(&em,0x41); osr_e(&em,0x81); osr_e(&em,0xFA);
+                osr_e32(&em,(uint32_t)MBJS_CLASS_ARRAY);
+                osr_e(&em,0x75); osr_e(&em,12);
+                /* jne store: Int32Array wraps, no range check */
                 osr_emit_int32_rax(&em, stub_label);
                 osr_emit_log_store_eax(&em, stub_label);
                 osr_jump(&em, -1, done_label);
             } else if (in->op == MB_OSR_OP_ELEM_ADD_IMM) {
-                osr_emit_array_elem_fast_tag(&em, in->a, in->b,
-                                             stub_label, 0);
-                osr_e(&em,0x4C); osr_e(&em,0x8D); osr_e(&em,0x04);
-                osr_e(&em,0x0A); /* lea r8, [rdx+rcx] slot */
+                osr_emit_elem_int_cell_fast(&em, in->a, in->b, in->imm2,
+                                            stub_label, 1);
+                /* rax = old element, r8 = slot, r10d = class */
                 if (in->imm >= INT32_MIN && in->imm <= INT32_MAX) {
                     osr_e(&em,0x48); osr_e(&em,0x81); osr_e(&em,0xC0);
                     osr_e32(&em,(uint32_t)(int32_t)in->imm);
@@ -2890,6 +3678,10 @@ static int mb_osr_native_compile(MBOSREntry *e)
                     osr_e(&em,0x48); osr_e(&em,0x01); osr_e(&em,0xC8);
                     /* add rax, rcx */
                 }
+                osr_e(&em,0x41); osr_e(&em,0x81); osr_e(&em,0xFA);
+                osr_e32(&em,(uint32_t)MBJS_CLASS_ARRAY);
+                osr_e(&em,0x75); osr_e(&em,12);
+                /* jne store: Int32Array wraps, no range check */
                 osr_emit_int32_rax(&em, stub_label);
                 osr_emit_log_store_eax(&em, stub_label);
                 osr_jump(&em, -1, done_label);
@@ -2898,7 +3690,8 @@ static int mb_osr_native_compile(MBOSREntry *e)
                     { 0x9D, 0x9F, 0x9E, 0x9C, 0x95, 0x94, 0x95, 0x94 };
                 static const uint8_t jcc_false[8] =
                     { CC_GE, CC_G, CC_LE, CC_L, CC_NE, CC_E, CC_NE, CC_E };
-                osr_emit_loc_field_fast(&em, in->b, i, stub_label);
+                osr_emit_loc_field_fast(&em, in->b, i, in->atom,
+                                        stub_label);
                 osr_e(&em,0x48); osr_e(&em,0x8B); osr_e(&em,0x8B);
                 osr_e32(&em,(uint32_t)NAT_VALS(in->a));
                 osr_e(&em,0x48); osr_e(&em,0x39); osr_e(&em,0xC1);
@@ -3216,6 +4009,7 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
     MBJSObject *objst[MB_OSR_MAX_STACK];
     MBJSValue *log_slot[MB_OSR_MAX_WRITE_LOG];
     int64_t log_old[MB_OSR_MAX_WRITE_LOG];
+    uint8_t log_size[MB_OSR_MAX_WRITE_LOG];
     int log_n = 0;
     uint8_t logged[MB_OSR_MAX_CELLS];
     uint8_t dirty_at_head[MB_OSR_MAX_CELLS];
@@ -3282,6 +4076,13 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
                 bad = cells[in->b].is_obj; break;
             case MB_OSR_OP_ADD_ELEM_CELL:
                 bad = cells[in->c].is_obj || cells[in->b].is_obj; break;
+            case MB_OSR_OP_ADD_ELEM2_CELL:
+                bad = cells[in->c].is_obj || cells[in->b].is_obj ||
+                      cells[in->b2].is_obj; break;
+            case MB_OSR_OP_SET_CELL_IMM:
+                bad = cells[in->a].is_obj; break;
+            case MB_OSR_OP_COPY_CELL:
+                bad = cells[in->a].is_obj || cells[in->b].is_obj; break;
             case MB_OSR_OP_ADD_FIELD2_CELL:
                 bad = cells[in->c].is_obj || cells[in->b].is_obj ||
                       cells[in->b2].is_obj; break;
@@ -3294,6 +4095,8 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
                 bad = cells[in->a].is_obj; break;
             default: break;
             }
+            if (in->t >= 0 && cells[in->t].is_obj)
+                bad = 1;
         }
         if (!bad) {
             MBOSRNativeState nst;
@@ -3339,7 +4142,7 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
                     }
                     /* expired with handler: rollback + poll + deopt */
                     mb_osr_log_restore(nst.log_slot, nst.log_old,
-                                       (int)nst.log_n);
+                                       nst.log_size, (int)nst.log_n);
                     for (i = 0; i < e->n_cells; i++) {
                         cells[i].v = nst.logged[i] ? nst.save[i]
                                                    : nst.vals[i];
@@ -3362,7 +4165,7 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
                 }
                 if (code == 2) {
                     mb_osr_log_restore(nst.log_slot, nst.log_old,
-                                       (int)nst.log_n);
+                                       nst.log_size, (int)nst.log_n);
                     goto deopt;
                 }
                 if (!mb_osr_commit(ctx, e, cells))
@@ -3550,7 +4353,7 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
             break;
         case MB_OSR_OP_ARRAY_FIELD: {
             MBJSObject *base = cells[in->a].obj;
-            int64_t idx = cells[in->b].v;
+            int64_t idx = cells[in->b].v + in->imm;
             MBJSValue elem;
             int64_t out;
             if (!cells[in->a].is_obj || cells[in->b].is_obj || !base ||
@@ -3562,7 +4365,8 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
                 goto deopt;
             {
                 MBJSObject *ep = MBJS_VALUE_GET_OBJ(elem);
-                if (likely(guard_shape[ip] == ep->shape)) {
+                if (likely(guard_shape[ip] == ep->shape &&
+                           guard_offset[ip] >= 0)) {
                     MBJSValue fv = ep->prop[guard_offset[ip]].u.value;
                     if (MBJS_VALUE_GET_TAG(fv) != MBJS_TAG_INT)
                         goto deopt;
@@ -3581,7 +4385,8 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
             int64_t out;
             if (!cells[in->a].is_obj || !cells[in->a].obj)
                 goto deopt;
-            if (likely(guard_shape[ip] == cells[in->a].obj->shape)) {
+            if (likely(guard_shape[ip] == cells[in->a].obj->shape &&
+                       guard_offset[ip] >= 0)) {
                 MBJSValue fv =
                     cells[in->a].obj->prop[guard_offset[ip]].u.value;
                 if (MBJS_VALUE_GET_TAG(fv) != MBJS_TAG_INT)
@@ -3607,7 +4412,7 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
             break;
         case MB_OSR_OP_ARRAY_ELEM: {
             MBJSObject *base = cells[in->a].obj;
-            int64_t idx = cells[in->b].v;
+            int64_t idx = cells[in->b].v + in->imm;
             MBJSValue elem;
             if (!cells[in->a].is_obj || cells[in->b].is_obj || !base ||
                 base->class_id != MBJS_CLASS_ARRAY || idx < 0 ||
@@ -3626,7 +4431,8 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
         case MB_OSR_OP_ARRAY_ELEM_INT: {
             int64_t out;
             if (!cells[in->a].is_obj || cells[in->b].is_obj ||
-                !mb_osr_elem_read(cells[in->a].obj, cells[in->b].v, &out))
+                !mb_osr_elem_read(cells[in->a].obj,
+                                  cells[in->b].v + in->imm, &out))
                 goto deopt;
             st[sp] = out;
             ref_cell[sp] = -1;
@@ -3634,15 +4440,36 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
             ip++;
             break;
         }
+        case MB_OSR_OP_ADD_ELEM2_CELL: {
+            int64_t x, y, r;
+            if (cells[in->c].is_obj || !cells[in->a].is_obj ||
+                !cells[in->a2].is_obj || cells[in->b].is_obj ||
+                cells[in->b2].is_obj ||
+                !mb_osr_elem_read(cells[in->a].obj,
+                                  cells[in->b].v + in->imm, &x) ||
+                !mb_osr_elem_read(cells[in->a2].obj,
+                                  cells[in->b2].v + in->imm2, &y) ||
+                __builtin_add_overflow(cells[in->c].v, x + y, &r) ||
+                r > MB_OSR_SAFE_MAX || r < -MB_OSR_SAFE_MAX)
+                goto deopt;
+            OSR_WRITE_CELL(in->c, r);
+            if (in->t >= 0)
+                OSR_WRITE_CELL(in->t, r);
+            ip++;
+            break;
+        }
         case MB_OSR_OP_ADD_ELEM_CELL: {
             int64_t out, r;
             if (cells[in->c].is_obj || !cells[in->a].is_obj ||
                 cells[in->b].is_obj ||
-                !mb_osr_elem_read(cells[in->a].obj, cells[in->b].v, &out) ||
+                !mb_osr_elem_read(cells[in->a].obj,
+                                  cells[in->b].v + in->imm, &out) ||
                 __builtin_add_overflow(cells[in->c].v, out, &r) ||
                 r > MB_OSR_SAFE_MAX || r < -MB_OSR_SAFE_MAX)
                 goto deopt;
             OSR_WRITE_CELL(in->c, r);
+            if (in->t >= 0)
+                OSR_WRITE_CELL(in->t, r);
             ip++;
             break;
         }
@@ -3654,7 +4481,7 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
             ref_cell[sp] = -3;
             st[sp] = 0;
             sp++;
-            st[sp] = cells[in->b].v;
+            st[sp] = cells[in->b].v + in->imm;
             ref_cell[sp] = -1;
             sp++;
             ip++;
@@ -3674,7 +4501,7 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
             if (ref_cell[sp - 3] != -3 || ref_cell[sp - 2] != -1 ||
                 ref_cell[sp - 1] != -1 ||
                 !mb_osr_elem_write(objst[sp - 3], st[sp - 2], st[sp - 1],
-                                   log_slot, log_old, &log_n))
+                                   log_slot, log_old, log_size, &log_n))
                 goto deopt;
             ref_cell[sp - 3] = -1;
             sp -= 3;
@@ -3683,12 +4510,13 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
         case MB_OSR_OP_ELEM_ADD_IMM: {
             int64_t out, r;
             if (!cells[in->a].is_obj || cells[in->b].is_obj ||
-                !mb_osr_elem_read(cells[in->a].obj, cells[in->b].v, &out))
+                !mb_osr_elem_read(cells[in->a].obj,
+                                  cells[in->b].v + in->imm2, &out))
                 goto deopt;
             r = out + in->imm;
-            if (r < INT32_MIN || r > INT32_MAX ||
-                !mb_osr_elem_write(cells[in->a].obj, cells[in->b].v, r,
-                                   log_slot, log_old, &log_n))
+            if (!mb_osr_elem_write(cells[in->a].obj,
+                                   cells[in->b].v + in->imm2, r,
+                                   log_slot, log_old, log_size, &log_n))
                 goto deopt;
             ip++;
             break;
@@ -3724,7 +4552,7 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
                 !mb_osr_field_write(ctx, objst[sp - 2], in->atom,
                                     &guard_shape[ip], &guard_offset[ip],
                                     st[sp - 1], log_slot, log_old,
-                                    &log_n))
+                                    log_size, &log_n))
                 goto deopt;
             ref_cell[sp - 2] = -1;
             ref_cell[sp - 1] = -1;
@@ -3893,6 +4721,18 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
             ip++;
             break;
         }
+        case MB_OSR_OP_SET_CELL_IMM:
+            if (cells[in->a].is_obj)
+                goto deopt;
+            OSR_WRITE_CELL(in->a, in->imm);
+            ip++;
+            break;
+        case MB_OSR_OP_COPY_CELL:
+            if (cells[in->a].is_obj || cells[in->b].is_obj)
+                goto deopt;
+            OSR_WRITE_CELL(in->a, cells[in->b].v);
+            ip++;
+            break;
         case MB_OSR_OP_SUB_CELL_CELL: {
             int64_t r;
             if (cells[in->a].is_obj || cells[in->b].is_obj ||
@@ -3918,29 +4758,36 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
         case MB_OSR_OP_ADD_FIELD2_CELL: {
             int64_t x, y, r;
             if (cells[in->c].is_obj ||
-                !mb_osr_array_field_read(ctx, cells, in->a, in->b, in->atom,
+                !mb_osr_array_field_read(ctx, cells, in->a,
+                                         cells[in->b].v + in->imm, in->atom,
                                          &guard_shape[ip],
                                          &guard_offset[ip], &x) ||
-                !mb_osr_array_field_read(ctx, cells, in->a2, in->b2,
+                !mb_osr_array_field_read(ctx, cells, in->a2,
+                                         cells[in->b2].v + in->imm2,
                                          in->atom2, &guard2_shape[ip],
                                          &guard2_offset[ip], &y) ||
                 __builtin_add_overflow(cells[in->c].v, x + y, &r) ||
                 r > MB_OSR_SAFE_MAX || r < -MB_OSR_SAFE_MAX)
                 goto deopt;
             OSR_WRITE_CELL(in->c, r);
+            if (in->t >= 0)
+                OSR_WRITE_CELL(in->t, r);
             ip++;
             break;
         }
         case MB_OSR_OP_ADD_FIELD_CELL: {
             int64_t x, r;
             if (cells[in->c].is_obj ||
-                !mb_osr_array_field_read(ctx, cells, in->a, in->b, in->atom,
+                !mb_osr_array_field_read(ctx, cells, in->a,
+                                         cells[in->b].v + in->imm, in->atom,
                                          &guard_shape[ip],
                                          &guard_offset[ip], &x) ||
                 __builtin_add_overflow(cells[in->c].v, x, &r) ||
                 r > MB_OSR_SAFE_MAX || r < -MB_OSR_SAFE_MAX)
                 goto deopt;
             OSR_WRITE_CELL(in->c, r);
+            if (in->t >= 0)
+                OSR_WRITE_CELL(in->t, r);
             ip++;
             break;
         }
@@ -3955,6 +4802,8 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
                 r > MB_OSR_SAFE_MAX || r < -MB_OSR_SAFE_MAX)
                 goto deopt;
             OSR_WRITE_CELL(in->c, r);
+            if (in->t >= 0)
+                OSR_WRITE_CELL(in->t, r);
             ip++;
             break;
         }
@@ -3973,6 +4822,8 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
                 r > MB_OSR_SAFE_MAX || r < -MB_OSR_SAFE_MAX)
                 goto deopt;
             OSR_WRITE_CELL(in->c, r);
+            if (in->t >= 0)
+                OSR_WRITE_CELL(in->t, r);
             ip++;
             break;
         }
@@ -3982,7 +4833,8 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
             if (cells[in->a].is_obj || !cells[in->b].is_obj ||
                 !cells[in->b].obj)
                 goto deopt;
-            if (likely(guard_shape[ip] == cells[in->b].obj->shape)) {
+            if (likely(guard_shape[ip] == cells[in->b].obj->shape &&
+                       guard_offset[ip] >= 0)) {
                 MBJSValue fv =
                     cells[in->b].obj->prop[guard_offset[ip]].u.value;
                 if (MBJS_VALUE_GET_TAG(fv) != MBJS_TAG_INT)
@@ -4085,7 +4937,7 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
                         if (ctx->interrupt_counter <= 0)
                             ctx->interrupt_counter = 10000;
                     } else if (ctx->interrupt_counter <= 0) {
-                    mb_osr_log_restore(log_slot, log_old, log_n);
+                    mb_osr_log_restore(log_slot, log_old, log_size, log_n);
                     log_n = 0;
                     for (i = 0; i < e->n_cells; i++) {
                         if (logged[i])
@@ -4126,7 +4978,7 @@ exit_fallthrough:
 deopt:
     /* Roll back this iteration's writes: state is exactly the loop-head
      * state, committed, and the interpreter resumes at the head. */
-    mb_osr_log_restore(log_slot, log_old, log_n);
+    mb_osr_log_restore(log_slot, log_old, log_size, log_n);
     log_n = 0;
     for (i = 0; i < e->n_cells; i++) {
         if (logged[i])

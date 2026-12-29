@@ -361,4 +361,265 @@ function elemObjFieldSet() {
 assertEq(elemObjFieldSet(), 100 * 4950 + 100 * 99 * 100 / 2,
          "elem object field set");
 
+
+/* ---- get_length bases: argument and global arrays tier up ---- */
+function argArrobj(a) {
+    var s = 0, r, i;
+    for (r = 0; r < 200; r++)
+        for (i = 0; i < a.length; i++) s += a[i].x + a[i].y;
+    return s;
+}
+assertEq(argArrobj((function () {
+    var a = [], i;
+    for (i = 0; i < 1000; i++) a.push({ x: i, y: i + 1 });
+    return a;
+})()), 200000000, "arg arrobj length");
+
+var gArr = [], gSum = 0, gR, gI;
+for (gI = 0; gI < 1000; gI++) gArr.push({ x: gI, y: gI + 1 });
+for (gR = 0; gR < 200; gR++)
+    for (gI = 0; gI < gArr.length; gI++) gSum += gArr[gI].x + gArr[gI].y;
+assertEq(gSum, 200000000, "global arrobj length");
+
+/* global accumulator through a reference, nested in a function */
+var gElem = [], gElemSum = 0, gER, gEI;
+for (gEI = 0; gEI < 1000; gEI++) gElem.push(gEI);
+function globalElemLoop() {
+    for (gER = 0; gER < 200; gER++)
+        for (gEI = 0; gEI < gElem.length; gEI++) gElemSum += gElem[gEI];
+    return gElemSum;
+}
+assertEq(globalElemLoop(), 200 * 499500, "global elem ref loop");
+
+/* own length shadow and getter length stay exact */
+function lengthShadow() {
+    var a = new Int32Array(100), s = 0, i;
+    for (i = 0; i < 100; i++) a[i] = i;
+    Object.defineProperty(a, "length", { value: 10 });
+    for (i = 0; i < a.length; i++) s += a[i];
+    return s * 1000 + a.length;
+}
+assertEq(lengthShadow(), 45000 + 10, "typed own length shadow");
+
+function lengthGetter() {
+    var o = { x: 3 }, s = 0, i, calls = 0;
+    Object.defineProperty(o, "length", {
+        get: function () { calls++; return 100; }
+    });
+    for (i = 0; i < o.length; i++) s += o.x;
+    return s * 1000 + (calls > 0 ? 1 : 0);
+}
+assertEq(lengthGetter(), 300000 + 1, "length getter deopt");
+
+/* ---- constant index offsets: a[i+1], a[i-1], a[1+i], stencils ---- */
+function elemOffset() {
+    var a = [], s = 0, r, i;
+    for (i = 0; i < 1001; i++) a.push(i);
+    for (r = 0; r < 200; r++)
+        for (i = 0; i < 1000; i++) s += a[i + 1];
+    return s;
+}
+assertEq(elemOffset(), 200 * 500500, "elem i+1");
+
+function elemOffsetRev() {
+    var a = [], s = 0, r, i;
+    for (i = 0; i < 1001; i++) a.push(i);
+    for (r = 0; r < 200; r++)
+        for (i = 0; i < 1000; i++) s += a[1 + i];
+    for (r = 0; r < 200; r++)
+        for (i = 1; i < 1001; i++) s += a[i - 1];
+    return s;
+}
+assertEq(elemOffsetRev(), 200 * 500500 + 200 * 499500, "elem 1+i and i-1");
+
+function elemStencil() {
+    var a = [], s = 0, r, i;
+    for (i = 0; i < 1001; i++) a.push(i);
+    for (r = 0; r < 200; r++)
+        for (i = 0; i + 1 < a.length; i++) s += a[i] + a[i + 1];
+    return s;
+}
+assertEq(elemStencil(), 200 * (499500 + 500500), "elem stencil");
+
+function fieldStencil() {
+    var a = [], s = 0, r, i;
+    for (i = 0; i < 1001; i++) a.push({ x: i });
+    for (r = 0; r < 200; r++)
+        for (i = 0; i + 1 < a.length; i++) s += a[i].x + a[i + 1].x;
+    return s;
+}
+assertEq(fieldStencil(), 200 * (499500 + 500500), "field stencil");
+
+function elemOffsetWrite() {
+    var a = new Array(1001), s = 0, r, i;
+    for (i = 0; i < 1001; i++) a[i] = i;
+    for (r = 0; r < 200; r++)
+        for (i = 0; i < 1000; i++) { a[i + 1] += 1; s += a[i + 1]; }
+    return s + a[0];
+}
+assertEq(elemOffsetWrite(),
+         200 * 500500 + 1000 * 200 * 201 / 2, "elem i+1 write");
+
+function elemOffsetSet() {
+    var a = new Array(1001), s = 0, r, i;
+    for (i = 0; i < 1001; i++) a[i] = 0;
+    for (r = 0; r < 200; r++)
+        for (i = 0; i < 1000; i++) { a[i + 1] = i + r; s += a[i + 1]; }
+    return s;
+}
+assertEq(elemOffsetSet(), 200 * 499500 + 1000 * 199 * 200 / 2,
+         "elem i+1 set");
+
+/* offset read past the end deopts: undefined stays undefined */
+function elemOffsetOob() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 100; i++) a.push(i);
+    for (i = 0; i < 100; i++) {
+        var v = a[i + 1];
+        if (v !== undefined) s += v;
+    }
+    return s;
+}
+assertEq(elemOffsetOob(), 4950, "elem i+1 oob deopt");
+
+/* ---- integer typed arrays ---- */
+function typedRead() {
+    var a = new Int32Array(1000), s = 0, r, i;
+    for (i = 0; i < 1000; i++) a[i] = i;
+    for (r = 0; r < 200; r++)
+        for (i = 0; i < a.length; i++) s += a[i];
+    return s;
+}
+assertEq(typedRead(), 200 * 499500, "typed i32 read");
+
+function typedStencil() {
+    var a = new Int32Array(1001), s = 0, r, i;
+    for (i = 0; i < 1001; i++) a[i] = i;
+    for (r = 0; r < 200; r++)
+        for (i = 0; i + 1 < a.length; i++) s += a[i] + a[i + 1];
+    return s;
+}
+assertEq(typedStencil(), 200 * (499500 + 500500), "typed stencil");
+
+function typedWrite() {
+    var a = new Int32Array(1000), s = 0, r, i;
+    for (i = 0; i < 1000; i++) a[i] = i;
+    for (r = 0; r < 200; r++)
+        for (i = 0; i < a.length; i++) { a[i] += 1; s += a[i]; }
+    return s + a[999];
+}
+assertEq(typedWrite(), 200 * 499500 + 1000 * 200 * 201 / 2 + 1199,
+         "typed i32 write");
+
+/* Int32 wrap is exact conversion, not a deopt-and-double */
+function typedWrap() {
+    var a = new Int32Array(100), s = 0, i;
+    for (i = 0; i < 100; i++) a[i] = i;
+    a[50] = 2147483647;
+    for (i = 0; i < a.length; i++) { a[i] += 1; s += a[i] > 0 ? 1 : 0; }
+    return a[50] + s;
+}
+assertEq(typedWrap(), -2147483648 + 99, "typed i32 wrap");
+
+function typedNarrow() {
+    var u8 = new Uint8Array(100), i8 = new Int8Array(100);
+    var u8c = new Uint8ClampedArray(100);
+    var u16 = new Uint16Array(100), i16 = new Int16Array(100);
+    var u32 = new Uint32Array(100);
+    var s = 0, r, i;
+    for (i = 0; i < 100; i++) {
+        u8[i] = 250; i8[i] = 120; u8c[i] = 250;
+        u16[i] = 65530; i16[i] = 32760; u32[i] = 4294967290;
+    }
+    for (r = 0; r < 20; r++)
+        for (i = 0; i < 100; i++) {
+            u8[i] += 1; i8[i] += 1; u8c[i] += 1;
+            u16[i] += 1; i16[i] += 1; u32[i] += 1;
+            s += u8[i] + i8[i] + u8c[i];
+        }
+    return s * 1000000 + u16[0] * 10000 + (i16[0] + 32768) +
+           (u32[0] > 4000000000 ? 1 : 0);
+}
+assertEq(typedNarrow(), (function () {
+    /* independent oracle in plain JS numbers */
+    var s = 0, r, u = 250, v = 120, c = 250;
+    for (r = 0; r < 20; r++) {
+        u = (u + 1) & 255;
+        v = ((v + 1 + 128) & 255) - 128;
+        c = c + 1 > 255 ? 255 : c + 1;
+        s += 100 * (u + v + c); /* 100 identical elements */
+    }
+    return s * 1000000 + ((65530 + 20) & 65535) * 10000 +
+           ((((32760 + 20 + 32768) & 65535) - 32768) + 32768);
+    /* u32[0] wraps 4294967290 + 20 -> 14, so its term is 0 */
+})(), "typed narrow wrap/clamp");
+
+/* typed write from a plain expression converts exactly */
+function typedSetConvert() {
+    var a = new Uint8Array(100), s = 0, i;
+    for (i = 0; i < 100; i++) { a[i] = i * 3 - 50; s += a[i]; }
+    return s;
+}
+assertEq(typedSetConvert(), (function () {
+    var s = 0, i;
+    for (i = 0; i < 100; i++) s += (i * 3 - 50) & 255;
+    return s;
+})(), "typed set convert");
+
+/* detached typed array: length 0, element undefined, exact */
+function typedDetached() {
+    var a = new Int32Array(100), s = 0, i;
+    for (i = 0; i < 100; i++) a[i] = i;
+    a.buffer.transfer();
+    for (i = 0; i < a.length; i++) s += a[i];
+    for (i = 0; i < 100; i++) {
+        var v = a[i];
+        if (v !== undefined) s += v;
+    }
+    return s * 10 + a.length;
+}
+assertEq(typedDetached(), 0, "typed detached deopt");
+
+/* immutable buffer write deopts: sloppy no-op, value unchanged */
+function typedImmutable() {
+    var buf = new ArrayBuffer(400).transferToImmutable();
+    var a = new Int32Array(buf), s = 0, i;
+    for (i = 0; i < a.length; i++) { a[i] += 1; s += a[i]; }
+    return s + a[0];
+}
+assertEq(typedImmutable(), 0, "typed immutable write deopt");
+
+/* resizable buffer: length follows the buffer between loops */
+function typedResizable() {
+    var buf = new ArrayBuffer(400, { maxByteLength: 800 });
+    var a = new Int32Array(buf), s = 0, i;
+    for (i = 0; i < a.length; i++) a[i] = i;
+    for (i = 0; i < a.length; i++) s += a[i];
+    buf.resize(800);
+    for (i = 0; i < a.length; i++) s += a[i];
+    buf.resize(40);
+    for (i = 0; i < a.length; i++) s += a[i];
+    return s;
+}
+assertEq(typedResizable(), 4950 + 4950 + 45, "typed resizable length");
+
+/* typed writes then deopt in the same iteration roll back once */
+function typedRollback() {
+    var a = new Uint8Array(1000), b = [], s = 0, i;
+    for (i = 0; i < 1000; i++) { a[i] = 1; b.push(i === 900 ? 0.5 : 2); }
+    for (i = 0; i < a.length; i++) { a[i] += 1; s += a[i] + b[i]; }
+    return s * 10 + a[0] * 100 + a[899] + a[901];
+}
+assertEq(typedRollback(), (999 * 4 + 2.5) * 10 + 200 + 2 + 2,
+         "typed checkpoint rollback");
+
+/* float typed array stays exact through the interpreter */
+function typedFloat() {
+    var a = new Float64Array(100), s = 0, i;
+    for (i = 0; i < 100; i++) a[i] = i + 0.5;
+    for (i = 0; i < a.length; i++) s += a[i];
+    return s;
+}
+assertEq(typedFloat(), 5000, "typed f64 exact");
+
 print("test_osr_loop OK");
