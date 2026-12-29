@@ -440,6 +440,8 @@ struct MBJSRuntime {
         uint32_t atom;
         int offset;
     } field_ic[64];
+    /* OSR loop tier-up cache (mb-osr.h); must match mbjs.c tail. */
+    void *osr_cache;
 };
 
 typedef struct MBJSStackFrame {

@@ -2024,6 +2024,10 @@ void MBJS_FreeRuntime(MBJSRuntime *rt)
         }
     }
     mbjs_free_rt(rt, rt->class_array);
+    if (rt->osr_cache) {
+        mbjs_free_rt(rt, rt->osr_cache);
+        rt->osr_cache = NULL;
+    }
 
 #ifdef ENABLE_DUMPS // MBJS_DUMP_ATOM_LEAKS
     /* only the atoms defined in MBJS_InitAtoms() should be left */

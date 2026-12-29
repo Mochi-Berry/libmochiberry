@@ -3915,6 +3915,31 @@ bool needs_backtrace(MBJSValue exc)
     return can_store_error_stack(exc) || can_add_backtrace(exc);
 }
 
+#include "mb-osr.h"
+
+/* OSR loop tier-up hook (mb-osr.h): on a taken backward branch with an
+ * empty operand stack, count the backedge and, once hot, run the loop
+ * slice in the OSR executor. It either resumes at the loop exit, deopts
+ * to the loop head with identical state, or reports an interrupt
+ * exception. MBJS_OSR=0 / --mochilli=off keep the pure interpreter. */
+#define MBJS_OSR_HOOK(head_ptr, end_ptr)                                \
+    do {                                                                \
+        if (unlikely((head_ptr) < (end_ptr) && sp == stack_buf)) {             \
+            int osr_resume = 0;                                         \
+            int osr_r = mbjs_osr_backedge(ctx, b, arg_buf, var_buf,     \
+                                          var_refs,                     \
+                                          (int)((head_ptr) -            \
+                                                b->byte_code_buf),      \
+                                          (int)((end_ptr) -             \
+                                                b->byte_code_buf),      \
+                                          &osr_resume);                 \
+            if (osr_r == 2)                                             \
+                goto exception;                                         \
+            if (osr_r == 1)                                             \
+                pc = b->byte_code_buf + osr_resume;                     \
+        }                                                               \
+    } while (0)
+
 /* argv[] is modified if (flags & MBJS_CALL_FLAG_COPY_ARGV) = 0. */
 MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                                MBJSValueConst this_obj, MBJSValueConst new_target,
@@ -5226,17 +5251,29 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
             BREAK;
 
         CASE(OP_goto):
-            pc += (int32_t)get_u32(pc);
+            {
+                uint8_t *osr_end = pc + 4;
+                pc += (int32_t)get_u32(pc);
+                MBJS_OSR_HOOK(pc, osr_end);
+            }
             if (unlikely(mbjs_poll_interrupts(ctx)))
                 goto exception;
             BREAK;
         CASE(OP_goto16):
-            pc += (int16_t)get_u16(pc);
+            {
+                uint8_t *osr_end = pc + 2;
+                pc += (int16_t)get_u16(pc);
+                MBJS_OSR_HOOK(pc, osr_end);
+            }
             if (unlikely(mbjs_poll_interrupts(ctx)))
                 goto exception;
             BREAK;
         CASE(OP_goto8):
-            pc += (int8_t)pc[0];
+            {
+                uint8_t *osr_end = pc + 1;
+                pc += (int8_t)pc[0];
+                MBJS_OSR_HOOK(pc, osr_end);
+            }
             if (unlikely(mbjs_poll_interrupts(ctx)))
                 goto exception;
             BREAK;
@@ -5254,7 +5291,9 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                 }
                 sp--;
                 if (res) {
+                    uint8_t *osr_end = pc;
                     pc += (int32_t)get_u32(pc - 4) - 4;
+                    MBJS_OSR_HOOK(pc, osr_end);
                 }
                 if (unlikely(mbjs_poll_interrupts(ctx)))
                     goto exception;
@@ -5274,7 +5313,9 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                 }
                 sp--;
                 if (!res) {
+                    uint8_t *osr_end = pc;
                     pc += (int32_t)get_u32(pc - 4) - 4;
+                    MBJS_OSR_HOOK(pc, osr_end);
                 }
                 if (unlikely(mbjs_poll_interrupts(ctx)))
                     goto exception;
@@ -5294,7 +5335,9 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                 }
                 sp--;
                 if (res) {
+                    uint8_t *osr_end = pc;
                     pc += (int8_t)pc[-1] - 1;
+                    MBJS_OSR_HOOK(pc, osr_end);
                 }
                 if (unlikely(mbjs_poll_interrupts(ctx)))
                     goto exception;
@@ -5314,7 +5357,9 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                 }
                 sp--;
                 if (!res) {
+                    uint8_t *osr_end = pc;
                     pc += (int8_t)pc[-1] - 1;
+                    MBJS_OSR_HOOK(pc, osr_end);
                 }
                 if (unlikely(mbjs_poll_interrupts(ctx)))
                     goto exception;
@@ -6916,9 +6961,11 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                     res = MBJS_VALUE_GET_INT(sp[-2]);
                     sp -= 2;
                 }
-                if (!res)
+                if (!res) {
+                    uint8_t *osr_end = pc + 6;
                     pc += rel;
-                else
+                    MBJS_OSR_HOOK(pc, osr_end);
+                } else
                     pc += 6;
                 if (unlikely(mbjs_poll_interrupts(ctx)))
                     goto exception;
