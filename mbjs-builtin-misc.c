@@ -476,6 +476,10 @@ void mbjs_new_callsite_data(MBJSContext *ctx, MBJSCallSiteData *csd, MBJSStackFr
     MBJSObject *p;
 
     csd->constructor = sf->is_constructor;
+    csd->tail_call_count = sf->tail_call_count > INT_MAX
+        ? INT_MAX : (int)sf->tail_call_count;
+    csd->tail_repeat_count = sf->tail_repeat_count > INT_MAX
+        ? INT_MAX : (int)sf->tail_repeat_count;
     csd->func = mbjs_dup(sf->cur_func);
     /* func_name_str is UTF-8 encoded if needed */
     func_name_str = get_func_name(ctx, sf->cur_func);
@@ -516,6 +520,8 @@ void mbjs_new_callsite_data2(MBJSContext *ctx, MBJSCallSiteData *csd, const char
     csd->func_name = MBJS_NULL;
     csd->native = false;
     csd->constructor = false;
+    csd->tail_call_count = 0;
+    csd->tail_repeat_count = 0;
     csd->line_num = line_num;
     csd->col_num = col_num;
     /* filename is UTF-8 encoded if needed (original argument to __JS_EvalInternal()) */
@@ -571,6 +577,9 @@ const MBJSCFunctionListEntry mbjs_callsite_proto_funcs[] = {
     MBJS_CFUNC_MAGIC_DEF("getFunctionName", 0, mbjs_callsite_getfield, offsetof(MBJSCallSiteData, func_name)),
     MBJS_CFUNC_MAGIC_DEF("getColumnNumber", 0, mbjs_callsite_getnumber, offsetof(MBJSCallSiteData, col_num)),
     MBJS_CFUNC_MAGIC_DEF("getLineNumber", 0, mbjs_callsite_getnumber, offsetof(MBJSCallSiteData, line_num)),
+    /* MochiBerry extension: proper-tail-call summary of a reused frame */
+    MBJS_CFUNC_MAGIC_DEF("getTailCallCount", 0, mbjs_callsite_getnumber, offsetof(MBJSCallSiteData, tail_call_count)),
+    MBJS_CFUNC_MAGIC_DEF("getTailRepeatCount", 0, mbjs_callsite_getnumber, offsetof(MBJSCallSiteData, tail_repeat_count)),
     MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "CallSite", MBJS_PROP_CONFIGURABLE ),
 };
 

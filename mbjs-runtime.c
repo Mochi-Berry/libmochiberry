@@ -3760,6 +3760,8 @@ MBJSValue mbjs_call_c_function(MBJSContext *ctx, MBJSValueConst func_obj,
 
     sf->is_strict_mode = false;
     sf->is_constructor = (flags & MBJS_CALL_FLAG_CONSTRUCTOR) != 0;
+    sf->tail_call_count = 0;
+    sf->tail_repeat_count = 0;
     sf->cur_func = unsafe_unconst(func_obj);
     sf->arg_count = argc;
     arg_buf = argv;
@@ -4019,6 +4021,8 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
 
     sf->is_strict_mode = b->is_strict_mode;
     sf->is_constructor = (flags & MBJS_CALL_FLAG_CONSTRUCTOR) != 0;
+    sf->tail_call_count = 0;
+    sf->tail_repeat_count = 0;
     arg_buf = (MBJSValue *)argv;
     sf->arg_count = argc;
     sf->cur_func = unsafe_unconst(func_obj);
@@ -4534,6 +4538,11 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                 if (mbjs_poll_interrupts(ctx))
                     goto exception;
                 {
+                    /* outgoing identity for the tail summary; compared
+                       by object identity, never dereferenced later */
+                    bool tc_same_func =
+                        MBJS_VALUE_GET_TAG(sf->cur_func) == MBJS_TAG_OBJECT &&
+                        MBJS_VALUE_GET_OBJ(sf->cur_func) == tc_p;
                     MBJSValue *owned;
                     MBJSValue *new_buf = NULL;
                     size_t need;
@@ -4609,6 +4618,17 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                     sf->arg_buf = arg_buf;
                     sf->var_buf = var_buf;
                     sf->cur_func = tco_owned[0];
+                    /* summarise the elided frame instead of retaining
+                       it: total reuses of this C frame plus the current
+                       consecutive same-function run (saturating) */
+                    if (sf->tail_call_count < UINT32_MAX)
+                        sf->tail_call_count++;
+                    if (tc_same_func) {
+                        if (sf->tail_repeat_count < UINT32_MAX)
+                            sf->tail_repeat_count++;
+                    } else {
+                        sf->tail_repeat_count = 0;
+                    }
                     sf->cur_pc = NULL;
                     sf->cur_sp = NULL;
                     this_obj = tco_owned[1];
@@ -7488,6 +7508,8 @@ __exception int async_func_init(MBJSContext *ctx, MBJSAsyncFunctionState *s,
     sf->cur_sp = sf->var_buf + b->var_count;
     /* set by the caller once the owning coroutine GC object exists */
     sf->cur_gc_obj = NULL;
+    sf->tail_call_count = 0;
+    sf->tail_repeat_count = 0;
     sf->var_refs = (MBJSVarRef **)(sf->cur_sp + b->stack_size);
     sf->var_ref_count = b->var_ref_count;
     for(i = 0; i < b->var_ref_count; i++)

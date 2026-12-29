@@ -6025,6 +6025,8 @@ MBJSValue mbjs_call_c_function_data(MBJSContext *ctx, MBJSValueConst func_obj,
     // TODO(bnoordhuis) switch realms like mbjs_call_c_function does
     sf->is_strict_mode = false;
     sf->is_constructor = (flags & MBJS_CALL_FLAG_CONSTRUCTOR) != 0;
+    sf->tail_call_count = 0;
+    sf->tail_repeat_count = 0;
     sf->cur_func = unsafe_unconst(func_obj);
     sf->arg_count = argc;
     ret = s->func(ctx, this_val, argc, arg_buf, s->magic, vc(s->data));
@@ -6144,6 +6146,8 @@ MBJSValue mbjs_call_c_closure(MBJSContext *ctx, MBJSValueConst func_obj,
     // TODO(bnoordhuis) switch realms like mbjs_call_c_function does
     sf->is_strict_mode = false;
     sf->is_constructor = (flags & MBJS_CALL_FLAG_CONSTRUCTOR) != 0;
+    sf->tail_call_count = 0;
+    sf->tail_repeat_count = 0;
     sf->cur_func = unsafe_unconst(func_obj);
     sf->arg_count = argc;
     ret = s->func(ctx, this_val, argc, arg_buf, s->magic, s->opaque);
@@ -7585,7 +7589,7 @@ void build_backtrace(MBJSContext *ctx, MBJSValueConst error_val,
     const char *str1;
     MBJSObject *p;
     MBJSFunctionBytecode *b;
-    bool backtrace_barrier, has_prepare, has_filter_func;
+    bool backtrace_barrier, has_prepare, has_filter_func, tail_debug;
     MBJSRuntime *rt;
     MBJSCallSiteData csd[64];
     uint32_t i;
@@ -7620,6 +7624,14 @@ void build_backtrace(MBJSContext *ctx, MBJSValueConst error_val,
     stack_trace_limit = max_int(stack_trace_limit, 0);
     has_prepare = false;
     has_filter_func = backtrace_flags & MBJS_BACKTRACE_FLAG_FILTER_FUNC;
+    /* MBJS_TAIL_DEBUG=1 expands the proper-tail-call summary in the
+       default stack string; the compact summary is always shown. The
+       env is read once per backtrace, never on the tail-call hot path. */
+    {
+        const char *tail_debug_env = getenv("MBJS_TAIL_DEBUG");
+        tail_debug = tail_debug_env && tail_debug_env[0] &&
+                     strcmp(tail_debug_env, "0") != 0;
+    }
     i = 0;
 
     if (!MBJS_IsNull(ctx->error_ctor)) {
@@ -7709,6 +7721,23 @@ void build_backtrace(MBJSContext *ctx, MBJSValueConst error_val,
                 dbuf_printf(&dbuf, " (missing)");
             } else {
                 dbuf_printf(&dbuf, " (native)");
+            }
+            if (sf->tail_call_count != 0) {
+                if (tail_debug) {
+                    dbuf_printf(&dbuf,
+                                " [tail-debug: %u tail call%s in reused frame, "
+                                "%u consecutive same-function]",
+                                sf->tail_call_count,
+                                sf->tail_call_count == 1 ? "" : "s",
+                                sf->tail_repeat_count);
+                } else if (sf->tail_repeat_count != 0) {
+                    dbuf_printf(&dbuf, " [tail x%u]",
+                                sf->tail_repeat_count);
+                } else {
+                    dbuf_printf(&dbuf, " [after %u tail call%s]",
+                                sf->tail_call_count,
+                                sf->tail_call_count == 1 ? "" : "s");
+                }
             }
             dbuf_putc(&dbuf, '\n');
         }

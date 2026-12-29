@@ -594,6 +594,13 @@ typedef struct MBJSStackFrame {
        the coroutine's locals keep the (suspended) coroutine reachable by
        the cycle collector. */
     struct MBJSGCObjectHeader *cur_gc_obj;
+    /* Proper-tail-call debug summary for this (possibly reused) frame:
+       tail_call_count counts trampoline reuses of this C frame, and
+       tail_repeat_count counts the current run of consecutive reuses
+       landing in the same function object. Counters saturate instead of
+       wrapping; no frame is retained per tail call. */
+    uint32_t tail_call_count;
+    uint32_t tail_repeat_count;
 } MBJSStackFrame;
 
 typedef enum {
@@ -1415,6 +1422,10 @@ typedef struct MBJSCallSiteData {
     bool constructor;
     int line_num;
     int col_num;
+    /* Proper-tail-call summary of the reused frame (see MBJSStackFrame);
+       capped at INT_MAX for the CallSite number getters. */
+    int tail_call_count;
+    int tail_repeat_count;
 } MBJSCallSiteData;
 
 enum {
@@ -7974,6 +7985,8 @@ static MBJSValue mbjs_call_c_function_data(MBJSContext *ctx, MBJSValueConst func
         ctx = s->realm;
     sf->is_strict_mode = false;
     sf->is_constructor = (flags & MBJS_CALL_FLAG_CONSTRUCTOR) != 0;
+    sf->tail_call_count = 0;
+    sf->tail_repeat_count = 0;
     sf->cur_func = unsafe_unconst(func_obj);
     sf->arg_count = argc;
     ret = s->func(ctx, this_val, argc, arg_buf, s->magic, vc(s->data));
@@ -8113,6 +8126,8 @@ static MBJSValue mbjs_call_c_closure(MBJSContext *ctx, MBJSValueConst func_obj,
         ctx = s->realm; /* creation realm, like mbjs_call_c_function */
     sf->is_strict_mode = false;
     sf->is_constructor = (flags & MBJS_CALL_FLAG_CONSTRUCTOR) != 0;
+    sf->tail_call_count = 0;
+    sf->tail_repeat_count = 0;
     sf->cur_func = unsafe_unconst(func_obj);
     sf->arg_count = argc;
     ret = s->func(ctx, this_val, argc, arg_buf, s->magic, s->opaque);
@@ -9649,7 +9664,7 @@ static void build_backtrace(MBJSContext *ctx, MBJSValueConst error_val,
     const char *str1;
     MBJSObject *p;
     MBJSFunctionBytecode *b;
-    bool backtrace_barrier, has_prepare, has_filter_func;
+    bool backtrace_barrier, has_prepare, has_filter_func, tail_debug;
     MBJSRuntime *rt;
     MBJSCallSiteData csd[64];
     uint32_t i;
@@ -9684,6 +9699,14 @@ static void build_backtrace(MBJSContext *ctx, MBJSValueConst error_val,
     stack_trace_limit = max_int(stack_trace_limit, 0);
     has_prepare = false;
     has_filter_func = backtrace_flags & MBJS_BACKTRACE_FLAG_FILTER_FUNC;
+    /* MBJS_TAIL_DEBUG=1 expands the proper-tail-call summary in the
+       default stack string; the compact summary is always shown. The
+       env is read once per backtrace, never on the tail-call hot path. */
+    {
+        const char *tail_debug_env = getenv("MBJS_TAIL_DEBUG");
+        tail_debug = tail_debug_env && tail_debug_env[0] &&
+                     strcmp(tail_debug_env, "0") != 0;
+    }
     i = 0;
 
     if (!MBJS_IsNull(ctx->error_ctor)) {
@@ -9773,6 +9796,23 @@ static void build_backtrace(MBJSContext *ctx, MBJSValueConst error_val,
                 dbuf_printf(&dbuf, " (missing)");
             } else {
                 dbuf_printf(&dbuf, " (native)");
+            }
+            if (sf->tail_call_count != 0) {
+                if (tail_debug) {
+                    dbuf_printf(&dbuf,
+                                " [tail-debug: %u tail call%s in reused frame, "
+                                "%u consecutive same-function]",
+                                sf->tail_call_count,
+                                sf->tail_call_count == 1 ? "" : "s",
+                                sf->tail_repeat_count);
+                } else if (sf->tail_repeat_count != 0) {
+                    dbuf_printf(&dbuf, " [tail x%u]",
+                                sf->tail_repeat_count);
+                } else {
+                    dbuf_printf(&dbuf, " [after %u tail call%s]",
+                                sf->tail_call_count,
+                                sf->tail_call_count == 1 ? "" : "s");
+                }
             }
             dbuf_putc(&dbuf, '\n');
         }
@@ -19602,6 +19642,8 @@ static MBJSValue mbjs_call_c_function(MBJSContext *ctx, MBJSValueConst func_obj,
 
     sf->is_strict_mode = false;
     sf->is_constructor = (flags & MBJS_CALL_FLAG_CONSTRUCTOR) != 0;
+    sf->tail_call_count = 0;
+    sf->tail_repeat_count = 0;
     sf->cur_func = unsafe_unconst(func_obj);
     sf->arg_count = argc;
     arg_buf = argv;
@@ -20046,6 +20088,8 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
 
     sf->is_strict_mode = b->is_strict_mode;
     sf->is_constructor = (flags & MBJS_CALL_FLAG_CONSTRUCTOR) != 0;
+    sf->tail_call_count = 0;
+    sf->tail_repeat_count = 0;
     arg_buf = (MBJSValue *)argv;
     sf->arg_count = argc;
     sf->cur_func = unsafe_unconst(func_obj);
@@ -20637,6 +20681,11 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                 if (mbjs_poll_interrupts(ctx))
                     goto exception;
                 {
+                    /* outgoing identity for the tail summary; compared
+                       by object identity, never dereferenced later */
+                    bool tc_same_func =
+                        MBJS_VALUE_GET_TAG(sf->cur_func) == MBJS_TAG_OBJECT &&
+                        MBJS_VALUE_GET_OBJ(sf->cur_func) == tc_p;
                     MBJSValue *owned;
                     MBJSValue *new_buf = NULL;
                     size_t need;
@@ -20712,6 +20761,17 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
                     sf->arg_buf = arg_buf;
                     sf->var_buf = var_buf;
                     sf->cur_func = tco_owned[0];
+                    /* summarise the elided frame instead of retaining
+                       it: total reuses of this C frame plus the current
+                       consecutive same-function run (saturating) */
+                    if (sf->tail_call_count < UINT32_MAX)
+                        sf->tail_call_count++;
+                    if (tc_same_func) {
+                        if (sf->tail_repeat_count < UINT32_MAX)
+                            sf->tail_repeat_count++;
+                    } else {
+                        sf->tail_repeat_count = 0;
+                    }
                     sf->cur_pc = NULL;
                     sf->cur_sp = NULL;
                     this_obj = tco_owned[1];
@@ -23776,6 +23836,8 @@ static __exception int async_func_init(MBJSContext *ctx, MBJSAsyncFunctionState 
     sf->cur_sp = sf->var_buf + b->var_count;
     /* set by the caller once the owning coroutine GC object exists */
     sf->cur_gc_obj = NULL;
+    sf->tail_call_count = 0;
+    sf->tail_repeat_count = 0;
     sf->var_refs = (MBJSVarRef **)(sf->cur_sp + b->stack_size);
     sf->var_ref_count = b->var_ref_count;
     for(i = 0; i < b->var_ref_count; i++)
@@ -105546,6 +105608,10 @@ static void mbjs_new_callsite_data(MBJSContext *ctx, MBJSCallSiteData *csd, MBJS
     MBJSObject *p;
 
     csd->constructor = sf->is_constructor;
+    csd->tail_call_count = sf->tail_call_count > INT_MAX
+        ? INT_MAX : (int)sf->tail_call_count;
+    csd->tail_repeat_count = sf->tail_repeat_count > INT_MAX
+        ? INT_MAX : (int)sf->tail_repeat_count;
     csd->func = mbjs_dup(sf->cur_func);
     /* func_name_str is UTF-8 encoded if needed */
     func_name_str = get_func_name(ctx, sf->cur_func);
@@ -105586,6 +105652,8 @@ static void mbjs_new_callsite_data2(MBJSContext *ctx, MBJSCallSiteData *csd, con
     csd->func_name = MBJS_NULL;
     csd->native = false;
     csd->constructor = false;
+    csd->tail_call_count = 0;
+    csd->tail_repeat_count = 0;
     csd->line_num = line_num;
     csd->col_num = col_num;
     /* filename is UTF-8 encoded if needed (original argument to __JS_EvalInternal()) */
@@ -105641,6 +105709,9 @@ static const MBJSCFunctionListEntry mbjs_callsite_proto_funcs[] = {
     MBJS_CFUNC_MAGIC_DEF("getFunctionName", 0, mbjs_callsite_getfield, offsetof(MBJSCallSiteData, func_name)),
     MBJS_CFUNC_MAGIC_DEF("getColumnNumber", 0, mbjs_callsite_getnumber, offsetof(MBJSCallSiteData, col_num)),
     MBJS_CFUNC_MAGIC_DEF("getLineNumber", 0, mbjs_callsite_getnumber, offsetof(MBJSCallSiteData, line_num)),
+    /* MochiBerry extension: proper-tail-call summary of a reused frame */
+    MBJS_CFUNC_MAGIC_DEF("getTailCallCount", 0, mbjs_callsite_getnumber, offsetof(MBJSCallSiteData, tail_call_count)),
+    MBJS_CFUNC_MAGIC_DEF("getTailRepeatCount", 0, mbjs_callsite_getnumber, offsetof(MBJSCallSiteData, tail_repeat_count)),
     MBJS_PROP_STRING_DEF("[Symbol.toStringTag]", "CallSite", MBJS_PROP_CONFIGURABLE ),
 };
 

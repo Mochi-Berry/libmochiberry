@@ -463,6 +463,13 @@ typedef struct MBJSStackFrame {
        the coroutine's locals keep the (suspended) coroutine reachable by
        the cycle collector. */
     struct MBJSGCObjectHeader *cur_gc_obj;
+    /* Proper-tail-call debug summary for this (possibly reused) frame:
+       tail_call_count counts trampoline reuses of this C frame, and
+       tail_repeat_count counts the current run of consecutive reuses
+       landing in the same function object. Counters saturate instead of
+       wrapping; no frame is retained per tail call. */
+    uint32_t tail_call_count;
+    uint32_t tail_repeat_count;
 } MBJSStackFrame;
 
 typedef enum {
@@ -1159,6 +1166,10 @@ typedef struct MBJSCallSiteData {
     bool constructor;
     int line_num;
     int col_num;
+    /* Proper-tail-call summary of the reused frame (see MBJSStackFrame);
+       capped at INT_MAX for the CallSite number getters. */
+    int tail_call_count;
+    int tail_repeat_count;
 } MBJSCallSiteData;
 
 enum {
