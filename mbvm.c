@@ -51,6 +51,7 @@
 #include "mbjs-libc.h"
 #include "mbjs-mem.h"
 #include "mbcc.h"
+#include "mbc-container.h"
 
 #define PROG_NAME "mbvm"
 #ifdef _WIN32
@@ -359,7 +360,25 @@ static int info_mbc(VmEnv *env, const char *path)
 {
     uint8_t *buf = NULL;
     MBJSValue val;
+    size_t raw_len = 0;
+    uint8_t *raw = read_program_image(path, &raw_len);
 
+    if (raw) {
+        const uint8_t *payload = NULL;
+        size_t payload_len = 0;
+        const char *reason = NULL;
+        if (mbc1_is_container(raw, raw_len)) {
+            if (mbc1_unwrap(raw, raw_len, &payload, &payload_len, &reason) == 0)
+                printf("container: MBC1 sectioned, %zu bytes, CODE payload %zu bytes, bc_version %u, crc32 ok\n",
+                       raw_len, payload_len, (unsigned)payload[0]);
+            else
+                printf("container: MBC1 damaged: %s\n", reason ? reason : "?");
+        } else {
+            printf("container: legacy raw payload, %zu bytes (pre-MBC1, still runnable)\n",
+                   raw_len);
+        }
+        free(raw);
+    }
     if (load_mbc(env, path, &buf, &val) != 0)
         return 1;
     mbcc_info_function(stdout, env->ctx, val, path);
@@ -2022,6 +2041,15 @@ int main(int argc, char **argv)
             uint8_t *img = read_program_image(argv[optind], &ilen);
             if (!img)
                 return 1;
+            if (!mbc1_is_container(img, ilen)) {
+                /* upgrade legacy raw / extracted images to MBC1 on emit */
+                size_t wrapped_len = 0;
+                uint8_t *wrapped = mbc1_wrap(img, ilen, &wrapped_len);
+                if (!wrapped) { free(img); return 1; }
+                free(img);
+                img = wrapped;
+                ilen = wrapped_len;
+            }
             if (!strcmp(emit_mbc_path, "-")) {
                 if (fwrite(img, 1, ilen, stdout) != ilen) {
                     free(img);

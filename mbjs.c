@@ -52,6 +52,7 @@
 #include "mbts.h"
 #include "mbjs-profile.h"
 #include "mb-lli.h"
+#include "mbc-container.h"
 
 /* Optional whole-program TurboJet hook (mbjs-turboj.c). Declared weak so
  * engines built without the direct-code tier still link; it stays NULL there
@@ -46855,6 +46856,19 @@ MBJSValue MBJS_ReadObject2(MBJSContext *ctx, const uint8_t *buf, size_t buf_len,
 
     ctx->binary_object_count += 1;
     ctx->binary_object_size += buf_len;
+
+    /* MBC1 container (.mbc): validate magic/sections/length/CRC before
+       deserializing anything. Legacy raw payloads pass through. */
+    if ((flags & MBJS_READ_OBJ_BYTECODE) && mbc1_is_container(buf, buf_len)) {
+        const uint8_t *payload = NULL;
+        size_t payload_len = 0;
+        const char *reason = NULL;
+        if (mbc1_unwrap(buf, buf_len, &payload, &payload_len, &reason) != 0)
+            return MBJS_ThrowSyntaxError(ctx, "invalid MBC1 container: %s",
+                                         reason ? reason : "damaged");
+        buf = payload;
+        buf_len = payload_len;
+    }
 
     memset(s, 0, sizeof(*s));
     s->ctx = ctx;

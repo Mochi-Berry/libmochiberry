@@ -183,7 +183,14 @@ The AOT binary embeds the app's bytecode and the engine, so it is a real standal
 `mbvm` runs `.mbc` bytecode images (`mbjsc -b -o app.mbc app.js`) and
 `.mbcc` listings with an embedded `mbcc_image[]`; other inputs are rejected
 with a hint. It also compiles `.mbcc` to `.mbc`, native executables, objects,
-`.S` assembly and LLVM IR. `make mbvm` builds it.
+`.S` assembly and LLVM IR. `make mbvm` or `cmake --build build --target mbvm`
+builds it.
+
+A `.mbc` is an **MBC1 container** (`mbc-container.h`), not a raw serialized
+object: magic, section table (`CODE`), bc_version, payload length and CRC32
+are validated before any bytecode is deserialized, and truncated, corrupt or
+trailing-byte images are rejected. Legacy raw (pre-MBC1) payloads still run,
+and `mbvm --emit-mbc` upgrades them to MBC1.
 
 ```sh
 mbjsc -b -o app.mbc app.js

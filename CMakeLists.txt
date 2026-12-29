@@ -546,6 +546,26 @@ add_static_if_needed(mbjsc)
 target_compile_definitions(mbjsc PRIVATE ${mbjs_defines})
 target_link_libraries(mbjsc PRIVATE mbjs)
 
+# MochiVM ('mbvm'): the .mbc (MBC1 container) / .mbcc bytecode runner.
+# Previously only the Makefile built it; CMake users had no mbvm target.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mbvm.c" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mbcc.c")
+    add_executable(mbvm
+        mbvm.c
+        mbcc.c
+    )
+    add_mbjs_libc_if_needed(mbvm)
+    add_static_if_needed(mbvm)
+    target_compile_definitions(mbvm PRIVATE ${mbjs_defines})
+    if(MBJS_MOCHINODE_DIR)
+        target_include_directories(mbvm PRIVATE ${MBJS_MOCHINODE_DIR}/mochinode)
+    endif()
+    target_link_libraries(mbvm PRIVATE mbjs)
+    set_target_properties(mbvm PROPERTIES
+        ENABLE_EXPORTS TRUE
+        WINDOWS_EXPORT_ALL_SYMBOLS TRUE
+    )
+endif()
+
 
 # TGPM (Takegawa package manager) native launcher
 #
@@ -870,6 +890,9 @@ if (MBJS_ENABLE_INSTALL)
             install(TARGETS mbjs_exe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
         endif()
         install(TARGETS mbjsc RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+        if(TARGET mbvm)
+            install(TARGETS mbvm RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+        endif()
         install(TARGETS takegawa RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
         install(FILES takegawa.js DESTINATION ${CMAKE_INSTALL_DATADIR}/takegawa)
         install(FILES mbjs.man DESTINATION ${CMAKE_INSTALL_DATADIR}/man/man1 RENAME mbjs.1)

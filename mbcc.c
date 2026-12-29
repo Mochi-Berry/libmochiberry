@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #include "mbcc.h"
+#include "mbc-container.h"
 #include "mb-lli.h"
 #include "mbjs-libc.h"
 
@@ -1529,6 +1530,11 @@ int mbcc_emit_function(MBJSContext *ctx, FILE *fo, MBJSValue obj,
     mbcc_walk(ctx, obj, &ls, 0);
 
     img = MBJS_WriteObject(ctx, &img_len, obj, MBJS_WRITE_OBJ_BYTECODE);
+    if (img) { /* embedded image is an MBC1 container */
+        size_t wrapped_len = 0;
+        uint8_t *wrapped = mbc1_wrap(img, img_len, &wrapped_len);
+        if (wrapped) { mbjs_free(ctx, img); img = wrapped; img_len = wrapped_len; }
+    }
     if (!img) {
         mbjs_std_dump_error(ctx);
         free(ls.fn);
@@ -1536,7 +1542,7 @@ int mbcc_emit_function(MBJSContext *ctx, FILE *fo, MBJSValue obj,
     }
     targets = (unsigned char *)malloc((size_t)MB_LLI_MAX_BC + 2);
     if (!targets) {
-        mbjs_free(ctx, img);
+        free(img);
         free(ls.fn);
         return -1;
     }
@@ -1563,7 +1569,7 @@ int mbcc_emit_function(MBJSContext *ctx, FILE *fo, MBJSValue obj,
         free(ls.fn[i].lli);
     free(ls.fn);
     free(targets);
-    mbjs_free(ctx, img);
+    free(img);
     return 0;
 }
 
@@ -1580,6 +1586,11 @@ int mbcc_info_function(FILE *fo, MBJSContext *ctx, MBJSValue obj,
     memset(&ls, 0, sizeof(ls));
     mbcc_walk(ctx, obj, &ls, 0);
     img = MBJS_WriteObject(ctx, &img_len, obj, MBJS_WRITE_OBJ_BYTECODE);
+    if (img) { /* embedded image is an MBC1 container */
+        size_t wrapped_len = 0;
+        uint8_t *wrapped = mbc1_wrap(img, img_len, &wrapped_len);
+        if (wrapped) { mbjs_free(ctx, img); img = wrapped; img_len = wrapped_len; }
+    }
     if (!img) {
         mbjs_std_dump_error(ctx);
         free(ls.fn);
@@ -1587,7 +1598,7 @@ int mbcc_info_function(FILE *fo, MBJSContext *ctx, MBJSValue obj,
     }
     targets = (unsigned char *)malloc((size_t)MB_LLI_MAX_BC + 2);
     if (!targets) {
-        mbjs_free(ctx, img);
+        free(img);
         free(ls.fn);
         return -1;
     }
@@ -1622,7 +1633,7 @@ int mbcc_info_function(FILE *fo, MBJSContext *ctx, MBJSValue obj,
         free(ls.fn[i].lli);
     free(ls.fn);
     free(targets);
-    mbjs_free(ctx, img);
+    free(img);
     return 0;
 }
 

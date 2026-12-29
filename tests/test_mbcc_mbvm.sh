@@ -8,6 +8,9 @@
 set -u
 EXE=""
 [ -f mbjsc.exe ] && EXE=".exe"
+# native runners get .exe only on Windows hosts
+NATIVE_EXE=""
+case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) NATIVE_EXE=".exe";; esac
 MBJSC=${MBJSC:-./mbjsc$EXE}
 MBVM=${MBVM:-./mbvm$EXE}
 tmp=$(mktemp -d)
@@ -149,15 +152,15 @@ if command -v gcc >/dev/null 2>&1; then
     "$MBVM" --emit-mbcc "$tmp/pipe.mbcc" --native "$tmp/sample.mbc" >"$tmp/pipe.out" 2>"$tmp/pipe.err" \
         || { fail_msg "mbvm --emit-mbcc --native failed"; tail -5 "$tmp/pipe.err"; }
     test -s "$tmp/pipe.mbcc" || fail_msg "--native pipeline produced no .mbcc"
-    test -x "$tmp/pipe.exe" || fail_msg "--native pipeline produced no runner .exe"
-    v=$("$tmp/pipe.exe" 1 1000000 2>&1)
+    test -x "$tmp/pipe$NATIVE_EXE" || fail_msg "--native pipeline produced no runner .exe"
+    v=$("$tmp/pipe$NATIVE_EXE" 1 1000000 2>&1)
     [ "$v" = "256782" ] || fail_msg "--native runner acc(1000000) = '$v' (want 256782)"
     ok_msg "mbvm --emit-mbcc --native builds a working standalone MochiLLI runner"
     # second --native run must hit the cache and still produce a working runner
     "$MBVM" --emit-mbcc "$tmp/pipe.mbcc" --native "$tmp/sample.mbc" >/dev/null 2>"$tmp/pipe2.err" \
         || { fail_msg "--native cache-hit run failed"; tail -5 "$tmp/pipe2.err"; }
     grep -q -- "--native cache hit" "$tmp/pipe2.err" || fail_msg "second --native run did not hit cache: $(cat "$tmp/pipe2.err")"
-    v=$("$tmp/pipe.exe" 1 1000000 2>&1)
+    v=$("$tmp/pipe$NATIVE_EXE" 1 1000000 2>&1)
     [ "$v" = "256782" ] || fail_msg "cached --native runner acc(1000000) = '$v'"
     # --no-cache must bypass the cache
     "$MBVM" --no-cache --emit-mbcc "$tmp/pipe.mbcc" --native "$tmp/sample.mbc" >/dev/null 2>"$tmp/pipe3.err" \
@@ -206,8 +209,8 @@ if command -v gcc >/dev/null 2>&1; then
     "$MBVM" --native "$tmp/auto.mbc" >/dev/null 2>"$tmp/auto.err" \
         || { fail_msg "mbvm --native default-path failed"; tail -5 "$tmp/auto.err"; }
     test -s "$tmp/auto.mbcc" || fail_msg "--native default path produced no .mbcc"
-    test -x "$tmp/auto.exe" || fail_msg "--native default path produced no runner"
-    v=$("$tmp/auto.exe" 1 1000000 2>&1)
+    test -x "$tmp/auto$NATIVE_EXE" || fail_msg "--native default path produced no runner"
+    v=$("$tmp/auto$NATIVE_EXE" 1 1000000 2>&1)
     [ "$v" = "256782" ] || fail_msg "auto runner acc(1000000) = '$v' (want 256782)"
     ok_msg "mbvm --native defaults to <name>.mbcc + <name>.exe"
 fi
@@ -255,13 +258,13 @@ ok_msg "mbvm runs a .mbcc directly through its embedded image"
 cmp -s "$tmp/sample.mbc" "$tmp/from_mbcc.mbc" || fail_msg "--emit-mbc image differs from original .mbc"
 ok_msg "mbvm --emit-mbc extracts the exact bytecode image from .mbcc"
 if command -v gcc >/dev/null 2>&1; then
-    rm -f "$tmp/combo.mbc" "$tmp/named.mbcc" "$tmp/named.exe"
+    rm -f "$tmp/combo.mbc" "$tmp/named.mbcc" "$tmp/named$NATIVE_EXE"
     cp "$tmp/sample.mbcc" "$tmp/named.mbcc"
     "$MBVM" --emit-mbc "$tmp/combo.mbc" --native "$tmp/named.mbcc" >/dev/null 2>"$tmp/combo.err" \
         || { fail_msg "combined --emit-mbc --native failed"; tail -5 "$tmp/combo.err"; }
     test -s "$tmp/combo.mbc" || fail_msg "combined pipeline produced no .mbc"
-    test -x "$tmp/named.exe" || fail_msg "combined pipeline produced no native exe"
-    v=$("$tmp/named.exe" 1 1000000 2>&1)
+    test -x "$tmp/named$NATIVE_EXE" || fail_msg "combined pipeline produced no native exe"
+    v=$("$tmp/named$NATIVE_EXE" 1 1000000 2>&1)
     [ "$v" = "256782" ] || fail_msg "combined native runner acc(1000000) = '$v'"
     ok_msg "one mbvm call emits both .mbc and native runner from .mbcc"
 fi
@@ -295,7 +298,7 @@ if command -v gcc >/dev/null 2>&1; then
     cp "$tmp/sample.mbcc" "$tmp/native_in.mbcc"
     "$MBVM" --native "$tmp/native_in.mbcc" >/dev/null 2>"$tmp/nat2.err" \
         || { fail_msg "mbvm --native .mbcc failed"; tail -5 "$tmp/nat2.err"; }
-    v=$("$tmp/native_in.exe" 1 1000000 2>&1)
+    v=$("$tmp/native_in$NATIVE_EXE" 1 1000000 2>&1)
     [ "$v" = "256782" ] || fail_msg "mbvm --native .mbcc acc(1000000) = '$v'"
     ok_msg "mbvm --native builds a host runner from .mbcc"
     "$MBVM" --asm "$tmp/native_in.mbcc" >/dev/null 2>"$tmp/asm.err" \
@@ -386,6 +389,30 @@ else
     ok_msg "mbvm --run requires --native or --engine"
 fi
 "$MBJSC" --help 2>&1 | grep -q -- "--mbcc" || fail_msg "mbjsc --help has no --mbcc"
+
+# ── 7b. MBC1 container: magic, legacy raw, damaged rejection ─────────────
+head -c 4 "$tmp/sample.mbc" | grep -q "MBC1" || fail_msg ".mbc has no MBC1 container magic"
+"$MBVM" --info "$tmp/sample.mbc" 2>&1 | grep -q "container: MBC1 sectioned" \
+    || fail_msg "mbvm --info does not report MBC1 container"
+# legacy raw payload = container minus 48-byte prefix; must still run
+dd if="$tmp/sample.mbc" of="$tmp/legacy.mbc" bs=1 skip=48 2>/dev/null
+out=$("$MBVM" "$tmp/legacy.mbc" 2>&1)
+[ "$out" = "acc=256782 fib=55 f=3.5" ] || fail_msg "legacy raw .mbc output '$out'"
+"$MBVM" --emit-mbc "$tmp/upgraded.mbc" "$tmp/legacy.mbc" 2>/dev/null \
+    || fail_msg "--emit-mbc legacy upgrade failed"
+cmp -s "$tmp/sample.mbc" "$tmp/upgraded.mbc" || fail_msg "legacy upgrade != original MBC1 container"
+# damaged containers are rejected before execution
+cp "$tmp/sample.mbc" "$tmp/corrupt.mbc"; printf '\377' | dd of="$tmp/corrupt.mbc" bs=1 seek=60 conv=notrunc 2>/dev/null
+if "$MBVM" "$tmp/corrupt.mbc" >"$tmp/corrupt.out" 2>&1; then
+    fail_msg "mbvm ran CRC-corrupt MBC1 container"
+else
+    grep -q "invalid MBC1 container" "$tmp/corrupt.out" || fail_msg "corrupt MBC1 error message missing"
+fi
+cp "$tmp/sample.mbc" "$tmp/trailing.mbc"; printf 'X' >>"$tmp/trailing.mbc"
+if "$MBVM" "$tmp/trailing.mbc" >"$tmp/trailing.out" 2>&1; then
+    fail_msg "mbvm ran MBC1 container with trailing bytes"
+fi
+ok_msg "MBC1 container: magic+info, legacy raw runs, upgrade identical, corrupt/trailing rejected"
 
 # ── 8. scripts/mbcc.sh driver ───────────────────────────────────────────
 if [ -f scripts/mbcc.sh ] && command -v gcc >/dev/null 2>&1; then
