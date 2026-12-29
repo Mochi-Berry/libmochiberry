@@ -142,4 +142,74 @@ function nativeField() {
 }
 assertEq(nativeField(), 500 * 3 * 4950, "native field");
 
+/* guarded field writes: a[i].x += a[i].y accumulation */
+function writeLoop() {
+    var a = [], s = 0, r, i;
+    for (i = 0; i < 1000; i++) a.push({ x: i, y: 1 });
+    for (r = 0; r < 200; r++)
+        for (i = 0; i < a.length; i++) { a[i].x += a[i].y; s += a[i].x; }
+    return s + a[999].x;
+}
+assertEq(writeLoop(), 200 * 499500 + 1000 * 200 * 201 / 2 + 1199,
+         "field write loop");
+
+/* local object field write + assign */
+function objWrite() {
+    var o = { x: 0, y: 3 }, s = 0, i;
+    for (i = 0; i < 10000; i++) { o.x += o.y; s += o.x; }
+    for (i = 0; i < 10000; i++) { o.x = i; s += o.x; }
+    return s;
+}
+assertEq(objWrite(), 3 * (10000 * 10001 / 2) + 9999 * 10000 / 2,
+         "object field write");
+
+/* frozen element: write must deopt, sloppy no-op, value unchanged */
+function frozenWrite() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 100; i++) a.push(Object.freeze({ x: i, y: 1 }));
+    for (i = 0; i < a.length; i++) { a[i].x += a[i].y; s += a[i].x; }
+    return s;
+}
+assertEq(frozenWrite(), 4950, "frozen write deopt");
+
+/* setter element: OSR must deopt and the setter must run exactly */
+function setterElem() {
+    var a = [], s = 0, i, calls = 0;
+    for (i = 0; i < 100; i++) a.push({ x: i, y: 1 });
+    Object.defineProperty(a[50], "x", {
+        get: function () { return this._x || 0; },
+        set: function (v) { calls++; this._x = v; }
+    });
+    a[50]._x = 50;
+    for (i = 0; i < a.length; i++) { a[i].x += a[i].y; s += a[i].x; }
+    return s * 10 + calls;
+}
+assertEq(setterElem(), (5050) * 10 + 1, "setter deopt");
+
+/* write then deopt in same iteration: rollback, no double increment */
+function writeRollback() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 100; i++) a.push({ x: i, y: 1, z: i === 60 ? 0.5 : 2 });
+    for (i = 0; i < a.length; i++) { a[i].x += a[i].y; s += a[i].x + a[i].z; }
+    return s + a[60].x * 1000;
+}
+assertEq(writeRollback(), 5050 + 99 * 2 + 0.5 + 61 * 1000,
+         "write rollback on deopt");
+
+/* field write past int32: deopt to float, exact */
+function writeBig() {
+    var o = { x: 2147483640, y: 10 }, i;
+    for (i = 0; i < 100; i++) o.x += o.y;
+    return o.x;
+}
+assertEq(writeBig(), 2147483640 + 1000, "field write past int32");
+
+/* array length write in loop: truncation semantics stay exact */
+function lengthWrite() {
+    var a = [1, 2, 3, 4, 5], s = 0, i;
+    for (i = 0; i < 100; i++) { a.length = 3; s += a.length; a.push(i); }
+    return s * 1000 + a.length;
+}
+assertEq(lengthWrite(), 300 * 1000 + 4, "array length write deopt");
+
 print("test_osr_loop OK");
