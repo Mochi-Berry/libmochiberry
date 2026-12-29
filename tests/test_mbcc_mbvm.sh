@@ -275,6 +275,49 @@ else
 fi
 "$MBJSC" --help 2>&1 | grep -q -- "--mbcc" || fail_msg "mbjsc --help has no --mbcc"
 
+# ── 7b. MBC1 container: magic, legacy raw, damaged rejection ─────────────
+head -c 4 "$tmp/sample.mbc" | grep -q "MBC1" || fail_msg ".mbc has no MBC1 container magic"
+"$MBVM" --info "$tmp/sample.mbc" 2>&1 | grep -q "container: MBC1 sectioned" \
+    || fail_msg "mbvm --info does not report MBC1 container"
+# legacy raw payload = container minus 48-byte prefix; must still run
+dd if="$tmp/sample.mbc" of="$tmp/legacy.mbc" bs=1 skip=48 2>/dev/null
+out=$("$MBVM" "$tmp/legacy.mbc" 2>&1)
+[ "$out" = "acc=256782 fib=55 f=3.5" ] || fail_msg "legacy raw .mbc output '$out'"
+"$MBVM" --emit-mbc "$tmp/upgraded.mbc" "$tmp/legacy.mbc" 2>/dev/null \
+    || fail_msg "--emit-mbc legacy upgrade failed"
+cmp -s "$tmp/sample.mbc" "$tmp/upgraded.mbc" || fail_msg "legacy upgrade != original MBC1 container"
+# damaged containers are rejected before execution
+cp "$tmp/sample.mbc" "$tmp/corrupt.mbc"; printf '\377' | dd of="$tmp/corrupt.mbc" bs=1 seek=60 conv=notrunc 2>/dev/null
+if "$MBVM" "$tmp/corrupt.mbc" >"$tmp/corrupt.out" 2>&1; then
+    fail_msg "mbvm ran CRC-corrupt MBC1 container"
+else
+    grep -q "invalid MBC1 container" "$tmp/corrupt.out" || fail_msg "corrupt MBC1 error message missing"
+fi
+cp "$tmp/sample.mbc" "$tmp/trailing.mbc"; printf 'X' >>"$tmp/trailing.mbc"
+if "$MBVM" "$tmp/trailing.mbc" >"$tmp/trailing.out" 2>&1; then
+    fail_msg "mbvm ran MBC1 container with trailing bytes"
+fi
+ok_msg "MBC1 container: magic+info, legacy raw runs, upgrade identical, corrupt/trailing rejected"
+
+# MBC2 magic and cmochicode AOT bundle (same MBC1 magic, bundle layout)
+# must be rejected cleanly with distinct reasons, never misparsed/run.
+cp "$tmp/sample.mbc" "$tmp/mbc2.mbc"; printf 'MBC2' | dd of="$tmp/mbc2.mbc" bs=1 seek=0 conv=notrunc 2>/dev/null
+if "$MBVM" "$tmp/mbc2.mbc" >"$tmp/mbc2.out" 2>&1; then
+    fail_msg "mbvm ran MBC2 container"
+else
+    grep -q "MBC2 container not supported" "$tmp/mbc2.out" || fail_msg "MBC2 error message missing: $(cat "$tmp/mbc2.out")"
+fi
+printf 'MBC1\001\000\000\000@\000\000\000' > "$tmp/bundle.mbc"
+head -c 116 /dev/zero >> "$tmp/bundle.mbc"
+if "$MBVM" "$tmp/bundle.mbc" >"$tmp/bundle.out" 2>&1; then
+    fail_msg "mbvm ran cmochicode AOT bundle as bytecode"
+else
+    grep -q "cmochicode AOT bundle" "$tmp/bundle.out" || fail_msg "bundle error message missing: $(cat "$tmp/bundle.out")"
+fi
+"$MBVM" --info "$tmp/bundle.mbc" 2>/dev/null | grep -q "cmochicode AOT bundle" \
+    || fail_msg "mbvm --info does not identify cmochicode bundle"
+ok_msg "MBC2 + cmochicode bundle rejected cleanly with distinct reasons"
+
 # ── 8. scripts/mbcc.sh driver ───────────────────────────────────────────
 if [ -f scripts/mbcc.sh ] && command -v gcc >/dev/null 2>&1; then
     MBJSC="$MBJSC" sh scripts/mbcc.sh "$tmp/sample.js" --out "$tmp/drv.mbcc" --obj >"$tmp/drv.log" 2>&1 \

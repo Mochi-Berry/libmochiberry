@@ -44,6 +44,7 @@
 #include "mbjs-libc.h"
 #include "mbjs-mem.h"
 #include "mbcc.h"
+#include "mbc-container.h"
 
 #define PROG_NAME "mbvm"
 #ifdef _WIN32
@@ -90,6 +91,9 @@ static void help(void)
            "                assemble the loaded .mbc into a .mbcc (MochiBerry\n"
            "                Compiled Code) C99 listing and exit (one input;\n"
            "                FILE may be '-' for stdout)\n"
+           "  --emit-mbc FILE\n"
+           "                write the .mbc as an MBC1 container (upgrades\n"
+           "                legacy raw images; FILE may be '-')\n"
            "  --obj         also compile the emitted .mbcc to <base>.o (--cc)\n"
            "  --native      also compile the emitted .mbcc to a standalone\n"
            "                MochiLLI-native runner <base>[.exe] (gcc/clang)\n"
@@ -275,7 +279,29 @@ static int info_mbc(VmEnv *env, const char *path)
 {
     uint8_t *buf = NULL;
     MBJSValue val;
+    size_t raw_len = 0;
+    uint8_t *raw = read_file(path, &raw_len);
 
+    if (raw) {
+        const uint8_t *payload = NULL;
+        size_t payload_len = 0;
+        const char *reason = NULL;
+        if (mbc1_is_cmochi_bundle(raw, raw_len)) {
+            printf("container: cmochicode AOT bundle (MBC1 magic, bundle layout), %zu bytes, not a bytecode container\n", raw_len);
+        } else if (mbc_is_mbc2(raw, raw_len)) {
+            printf("container: MBC2 (not supported by this mbvm yet), %zu bytes\n", raw_len);
+        } else if (mbc1_is_container(raw, raw_len)) {
+            if (mbc1_unwrap(raw, raw_len, &payload, &payload_len, &reason) == 0)
+                printf("container: MBC1 sectioned, %zu bytes, CODE payload %zu bytes, bc_version %u, crc32 ok\n",
+                       raw_len, payload_len, (unsigned)payload[0]);
+            else
+                printf("container: MBC1 damaged: %s\n", reason ? reason : "?");
+        } else {
+            printf("container: legacy raw payload, %zu bytes (pre-MBC1, still runnable)\n",
+                   raw_len);
+        }
+        free(raw);
+    }
     if (load_mbc(env, path, &buf, &val) != 0)
         return 1;
     mbcc_info_function(stdout, env->ctx, val, path);
@@ -917,6 +943,7 @@ int main(int argc, char **argv)
     int flag_run = 0, no_cache = 0;
     const char *cc = "gcc";
     const char *emit_mbcc_path = NULL;
+    const char *emit_mbc_path = NULL;
     char default_mbcc[1200];
     int mochilli_mode = -1;
     const char *superset = NULL;
@@ -941,6 +968,9 @@ int main(int argc, char **argv)
         } else if (!strcmp(arg, "--emit-mbcc")) {
             if (optind >= argc) { fprintf(stderr, PROG_NAME ": missing file for --emit-mbcc\n"); return 1; }
             emit_mbcc_path = argv[optind++];
+        } else if (!strcmp(arg, "--emit-mbc")) {
+            if (optind >= argc) { fprintf(stderr, PROG_NAME ": missing file for --emit-mbc\n"); return 1; }
+            emit_mbc_path = argv[optind++];
         } else if (!strcmp(arg, "--obj")) {
             compile_obj = 1;
         } else if (!strcmp(arg, "--native")) {
@@ -1050,6 +1080,49 @@ int main(int argc, char **argv)
         if ((no_cache = no_cache || (getenv("MBVM_NO_CACHE") && getenv("MBVM_NO_CACHE")[0] == '1'))) {
             /* env switch folded into the flag */
         }
+
+
+        /* --emit-mbc: produce a runnable .mbc (copy for .mbc, extract the
+         * embedded mbcc_image[] for .mbcc). */
+        if (emit_mbc_path) {
+            size_t ilen = 0;
+            uint8_t *img = read_file(argv[optind], &ilen);
+            if (!img)
+                return 1;
+            if (!mbc1_is_container(img, ilen)) {
+                /* upgrade legacy raw / extracted images to MBC1 on emit */
+                size_t wrapped_len = 0;
+                uint8_t *wrapped = mbc1_wrap(img, ilen, &wrapped_len);
+                if (!wrapped) { free(img); return 1; }
+                free(img);
+                img = wrapped;
+                ilen = wrapped_len;
+            }
+            if (!strcmp(emit_mbc_path, "-")) {
+                if (fwrite(img, 1, ilen, stdout) != ilen) {
+                    free(img);
+                    return 1;
+                }
+            } else {
+                FILE *of = fopen(emit_mbc_path, "wb");
+                if (!of) {
+                    fprintf(stderr, PROG_NAME ": cannot write '%s'\n", emit_mbc_path);
+                    free(img);
+                    return 1;
+                }
+                if (fwrite(img, 1, ilen, of) != ilen) {
+                    fclose(of);
+                    free(img);
+                    return 1;
+                }
+                fclose(of);
+                fprintf(stderr, PROG_NAME ": wrote %s (%zu bytes)\n", emit_mbc_path, ilen);
+            }
+            free(img);
+            if (!(compile_obj || compile_native || compile_engine))
+                return 0;
+        }
+
         if ((compile_obj || compile_native || compile_engine) && !emit_mbcc_path) {
             /* default: assemble next to the .mbc (<name>.mbc -> <name>.mbcc) */
             path_swap_ext(argv[optind], ".mbc", ".mbcc", default_mbcc,

@@ -40,6 +40,7 @@
 #include "mbjs-superset.h"
 
 #include "mbjsc.h"
+#include "mbc-container.h"
 
 static void dump_hex(FILE *f, const uint8_t *buf, size_t len)
 {
@@ -75,6 +76,19 @@ void output_object_code(MBJSContext *ctx,
         mbjs_std_dump_error(ctx);
         exit(1);
     }
+    /* .mbc / embedded images are MBC1 containers, not raw qjs-style blobs;
+       MBJS_ReadObject validates and unwraps, legacy raw stays readable. */
+    {
+        size_t wrapped_len = 0;
+        uint8_t *wrapped = mbc1_wrap(out_buf, out_buf_len, &wrapped_len);
+        if (!wrapped) {
+            fprintf(stderr, "mbjsc: cannot wrap MBC1 container\n");
+            exit(1);
+        }
+        mbjs_free(ctx, out_buf);
+        out_buf = wrapped;
+        out_buf_len = wrapped_len;
+    }
 
     namelist_add(&cname_list, c_name, NULL, load_only);
 
@@ -89,5 +103,5 @@ void output_object_code(MBJSContext *ctx,
         fprintf(fo, "};\n\n");
     }
 
-    mbjs_free(ctx, out_buf);
+    free(out_buf); /* mbc1_wrap buffer */
 }
