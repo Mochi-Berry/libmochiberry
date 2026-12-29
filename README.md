@@ -360,8 +360,10 @@ make bench     # interpreter vs JIT vs AOT-native on the same workload
 
 `mbjs`, `mbjsc` and `mbvm` also link the `mochijitty` provider. External tiers
 2-5 (VectorJet(2), VectorJet(3), MochiTurboJ(4), TurboJet(5)) live in
-`mochijitty-<arch>.mbcd`; the binaries auto-detect it next to the current
-directory or the executable (`./mochijitty*.mbcd`, exact arch first). Tier 0
+`MochiJitty-<arch>.mbcd` (`x86_64`, `aarch64`, `riscv64`, `arm`); the
+binaries auto-detect the exact host-arch file in the current directory
+(legacy `mochijit-`/`mochijitty-<arch>.mbcd` names still load), and the
+loader validates arch/OS/compiler-ABI/CPU features before running a slice. Tier 0
 MochiLLI stays internal to the interpreter and remains switchable with
 `--mochilli=full|off|auto` / `--no-mochilli` / `MBJS_MOCHILLI`. Useful
 environment switches: `MOCHIJITTY_CACHE`, `MOCHIJITTY_MBCD`,

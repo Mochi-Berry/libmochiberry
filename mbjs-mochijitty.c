@@ -2,9 +2,11 @@
  * mbjs-mochijitty.c — engine bridge to the mochijitty .mbcd dictionary.
  *
  * Tier 2-5 (VectorJet(2), VectorJet(3), MochiTurboJ(4), TurboJet(5)) are
- * owned by mochijitty and stored in mochijitty-<arch>.mbcd. The dictionary
- * is auto-detected next to the current directory or the running executable;
- * any mochijitty*.mbcd file is accepted, with mochijitty-<arch>.mbcd winning.
+ * owned by mochijitty and stored in MochiJitty-<arch>.mbcd (x86_64, aarch64, riscv64, arm).
+ * The dictionary is auto-detected in the current directory: the exact
+ * host-arch file wins, legacy mochijit-/mochijitty-<arch>.mbcd names are
+ * read as fallbacks, and MOCHIJITTY_MBCD names one file explicitly. The
+ * loader still validates arch/OS/compiler-ABI/CPU before executing a slice.
  *
  * Tier 0 (MochiLLI) stays internal to the interpreter (mb-lli.c), including
  * its runtime switches (--mochilli=full|off|auto, MBJS_MOCHILLI).
@@ -381,25 +383,52 @@ static MBJSJitFn mj_lookup(const char *source, int tier)
     return NULL;
 }
 
-/* mj_dict_find_near: locate a mochijitty*.mbcd dictionary near the process
- * (current directory). The sibling mochijitty checkout this bridge was
- * written against exported this helper; current provider HEAD does not, so
- * the bridge carries its own multiplatform implementation instead of
- * failing to link. Returns MJ_OK and fills path on success. */
+/* mj_dict_find_near: locate the host-arch .mbcd dictionary in the current
+ * directory. Priority: MochiJitty-<arch>.mbcd, then the legacy
+ * mochijit-<arch>.mbcd / mochijitty-<arch>.mbcd spellings, then any other
+ * MochiJitty-*.mbcd (mj_cache_load rejects a wrong arch, so a shared folder
+ * holding several arch dictionaries still picks the right one first). */
 #if defined(_WIN32)
 #include <windows.h>
 #else
 #include <dirent.h>
 #endif
+static const char *mj_bridge_host_arch(void)
+{
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "aarch64";
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    return "riscv64";
+#elif defined(__arm__) || defined(_M_ARM)
+    return "arm";
+#else
+    return "x86_64";
+#endif
+}
+static int mj_file_exists(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
 static int mj_dict_find_near(const char *hint, int flags, char *path, size_t pathsz)
 {
+    static const char *prefixes[] = { "MochiJitty-", "mochijit-", "mochijitty-" };
+    size_t i;
     (void)hint; (void)flags;
     if (!path || pathsz < 2) return -1;
+    path[0] = 0;
+    for (i = 0; i < sizeof prefixes / sizeof prefixes[0]; i++) {
+        snprintf(path, pathsz, "%s%s.mbcd", prefixes[i],
+                 mj_bridge_host_arch());
+        if (mj_file_exists(path)) return MJ_OK;
+    }
     path[0] = 0;
 #if defined(_WIN32)
     {
         WIN32_FIND_DATAA fd;
-        HANDLE h = FindFirstFileA("mochijitty*.mbcd", &fd);
+        HANDLE h = FindFirstFileA("MochiJitty-*.mbcd", &fd);
         if (h == INVALID_HANDLE_VALUE) return -1;
         snprintf(path, pathsz, "%s", fd.cFileName);
         FindClose(h);
@@ -412,7 +441,7 @@ static int mj_dict_find_near(const char *hint, int flags, char *path, size_t pat
         if (!d) return -1;
         while ((de = readdir(d)) != NULL) {
             size_t n = strlen(de->d_name);
-            if (strncmp(de->d_name, "mochijitty", 10) == 0 && n > 5 &&
+            if (strncmp(de->d_name, "MochiJitty-", 11) == 0 && n > 5 &&
                 strcmp(de->d_name + n - 5, ".mbcd") == 0) {
                 snprintf(path, pathsz, "%s", de->d_name);
                 break;
@@ -429,7 +458,10 @@ static void mj_refresh_dictionary(void)
     char path[1024];
     MjEngine *e = mj_engine_get();
     if (!e) return;
-    if (mj_dict_find_near(NULL, 0, path, sizeof path) == MJ_OK)
+    const char *explicit_path = getenv("MOCHIJITTY_MBCD");
+    if (explicit_path && explicit_path[0])
+        mj_cache_load(e, explicit_path, NULL, 0);
+    else if (mj_dict_find_near(NULL, 0, path, sizeof path) == MJ_OK)
         mj_cache_load(e, path, NULL, 0);
 }
 
