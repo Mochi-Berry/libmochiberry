@@ -71,6 +71,12 @@ extern int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source,
                                      MBJSValueConst *argv, MBJSValue *out,
                                      void **out_prog)
     __attribute__((weak));
+extern int mbjs_turbo_try_whole_call2(MBJSContext *ctx, const char *source,
+                                      int source_len, int nparams, int strict,
+                                      MBJSValue this_val, int argc,
+                                      MBJSValueConst *argv, MBJSValue *out,
+                                      void **out_prog)
+    __attribute__((weak));
 extern int mbjs_turbo_run_prog(MBJSContext *ctx, void *prog, int argc,
                                MBJSValueConst *argv, MBJSValue *out)
     __attribute__((weak));
@@ -80,6 +86,11 @@ extern int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source,
                                      MBJSValue this_val, int argc,
                                      MBJSValueConst *argv, MBJSValue *out,
                                      void **out_prog);
+extern int mbjs_turbo_try_whole_call2(MBJSContext *ctx, const char *source,
+                                      int source_len, int nparams, int strict,
+                                      MBJSValue this_val, int argc,
+                                      MBJSValueConst *argv, MBJSValue *out,
+                                      void **out_prog);
 extern int mbjs_turbo_run_prog(MBJSContext *ctx, void *prog, int argc,
                                MBJSValueConst *argv, MBJSValue *out);
 #endif
@@ -7382,6 +7393,15 @@ static int add_shape_property(MBJSContext *ctx, MBJSShape **psh,
     h = hash_atom(atom, hash_mask);
     pr->hash_next = prop_hash_end(sh)[-h - 1];
     prop_hash_end(sh)[-h - 1] = sh->prop_count;
+    /* The shape gained a property in place: cached own-property misses
+     * for it may now be wrong. Positive entries stay valid (append). */
+    {
+        int i;
+        for (i = 0; i < 64; i++) {
+            if (rt->field_ic[i].shape == sh && rt->field_ic[i].offset < 0)
+                rt->field_ic[i].shape = NULL;
+        }
+    }
     return 0;
 }
 
@@ -8246,6 +8266,8 @@ static inline MBJSShapeProperty *find_own_property_ic(MBJSRuntime *rt,
         &rt->field_ic[(((uintptr_t)p->shape >> 4) ^ (atom * 2654435761u >> 26)) & 63];
     MBJSShapeProperty *prs;
     if (likely(e->shape == p->shape && e->atom == atom)) {
+        if (e->offset < 0)
+            return NULL; /* cached own-property miss for this shape */
         prs = &get_shape_prop(p->shape)[e->offset];
         if (likely(prs->atom == atom)) {
             *ppr = &p->prop[e->offset];
@@ -8253,14 +8275,15 @@ static inline MBJSShapeProperty *find_own_property_ic(MBJSRuntime *rt,
         }
     }
     prs = find_own_property(ppr, p, atom);
-    if (prs) {
-        /* No shape reference is held (that would block in-place shape
-         * updates); entries are invalidated when a shape is freed or
-         * moved, see mbjs_field_ic_invalidate(). */
-        e->shape = p->shape;
-        e->atom = atom;
-        e->offset = (int)(prs - get_shape_prop(p->shape));
-    }
+    /* No shape reference is held (that would block in-place shape
+     * updates); entries are invalidated when a shape is freed or
+     * moved, see mbjs_field_ic_invalidate(). Misses are cached too
+     * (offset -1): a global read pays a lexical-scope miss on every
+     * iteration otherwise. Negative entries are dropped when a
+     * property is added to the shape in place (add_shape_property). */
+    e->shape = p->shape;
+    e->atom = atom;
+    e->offset = prs ? (int)(prs - get_shape_prop(p->shape)) : -1;
     return prs;
 }
 
@@ -13445,9 +13468,12 @@ static inline int MBJS_SetGlobalVar(MBJSContext *ctx, MBJSAtom prop, MBJSValue v
     MBJSProperty *pr;
     int ret;
 
-    /* no exotic behavior is possible in global_var_obj */
+    /* no exotic behavior is possible in global_var_obj; both lookups go
+     * through the shape+atom inline cache like MBJS_GetGlobalVar, so a
+     * top-level loop writing globals (s += i) does not pay two hash-chain
+     * walks per iteration. */
     p = MBJS_VALUE_GET_OBJ(ctx->global_var_obj);
-    prs = find_own_property(&pr, p, prop);
+    prs = find_own_property_ic(ctx->rt, &pr, p, prop);
     if (prs) {
         /* XXX: should handle MBJS_PROP_AUTOINIT properties? */
         if (flag != 1) {
@@ -13466,7 +13492,7 @@ static inline int MBJS_SetGlobalVar(MBJSContext *ctx, MBJSAtom prop, MBJSValue v
     }
 
     p = MBJS_VALUE_GET_OBJ(ctx->global_obj);
-    prs = find_own_property(&pr, p, prop);
+    prs = find_own_property_ic(ctx->rt, &pr, p, prop);
     if (prs) {
         if (likely((prs->flags & (MBJS_PROP_TMASK | MBJS_PROP_WRITABLE |
                                   MBJS_PROP_LENGTH)) == MBJS_PROP_WRITABLE)) {
@@ -20064,10 +20090,15 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
             !(flags & (MBJS_CALL_FLAG_CONSTRUCTOR | MBJS_CALL_FLAG_GENERATOR))) {
             MBJSValue tj_ret;
             void *tj_prog = NULL;
-            int tr = mbjs_turbo_try_whole_call(caller_ctx, b->source,
-                                               b->source_len, b->arg_count,
-                                               this_obj, argc, argv, &tj_ret,
-                                               &tj_prog);
+            int tr = mbjs_turbo_try_whole_call2 != NULL
+                ? mbjs_turbo_try_whole_call2(caller_ctx, b->source,
+                                             b->source_len, b->arg_count,
+                                             b->is_strict_mode, this_obj,
+                                             argc, argv, &tj_ret, &tj_prog)
+                : mbjs_turbo_try_whole_call(caller_ctx, b->source,
+                                            b->source_len, b->arg_count,
+                                            this_obj, argc, argv, &tj_ret,
+                                            &tj_prog);
             if (tr == 1) {
                 rt->tj_fast_bc = (void *)b;
                 rt->tj_fast_prog = tj_prog;
@@ -21895,6 +21926,14 @@ static MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_
 
                 if (likely(MBJS_VALUE_GET_TAG(obj) == MBJS_TAG_OBJECT)) {
                     p = MBJS_VALUE_GET_OBJ(obj);
+                    if (atom == MBJS_ATOM_length &&
+                        likely(p->class_id == MBJS_CLASS_ARRAY)) {
+                        /* a.length loop condition: length is prop[0],
+                         * plain data, skip the IC walk (same fast path
+                         * as OP_get_length). */
+                        *sp++ = mbjs_dup(p->prop[0].u.value);
+                        BREAK;
+                    }
                     for(;;) {
                         prs = find_own_property_ic(rt, &pr, p, atom);
                         if (prs) {
@@ -42025,6 +42064,21 @@ static __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
                 /* transformation:
                    get_loc(n) get_field(atom) -> get_loc_field(atom, n)
                    (object stays owned by the local: no dup/free pair) */
+                /* transformation:
+                   get_loc(n) get_length -> get_loc_field(length, n)
+                   (a.length loop condition: one dispatch, no dup/free) */
+                if (idx < 0x8000 &&
+                    code_match(&cc, pos_next, OP_get_length, -1)) {
+                    if (cc.line_num >= 0) line_num = cc.line_num;
+                    if (cc.col_num >= 0) col_num = cc.col_num;
+                    add_pc2line_info(s, bc_out.size, line_num, col_num);
+                    dbuf_putc(&bc_out, OP_get_loc_field);
+                    dbuf_put_u32(&bc_out, MBJS_ATOM_length);
+                    dbuf_put_u16(&bc_out,
+                                 idx | (op == OP_get_loc_check ? 0x8000 : 0));
+                    pos_next = cc.pos;
+                    break;
+                }
                 if (idx < 0x8000 &&
                     code_match(&cc, pos_next, OP_get_field, -1)) {
                     if (cc.line_num >= 0) line_num = cc.line_num;

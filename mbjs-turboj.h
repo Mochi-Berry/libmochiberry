@@ -88,6 +88,13 @@ MBJS_EXTERN int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source,
                                           MBJSValue this_val, int argc,
                                           MBJSValueConst *argv, MBJSValue *out,
                                           void **out_prog);
+/* Same, with the function's strict-mode flag: in strict mode a self tail
+ * call (return f(...);) compiles to a loop jump (proper tail call). */
+MBJS_EXTERN int mbjs_turbo_try_whole_call2(MBJSContext *ctx, const char *source,
+                                           int source_len, int nparams,
+                                           int strict, MBJSValue this_val,
+                                           int argc, MBJSValueConst *argv,
+                                           MBJSValue *out, void **out_prog);
 /* Run an already-compiled whole-call program (from out_prog). Same return
  * contract as try_whole_call minus the source lookup; used by the engine's
  * one-entry fast cache for hot call sites. */

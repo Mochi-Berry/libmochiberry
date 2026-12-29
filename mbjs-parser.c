@@ -14443,6 +14443,18 @@ __exception int resolve_labels(MBJSContext *ctx, MBJSFunctionDef *s)
                     pos_next = cc.pos;
                     break;
                 }
+                /* get_loc(n) get_length -> get_loc_field(length, n) */
+                if (idx < 0x8000 &&
+                    code_match(&cc, pos_next, OP_get_length, -1)) {
+                    if (cc.line_num >= 0) line_num = cc.line_num;
+                    if (cc.col_num >= 0) col_num = cc.col_num;
+                    add_pc2line_info(s, bc_out.size, line_num, col_num);
+                    dbuf_putc(&bc_out, OP_get_loc_field);
+                    dbuf_put_u32(&bc_out, MBJS_ATOM_length);
+                    dbuf_put_u16(&bc_out, idx);
+                    pos_next = cc.pos;
+                    break;
+                }
                 if (idx >= 256)
                     goto no_change;
                 if (code_match(&cc, pos_next, M2(OP_post_dec, OP_post_inc), OP_put_loc, idx, OP_drop, -1) ||

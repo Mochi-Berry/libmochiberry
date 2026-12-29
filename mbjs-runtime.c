@@ -5686,6 +5686,11 @@ MBJSValue MBJS_CallInternal(MBJSContext *caller_ctx, MBJSValueConst func_obj,
                 }
                 if (likely(MBJS_VALUE_GET_TAG(obj) == MBJS_TAG_OBJECT)) {
                     p = MBJS_VALUE_GET_OBJ(obj);
+                    if (atom == MBJS_ATOM_length &&
+                        likely(p->class_id == MBJS_CLASS_ARRAY)) {
+                        *sp++ = mbjs_dup(p->prop[0].u.value);
+                        BREAK;
+                    }
                     for(;;) {
                         prs = find_own_property(&pr, p, atom);
                         if (prs) {

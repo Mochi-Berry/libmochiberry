@@ -104,6 +104,17 @@ int mbjs_turbo_try_whole_call(MBJSContext *ctx, const char *source,
     return 0;
 }
 
+int mbjs_turbo_try_whole_call2(MBJSContext *ctx, const char *source,
+                               int source_len, int nparams, int strict,
+                               MBJSValue this_val, int argc,
+                               MBJSValueConst *argv, MBJSValue *out,
+                               void **out_prog)
+{
+    (void)strict;
+    return mbjs_turbo_try_whole_call(ctx, source, source_len, nparams,
+                                     this_val, argc, argv, out, out_prog);
+}
+
 int mbjs_turbo_run_prog(MBJSContext *ctx, void *prog, int argc,
                         MBJSValueConst *argv, MBJSValue *out)
 {

@@ -5437,6 +5437,15 @@ int add_shape_property(MBJSContext *ctx, MBJSShape **psh,
     h = hash_atom(atom, hash_mask);
     pr->hash_next = prop_hash_end(sh)[-h - 1];
     prop_hash_end(sh)[-h - 1] = sh->prop_count;
+    /* The shape gained a property in place: cached own-property misses
+     * for it may now be wrong. Positive entries stay valid (append). */
+    {
+        int i;
+        for (i = 0; i < 64; i++) {
+            if (rt->field_ic[i].shape == sh && rt->field_ic[i].offset < 0)
+                rt->field_ic[i].shape = NULL;
+        }
+    }
     return 0;
 }
 
@@ -11228,6 +11237,8 @@ MBJSShapeProperty *find_own_property_ic(MBJSRuntime *rt,
         &rt->field_ic[(((uintptr_t)p->shape >> 4) ^ (atom * 2654435761u >> 26)) & 63];
     MBJSShapeProperty *prs;
     if (likely(e->shape == p->shape && e->atom == atom)) {
+        if (e->offset < 0)
+            return NULL; /* cached own-property miss for this shape */
         prs = &get_shape_prop(p->shape)[e->offset];
         if (likely(prs->atom == atom)) {
             *ppr = &p->prop[e->offset];
@@ -11235,11 +11246,10 @@ MBJSShapeProperty *find_own_property_ic(MBJSRuntime *rt,
         }
     }
     prs = find_own_property(ppr, p, atom);
-    if (prs) {
-        e->shape = p->shape;
-        e->atom = atom;
-        e->offset = (int)(prs - get_shape_prop(p->shape));
-    }
+    /* Cache misses too (offset -1), dropped on in-place shape add. */
+    e->shape = p->shape;
+    e->atom = atom;
+    e->offset = prs ? (int)(prs - get_shape_prop(p->shape)) : -1;
     return prs;
 }
 
@@ -11322,7 +11332,7 @@ int MBJS_SetGlobalVar(MBJSContext *ctx, MBJSAtom prop, MBJSValue val,
 
     /* no exotic behavior is possible in global_var_obj */
     p = MBJS_VALUE_GET_OBJ(ctx->global_var_obj);
-    prs = find_own_property(&pr, p, prop);
+    prs = find_own_property_ic(ctx->rt, &pr, p, prop);
     if (prs) {
         /* XXX: should handle MBJS_PROP_AUTOINIT properties? */
         if (flag != 1) {
@@ -11341,7 +11351,7 @@ int MBJS_SetGlobalVar(MBJSContext *ctx, MBJSAtom prop, MBJSValue val,
     }
 
     p = MBJS_VALUE_GET_OBJ(ctx->global_obj);
-    prs = find_own_property(&pr, p, prop);
+    prs = find_own_property_ic(ctx->rt, &pr, p, prop);
     if (prs) {
         if (likely((prs->flags & (MBJS_PROP_TMASK | MBJS_PROP_WRITABLE |
                                   MBJS_PROP_LENGTH)) == MBJS_PROP_WRITABLE)) {
