@@ -212,4 +212,153 @@ function lengthWrite() {
 }
 assertEq(lengthWrite(), 300 * 1000 + 4, "array length write deopt");
 
+/* int element read accumulation: s += a[i] */
+function elemRead() {
+    var a = [], s = 0, r, i;
+    for (i = 0; i < 1000; i++) a.push(i);
+    for (r = 0; r < 200; r++)
+        for (i = 0; i < a.length; i++) s += a[i];
+    return s;
+}
+assertEq(elemRead(), 200 * 499500, "elem read");
+
+/* int element compound write + read back: a[i] += 1; s += a[i] */
+function elemWrite() {
+    var a = new Array(1000), s = 0, r, i;
+    for (i = 0; i < 1000; i++) a[i] = i;
+    for (r = 0; r < 200; r++)
+        for (i = 0; i < a.length; i++) { a[i] += 1; s += a[i]; }
+    return s + a[999];
+}
+assertEq(elemWrite(), 200 * 499500 + 1000 * 200 * 201 / 2 + 1199,
+         "elem write");
+
+/* int element plain assignment: a[i] = i + r */
+function elemSet() {
+    var a = new Array(1000), s = 0, r, i;
+    for (i = 0; i < 1000; i++) a[i] = i;
+    for (r = 0; r < 200; r++)
+        for (i = 0; i < a.length; i++) { a[i] = i + r; s += a[i]; }
+    return s;
+}
+assertEq(elemSet(), 200 * 499500 + 1000 * 199 * 200 / 2, "elem set");
+
+/* element write from another element: a[i] = a[j] style rhs */
+function elemCopy() {
+    var a = [], b = [], s = 0, r, i;
+    for (i = 0; i < 100; i++) { a.push(0); b.push(i * 2); }
+    for (r = 0; r < 100; r++)
+        for (i = 0; i < a.length; i++) { a[i] = b[i] + 1; s += a[i]; }
+    return s;
+}
+assertEq(elemCopy(), 100 * (2 * 4950 + 100), "elem copy");
+
+/* checkpoint + deopt: many element writes, then a float element
+ * deopts; writes before the checkpoint stay, writes after it roll
+ * back exactly once (no double increment). */
+function elemCkptDeopt() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 1000; i++) a.push(i === 900 ? 0.5 : 1);
+    for (i = 0; i < a.length; i++) { a[i] += 1; s += a[i]; }
+    return s * 10 + a[0] * 100 + a[899] + a[901];
+}
+assertEq(elemCkptDeopt(), (999 * 2 + 1.5) * 10 + 200 + 2 + 2,
+         "elem checkpoint deopt");
+
+/* hole element: deopt, undefined stays undefined, proto not read */
+function elemHole() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 100; i++) a.push(i);
+    delete a[50];
+    for (i = 0; i < a.length; i++) { var v = a[i]; if (v !== undefined) s += v; }
+    return s;
+}
+assertEq(elemHole(), 4950 - 50, "elem hole deopt");
+
+/* getter element: deopt, getter runs */
+function elemGetter() {
+    var a = [], s = 0, i, calls = 0;
+    for (i = 0; i < 100; i++) a.push(i);
+    Object.defineProperty(a, 50, {
+        get: function () { calls++; return 1000; }
+    });
+    for (i = 0; i < a.length; i++) s += a[i];
+    return s + (calls > 0 ? 1 : 0);
+}
+assertEq(elemGetter(), 4950 - 50 + 1000 + 1, "elem getter deopt");
+
+/* setter element: deopt, setter runs, value unchanged */
+function elemSetter() {
+    var a = [], s = 0, i, calls = 0;
+    for (i = 0; i < 100; i++) a.push(i);
+    Object.defineProperty(a, 50, {
+        get: function () { return 7; },
+        set: function (v) { calls++; }
+    });
+    for (i = 0; i < a.length; i++) { a[i] += 1; s += a[i]; }
+    return s * 10 + (calls > 0 ? 1 : 0) + a[50];
+}
+assertEq(elemSetter(), (5050 - 51 + 7) * 10 + 1 + 7, "elem setter deopt");
+
+/* frozen array element write: sloppy no-op, exact */
+function elemFrozen() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 100; i++) a.push(i);
+    Object.freeze(a);
+    for (i = 0; i < a.length; i++) { a[i] += 1; s += a[i]; }
+    return s + a[0];
+}
+assertEq(elemFrozen(), 4950, "elem frozen deopt");
+
+/* strict frozen element write must throw */
+function elemFrozenStrict() {
+    "use strict";
+    var a = [], i;
+    for (i = 0; i < 100; i++) a.push(i);
+    Object.freeze(a);
+    for (i = 0; i < a.length; i++) a[i] += 1;
+    return a[0];
+}
+var threwStrict = false;
+try { elemFrozenStrict(); } catch (e) { threwStrict = e instanceof TypeError; }
+assertEq(threwStrict, true, "elem frozen strict throws");
+
+/* float element read/write: deopt, exact float */
+function elemFloat() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 100; i++) a.push(i + 0.5);
+    for (i = 0; i < a.length; i++) { a[i] += 1; s += a[i]; }
+    return s;
+}
+assertEq(elemFloat(), 5100, "elem float deopt");
+
+/* element write past int32: deopt to float, exact */
+function elemBig() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 100; i++) a.push(i);
+    a[50] = 2147483647;
+    for (i = 0; i < a.length; i++) { a[i] += 1; s += a[i]; }
+    return a[50];
+}
+assertEq(elemBig(), 2147483648, "elem write past int32");
+
+/* append write a[a.length] = i: deopt, array grows exactly */
+function elemAppend() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 100; i++) { a[a.length] = i; s += a[i]; }
+    return s * 1000 + a.length;
+}
+assertEq(elemAppend(), 4950 * 1000 + 100, "elem append deopt");
+
+/* object element field write still exact (a[i].x = v shape) */
+function elemObjFieldSet() {
+    var a = [], s = 0, r, i;
+    for (i = 0; i < 100; i++) a.push({ x: i, y: 1 });
+    for (r = 0; r < 100; r++)
+        for (i = 0; i < a.length; i++) { a[i].x = i + r; s += a[i].x; }
+    return s;
+}
+assertEq(elemObjFieldSet(), 100 * 4950 + 100 * 99 * 100 / 2,
+         "elem object field set");
+
 print("test_osr_loop OK");
