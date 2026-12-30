@@ -622,4 +622,111 @@ function typedFloat() {
 }
 assertEq(typedFloat(), 5000, "typed f64 exact");
 
+/* float subset: typed/plain/field accumulation and writes */
+function floatTypedWrite() {
+    var a = new Float64Array(100), b = new Float32Array(100), s = 0, i;
+    for (i = 0; i < 100; i++) { a[i] = i * 0.5; b[i] = i * 0.25; }
+    for (i = 0; i < a.length; i++) { a[i] += b[i]; s += a[i]; }
+    return s + a[99];
+}
+assertEq(floatTypedWrite(), 3712.5 + 74.25, "float typed write");
+function floatPlain() {
+    var a = [], s = 0.5, i;
+    for (i = 0; i < 100; i++) a.push(i + 0.5);
+    for (i = 0; i < a.length; i++) s += a[i] / 2;
+    return s;
+}
+assertEq(floatPlain(), 2500.5, "float plain div");
+function floatFields() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 100; i++) a.push({ x: i + 0.5, y: 1.5 });
+    for (i = 0; i < a.length; i++) s += a[i].x + a[i].y;
+    return s;
+}
+assertEq(floatFields(), 5150, "float fields");
+function floatSpecial() {
+    var a = [1.5, -0, 2.5], s = 0, i, neg = 0;
+    for (i = 0; i < 100; i++) s += a[i % 3];
+    for (i = 0; i < 100; i++) neg = -0;
+    return s * 10 + (1 / neg < 0 ? 1 : 0);
+}
+assertEq(floatSpecial(), 1336, "float -0");
+function floatNaNInf() {
+    var s = 0, i;
+    for (i = 1; i < 100; i++) s += i / 0;
+    return s;
+}
+assertEq(floatNaNInf(), Infinity, "float inf");
+function floatMod() {
+    var s = 0, i;
+    for (i = 0; i < 100; i++) s += (i + 0.5) % 3;
+    return s;
+}
+assertEq(floatMod(), 149, "float mod");
+function floatTypedConv() {
+    var a = new Uint8ClampedArray(100), b = new Int32Array(100), s = 0, i;
+    for (i = 0; i < 100; i++) { a[i] = i * 3.5; b[i] = i * 1.5; }
+    for (i = 0; i < 100; i++) s += a[i] + b[i];
+    return s;
+}
+assertEq(floatTypedConv(), 23483, "typed float conversion");
+function floatRollback() {
+    var a = [], s = 0, i, calls = 0;
+    for (i = 0; i < 100; i++) a.push({ x: i + 0.5, y: 1.5 });
+    Object.defineProperty(a[60], "y", {
+        get: function () { calls++; return 1.5; }
+    });
+    for (i = 0; i < a.length; i++) { a[i].x += 1; s += a[i].x + a[i].y; }
+    return s + a[60].x * 1000 + calls;
+}
+assertEq(floatRollback(), 5250 + 61.5 * 1000 + 1,
+         "float write rollback");
+
+/* safe call inlining: pure numeric callees only */
+function add2(x, y) { return x + y; }
+function callLoop() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 100; i++) a.push({ x: i, y: 1 });
+    for (i = 0; i < a.length; i++) s += add2(a[i].x, a[i].y);
+    return s;
+}
+assertEq(callLoop(), 5050, "call inline add");
+function clampPos(x) { var t = x * 2; if (t < 10) return t + 0.5; return t; }
+function callCond() {
+    var s = 0, i;
+    for (i = 0; i < 100; i++) s += clampPos(i);
+    return s;
+}
+assertEq(callCond(), 9902.5, "call inline cond float");
+function callMissing() {
+    var s = 0, i;
+    for (i = 0; i < 100; i++) s += add2(i);
+    return s;
+}
+assertEq(isNaN(callMissing()), true, "call inline missing arg");
+var calleeVar = add2;
+function callReassigned() {
+    var s = 0, i;
+    for (i = 0; i < 100; i++) {
+        if (i === 60) calleeVar = function (x, y) { return x * y; };
+        s += calleeVar(i, 2);
+    }
+    return s;
+}
+assertEq(callReassigned(), 8250, "call inline reassigned");
+function callClosure() {
+    var k = 3, s = 0, i;
+    function mulK(x) { return x * k; }
+    for (i = 0; i < 100; i++) s += mulK(i);
+    return s;
+}
+assertEq(callClosure(), 14850, "call closure exact");
+function callNested(x) { return add2(x, 1); }
+function callNestedLoop() {
+    var s = 0, i;
+    for (i = 0; i < 100; i++) s += callNested(i);
+    return s;
+}
+assertEq(callNestedLoop(), 5050, "call nested exact");
+
 print("test_osr_loop OK");
