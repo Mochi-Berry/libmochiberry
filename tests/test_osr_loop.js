@@ -729,4 +729,155 @@ function callNestedLoop() {
 }
 assertEq(callNestedLoop(), 5050, "call nested exact");
 
+
+/* ---- int variant -> general transition + SSE fused accumulate ---- */
+/* float field enters mid-loop after int iterations: exact, no
+ * double-count from the transition re-executing the fused op */
+function intToFloatField() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 1000; i++) a.push({ x: i, y: i === 500 ? 0.5 : 1 });
+    for (i = 0; i < a.length; i++) s += a[i].x + a[i].y;
+    return s;
+}
+assertEq(intToFloatField(), 499500 + 999 + 0.5, "int->float field transition");
+/* float element enters mid-loop (plain array), accumulator turns
+ * float and stays exact for the remaining int elements */
+function intToFloatElem() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 1000; i++) a.push(i === 500 ? 0.25 : i);
+    for (i = 0; i < a.length; i++) s += a[i];
+    return s;
+}
+assertEq(intToFloatElem(), 499500 - 500 + 0.25, "int->float elem transition");
+/* write in the same iteration before the float read: the field
+ * write must happen exactly once across the transition */
+function intToFloatWrite() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 200; i++)
+        a.push({ x: i, y: i === 100 ? 0.5 : 2 });
+    for (i = 0; i < a.length; i++) { a[i].x += 1; s += a[i].x + a[i].y; }
+    return s * 10 + a[100].x;
+}
+assertEq(intToFloatWrite(), (20100 + 199 * 2 + 0.5) * 10 + 101,
+         "int->float write once");
+/* SSE fused: Float64/Float32/plain/field2 with float accumulator */
+function sseTyped() {
+    var a = new Float64Array(1000), b = new Float32Array(1000);
+    var s = 0.5, r, i;
+    for (i = 0; i < 1000; i++) { a[i] = i * 0.5; b[i] = 0.25; }
+    for (r = 0; r < 20; r++)
+        for (i = 0; i < a.length; i++) s += a[i] + b[i];
+    return s;
+}
+assertEq(sseTyped(), 0.5 + 20 * (249750 + 250), "sse typed f64+f32");
+function ssePlainStencil() {
+    var a = [], s = 0, r, i;
+    for (i = 0; i < 1001; i++) a.push(i + 0.5);
+    for (r = 0; r < 20; r++)
+        for (i = 0; i < 1000; i++) s += a[i] + a[i + 1];
+    return s;
+}
+assertEq(ssePlainStencil(), 20 * 1001000, "sse plain stencil");
+/* addition order is left-to-right: (1e16 + 1) - 1e16 === 0, while
+ * reassociated 1e16 + (1 - 1e16) === 1 */
+function sseOrder() {
+    var a = [], count = 0, i, s;
+    for (i = 0; i < 1000; i++) a.push({ x: 1, y: -1e16 });
+    for (i = 0; i < a.length; i++) {
+        s = 1e16;
+        s += a[i].x + a[i].y;
+        if (s === 0) count++;
+    }
+    return count;
+}
+assertEq(sseOrder(), 1000, "sse left-to-right order");
+/* NaN / Infinity / -0 through the SSE fused path */
+function sseSpecial() {
+    var a = new Float64Array(100), s = 0, i;
+    for (i = 0; i < 100; i++) a[i] = 1.5;
+    a[50] = NaN;
+    for (i = 0; i < a.length; i++) s += a[i];
+    return isNaN(s) ? 1 : 0;
+}
+assertEq(sseSpecial(), 1, "sse NaN propagation");
+function sseInf() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 100; i++) a.push(i === 50 ? Infinity : i === 60 ? -Infinity : 1);
+    for (i = 0; i < a.length; i++) s += a[i];
+    return isNaN(s) ? 1 : 0;
+}
+assertEq(sseInf(), 1, "sse Inf + -Inf is NaN");
+function sseNegZero() {
+    var a = [], s = -0, i;
+    for (i = 0; i < 100; i++) a.push(-0);
+    for (i = 0; i < a.length; i++) s += a[i];
+    return 1 / s < 0 ? 1 : 0;
+}
+assertEq(sseNegZero(), 1, "sse -0 + -0 stays -0");
+function ssePosZero() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 100; i++) a.push(-0);
+    for (i = 0; i < a.length; i++) s += a[i];
+    return 1 / s > 0 ? 1 : 0;
+}
+assertEq(ssePosZero(), 1, "sse 0 + -0 is +0");
+/* getter after float transition still runs exactly once */
+function sseGetter() {
+    var a = [], s = 0, i, calls = 0;
+    for (i = 0; i < 200; i++) a.push({ x: i + 0.5, y: 1 });
+    Object.defineProperty(a[150], "x", {
+        get: function () { calls++; return 1000.5; }
+    });
+    for (i = 0; i < a.length; i++) s += a[i].x + a[i].y;
+    return s * 10 + calls;
+}
+assertEq(sseGetter(), (19900 + 100 + 200 - 150.5 + 1000.5) * 10 + 1,
+         "sse getter deopt once");
+
+/* ---- native-inlined callee ---- */
+function callIntArg() {
+    var s = 0, i;
+    for (i = 0; i < 10000; i++) s += add2(i, 1);
+    return s;
+}
+assertEq(callIntArg(), 50005000, "call inline GET arg add(i,1)");
+function callFloatArgs() {
+    var a = [], s = 0, i;
+    for (i = 0; i < 200; i++) a.push({ x: i + 0.5, y: 1.5 });
+    for (i = 0; i < a.length; i++) s += add2(a[i].x, a[i].y);
+    return s;
+}
+assertEq(callFloatArgs(), 20300, "call inline float args helper");
+function mul2(x, y) { return x * y; }
+function callMulNegZero() {
+    var s = 0, i, last = 1;
+    for (i = 0; i < 200; i++) { last = mul2(-i, 0); s += last; }
+    return s * 10 + (1 / last < 0 ? 1 : 0);
+}
+assertEq(callMulNegZero(), 1, "call inline mul -0 exact");
+function sumTo(n) { var t = 0, k; for (k = 0; k < n; k++) t += k; return t; }
+function callLoopCallee() {
+    var s = 0, i;
+    for (i = 0; i < 200; i++) s += sumTo(i % 20);
+    return s;
+}
+assertEq(callLoopCallee(), 10 * 1140, "call inline callee with loop");
+var calleeSwap = add2;
+function callSwapFloat() {
+    var s = 0, i;
+    for (i = 0; i < 200; i++) {
+        if (i === 100) calleeSwap = function (x, y) { return x / y; };
+        s += calleeSwap(i, 2);
+    }
+    return s;
+}
+assertEq(callSwapFloat(), 5150 + 7475, "call inline swapped callee float");
+function callOverflow() {
+    var s = 0, i;
+    for (i = 0; i < 200; i++) s += add2(9007199254740992, i);
+    return s;
+}
+assertEq(callOverflow() > 200 * 9007199254740992, true,
+         "call inline overflow exact");
+
 print("test_osr_loop OK");
