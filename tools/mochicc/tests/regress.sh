@@ -28,7 +28,8 @@ for s in lib/default/examples/hello.js lib/default/examples/math.js \
   tests/examples/member_double.js \
   tests/examples/pattern_default_rest.js \
   tests/examples/pattern_rest_assign.js \
-  tests/examples/pattern_rest_dynamic.js; do
+  tests/examples/pattern_rest_dynamic.js \
+  tests/examples/pattern_spread_object.js; do
   for mode in "" "--aot"; do
     if node bin/mcc.js $mode "$s" --emit-c >/dev/null 2>&1; then
       pass=$((pass+1)); echo "ok   $s $mode"
@@ -54,7 +55,8 @@ if command -v gcc >/dev/null && command -v node >/dev/null; then
     tests/examples/member_double.js \
   tests/examples/pattern_default_rest.js \
   tests/examples/pattern_rest_assign.js \
-  tests/examples/pattern_rest_dynamic.js; do
+  tests/examples/pattern_rest_dynamic.js \
+  tests/examples/pattern_spread_object.js; do
     for mode in "" "--aot"; do
       if node bin/mcc.js $mode "$s" --emit-c > "$tmp/out.c" 2>/dev/null &&
          gcc -I lib/default/runtime "$tmp/out.c" -o "$tmp/out" -lm 2>/dev/null &&

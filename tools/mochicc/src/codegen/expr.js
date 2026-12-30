@@ -890,13 +890,15 @@ Object.assign(CGen.prototype, {
     return { code: arr, type: 'arr', elemType: elemType || 'mochi_val', pre };
   },
   emitObject(node) {
+    // Literal ber-spread: hasil dynobj mochi_val (enumerasi registry
+    // shape pagi ini), bukan struct — kunci hasil spread baru ketahuan
+    // runtime. Tanpa spread jalur struct statis tidak berubah.
+    if (node.properties.some(p => p.type === 'SpreadElement'))
+      return this.emitObjectSpread(node);
     // determine struct name (dedupe by shape signature)
     const fields = [];
     for (const prop of node.properties) {
-      if (prop.type !== 'Property') {
-        this.warnings.push('object spread not supported');
-        continue;
-      }
+      if (prop.type !== 'Property') continue;
       const key = prop.key.name;
       const e = this.emitExpr(prop.value);
       let t = e.type === 'unknown' ? 'double' : e.type;
@@ -927,6 +929,43 @@ Object.assign(CGen.prototype, {
       pre.push(`${tmp}->${f.key} = ${coerced};`);
     }
     return { code: tmp, type: 'obj:' + structName, pre };
+  },
+  /* {...src, k: v, ...lain}: bangun dynobj urut literal persis JS —
+     spread menyalin own enumerable string-key sumber (registry shape/
+     dynobj/array/string; null/undefined/skalar = no-op), prop biasa
+     menimpa. Hasil salinan dangkal, bukan alias sumber. Getter di
+     literal belum dipanggil (sisa sama seperti rest pagi). */
+  emitObjectSpread(node) {
+    const tmp = this.temp('obj');
+    const pre = [`mochi_val ${tmp} = mochi_obj_new_dyn();`];
+    for (const prop of node.properties) {
+      if (prop.type === 'SpreadElement') {
+        const e = this.emitExpr(prop.argument);
+        pre.push(...(e.pre || []));
+        pre.push(`mochi_obj_spread_into(${tmp}, ${this.box(e.code, e.type)});`);
+        continue;
+      }
+      if (prop.kind === 'get' || prop.kind === 'set') {
+        this.warnings.push('getter/setter in spread object literal not supported');
+        continue;
+      }
+      const e = this.emitExpr(prop.value);
+      pre.push(...(e.pre || []));
+      let keyCode;
+      if (prop.computed) {
+        const k = this.emitExpr(prop.key);
+        pre.push(...(k.pre || []));
+        keyCode = k.type === 'string' ? k.code
+          : k.type === 'mochi_val' ? `mochi_val_str(${k.code})`
+          : this.toStr(k.code, k.type);
+      } else {
+        const key = prop.key.name !== undefined ? prop.key.name
+          : String(prop.key.value);
+        keyCode = cStr(key);
+      }
+      pre.push(`mochi_val_set(${tmp}, ${keyCode}, ${this.box(e.code, e.type)});`);
+    }
+    return { code: tmp, type: 'mochi_val', pre };
   },
   emitTemplate(node) {
     const parts = [];

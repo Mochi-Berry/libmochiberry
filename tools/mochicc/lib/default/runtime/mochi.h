@@ -499,8 +499,45 @@ typedef struct { void *ptr; const mochi_shape *shape; mochi_dynobj *dyn; }
     mochi_reg_entry;
 static mochi_reg_entry *mochi_registry = NULL;
 static size_t mochi_registry_n = 0, mochi_registry_cap = 0;
+/* Indeks hash pointer -> posisi entry (open addressing, nilai idx+1,
+ * 0 = kosong). Tanpa ini find/ensure linear dan loop spread/rest jadi
+ * O(n^2): 20k spread 2,5 dtk. Posisi stabil walau array entry
+ * di-realloc, jadi indeks tidak dibangun ulang saat grow entry. */
+static size_t *mochi_reg_hash = NULL;
+static size_t mochi_reg_hash_cap = 0;
+static size_t mochi_reg_hash_of(void *ptr) {
+    uintptr_t x = (uintptr_t)ptr >> 4;
+    x ^= x >> 16; x *= (uintptr_t)0x9e3779b97f4a7c15ULL; x ^= x >> 29;
+    return (size_t)x;
+}
+static void mochi_reg_hash_insert(size_t idx) {
+    size_t mask = mochi_reg_hash_cap - 1;
+    size_t h = mochi_reg_hash_of(mochi_registry[idx].ptr) & mask;
+    while (mochi_reg_hash[h]) h = (h + 1) & mask;
+    mochi_reg_hash[h] = idx + 1;
+}
+static int mochi_reg_hash_grow(void) {
+    size_t ncap = mochi_reg_hash_cap ? mochi_reg_hash_cap * 2 : 128;
+    size_t *nh = (size_t *)mochi_alloc(ncap * sizeof(size_t));
+    if (!nh) return 0;
+    memset(nh, 0, ncap * sizeof(size_t));
+    mochi_reg_hash = nh; mochi_reg_hash_cap = ncap;
+    for (size_t i = 0; i < mochi_registry_n; i++)
+        mochi_reg_hash_insert(i);
+    return 1;
+}
 static mochi_reg_entry *mochi_reg_find(void *ptr) {
     if (!ptr) return NULL;
+    if (mochi_reg_hash_cap) {
+        size_t mask = mochi_reg_hash_cap - 1;
+        size_t h = mochi_reg_hash_of(ptr) & mask;
+        while (mochi_reg_hash[h]) {
+            mochi_reg_entry *e = &mochi_registry[mochi_reg_hash[h] - 1];
+            if (e->ptr == ptr) return e;
+            h = (h + 1) & mask;
+        }
+        return NULL;
+    }
     for (size_t i = 0; i < mochi_registry_n; i++)
         if (mochi_registry[i].ptr == ptr) return &mochi_registry[i];
     return NULL;
@@ -517,8 +554,12 @@ static mochi_reg_entry *mochi_reg_ensure(void *ptr) {
             mochi_registry_n * sizeof(mochi_reg_entry));
         mochi_registry = nr; mochi_registry_cap = ncap;
     }
-    e = &mochi_registry[mochi_registry_n++];
+    if ((mochi_registry_n + 1) * 2 > mochi_reg_hash_cap)
+        mochi_reg_hash_grow();
+    e = &mochi_registry[mochi_registry_n];
     e->ptr = ptr; e->shape = NULL; e->dyn = NULL;
+    mochi_registry_n++;
+    if (mochi_reg_hash_cap) mochi_reg_hash_insert(mochi_registry_n - 1);
     return e;
 }
 static inline mochi_val mochi_obj_box_shape(void *o, const mochi_shape *sh) {
@@ -675,6 +716,29 @@ static inline mochi_val mochi_obj_rest(mochi_val src,
         if (!skip) mochi_dynobj_set(d, k.v.str, e->dyn->vals->items[i]);
     }
     return out;
+}
+
+/* Spread objek {...src}: dynobj kosong baru + salin own enumerable
+ * string-key src ke dst urut enumerasi (timpa di posisi kunci lama,
+ * persis JS). Enumerasi memakai mochi_obj_rest(src, NULL, 0) supaya
+ * satu jalur untuk shape terdaftar/dynobj/array/string; null/
+ * undefined/skalar menghasilkan salinan kosong = no-op, sesuai JS
+ * (beda destructure yang throw). Salinan dangkal, bukan alias. */
+static inline mochi_val mochi_obj_new_dyn(void) {
+    return mochi_obj_rest(mochi_undef(), NULL, 0);
+}
+static inline mochi_val mochi_obj_spread_into(mochi_val dst,
+                                              mochi_val src) {
+    mochi_val tmp = mochi_obj_rest(src, NULL, 0);
+    if (tmp.kind == MOCHI_OBJ && tmp.v.obj) {
+        mochi_reg_entry *e = mochi_reg_find(tmp.v.obj);
+        if (e && e->dyn) for (size_t i = 0; i < e->dyn->keys->len; i++) {
+            mochi_val k = e->dyn->keys->items[i];
+            if (k.kind == MOCHI_STR && k.v.str)
+                mochi_val_set(dst, k.v.str, e->dyn->vals->items[i]);
+        }
+    }
+    return dst;
 }
 
 static inline mochi_val mochi_val_get(mochi_val x, const char *key) {
