@@ -467,6 +467,216 @@ static inline mochi_val mochi_settled_box(mochi_val value, int rejected) {
     x.kind = MOCHI_SETTLED; x.v.obj = st;
     return x;
 }
+
+/* ---------- shape registry: enumerasi objek dinamis (rest) ----------
+ * Objek statis = struct C polos; saat di-box ke mochi_val shape-nya
+ * hilang (v.obj = void*). Registry ini memetakan pointer -> descriptor
+ * shape (nama field + offsetof + kind) yang di-emit codegen, supaya
+ * mochi_val_get dan rest {x, ...r} dari sumber dinamis (Map.get,
+ * elemen array campuran) bisa membaca/mengenumerasi field yang
+ * sebenarnya, membaca struct langsung (mutasi sesudah box terlihat,
+ * bukan mirror copy yang basi). Objek hasil rest = dynobj (pasangan
+ * key/val) yang juga terdaftar, jadi rest-dari-rest jalan.
+ * Overlay: expando prop lewat jalur dinamis (r.w = 5) disimpan di
+ * dynobj pendamping dan menang atas field shape bernama sama.
+ * Batas jujur: hanya own enumerable string-key dari shape/dynobj.
+ * Symbol, non-enumerable, prototype chain, getter: tidak dimodelkan
+ * (Object/Symbol/defineProperty memang belum ada di codegen).
+ * Registry tumbuh monoton (tanpa unregister): pointer yang di-free
+ * lalu dipakai ulang alokasi lain bisa salah shape. Di bawah GC
+ * (mochi_alloc = GC, free no-op) pointer tidak dipakai ulang selama
+ * terdaftar... registry sendiri bukan root GC, jadi ini tetap utang
+ * desain: bentuk final idealnya descriptor ikut di header objek. */
+typedef enum { MOCHI_F_INT, MOCHI_F_DOUBLE, MOCHI_F_STR, MOCHI_F_BOOL,
+               MOCHI_F_ARR, MOCHI_F_OBJ, MOCHI_F_VAL, MOCHI_F_PROMISE,
+               MOCHI_F_PTR } mochi_field_kind;
+typedef struct mochi_shape mochi_shape;
+typedef struct { const char *name; size_t offset; mochi_field_kind kind;
+                 const mochi_shape *sub; } mochi_field_desc;
+struct mochi_shape { const mochi_field_desc *fields; size_t n; };
+typedef struct { mochi_array *keys; mochi_array *vals; } mochi_dynobj;
+typedef struct { void *ptr; const mochi_shape *shape; mochi_dynobj *dyn; }
+    mochi_reg_entry;
+static mochi_reg_entry *mochi_registry = NULL;
+static size_t mochi_registry_n = 0, mochi_registry_cap = 0;
+static mochi_reg_entry *mochi_reg_find(void *ptr) {
+    if (!ptr) return NULL;
+    for (size_t i = 0; i < mochi_registry_n; i++)
+        if (mochi_registry[i].ptr == ptr) return &mochi_registry[i];
+    return NULL;
+}
+static mochi_reg_entry *mochi_reg_ensure(void *ptr) {
+    mochi_reg_entry *e = mochi_reg_find(ptr);
+    if (e || !ptr) return e;
+    if (mochi_registry_n >= mochi_registry_cap) {
+        size_t ncap = mochi_registry_cap ? mochi_registry_cap * 2 : 64;
+        mochi_reg_entry *nr = (mochi_reg_entry *)mochi_alloc(
+            ncap * sizeof(mochi_reg_entry));
+        if (!nr) return NULL;
+        if (mochi_registry) memcpy(nr, mochi_registry,
+            mochi_registry_n * sizeof(mochi_reg_entry));
+        mochi_registry = nr; mochi_registry_cap = ncap;
+    }
+    e = &mochi_registry[mochi_registry_n++];
+    e->ptr = ptr; e->shape = NULL; e->dyn = NULL;
+    return e;
+}
+static inline mochi_val mochi_obj_box_shape(void *o, const mochi_shape *sh) {
+    mochi_reg_entry *e = mochi_reg_ensure(o);
+    if (e && sh) e->shape = sh;
+    return mochi_obj_box(o);
+}
+static mochi_dynobj *mochi_dynobj_new(void) {
+    mochi_dynobj *d = (mochi_dynobj *)mochi_alloc(sizeof(mochi_dynobj));
+    if (d) { d->keys = mochi_array_new(); d->vals = mochi_array_new(); }
+    return d;
+}
+static int mochi_dynobj_index(mochi_dynobj *d, const char *key) {
+    if (!d) return -1;
+    for (size_t i = 0; i < d->keys->len; i++) {
+        mochi_val k = d->keys->items[i];
+        if (k.kind == MOCHI_STR && k.v.str && strcmp(k.v.str, key) == 0)
+            return (int)i;
+    }
+    return -1;
+}
+static void mochi_dynobj_set(mochi_dynobj *d, const char *key, mochi_val v) {
+    int i = mochi_dynobj_index(d, key);
+    if (i >= 0) d->vals->items[i] = v;
+    else { mochi_array_push(d->keys, mochi_str(key));
+           mochi_array_push(d->vals, v); }
+}
+static mochi_val mochi_field_read(void *ptr, const mochi_field_desc *f) {
+    const char *base = (const char *)ptr + f->offset;
+    switch (f->kind) {
+        case MOCHI_F_INT:    return mochi_num((double)*(const int *)base);
+        case MOCHI_F_DOUBLE: return mochi_num(*(const double *)base);
+        case MOCHI_F_STR: {  const char *v = *(char *const *)base;
+                             return v ? mochi_str(v) : mochi_null(); }
+        case MOCHI_F_BOOL:   return mochi_bool(*(const int *)base);
+        case MOCHI_F_ARR: {  mochi_array *a = *(mochi_array *const *)base;
+                             return a ? mochi_arr_box(a) : mochi_null(); }
+        case MOCHI_F_OBJ: {  void *o = *(void *const *)base;
+                             if (!o) return mochi_null();
+                             return f->sub ? mochi_obj_box_shape(o, f->sub)
+                                           : mochi_obj_box(o); }
+        case MOCHI_F_VAL:    return *(const mochi_val *)base;
+        case MOCHI_F_PROMISE: { mochi_promise *pr =
+                             *(mochi_promise *const *)base;
+                             mochi_val x; x.kind = MOCHI_PROMISE;
+                             x.v.prom = pr; return x; }
+        default:             return mochi_undef();
+    }
+}
+static int mochi_field_write(void *ptr, const mochi_field_desc *f,
+                             mochi_val v) {
+    char *base = (char *)ptr + f->offset;
+    switch (f->kind) {
+        case MOCHI_F_INT:    *(int *)base = (int)mochi_val_num(v); return 1;
+        case MOCHI_F_DOUBLE: *(double *)base = mochi_val_num(v); return 1;
+        case MOCHI_F_STR:    *(const char **)base = mochi_val_str(v); return 1;
+        case MOCHI_F_BOOL:   *(int *)base = mochi_val_bool(v); return 1;
+        case MOCHI_F_ARR:
+            if (v.kind == MOCHI_ARR) { *(mochi_array **)base = v.v.arr; return 1; }
+            return 0;
+        case MOCHI_F_OBJ:
+            if (v.kind == MOCHI_OBJ) { *(void **)base = v.v.obj; return 1; }
+            if (v.kind == MOCHI_NULL) { *(void **)base = NULL; return 1; }
+            return 0;
+        case MOCHI_F_VAL:    *(mochi_val *)base = v; return 1;
+        default:             return 0;
+    }
+}
+/* Baca prop objek dinamis terdaftar; *found=0 bila tidak ada. */
+static mochi_val mochi_obj_get_reg(mochi_val x, const char *key, int *found) {
+    *found = 0;
+    if (x.kind != MOCHI_OBJ || !x.v.obj) return mochi_undef();
+    mochi_reg_entry *e = mochi_reg_find(x.v.obj);
+    if (!e) return mochi_undef();
+    int di = mochi_dynobj_index(e->dyn, key);
+    if (di >= 0) { *found = 1; return e->dyn->vals->items[di]; }
+    if (e->shape) for (size_t i = 0; i < e->shape->n; i++)
+        if (strcmp(e->shape->fields[i].name, key) == 0) {
+            *found = 1;
+            return mochi_field_read(x.v.obj, &e->shape->fields[i]);
+        }
+    return mochi_undef();
+}
+static inline mochi_val mochi_val_set(mochi_val x, const char *key,
+                                      mochi_val v) {
+    if (x.kind == MOCHI_OBJ && x.v.obj) {
+        mochi_reg_entry *e = mochi_reg_ensure(x.v.obj);
+        if (e) {
+            if (e->shape && mochi_dynobj_index(e->dyn, key) < 0)
+                for (size_t i = 0; i < e->shape->n; i++)
+                    if (strcmp(e->shape->fields[i].name, key) == 0 &&
+                        mochi_field_write(x.v.obj, &e->shape->fields[i], v))
+                        return v;
+            if (!e->dyn) e->dyn = mochi_dynobj_new();
+            if (e->dyn) mochi_dynobj_set(e->dyn, key, v);
+        }
+    }
+    return v;
+}
+/* Rest objek dinamis: objek BARU berisi own enumerable string-key
+ * yang tidak diambil pattern. Sumber tak terdaftar / bukan objek ->
+ * rest kosong (bukan alias, bukan sampah). Null/undefined: JS throw
+ * TypeError; di sini rest kosong + picked undefined (utang jujur,
+ * jalur throw destructure belum ada di codegen). */
+static inline mochi_val mochi_obj_rest(mochi_val src,
+        const char *const *picked, size_t npicked) {
+    mochi_dynobj *d = mochi_dynobj_new();
+    mochi_val out = mochi_obj_box(d);
+    mochi_reg_entry *oe = mochi_reg_ensure(d);
+    if (oe) oe->dyn = d;
+    if (src.kind == MOCHI_ARR && src.v.arr) {
+        /* {0: a, ...r} = arr: indeks jadi kunci string */
+        for (size_t i = 0; i < src.v.arr->len; i++) {
+            char kb[24]; snprintf(kb, sizeof kb, "%zu", i);
+            int skip = 0;
+            for (size_t j = 0; j < npicked; j++)
+                if (strcmp(picked[j], kb) == 0) skip = 1;
+            if (!skip) { char *k = (char *)mochi_alloc(strlen(kb) + 1);
+                         strcpy(k, kb);
+                         mochi_dynobj_set(d, k, src.v.arr->items[i]); }
+        }
+        return out;
+    }
+    if (src.kind == MOCHI_STR && src.v.str) {
+        for (size_t i = 0; src.v.str[i]; i++) {
+            char kb[24]; snprintf(kb, sizeof kb, "%zu", i);
+            int skip = 0;
+            for (size_t j = 0; j < npicked; j++)
+                if (strcmp(picked[j], kb) == 0) skip = 1;
+            if (!skip) { char *k = (char *)mochi_alloc(strlen(kb) + 1);
+                         char *c = (char *)mochi_alloc(2);
+                         strcpy(k, kb); c[0] = src.v.str[i]; c[1] = 0;
+                         mochi_dynobj_set(d, k, mochi_str(c)); }
+        }
+        return out;
+    }
+    if (src.kind != MOCHI_OBJ || !src.v.obj) return out;
+    mochi_reg_entry *e = mochi_reg_find(src.v.obj);
+    if (!e) return out;
+    if (e->shape) for (size_t i = 0; i < e->shape->n; i++) {
+        const mochi_field_desc *f = &e->shape->fields[i];
+        int skip = 0;
+        for (size_t j = 0; j < npicked; j++)
+            if (strcmp(picked[j], f->name) == 0) skip = 1;
+        if (skip || mochi_dynobj_index(e->dyn, f->name) >= 0) continue;
+        mochi_dynobj_set(d, f->name, mochi_field_read(src.v.obj, f));
+    }
+    if (e->dyn) for (size_t i = 0; i < e->dyn->keys->len; i++) {
+        mochi_val k = e->dyn->keys->items[i];
+        if (k.kind != MOCHI_STR || !k.v.str) continue;
+        int skip = 0;
+        for (size_t j = 0; j < npicked; j++)
+            if (strcmp(picked[j], k.v.str) == 0) skip = 1;
+        if (!skip) mochi_dynobj_set(d, k.v.str, e->dyn->vals->items[i]);
+    }
+    return out;
+}
+
 static inline mochi_val mochi_val_get(mochi_val x, const char *key) {
     if (x.kind == MOCHI_SETTLED && x.v.obj) {
         mochi_settled *st = (mochi_settled *)x.v.obj;
@@ -487,8 +697,32 @@ static inline mochi_val mochi_val_get(mochi_val x, const char *key) {
         return mochi_num((double)((mochi_set *)x.v.obj)->items->len);
     if (x.kind == MOCHI_FN && x.v.obj && strcmp(key, "name") == 0)
         return mochi_str(((mochi_closure *)x.v.obj)->name ? ((mochi_closure *)x.v.obj)->name : "");
+    { int found; mochi_val v = mochi_obj_get_reg(x, key, &found);
+      if (found) return v; }
+    /* Kunci indeks ("0","1",...) pada array/string: destructure
+     * {0: a, ...r} dari sumber dinamis membaca lewat jalur ini. */
+    if ((x.kind == MOCHI_ARR || x.kind == MOCHI_STR) && key[0]) {
+        char *end = NULL; long idx = strtol(key, &end, 10);
+        if (end && *end == 0 && idx >= 0) {
+            if (x.kind == MOCHI_ARR)
+                return x.v.arr ? mochi_array_get(x.v.arr, idx)
+                               : mochi_undef();
+            if (x.v.str && (size_t)idx < strlen(x.v.str)) {
+                char *c = (char *)mochi_alloc(2);
+                c[0] = x.v.str[idx]; c[1] = 0; return mochi_str(c);
+            }
+            return mochi_undef();
+        }
+    }
     if (strcmp(key, "length") == 0) return mochi_num((double)mochi_val_length(x));
     return mochi_undef();
+}
+
+static inline mochi_val mochi_val_get_index(mochi_val x, long idx) {
+    if (x.kind == MOCHI_ARR)
+        return x.v.arr ? mochi_array_get(x.v.arr, idx) : mochi_undef();
+    char kb[24]; snprintf(kb, sizeof kb, "%ld", idx);
+    return mochi_val_get(x, kb);
 }
 
 /* ------------------------------------------------------------------ */

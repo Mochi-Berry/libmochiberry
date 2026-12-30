@@ -340,6 +340,47 @@ class CGen {
     if (target === 'closure' || target === 'set' || target === 'map' || target === 'gen' || target === 'iterres' || target === 'error') return this.box(code, type);
     return code;
   }
+  /* Descriptor shape runtime untuk registry enumerasi dinamis:
+     field name + offsetof + kind, di-emit sekali per tipe objek.
+     Tanpa ini mochi_val hasil box kehilangan shape-nya. */
+  shapeDesc(type, seen) {
+    const fields = this.structFields && this.structFields[type];
+    if (!fields) return null;
+    this.shapeDescs = this.shapeDescs || {};
+    if (this.shapeDescs[type]) return this.shapeDescs[type];
+    seen = seen || new Set();
+    if (seen.has(type)) return null; // shape rekursif: sub tanpa desc
+    seen.add(type);
+    const structName = isObj(type) ? type.slice(4) : type.slice(6);
+    const kindOf = (t) => t === 'int' ? 'MOCHI_F_INT'
+      : t === 'double' ? 'MOCHI_F_DOUBLE'
+      : t === 'string' ? 'MOCHI_F_STR'
+      : t === 'bool' ? 'MOCHI_F_BOOL'
+      : t === 'arr' ? 'MOCHI_F_ARR'
+      : (isObj(t) || (typeof t === 'string' && t.startsWith('class:')))
+        ? 'MOCHI_F_OBJ'
+      : t === 'promise' ? 'MOCHI_F_PROMISE'
+      : t === 'null' ? 'MOCHI_F_PTR'
+      : 'MOCHI_F_VAL'; // mochi_val/closure/set/map/gen/error/unknown
+    const keys = Object.keys(fields);
+    const entries = keys.map(k => {
+      const ft = fields[k].type;
+      const sub = (isObj(ft) ||
+        (typeof ft === 'string' && ft.startsWith('class:')))
+        ? this.shapeDesc(ft, seen) : null;
+      return `    { ${cStr(k)}, offsetof(struct ${structName}, ${k}), ` +
+        `${kindOf(ft)}, ${sub ? '&' + sub : 'NULL'} }`;
+    });
+    const name = '__shape_' + structName;
+    this.shapeDescs[type] = name;
+    this.structDefs.push(
+      `static const mochi_field_desc ${name}_fields[] = {\n` +
+      (entries.length ? entries.join(',\n') + '\n'
+                      : '    { NULL, 0, MOCHI_F_PTR, NULL }\n') +
+      `};\nstatic const mochi_shape ${name} = ` +
+      `{ ${name}_fields, ${keys.length} };`);
+    return name;
+  }
   box(code, type) {
     if (type === 'mochi_val') return code;
     if (type === 'int' || type === 'double') return `mochi_num(${this.toNum(code, type)})`;
@@ -349,7 +390,11 @@ class CGen {
     if (type === 'arr') return `mochi_arr_box(${code})`;
     if (type === 'promise') return `mochi_promise_box(${code})`;
     if (type === 'closure' || type === 'set' || type === 'map' || type === 'gen' || type === 'iterres' || type === 'error') return code;
-    if (isObj(type)) return `mochi_obj_box(${code})`;
+    if (isObj(type) || (typeof type === 'string' && type.startsWith('class:'))) {
+      const desc = this.shapeDesc(type);
+      return desc ? `mochi_obj_box_shape(${code}, &${desc})`
+                  : `mochi_obj_box(${code})`;
+    }
     if (type === 'undefined') return 'mochi_undef()';
     return `mochi_num(${this.toNum(code, type)})`;
   }

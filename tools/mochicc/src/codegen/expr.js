@@ -545,7 +545,7 @@ Object.assign(CGen.prototype, {
     if (pat.type === 'ObjectPattern') {
       const picked = new Set();
       for (const prop of pat.properties)
-        if (prop.type === 'Property') picked.add(prop.key.name || prop.key.value);
+        if (prop.type === 'Property') picked.add(String(prop.key.name ?? prop.key.value));
       if (isObj(type) || (typeof type === 'string' && type.startsWith('class:'))) {
         const fields = (this.structFields && this.structFields[type]) || {};
         // Materialkan sekali: code bisa call/member, jangan dievaluasi
@@ -573,16 +573,15 @@ Object.assign(CGen.prototype, {
         pre.push(`mochi_val ${tmp} = ${code};`);
         for (const prop of pat.properties) {
           if (prop.type === 'RestElement') {
-            // Nilai dinamis tidak punya metadata shape di runtime
-            // (struct ptr polos), enumerasi kunci sisa mustahil.
-            // Shape target yang diketahui tetap dimaterialkan dari
-            // mochi_val_get per field; kunci ekstra di luar shape
-            // target hilang, jadi warning tetap jujur.
-            this.warnings.push('object rest from dynamic value unsupported');
+            // Sumber dinamis: enumerasi lewat shape registry runtime
+            // (mochi_obj_rest). Target ber-shape: materialisasi per
+            // field lewat mochi_val_get yang kini konsultasi registry;
+            // kunci ekstra di luar shape target tetap hilang (struct
+            // C tidak muat) — itu batas target, bukan sumber.
             this.emitObjectRestAssign(prop.argument, tmp, null, picked, pre);
             continue;
           }
-          const key = prop.key.name || prop.key.value;
+          const key = String(prop.key.name ?? prop.key.value);
           this.emitPatternAssign(prop.value,
             `mochi_val_get(${tmp}, ${cStr(key)})`, 'mochi_val', pre);
         }
@@ -648,7 +647,23 @@ Object.assign(CGen.prototype, {
       this.emitPatternAssign(target, rest, targetType, pre);
       return;
     }
-    if (!srcFields) return; // dinamis + shape target tak diketahui
+    if (!srcFields) {
+      // Dinamis + shape target tak diketahui: rest = dynobj baru hasil
+      // enumerasi registry, assign sebagai mochi_val. Target skalar
+      // tidak muat objek: warning jujur, binding tidak disentuh.
+      if (targetType && targetType !== 'mochi_val' &&
+          targetType !== 'null' && targetType !== 'unknown') {
+        this.warnings.push('object rest assignment target has non-object type: ' +
+          targetType + ' (seed shape first)');
+        return;
+      }
+      const pickedArr = [...picked].map(k => cStr(k)).join(', ');
+      const rest = this.temp('rest');
+      pre.push(`static const char *const ${rest}_picked[] = { ${pickedArr || 'NULL'} };`);
+      pre.push(`mochi_val ${rest} = mochi_obj_rest(${obj}, ${rest}_picked, ${picked.size});`);
+      this.emitPatternAssign(target, rest, 'mochi_val', pre);
+      return;
+    }
     if (targetType && targetType !== 'mochi_val' && targetType !== 'null' &&
         targetType !== 'unknown') {
       // Binding skalar (let rest = "" / 0 / tanpa init = double):
@@ -729,7 +744,9 @@ Object.assign(CGen.prototype, {
         return { code: `mochi_char_at(${o}, ${this.toInt(idx.code, idx.type)})`, type: 'string', pre };
       }
       if (obj.type === 'mochi_val') {
-        return { code: `mochi_array_get((${o}).v.arr, ${this.toInt(idx.code, idx.type)})`, type: 'mochi_val', pre };
+        if (idx.type === 'string')
+          return { code: `mochi_val_get(${o}, ${idx.code})`, type: 'mochi_val', pre };
+        return { code: `mochi_val_get_index(${o}, ${this.toInt(idx.code, idx.type)})`, type: 'mochi_val', pre };
       }
       // generic object computed access -> unknown
       this.warnings.push('computed member access on non-array/string');
@@ -834,6 +851,13 @@ Object.assign(CGen.prototype, {
       const fields = this.structFields[obj.type];
       const ftype = fields && fields[prop] ? fields[prop].type : rhs.type;
       return { code: `${o}->${prop} = ${combine(`${o}->${prop}`, ftype)}`, type: ftype, pre };
+    }
+    if (obj.type === 'mochi_val') {
+      const cur = `mochi_val_get(${o}, ${cStr(prop)})`;
+      const val = op === '=' ? this.box(rhs.code, rhs.type)
+        : this.box(combine(cur, 'mochi_val'), 'mochi_val');
+      return { code: `mochi_val_set(${o}, ${cStr(prop)}, ${val})`,
+               type: 'mochi_val', pre };
     }
     if (obj.type === 'arr' && prop === 'push' && op === '=') {
       const val = this.box(rhs.code, rhs.type);

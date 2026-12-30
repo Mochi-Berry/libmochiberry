@@ -514,7 +514,7 @@ Object.assign(CGen.prototype, {
             continue;
           }
           const key = prop.key.name || prop.key.value;
-          picked.add(key);
+          picked.add(String(key));
           if (fields[key]) {
             this.declarePattern(prop.value, `${obj}->${key}`, fields[key].type, out, global);
           } else {
@@ -527,12 +527,28 @@ Object.assign(CGen.prototype, {
       if (type === 'mochi_val' || type === 'unknown') {
         const tmp = this.temp('dobj');
         push(`mochi_val ${tmp} = ${this.box(code, type)};`);
+        const picked = new Set();
+        for (const prop of pat.properties)
+          if (prop.type === 'Property')
+            picked.add(String(prop.key.name ?? prop.key.value));
         for (const prop of pat.properties) {
           if (prop.type !== 'Property') {
-            this.warnings.push('object rest from dynamic value unsupported');
+            // Rest deklarasi dari sumber dinamis: binding mochi_val
+            // berisi dynobj hasil enumerasi shape registry.
+            if (prop.argument.type === 'Identifier') {
+              const pickedArr = [...picked].map(k => cStr(k)).join(', ');
+              const rest = this.temp('rest');
+              push(`static const char *const ${rest}_picked[] = { ${pickedArr || 'NULL'} };`);
+              push(`mochi_val ${rest} = mochi_obj_rest(${tmp}, ${rest}_picked, ${picked.size});`);
+              const decl = this.declareVarLines(prop.argument.name,
+                'mochi_val', null, rest, 'mochi_val', { global });
+              for (const l of decl.lines) push(l);
+            } else {
+              this.warnings.push('rest element target unsupported in declaration');
+            }
             continue;
           }
-          const key = prop.key.name || prop.key.value;
+          const key = String(prop.key.name ?? prop.key.value);
           this.declarePattern(prop.value,
             `mochi_val_get(${tmp}, ${cStr(key)})`, 'mochi_val', out, global);
         }
