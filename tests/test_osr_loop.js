@@ -880,4 +880,205 @@ function callOverflow() {
 assertEq(callOverflow() > 200 * 9007199254740992, true,
          "call inline overflow exact");
 
+/* ---- local accumulator fusion + SSE non-fused float ---- */
+/* let-accumulator form (get s, rhs, add, dup, put s, drop) */
+function localAccField() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i * 0.5, y: 0.25 });
+    for (let r = 0; r < 20; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += a[i].x + a[i].y;
+    return s;
+}
+assertEq(localAccField(), 20 * (249750 + 250), "local acc field2 float");
+function localAccElem() {
+    let a = new Float64Array(1000), s = 0;
+    for (let i = 0; i < 1000; i += 1) a[i] = i * 0.5;
+    for (let r = 0; r < 20; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += a[i];
+    return s;
+}
+assertEq(localAccElem(), 20 * 249750, "local acc typed f64");
+function localAccGetter() {
+    let a = [], s = 0, calls = 0;
+    for (let i = 0; i < 200; i += 1) a.push({ x: i + 0.5, y: 1 });
+    Object.defineProperty(a[150], "x", {
+        get: function () { calls++; return 1000.5; }
+    });
+    for (let i = 0; i < 200; i += 1) s += a[i].x + a[i].y;
+    return s * 10 + calls;
+}
+assertEq(localAccGetter(), (19900 + 100 + 200 - 150.5 + 1000.5) * 10 + 1,
+         "local acc getter once");
+function localAccCell() {
+    let x = 0.5, s = 0;
+    for (let i = 0; i < 10000; i += 1) { s += x; s -= 0.25; }
+    return s;
+}
+assertEq(localAccCell(), 2500, "local acc cell float sub imm");
+/* non-fused float: s += a[i] / 2, field read + div, fmod sign */
+function floatDivElem() {
+    let a = new Float64Array(1000), s = 0;
+    for (let i = 0; i < 1000; i += 1) a[i] = i * 0.5;
+    for (let r = 0; r < 20; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += a[i] / 2;
+    return s;
+}
+assertEq(floatDivElem(), 20 * 124875, "float div elem non-fused");
+function floatDivField() {
+    let a = [], s = 0, calls = 0;
+    for (let i = 0; i < 200; i += 1) a.push({ x: i * 0.5 });
+    Object.defineProperty(a[100], "x", {
+        get: function () { calls++; return 50; }
+    });
+    for (let i = 0; i < 200; i += 1) s += a[i].x / 2;
+    return s * 10 + calls;
+}
+assertEq(floatDivField(), 4975 * 10 + 1, "float div field getter once");
+function floatDivSpecial() {
+    let a = [1, -1, 0], s = 0, t = 0;
+    for (let i = 0; i < 300; i += 1) s += a[i % 3] / 0;
+    for (let i = 0; i < 100; i += 1) t += 0 / 0;
+    return (isNaN(s) ? 1 : 0) + (isNaN(t) ? 2 : 0);
+}
+assertEq(floatDivSpecial(), 3, "float div0 Inf/NaN exact");
+function floatModSign() {
+    let s = 0;
+    for (let i = 1; i <= 1000; i += 1) s += (-i) % 7.5;
+    return s;
+}
+assertEq(floatModSign(), (() => { let s = 0;
+    for (let i = 1; i <= 1000; i++) s += (-i) % 7.5; return s; })(),
+    "float fmod sign");
+function floatNegZero2() {
+    let x = 0, last = 1;
+    for (let i = 0; i < 1000; i += 1) last = -x;
+    return 1 / last < 0 ? 1 : 0;
+}
+assertEq(floatNegZero2(), 1, "float neg -0 non-fused");
+/* float branch / comparison operands, NaN included */
+function floatBranch() {
+    let x = 0.5, s = 0;
+    for (let i = 0; i < 10000; i += 1) {
+        if (x > 0.25) s += 1; else s += 2;
+        if (x) s += 10;
+    }
+    return s;
+}
+assertEq(floatBranch(), 110000, "float branch operand");
+function floatBranchNaN() {
+    let x = NaN, s = 0;
+    for (let i = 0; i < 1000; i += 1) {
+        if (x) s += 1; else s += 2;
+        if (x < 1) s += 100;
+        if (x !== x) s += 10;
+        s += !x ? 1000 : 0;
+    }
+    return s;
+}
+assertEq(floatBranchNaN(), 1000 * 1012, "float branch NaN");
+function floatCmpKinds() {
+    let x = 0.5, s = 0;
+    for (let i = 0; i < 1000; i += 1)
+        s += (x < 1) + (x <= 0.5) + (x > 0.25) + (x >= 0.5) +
+             (x === 0.5) + (x !== 0.5);
+    return s;
+}
+assertEq(floatCmpKinds(), 5000, "float cmp kinds");
+function floatBranchEqNe() {
+    let x = 0.5, y = NaN, s = 0;
+    for (let i = 0; i < 1000; i += 1) {
+        if (x === 0.5) s += 1;
+        if (x !== 0.5) s += 100;
+        if (x === 0.25) s += 100;
+        if (x !== 0.25) s += 10;
+        if (y === y) s += 100;
+        if (y !== y) s += 1000;
+        if (y === 0.5) s += 100;
+        if (y !== 0.5) s += 10000;
+    }
+    return s;
+}
+assertEq(floatBranchEqNe(), 1000 * 11011, "float branch eq/ne NaN");
+function floatCmpField() {
+    let o = { x: 100.5 }, s = 0;
+    for (let i = 0; i < o.x; i += 1) s += i;
+    return s;
+}
+assertEq(floatCmpField(), 5050, "cmp cell float field");
+/* ---- native-inlined callee, double variant ---- */
+function mulAddF(x) { return x * 1.5 + 0.25; }
+function callFloatCallee() {
+    let s = 0;
+    for (let i = 0; i < 10000; i += 1) s += mulAddF(i);
+    return s;
+}
+assertEq(callFloatCallee(), 74995000, "call inline float callee");
+function div3(x) { return x / 3; }
+function callDivCallee() {
+    var s = 0, i;
+    for (i = 0; i < 3000; i += 1) s += div3(i);
+    return s;
+}
+assertEq(callDivCallee(), 1499500, "call inline div callee");
+function callFloatArgsInt() {
+    let s = 0;
+    for (let i = 0; i < 10000; i += 1) s += add2(i, 0.5);
+    return s;
+}
+assertEq(callFloatArgsInt(), 50000000, "call inline float arg int callee");
+function callDivZeroCallee() {
+    var s = 0, t = 0, i;
+    for (i = 0; i < 100; i += 1) s += div3(0) / 0;
+    for (i = 0; i < 100; i += 1) t += div3(i) % 0;
+    return (isNaN(s) ? 1 : 0) + (isNaN(t) ? 2 : 0);
+}
+assertEq(callDivZeroCallee(), 3, "call inline div/mod zero NaN");
+function modF(x) { return x % 7.5; }
+function callModCallee() {
+    var s = 0, i;
+    for (i = 1; i <= 1000; i += 1) s += modF(-i);
+    return s;
+}
+assertEq(callModCallee(), floatModSign(), "call inline fmod callee");
+function clampF(x) { if (x > 10.5) return 10.5; return x; }
+function callCondFloat() {
+    let s = 0;
+    for (let i = 0; i < 1000; i += 1) s += clampF(i * 0.5);
+    return s;
+}
+assertEq(callCondFloat(), (() => { let s = 0;
+    for (let i = 0; i < 1000; i++) s += Math.min(i * 0.5, 10.5);
+    return s; })(), "call inline cond float callee");
+function sumToF(n) { let t = 0; for (let k = 0; k < n; k += 1) t += k * 0.5; return t; }
+function callLoopFloatCallee() {
+    let s = 0;
+    for (let i = 0; i < 200; i += 1) s += sumToF(i % 20);
+    return s;
+}
+assertEq(callLoopFloatCallee(), 10 * 570, "call inline loop float callee");
+var calleeSwapF = add2;
+function callSwapToDiv() {
+    let s = 0;
+    for (let i = 0; i < 200; i += 1) {
+        if (i === 100) calleeSwapF = function (x, y) { return x / y; };
+        s += calleeSwapF(i, 2);
+    }
+    return s;
+}
+assertEq(callSwapToDiv(), 5150 + 7475, "call inline swapped to div callee");
+function callMissingFloat() {
+    let s = 0;
+    for (let i = 0; i < 100; i += 1) s += mulAddF();
+    return s;
+}
+assertEq(isNaN(callMissingFloat()), true, "call inline missing float arg");
+function callOverflowFloat() {
+    var s = 0, i;
+    for (i = 0; i < 200; i += 1) s += add2(9007199254740992, i);
+    return s;
+}
+assertEq(callOverflowFloat(), (() => { let s = 0;
+    for (let i = 0; i < 200; i++) s += 9007199254740992 + i;
+    return s; })(), "call inline overflow to float variant");
+
 print("test_osr_loop OK");
