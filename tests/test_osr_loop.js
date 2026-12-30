@@ -1081,4 +1081,63 @@ assertEq(callOverflowFloat(), (() => { let s = 0;
     for (let i = 0; i < 200; i++) s += 9007199254740992 + i;
     return s; })(), "call inline overflow to float variant");
 
+/* get_loc0_loc1 accumulator shape (s/i are locals 0/1): float and
+ * bitwise rhs loops used to reject the OSR slice entirely and stay in
+ * the interpreter. ToInt32 edges cover the SSE cvttsd2si fast path
+ * and its exact helper fallback (boundary, >2^32, NaN, Infinity). */
+function mulFloatAcc() {
+    var s = 0;
+    for (var i = 0; i < 200000; i++) s += i * 1.5;
+    return s;
+}
+assertEq(mulFloatAcc(), 29999850000, "get_loc0_loc1 float mul accumulator");
+function bitwiseFloatAcc() {
+    var s = 0;
+    for (var i = 0; i < 200000; i++) s += (i * 1.5) | 0;
+    return s;
+}
+assertEq(bitwiseFloatAcc(), 29999800000, "get_loc0_loc1 bitwise float accumulator");
+function notFloatAcc() {
+    var s = 0;
+    for (var i = 0; i < 200000; i++) s += ~(i * 1.5);
+    return s;
+}
+assertEq(notFloatAcc(), -30000000000, "get_loc0_loc1 not float accumulator");
+function toInt32Edges() {
+    var vals = [1.5, -1.5, 2147483647.9, 2147483648.5, -2147483648.9,
+                -2147483649.5, 4294967297.5, -4294967297.5, 1e15, -1e15,
+                NaN, Infinity, -Infinity, 0.5, -0.5, 3000000000.7];
+    var s = 0, r, i, v;
+    for (r = 0; r < 2000; r++)
+        for (i = 0; i < vals.length; i++) {
+            v = vals[i];
+            s += (v * 1.0) | 0;
+            s += ~(v * 1.0);
+            s += (v * 1.0) & 255;
+            s += (v * 1.0) ^ 0x1234;
+            s += (v * 1.0) << 3;
+            s += (v * 1.0) >> 3;
+            s += ((v * 1.0) >>> 3) % 100000;
+        }
+    return s;
+}
+assertEq(toInt32Edges(), (() => {
+    var vals = [1.5, -1.5, 2147483647.9, 2147483648.5, -2147483648.9,
+                -2147483649.5, 4294967297.5, -4294967297.5, 1e15, -1e15,
+                NaN, Infinity, -Infinity, 0.5, -0.5, 3000000000.7];
+    var s = 0;
+    for (var r = 0; r < 2000; r++)
+        for (var i = 0; i < vals.length; i++) {
+            var v = vals[i];
+            s += (v * 1.0) | 0;
+            s += ~(v * 1.0);
+            s += (v * 1.0) & 255;
+            s += (v * 1.0) ^ 0x1234;
+            s += (v * 1.0) << 3;
+            s += (v * 1.0) >> 3;
+            s += ((v * 1.0) >>> 3) % 100000;
+        }
+    return s;
+})(), "toint32 sse/helper edges");
+
 print("test_osr_loop OK");

@@ -536,6 +536,8 @@ static int mb_osr_scan_op(const uint8_t *bc, int pc, int end,
     case OP_get_var_ref0: case OP_get_var_ref1:
     case OP_get_var_ref2: case OP_get_var_ref3:
         *push = 1; break;
+    case OP_get_loc0_loc1:
+        *push = 2; break;
     case OP_get_var:
         *size = 5; *push = 1; break;
     case OP_push_i32: case OP_push_const:
@@ -933,6 +935,34 @@ static int mb_osr_translate(MBJSFunctionBytecode *b, int head, int end,
             OSR_CELL(MB_OSR_CELL_LOC, bc[pc + 1], 0, 1);
             size = 2;
             break;
+        case OP_get_loc0_loc1:
+            /* Superinstruction pushing loc0 then loc1 (the `s += i ...`
+             * accumulator shape when s/i are locals 0/1): expand to the
+             * two GETs it abbreviates. Both carry this pc as their
+             * offset, so branch targets land on the first GET and a
+             * stack-empty checkpoint resumes at the superinstruction;
+             * the second GET never checkpoints (stack depth >= 1).
+             * Without this the whole loop slice rejects and float /
+             * bitwise accumulator loops stay in the interpreter. */
+            if (b->var_count < 2 || n + 1 >= MB_OSR_MAX_INSTR)
+                return 0;
+            in->op = MB_OSR_OP_GET;
+            OSR_CELL(MB_OSR_CELL_LOC, 0, 0, 0);
+            mb_osr_prov_update(&prov, in, n);
+            n++;
+            in = &ir[n];
+            memset(in, 0, sizeof(*in));
+            in->c = -1;
+            in->t = -1;
+            in->target = -1;
+            in->target_exit = -1;
+            offsets[n] = pc;
+            in->op = MB_OSR_OP_GET;
+            OSR_CELL(MB_OSR_CELL_LOC, 1, 0, 0);
+            mb_osr_prov_update(&prov, in, n);
+            pc += 1;
+            n++;
+            continue;
         case OP_get_loc0: case OP_get_loc1:
         case OP_get_loc2: case OP_get_loc3:
             if (op - OP_get_loc0 >= b->var_count)
@@ -3034,6 +3064,25 @@ static int mb_osr_translate_inline(MBJSFunctionBytecode *b,
             IL_CELL(MB_OSR_CELL_ARG, op - OP_set_arg0);
             size = 1;
             break;
+        case OP_get_loc0_loc1:
+            /* Expand to GET loc0, GET loc1 (see main translate). */
+            if (b->var_count < 2 || n + 1 >= MB_OSR_INLINE_MAX_IR)
+                return 0;
+            in->op = MB_OSR_OP_GET;
+            IL_CELL(MB_OSR_CELL_LOC, 0);
+            n++;
+            in = &il->ir[n];
+            memset(in, 0, sizeof(*in));
+            in->c = -1;
+            in->t = -1;
+            in->target = -1;
+            in->target_exit = -1;
+            offsets[n] = pc;
+            in->op = MB_OSR_OP_GET;
+            IL_CELL(MB_OSR_CELL_LOC, 1);
+            pc += 1;
+            n++;
+            continue;
         case OP_get_loc0: case OP_get_loc1:
         case OP_get_loc2: case OP_get_loc3:
             if (op - OP_get_loc0 >= b->var_count) return 0;
@@ -5016,8 +5065,10 @@ static void osr_emit_fused_sse(MBOSREmit *em, MBOSRInstr *in, int ip,
  * MOD calls libm fmod with the same arguments the helper used.
  * Results are not normalized back to int when integral: the double
  * is the exact JS number and later ops route on the flag, as with
- * the fused SSE accumulate. ToInt32 ops (bitwise, not) keep the
- * helper. Branch ops normalize their float operand(s) to an int
+ * the fused SSE accumulate. ToInt32 ops (bitwise, shifts, not) run
+ * inline via cvttsd2si when trunc(operand) fits int32 exactly
+ * (-2^31-1 < d < 2^31); NaN/Infinity/larger magnitudes fall back to
+ * the helper's exact fmod-based ToInt32. Branch ops normalize their float operand(s) to an int
  * 0/1 (or an int pair with the same comparison outcome) in the
  * scratch stack slots and re-enter the ip, so the int branch code
  * owns backedge accounting, poll and exit exactly as before. */
@@ -5146,6 +5197,9 @@ static int osr_sse_stub_supported(int op)
     case MB_OSR_OP_ADD: case MB_OSR_OP_SUB: case MB_OSR_OP_MUL:
     case MB_OSR_OP_MOD: case MB_OSR_OP_NEG: case MB_OSR_OP_INC:
     case MB_OSR_OP_DEC: case MB_OSR_OP_LNOT: case MB_OSR_OP_CMP:
+    case MB_OSR_OP_AND: case MB_OSR_OP_OR: case MB_OSR_OP_XOR:
+    case MB_OSR_OP_SHL: case MB_OSR_OP_SAR: case MB_OSR_OP_SHR:
+    case MB_OSR_OP_NOT:
     case MB_OSR_OP_IF_FALSE: case MB_OSR_OP_IF_TRUE:
     case MB_OSR_OP_CMP_IF_FALSE:
         return 1;
@@ -5272,6 +5326,75 @@ static void osr_emit_sse_stub(MBOSREmit *em, MBOSRInstr *in, int d,
         osr_st_rax(em, NAT_STK(d - 2));
         osr_clear_flag(em, NAT_STK_FLOAT(d - 2));
         break;
+    case MB_OSR_OP_AND: case MB_OSR_OP_OR: case MB_OSR_OP_XOR:
+    case MB_OSR_OP_SHL: case MB_OSR_OP_SAR: case MB_OSR_OP_SHR:
+    case MB_OSR_OP_NOT: {
+        /* ToInt32 inline: cvttsd2si truncates exactly while
+         * -2147483649 < d < 2147483648. Outside that (incl. NaN,
+         * caught by the low-bound jbe, and +-Infinity) the helper
+         * computes the exact fmod-based ToInt32; it always succeeds
+         * for these ops, so its return value needs no check. */
+        int unary = in->op == MB_OSR_OP_NOT;
+        int miss[4], nmiss = 0, k;
+        uint64_t bits;
+        double bound;
+        osr_emit_load_stack_double(em, unary ? d - 1 : d - 2, 0);
+        if (!unary)
+            osr_emit_load_stack_double(em, d - 1, 1);
+        bound = -2147483649.0;
+        memcpy(&bits, &bound, sizeof(bits));
+        osr_mov_rax_imm(em, (int64_t)bits);
+        osr_e(em,0x66); osr_e(em,0x48); osr_e(em,0x0F); osr_e(em,0x6E);
+        osr_e(em,0xD8); /* movq xmm3, rax (low bound) */
+        bound = 2147483648.0;
+        memcpy(&bits, &bound, sizeof(bits));
+        osr_mov_rax_imm(em, (int64_t)bits);
+        osr_e(em,0x66); osr_e(em,0x48); osr_e(em,0x0F); osr_e(em,0x6E);
+        osr_e(em,0xD0); /* movq xmm2, rax (high bound) */
+        osr_e(em,0x66); osr_e(em,0x0F); osr_e(em,0x2E); osr_e(em,0xC3);
+        miss[nmiss++] = osr_sse_jcc(em, CC_BE); /* xmm0 <= low / NaN */
+        osr_e(em,0x66); osr_e(em,0x0F); osr_e(em,0x2E); osr_e(em,0xC2);
+        miss[nmiss++] = osr_sse_jcc(em, CC_AE); /* xmm0 >= high */
+        if (!unary) {
+            osr_e(em,0x66); osr_e(em,0x0F); osr_e(em,0x2E); osr_e(em,0xCB);
+            miss[nmiss++] = osr_sse_jcc(em, CC_BE); /* xmm1 <= low / NaN */
+            osr_e(em,0x66); osr_e(em,0x0F); osr_e(em,0x2E); osr_e(em,0xCA);
+            miss[nmiss++] = osr_sse_jcc(em, CC_AE); /* xmm1 >= high */
+        }
+        osr_e(em,0xF2); osr_e(em,0x0F); osr_e(em,0x2C); osr_e(em,0xC0);
+        /* cvttsd2si eax, xmm0 */
+        if (unary) {
+            osr_e(em,0xF7); osr_e(em,0xD0); /* not eax */
+        } else {
+            osr_e(em,0xF2); osr_e(em,0x0F); osr_e(em,0x2C); osr_e(em,0xC9);
+            /* cvttsd2si ecx, xmm1 */
+            switch (in->op) {
+            case MB_OSR_OP_AND: osr_e(em,0x21); osr_e(em,0xC8); break;
+            case MB_OSR_OP_OR:  osr_e(em,0x09); osr_e(em,0xC8); break;
+            case MB_OSR_OP_XOR: osr_e(em,0x31); osr_e(em,0xC8); break;
+            case MB_OSR_OP_SHL: osr_e(em,0xD3); osr_e(em,0xE0); break;
+            case MB_OSR_OP_SAR: osr_e(em,0xD3); osr_e(em,0xF8); break;
+            default:            osr_e(em,0xD3); osr_e(em,0xE8); break;
+            } /* and/or/xor eax, ecx; shl/sar/shr eax, cl */
+        }
+        if (in->op != MB_OSR_OP_SHR) {
+            osr_e(em,0x48); osr_e(em,0x63); osr_e(em,0xC0);
+            /* movsxd rax, eax (SHR already zero-extends) */
+        }
+        osr_st_rax(em, NAT_STK(unary ? d - 1 : d - 2));
+        osr_clear_flag(em, NAT_STK_FLOAT(unary ? d - 1 : d - 2));
+        osr_jump(em, -1, done_label);
+        for (k = 0; k < nmiss; k++)
+            osr_sse_patch(em, miss[k]);
+        osr_e(em,0x48); osr_e(em,0x89); osr_e(em,0xDF);
+        /* mov rdi, rbx */
+        osr_e(em,0xBE); osr_e32(em,(uint32_t)ip); /* mov esi, ip */
+        osr_e(em,0xBA); osr_e32(em,(uint32_t)d);  /* mov edx, depth */
+        osr_mov_rax_imm(em,
+            (int64_t)(intptr_t)mb_osr_native_float_op);
+        osr_e(em,0xFF); osr_e(em,0xD0); /* call rax */
+        break;
+    }
     case MB_OSR_OP_IF_FALSE: case MB_OSR_OP_IF_TRUE:
         osr_emit_load_stack_double(em, d - 1, 0);
         osr_e(em,0x66); osr_e(em,0x0F); osr_e(em,0x57); osr_e(em,0xC9);
