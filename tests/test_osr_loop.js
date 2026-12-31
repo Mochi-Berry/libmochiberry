@@ -1140,4 +1140,189 @@ assertEq(toInt32Edges(), (() => {
     return s;
 })(), "toint32 sse/helper edges");
 
+
+/* ---- scaled fused accumulate: s += a[i] / k, s -= a[i].x * k ---- */
+function scaledElem() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push(i);
+    for (let r = 0; r < 20; r += 1)
+        for (let i = 0; i < a.length; i += 1) s += a[i] / 2;
+    return s;
+}
+assertEq(scaledElem(), 20 * 249750, "scaled elem div");
+function scaledElemMulSub() {
+    let a = [], s = 0, t = 0;
+    for (let i = 0; i < 1000; i += 1) a.push(i);
+    for (let i = 0; i < a.length; i += 1) { s += a[i] * 1.5; t -= a[i] / 4; }
+    return s + t;
+}
+assertEq(scaledElemMulSub(), 499500 * 1.5 - 499500 / 4, "scaled mul/sub");
+function scaledField() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i++) a.push({ x: i, y: i + 1 });
+    for (let r = 0; r < 20; r++)
+        for (let i = 0; i < a.length; i++) s += a[i].x / 2;
+    return s;
+}
+assertEq(scaledField(), 20 * 249750, "scaled field div post-inc loop");
+function scaledLocField() {
+    let o = { x: 3 }, s = 0, t = 0;
+    for (let i = 0; i < 10000; i += 1) { s += o.x / 2; t -= o.x * 0.25; }
+    return s + t;
+}
+assertEq(scaledLocField(), 15000 - 7500, "scaled locfield");
+function scaledOffset() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1001; i += 1) a.push(i);
+    for (let r = 0; r < 20; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += a[i + 1] / 2;
+    return s;
+}
+assertEq(scaledOffset(), 20 * 250250, "scaled elem offset");
+function scaledTyped() {
+    let a = new Float64Array(1000), b = new Int32Array(1000), s = 0;
+    for (let i = 0; i < 1000; i += 1) { a[i] = i * 0.5; b[i] = i; }
+    for (let r = 0; r < 20; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += a[i] / 2 + b[i] * 0.25;
+    return s;
+}
+assertEq(scaledTyped(), 20 * (124875 + 124875), "scaled typed f64/i32");
+var gsScaled = 0, gaScaled = [];
+for (var gi2 = 0; gi2 < 1000; gi2 += 1) gaScaled.push(gi2);
+for (var gr = 0; gr < 20; gr += 1)
+    for (var gi2 = 0; gi2 < gaScaled.length; gi2 += 1)
+        gsScaled += gaScaled[gi2] / 2;
+assertEq(gsScaled, 20 * 249750, "scaled global ref form");
+var gsScaledSub = 0;
+for (var gr2 = 0; gr2 < 20; gr2 += 1)
+    for (var gi3 = 0; gi3 < gaScaled.length; gi3 += 1)
+        gsScaledSub -= gaScaled[gi3] * 0.5;
+assertEq(gsScaledSub, -20 * 249750, "scaled global ref sub");
+function scaledAssignValue() {
+    let a = [], s = 0, t = 0;
+    for (let i = 0; i < 1000; i += 1) a.push(i);
+    for (let i = 0; i < a.length; i += 1) t = (s += a[i] / 2);
+    return t * 2 - s;
+}
+assertEq(scaledAssignValue(), 249750, "scaled assignment value");
+function scaledGetter() {
+    let a = [], s = 0, calls = 0;
+    for (let i = 0; i < 200; i += 1) a.push({ x: i });
+    Object.defineProperty(a[150], "x", {
+        get: function () { calls++; return 1000; }
+    });
+    for (let i = 0; i < 200; i += 1) s += a[i].x / 2;
+    return s * 10 + calls;
+}
+assertEq(scaledGetter(), ((19900 - 150 + 1000) / 2) * 10 + 1,
+         "scaled field getter once");
+function scaledElemGetter() {
+    let a = [], s = 0, calls = 0;
+    for (let i = 0; i < 200; i += 1) a.push(i);
+    Object.defineProperty(a, "150", {
+        get: function () { calls++; return 1000; }
+    });
+    for (let i = 0; i < 200; i += 1) s += a[i] / 2;
+    return s * 10 + calls;
+}
+assertEq(scaledElemGetter(), ((19900 - 150 + 1000) / 2) * 10 + 1,
+         "scaled elem getter once");
+function scaledShapeChange() {
+    let a = [], s = 0;
+    for (let i = 0; i < 500; i += 1) a.push({ x: i });
+    for (let i = 0; i < a.length; i += 1) {
+        if (i === 250) a[300].z = 9;
+        s += a[i].x / 2;
+    }
+    return s;
+}
+assertEq(scaledShapeChange(), 124750 / 2, "scaled shape change");
+function scaledRollback() {
+    /* heap write earlier in the iteration, then a getter deopt on
+     * the scaled read: the write must land exactly once */
+    let a = [], s = 0, calls = 0, ysum = 0;
+    for (let i = 0; i < 200; i += 1) a.push({ x: i, y: 0 });
+    Object.defineProperty(a[150], "x", {
+        get: function () { calls++; return 1000; }
+    });
+    for (let i = 0; i < 200; i += 1) { a[i].y += 1; s += a[i].x / 2; }
+    for (let i = 0; i < 200; i += 1) ysum += a[i].y;
+    return s * 10 + calls * 10000 + ysum;
+}
+assertEq(scaledRollback(), ((19900 - 150 + 1000) / 2) * 10 + 10000 + 200,
+         "scaled rollback write once");
+function scaledSpecial() {
+    let a = [1, -1, 0], s = 0, t = 0, u = 0;
+    for (let i = 0; i < 300; i += 1) s += a[i % 3] / 0;
+    for (let i = 0; i < 300; i += 1) t += a[i % 3] * 0;
+    for (let i = 0; i < 100; i += 1) u += a[0] / -2;
+    return (isNaN(s) ? 1 : 0) + t + u;
+}
+assertEq(scaledSpecial(), 1 - 50, "scaled div0 NaN / mul0 / neg const");
+function scaledInf() {
+    let a = [Infinity, 1], s = 0, t = 0;
+    for (let i = 0; i < 200; i += 1) s += a[i % 2] / 2;
+    for (let i = 0; i < 200; i += 1) t += a[i % 2] * 0;
+    return (s === Infinity ? 1 : 0) + (isNaN(t) ? 2 : 0);
+}
+assertEq(scaledInf(), 3, "scaled Infinity");
+function scaledNegZero() {
+    let a = [-0], s = -0, t = -0, u = 0;
+    for (let i = 0; i < 1000; i += 1) s += a[0] / 2;
+    for (let i = 0; i < 1000; i += 1) t -= a[0] * 2;
+    for (let i = 0; i < 1000; i += 1) u += a[0] / 2;
+    return (1 / s < 0 ? 1 : 0) + (1 / t > 0 ? 2 : 0) +
+           (1 / u > 0 ? 4 : 0);
+}
+assertEq(scaledNegZero(), 7, "scaled -0 add/sub");
+function scaledIntToFloat() {
+    /* int accumulator and int elements: the first scaled result
+     * transitions int->float; no element may be counted twice */
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push(i % 2 ? i : i * 2);
+    for (let r = 0; r < 20; r += 1)
+        for (let i = 0; i < a.length; i += 1) s += a[i] / 2;
+    return s;
+}
+assertEq(scaledIntToFloat(), 20 * (249500 + 125000),
+         "scaled int->float no double count");
+function scaledOverflow() {
+    let a = [1e308], s = 0, t = 0;
+    for (let i = 0; i < 100; i += 1) s += a[0] * 10;
+    for (let i = 0; i < 100; i += 1) t += a[0] / 1e-308;
+    return (s === Infinity ? 1 : 0) + (t === Infinity ? 2 : 0);
+}
+assertEq(scaledOverflow(), 3, "scaled overflow to Infinity");
+
+/* ---- local post-inc/dec fusion (i++ / i-- statement form) ---- */
+function postDecLoop() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i++) a.push(i);
+    for (let r = 0; r < 20; r++)
+        for (let i = a.length - 1; i >= 0; i--) s += a[i];
+    return s;
+}
+assertEq(postDecLoop(), 20 * 499500, "post-dec loop");
+function postIncFloat() {
+    let s = 0, n = 0;
+    for (let i = 0.5; i < 1000; i++) { s += i; n++; }
+    return s + n;
+}
+assertEq(postIncFloat(), 500000 + 1000, "post-inc float counter");
+function postIncNegZero() {
+    let n = 0, first = 0;
+    for (let i = -0; i < 3; i++) { if (n === 0) first = 1 / i; n++; }
+    return n + (first < 0 ? 10 : 0);
+}
+assertEq(postIncNegZero(), 13, "post-inc -0 counter");
+function postIncBig() {
+    let n = 0;
+    for (let i = 9007199254740990; ; i++) {
+        n++;
+        if (n >= 5) break;
+    }
+    return n;
+}
+assertEq(postIncBig(), 5, "post-inc near 2^53");
+
 print("test_osr_loop OK");
