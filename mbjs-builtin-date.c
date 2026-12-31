@@ -555,10 +555,11 @@ MBJSValue mbjs_date_setYear(MBJSContext *ctx, MBJSValueConst this_val,
                                int argc, MBJSValueConst *argv)
 {
     // setYear(y)
-    double y;
-    MBJSValue d, ret;
+    double y, t;
 
-    if (MBJS_ThisTimeValue(ctx, &y, this_val) || MBJS_ToFloat64(ctx, &y, argv[0]))
+    if (MBJS_ThisTimeValue(ctx, &t, this_val))
+        return MBJS_EXCEPTION;
+    if (MBJS_ToFloat64(ctx, &y, argv[0]))
         return MBJS_EXCEPTION;
     y = +y;
     if (isnan(y))
@@ -568,10 +569,26 @@ MBJSValue mbjs_date_setYear(MBJSContext *ctx, MBJSValueConst this_val,
         if (y >= 0 && y < 100)
             y += 1900;
     }
-    d = mbjs_float64(y);
-    ret = set_date_field(ctx, this_val, 1, vc(&d), 0x011);
-    MBJS_FreeValue(ctx, d);
-    return ret;
+    /* fields come from the [[DateValue]] snapshot taken before
+       ToNumber(year), not from the possibly mutated object.
+       Annex B: a NaN [[DateValue]] becomes t = +0 without
+       LocalTime(t), so its fields are the UTC epoch fields and
+       set_date_fields' local adjustment performs the UTC()
+       conversion; a valid t goes through LocalTime as usual. */
+    {
+        double fields[9];
+        MBJSValue tmp = MBJS_NewDate(ctx, isnan(t) ? 0 : t);
+        int res;
+        if (MBJS_IsException(tmp))
+            return tmp;
+        res = get_date_fields(ctx, tmp, fields, isnan(t) ? 0 : 1, 0);
+        MBJS_FreeValue(ctx, tmp);
+        if (res < 0)
+            return MBJS_EXCEPTION;
+        fields[0] = y;
+        return MBJS_SetThisTimeValue(ctx, this_val,
+                                     set_date_fields(fields, 1));
+    }
 }
 
 MBJSValue mbjs_date_toJSON(MBJSContext *ctx, MBJSValueConst this_val,

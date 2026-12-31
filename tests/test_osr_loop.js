@@ -1483,4 +1483,119 @@ assertEq(eval("for (var cr2 = 0; cr2 < 50; cr2++) " +
          undefined, "nested loop empty inner completion undefined");
 assertEq(compS, 50 * 4950, "empty inner leaves accumulator");
 
+/* ---- two-read fusion: scaled each/sum, inner/outer subtract ---- */
+function twoScaled() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i, y: i + 1 });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < a.length; i += 1)
+            s += a[i].x / 2 + a[i].y / 2;
+    return s;
+}
+assertEq(twoScaled(), 25000000, "two-read each-scaled field");
+function twoScaledSub() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i, y: 1 });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < a.length; i += 1)
+            s -= a[i].x / 2 + a[i].y * 3;
+    return s;
+}
+assertEq(twoScaledSub(), -12637500, "two-read scaled outer sub");
+function twoSub() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i, y: 1 });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < a.length; i += 1) s -= a[i].x + a[i].y;
+    return s;
+}
+assertEq(twoSub(), -25025000, "two-read plain sub");
+function twoInnerSubScaled() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i, y: i });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < a.length; i += 1)
+            s += a[i].x / 2 - a[i].y / 4;
+    return s;
+}
+assertEq(twoInnerSubScaled(), 6243750, "two-read scaled inner sub");
+function sumScaledElem() {
+    let a = new Float64Array(1001), s = 0;
+    for (let i = 0; i < 1001; i += 1) a[i] = i;
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += (a[i] + a[i + 1]) / 2;
+    return s;
+}
+assertEq(sumScaledElem(), 25000000, "two-read sum-scaled f64 stencil");
+function twoMod() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: -i, y: i });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < a.length; i += 1)
+            s += a[i].x % 7 + a[i].y % 5;
+    return s;
+}
+assertEq(twoMod(), -49850, "two-read each-mod negative dividend");
+function sumModSub() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i, y: 1 });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < a.length; i += 1)
+            s -= (a[i].x + a[i].y) % 7;
+    return s;
+}
+assertEq(sumModSub(), -150150, "two-read sum-mod outer sub");
+function locField2Scaled() {
+    let o = { x: 3, y: 4 }, p = { y: 4 }, s = 0, t = 0;
+    for (let i = 0; i < 100000; i += 1) s += o.x / 2 + o.y / 2;
+    for (let i = 0; i < 100000; i += 1) t -= o.x + p.y;
+    return s + t;
+}
+assertEq(locField2Scaled(), 350000 - 700000, "locfield2 scaled/sub");
+/* JS order: s += x + y is s + (x + y), never (s + x) + y */
+function twoRoundOrder() {
+    let a = [{ x: 1, y: 1 }], s = 1e16;
+    for (let i = 0; i < 1000; i += 1) s += a[0].x + a[0].y;
+    return s;
+}
+assertEq(twoRoundOrder(), 10000000000002000, "two-read rounding order");
+function twoGetter() {
+    let a = [], s = 0, calls = 0;
+    for (let i = 0; i < 100; i += 1) a.push({ x: i, y: 2 });
+    Object.defineProperty(a[50], "y", {
+        get: function () { calls++; return 1000; }
+    });
+    for (let i = 0; i < a.length; i += 1) s += a[i].x / 2 + a[i].y / 2;
+    return s * 10 + calls;
+}
+assertEq(twoGetter(), 30741, "two-read scaled getter exactly once");
+function twoNegZero() {
+    let a = [], s = -0, t = 0;
+    for (let i = 0; i < 100; i += 1) a.push({ x: 0, y: 0 });
+    for (let i = 0; i < a.length; i += 1) s += a[i].x / -2 + a[i].y / -2;
+    for (let i = 0; i < a.length; i += 1) t -= a[i].x + a[i].y;
+    return 1 / s + "," + 1 / t;
+}
+assertEq(twoNegZero(), "-Infinity,Infinity", "two-read -0 accum/sub");
+var gTwoA = [], gTwoS = 0;
+for (var gi7 = 0; gi7 < 1000; gi7 += 1) gTwoA.push({ x: gi7, y: gi7 + 1 });
+for (var gr6 = 0; gr6 < 50; gr6 += 1)
+    for (var gi7 = 0; gi7 < gTwoA.length; gi7 += 1)
+        gTwoS += gTwoA[gi7].x / 2 + gTwoA[gi7].y / 2;
+assertEq(gTwoS, 25000000, "two-read scaled global ref form");
+gTwoS = 0;
+for (var gr6 = 0; gr6 < 50; gr6 += 1)
+    for (var gi7 = 0; gi7 < gTwoA.length; gi7 += 1)
+        gTwoS -= gTwoA[gi7].x + gTwoA[gi7].y;
+assertEq(gTwoS, -50000000, "two-read sub global ref form");
+/* Float64/32 integral element writes in a hot loop store the int
+ * value, not a stale float mirror */
+function f64WriteRead() {
+    let a = new Float64Array(1000), b = new Float32Array(1000), s = 0;
+    for (let i = 0; i < 1000; i += 1) { a[i] = i; b[i] = i; }
+    for (let i = 0; i < 1000; i += 1) s += a[i] + b[i];
+    return s;
+}
+assertEq(f64WriteRead(), 999000, "f64/f32 integral write then read");
+
 print("test_osr_loop OK");
