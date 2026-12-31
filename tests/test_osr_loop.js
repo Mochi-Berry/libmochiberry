@@ -1598,4 +1598,108 @@ function f64WriteRead() {
 }
 assertEq(f64WriteRead(), 999000, "f64/f32 integral write then read");
 
+
+/* ---- mixed-kind two-read fusion: a[i].x + o.y, b[i] + o.y, ... ---- */
+function mixFieldLoc() {
+    let a = [], o = { y: 3 }, s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i, y: i + 1 });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < a.length; i += 1) s += a[i].x + o.y;
+    return s;
+}
+assertEq(mixFieldLoc(), 25125000, "mixed field+locfield");
+function mixLocElemScaled() {
+    let b = new Float64Array(1000), o = { x: 3.5 }, s = 0;
+    for (let i = 0; i < 1000; i += 1) b[i] = i;
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += o.x / 2 + b[i] / 2;
+    return s;
+}
+assertEq(mixLocElemScaled(), 12575000, "mixed locfield+elem each-scaled");
+function mixElemFieldMod() {
+    let a = [], b = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) { a.push({ x: i }); b.push(-i); }
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += b[i] % 7 + a[i].x % 5;
+    return s;
+}
+assertEq(mixElemFieldMod(), -49850, "mixed elem+field each-mod");
+function mixSumScaled() {
+    let a = [], o = { y: 2 }, s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += (a[i].x + o.y) / 2;
+    return s;
+}
+assertEq(mixSumScaled(), 12537500, "mixed sum-scaled");
+function mixInnerOuterSub() {
+    let b = [], o = { x: 10 }, s = 0;
+    for (let i = 0; i < 1000; i += 1) b.push(i);
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1) s -= o.x - b[i];
+    return s;
+}
+assertEq(mixInnerOuterSub(), 24475000, "mixed inner/outer sub");
+function mixGetter() {
+    let a = [], o = { y: 2 }, s = 0, calls = 0;
+    for (let i = 0; i < 100; i += 1) a.push({ x: i });
+    Object.defineProperty(o, "y", {
+        get: function () { calls++; return 1000; }
+    });
+    for (let i = 0; i < a.length; i += 1) s += a[i].x / 2 + o.y / 2;
+    return s * 10 + calls;
+}
+assertEq(mixGetter(), 524850, "mixed getter exactly once");
+function mixNegZero() {
+    let a = [], o = { y: 0 }, s = -0, t = 0;
+    for (let i = 0; i < 100; i += 1) a.push({ x: 0 });
+    for (let i = 0; i < a.length; i += 1) s += a[i].x / -2 + o.y / -2;
+    for (let i = 0; i < a.length; i += 1) t -= a[i].x + o.y;
+    return 1 / s + "," + 1 / t;
+}
+assertEq(mixNegZero(), "-Infinity,Infinity", "mixed -0 accum/sub");
+function mixRoundOrder() {
+    let a = [{ x: 1 }], o = { y: 1 }, s = 1e16;
+    for (let i = 0; i < 1000; i += 1) s += a[0].x + o.y;
+    return s;
+}
+assertEq(mixRoundOrder(), 10000000000002000, "mixed rounding order");
+function mixShapeChange() {
+    let a = [], o = { y: 1 }, s = 0;
+    for (let i = 0; i < 100; i += 1) a.push({ x: i });
+    for (let i = 0; i < a.length; i += 1) {
+        if (i === 50) { o = { y: 100, z: 1 }; a[60] = { x: 1000, w: 2 }; }
+        s += a[i].x + o.y;
+    }
+    return s;
+}
+assertEq(mixShapeChange(), 10940, "mixed shape change deopt");
+function mixLength() {
+    let a = [], s = 0;
+    for (let i = 0; i < 100; i += 1) a.push({ x: i });
+    for (let r = 0; r < 100; r += 1)
+        for (let i = 0; i < a.length; i += 1) s += a[i].x + a.length;
+    return s;
+}
+assertEq(mixLength(), 1495000, "mixed field+length");
+function mixFloatField() {
+    let a = [], b = new Float32Array(1000), s = 0;
+    for (let i = 0; i < 1000; i += 1) { a.push({ x: i + 0.5 }); b[i] = i; }
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += a[i].x + b[i];
+    return s;
+}
+assertEq(mixFloatField(), 49975000, "mixed float field+f32 elem");
+var gMixA = [], gMixO = { y: 3 }, gMixS = 0;
+for (var gi8 = 0; gi8 < 1000; gi8 += 1) gMixA.push({ x: gi8 });
+for (var gr7 = 0; gr7 < 50; gr7 += 1)
+    for (var gi8 = 0; gi8 < gMixA.length; gi8 += 1)
+        gMixS += gMixA[gi8].x + gMixO.y;
+assertEq(gMixS, 25125000, "mixed global ref form");
+gMixS = 0;
+for (var gr7 = 0; gr7 < 50; gr7 += 1)
+    for (var gi8 = 0; gi8 < gMixA.length; gi8 += 1)
+        gMixS -= gMixO.y - gMixA[gi8].x;
+assertEq(gMixS, 24825000, "mixed global ref sub form");
+
 print("test_osr_loop OK");
