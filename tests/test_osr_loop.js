@@ -1325,4 +1325,162 @@ function postIncBig() {
 }
 assertEq(postIncBig(), 5, "post-inc near 2^53");
 
+/* ---- plain subtract fused accumulate: s -= a[i] / a[i].x / o.x ---- */
+function subElem() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push(i);
+    for (let r = 0; r < 20; r += 1)
+        for (let i = 0; i < a.length; i += 1) s -= a[i];
+    return s;
+}
+assertEq(subElem(), -20 * 499500, "plain sub elem");
+function subFieldLoc() {
+    let a = [], o = { x: 3 }, s = 0, t = 0;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i });
+    for (let r = 0; r < 20; r += 1)
+        for (let i = 0; i < a.length; i += 1) s -= a[i].x;
+    for (let i = 0; i < 10000; i += 1) t -= o.x;
+    return s + t;
+}
+assertEq(subFieldLoc(), -20 * 499500 - 30000, "plain sub field/locfield");
+var gsSub = 0;
+for (var gr3 = 0; gr3 < 20; gr3 += 1)
+    for (var gi4 = 0; gi4 < gaScaled.length; gi4 += 1)
+        gsSub -= gaScaled[gi4];
+assertEq(gsSub, -20 * 499500, "plain sub global ref form");
+function subAssignValue() {
+    let a = [], s = 0, t = 0;
+    for (let i = 0; i < 1000; i += 1) a.push(i);
+    for (let i = 0; i < a.length; i += 1) t = (s -= a[i]);
+    return t - s;
+}
+assertEq(subAssignValue(), 0, "plain sub assignment value");
+function subSpecial() {
+    let a = [-0, 0, Infinity, 1.5], s = -0, t = 0, u = 0, v = 0;
+    for (let i = 0; i < 1000; i += 1) s -= a[0]; /* -0 - -0 = +0 */
+    for (let i = 0; i < 1000; i += 1) t -= a[1]; /* +0 stays +0 */
+    for (let i = 0; i < 100; i += 1) u -= a[2];
+    for (let i = 0; i < 100; i += 1) v -= a[3];
+    return (1 / s > 0 ? 1 : 0) + (1 / t > 0 ? 2 : 0) +
+           (u === -Infinity ? 4 : 0) + v;
+}
+assertEq(subSpecial(), 7 - 150, "plain sub -0/Infinity/float");
+function subGetterRollback() {
+    let a = [], s = 0, calls = 0, ysum = 0;
+    for (let i = 0; i < 200; i += 1) a.push({ x: i, y: 0 });
+    Object.defineProperty(a[150], "x", {
+        get: function () { calls++; return 1000; }
+    });
+    for (let i = 0; i < 200; i += 1) { a[i].y += 1; s -= a[i].x; }
+    for (let i = 0; i < 200; i += 1) ysum += a[i].y;
+    return s * 10 + calls * 10000 + ysum;
+}
+assertEq(subGetterRollback(), -(19900 - 150 + 1000) * 10 + 10000 + 200,
+         "plain sub getter once + rollback write once");
+function subOverflow() {
+    let a = [2], s = -9007199254740991;
+    for (let i = 0; i < 100; i += 1) s -= a[0];
+    return s;
+}
+assertEq(subOverflow(), -9007199254741190, "plain sub past 2^53");
+
+/* ---- modulo fused accumulate: s += a[i] % k, s -= a[i].x % k ---- */
+function modElem() {
+    let a = [], s = 0, t = 0;
+    for (let i = 0; i < 1000; i += 1) a.push(i - 500);
+    for (let r = 0; r < 20; r += 1)
+        for (let i = 0; i < a.length; i += 1) { s += a[i] % 7; t -= a[i] % 7; }
+    return s * 100000 + t;
+}
+assertEq(modElem(), (function () {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push(i - 500);
+    s = a.reduce(function (acc, v) { return acc + v % 7; }, 0);
+    return 20 * s * 100000 - 20 * s;
+})(), "mod elem add/sub negative dividends");
+function modFieldLoc() {
+    let a = [], o = { x: -10 }, s = 0, t = 0;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i });
+    for (let r = 0; r < 20; r += 1)
+        for (let i = 0; i < a.length; i += 1) s += a[i].x % 7;
+    for (let i = 0; i < 10000; i += 1) t -= o.x % 7; /* -10 % 7 = -3 */
+    return s + t;
+}
+assertEq(modFieldLoc(), 20 * 2997 + 30000, "mod field/locfield");
+var gsMod = 0;
+for (var gr4 = 0; gr4 < 20; gr4 += 1)
+    for (var gi5 = 0; gi5 < gaScaled.length; gi5 += 1)
+        gsMod += gaScaled[gi5] % 7;
+assertEq(gsMod, 20 * 2997, "mod global ref form");
+function modSpecial() {
+    let a = [-14, 14, -0, Infinity, 5.5], s = 0, t = -0, u = 0, v = 0, w = 0;
+    /* -14 % 7 is -0: an int accumulator is unchanged, exactly */
+    for (let i = 0; i < 1000; i += 1) s += a[0] % 7;
+    for (let i = 0; i < 1000; i += 1) t -= a[1] % 7; /* -0 - 0 = -0 */
+    for (let i = 0; i < 100; i += 1) u += a[2] % 7;  /* -0 % 7 = -0 */
+    for (let i = 0; i < 100; i += 1) v += a[3] % 7;  /* Infinity % 7 */
+    for (let i = 0; i < 100; i += 1) w += a[4] % 2;  /* 5.5 % 2 = 1.5 */
+    return s + (1 / t < 0 ? 1 : 0) + (1 / u > 0 ? 2 : 0) +
+           (isNaN(v) ? 4 : 0) + w;
+}
+assertEq(modSpecial(), 7 + 150, "mod -0 remainder/Infinity/float elem");
+function modZeroFrac() {
+    let a = [10, -10], s = 0, t = 0, u = 0;
+    for (let i = 0; i < 100; i += 1) s += a[0] % 0;
+    for (let i = 0; i < 100; i += 1) t += a[1] % 3.5;
+    for (let i = 0; i < 100; i += 1) u -= a[0] % -3;
+    return (isNaN(s) ? 1 : 0) + t + u;
+}
+assertEq(modZeroFrac(), 1 - 300 - 100, "mod by zero/fractional/negative k");
+function modGetterRollback() {
+    let a = [], s = 0, calls = 0, ysum = 0;
+    for (let i = 0; i < 200; i += 1) a.push({ x: i, y: 0 });
+    Object.defineProperty(a[150], "x", {
+        get: function () { calls++; return 1000; }
+    });
+    for (let i = 0; i < 200; i += 1) { a[i].y += 1; s += a[i].x % 7; }
+    for (let i = 0; i < 200; i += 1) ysum += a[i].y;
+    return s * 10 + calls * 10000 + ysum;
+}
+assertEq(modGetterRollback(), (function () {
+    let s = 0;
+    for (let i = 0; i < 200; i += 1) s += (i === 150 ? 1000 : i) % 7;
+    return s * 10 + 10000 + 200;
+})(), "mod getter once + rollback write once");
+function modTyped() {
+    let a = new Float64Array(1000), b = new Int32Array(1000), s = 0;
+    for (let i = 0; i < 1000; i += 1) { a[i] = i + 0.5; b[i] = i; }
+    for (let r = 0; r < 20; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += a[i] % 7 + b[i] % 7;
+    return s;
+}
+assertEq(modTyped(), (function () {
+    let s = 0;
+    for (let i = 0; i < 1000; i += 1) s += (i + 0.5) % 7 + i % 7;
+    return 20 * s;
+})(), "mod typed f64/i32");
+function modOverflow() {
+    let a = [100], s = 9007199254740991;
+    for (let i = 0; i < 100; i += 1) s += a[0] % 7;
+    return s;
+}
+assertEq(modOverflow(), 9007199254741190, "mod acc past 2^53");
+
+/* ---- top-level nested loops: completion undefined in outer slice ---- */
+var gNest = 0, gNestA = [];
+for (var gi6 = 0; gi6 < 100; gi6 += 1) gNestA.push(gi6);
+for (var gr5 = 0; gr5 < 200; gr5 += 1)
+    for (var gi6 = 0; gi6 < gNestA.length; gi6 += 1)
+        gNest += gNestA[gi6] / 2;
+assertEq(gNest, 200 * 2475, "top-level nested scaled (outer slice)");
+var compS = 0;
+assertEq(eval("for (var cr = 0; cr < 50; cr++) " +
+              "for (var ci = 0; ci < 100; ci++) compS += ci;"),
+         compS, "nested loop completion is last assignment value");
+assertEq(compS, 50 * 4950, "nested loop completion sum");
+assertEq(eval("for (var cr2 = 0; cr2 < 50; cr2++) " +
+              "for (var ci2 = 0; ci2 < 0; ci2++) compS += ci2;"),
+         undefined, "nested loop empty inner completion undefined");
+assertEq(compS, 50 * 4950, "empty inner leaves accumulator");
+
 print("test_osr_loop OK");

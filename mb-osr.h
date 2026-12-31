@@ -123,12 +123,18 @@ enum {
     MB_OSR_OP_ADD_FIELD2_CELL, /* c += a[b].atom + a2[b2].atom2 */
     MB_OSR_OP_CMP_CELL_FIELD_IF_FALSE, /* if !(cell[a] cmp cell[b].atom) goto */
     /* Single-read fused accumulates also carry an optional scaled
-     * form (s += a[i] / 2, s -= a[i].x * 1.5): a2 is the scale kind
-     * (0 none, 1 div-add, 2 mul-add, 3 div-sub, 4 mul-sub) and imm2
-     * the double bits of the constant. a2/imm2 are otherwise unused
-     * by these three ops. The scale is one IEEE double div/mul on
-     * the guarded read value, then one add/sub into the accumulator,
-     * in JS order; NaN/-0/Infinity/div-by-zero propagate exactly. */
+     * form (s += a[i] / 2, s -= a[i].x * 1.5, s += a[i] % 7) or a
+     * plain subtract (s -= a[i]): a2 is the kind (0 plain add,
+     * 1 div-add, 2 mul-add, 3 div-sub, 4 mul-sub, 5 mod-add,
+     * 6 mod-sub, 7 plain sub) and imm2 the double bits of the
+     * constant for kinds 1..6. a2/imm2 are otherwise unused by
+     * these three ops. The scale is one IEEE double div/mul/fmod
+     * on the guarded read value, then one add/sub into the
+     * accumulator, in JS order; NaN/-0/Infinity/div-by-zero and
+     * mod-by-zero propagate exactly. A mod with an integral
+     * constant and int accumulator/read runs as exact int64
+     * remainder (a -0 remainder leaves an int accumulator
+     * unchanged, exactly as JS +/- -0 does). */
     MB_OSR_OP_ADD_FIELD_CELL,  /* c += a[b].atom */
     MB_OSR_OP_ADD_LOCFIELD_CELL, /* c += cell[a].atom */
     MB_OSR_OP_ADD_LOCFIELD2_CELL, /* c += cell[a].atom + cell[a2].atom2 */
@@ -149,7 +155,13 @@ enum {
     MB_OSR_OP_PUSH_F,         /* imm = double bits */
     MB_OSR_OP_DIV,
     MB_OSR_OP_CALL_INLINE,    /* a = argc, b = callee cell, c = inline idx */
-    MB_OSR_OP_RETURN          /* inline callee return (pop result) */
+    MB_OSR_OP_RETURN,         /* inline callee return (pop result) */
+    MB_OSR_OP_PUSH_UNDEF      /* completion-value undefined (dummy slot:
+                               * only DROP/DUP/PERM may consume it, so it
+                               * is never observable; it keeps the stack
+                               * depth honest inside a nested top-level
+                               * loop, whose outer slice would otherwise
+                               * reject on OP_undefined) */
 };
 
 enum {
@@ -178,6 +190,10 @@ typedef struct MBOSRInstr {
 typedef struct MBOSRCellDef {
     uint8_t kind;
     uint8_t written;
+    uint8_t undef_put;  /* cell receives the completion undefined
+                         * (PUT of a type-4 slot); it may snapshot /
+                         * commit as undefined and is never read in
+                         * the slice (checked at translation) */
     int32_t idx;        /* loc/arg/var_ref index */
     uint32_t atom;      /* global atom */
 } MBOSRCellDef;
@@ -362,6 +378,8 @@ static void mb_osr_prov_update(MBOSRProv *p, MBOSRInstr *in, int ir_idx)
         push_kind[n_push++] = 1; break;
     case MB_OSR_OP_GET_OBJ: case MB_OSR_OP_ARRAY_ELEM:
         push_kind[n_push++] = 2; break;
+    case MB_OSR_OP_PUSH_UNDEF:
+        push_kind[n_push++] = 5; break;
     case MB_OSR_OP_PUSH_ELEM_REF:
         push_kind[n_push++] = 2; push_kind[n_push++] = 0; break;
     case MB_OSR_OP_PUSH_REF:
@@ -1154,6 +1172,7 @@ static int mb_osr_translate(MBJSFunctionBytecode *b, int head, int end,
         case OP_strict_eq:  in->op = MB_OSR_OP_CMP; in->a = 6; size = 1; break;
         case OP_strict_neq: in->op = MB_OSR_OP_CMP; in->a = 7; size = 1; break;
         case OP_drop: in->op = MB_OSR_OP_DROP; size = 1; break;
+        case OP_undefined: in->op = MB_OSR_OP_PUSH_UNDEF; size = 1; break;
         case OP_dup:  in->op = MB_OSR_OP_DUP;  size = 1; break;
         case OP_nop:  in->op = MB_OSR_OP_NOP;  size = 1; break;
         case OP_goto:
@@ -1370,8 +1389,8 @@ static int mb_osr_translate(MBJSFunctionBytecode *b, int head, int end,
 
     /* Operand-stack depth + type validation: depth 0 at the head,
      * consistent depth and slot types (0 int, 1 object, 2 ref,
-     * 3 atom) at every merge, never negative, and 0 on every
-     * exit/fallthrough (the interpreter resumes with empty stack). */
+     * 3 atom, 4 undefined dummy) at every merge, never negative,
+     * and 0 on every exit/fallthrough (the interpreter resumes with empty stack). */
     {
         int depth[MB_OSR_MAX_INSTR];
         int8_t types[MB_OSR_MAX_INSTR][MB_OSR_MAX_STACK];
@@ -1400,6 +1419,9 @@ static int mb_osr_translate(MBJSFunctionBytecode *b, int head, int end,
                 break;
             case MB_OSR_OP_GET_OBJ: case MB_OSR_OP_ARRAY_ELEM:
                 push = 1; out_t[n_out++] = 1;
+                break;
+            case MB_OSR_OP_PUSH_UNDEF:
+                push = 1; out_t[n_out++] = 4;
                 break;
             case MB_OSR_OP_PUSH_ELEM_REF:
                 push = 2; out_t[n_out++] = 1; out_t[n_out++] = 0;
@@ -1534,7 +1556,20 @@ static int mb_osr_translate(MBJSFunctionBytecode *b, int head, int end,
                     out_t[n_out++] = tv[k];
                 break;
             }
-            case MB_OSR_OP_PUT: case MB_OSR_OP_ADD_CELL:
+            case MB_OSR_OP_PUT:
+                if (d < 1 || (cur[d - 1] != 0 && cur[d - 1] != 4))
+                    return 0;
+                if (cur[d - 1] == 4) {
+                    /* completion undefined into a cell: mark the
+                     * cell and the instr (a2) for the executors;
+                     * the read scan below rejects any slice that
+                     * reads such a cell back */
+                    cells[in->a].undef_put = 1;
+                    in->a2 = 1;
+                }
+                pop = 1;
+                break;
+            case MB_OSR_OP_ADD_CELL:
             case MB_OSR_OP_IF_FALSE: case MB_OSR_OP_IF_TRUE:
                 if (d < 1 || cur[d - 1] != 0) return 0;
                 pop = 1;
@@ -1639,6 +1674,62 @@ static int mb_osr_translate(MBJSFunctionBytecode *b, int head, int end,
          * they simply never execute. */
     }
 
+    /* A completion-undefined cell must never be read in the slice:
+     * its value is undefined between the PUT and the next numeric
+     * write, which no numeric/object read may observe. Write-only
+     * positions (PUT/SET target, assignment-value temp t/c mirror,
+     * SET_CELL_IMM/COPY_CELL target) are fine. */
+    for (i = 0; i < n; i++) {
+        MBOSRInstr *in = &ir[i];
+        int reads[5], nr = 0, k;
+        switch (in->op) {
+        case MB_OSR_OP_GET: case MB_OSR_OP_INC_CELL:
+        case MB_OSR_OP_DEC_CELL: case MB_OSR_OP_ADD_CELL:
+        case MB_OSR_OP_LOC_FIELD: case MB_OSR_OP_GET_OBJ:
+        case MB_OSR_OP_PUSH_REF: case MB_OSR_OP_CALL_INLINE:
+            reads[nr++] = in->op == MB_OSR_OP_CALL_INLINE ? in->b
+                                                          : in->a;
+            break;
+        case MB_OSR_OP_ADD_CELL_CELL: case MB_OSR_OP_SUB_CELL_CELL:
+        case MB_OSR_OP_ADD_CELL_IMM:
+            reads[nr++] = in->a;
+            if (in->op != MB_OSR_OP_ADD_CELL_IMM)
+                reads[nr++] = in->b;
+            break;
+        case MB_OSR_OP_COPY_CELL:
+            reads[nr++] = in->b;
+            break;
+        case MB_OSR_OP_ARRAY_FIELD: case MB_OSR_OP_ARRAY_ELEM:
+        case MB_OSR_OP_ARRAY_ELEM_INT: case MB_OSR_OP_PUSH_ELEM_REF:
+        case MB_OSR_OP_ELEM_ADD_IMM:
+        case MB_OSR_OP_CMP_CELL_FIELD_IF_FALSE:
+            reads[nr++] = in->a; reads[nr++] = in->b;
+            break;
+        case MB_OSR_OP_ADD_FIELD_CELL: case MB_OSR_OP_ADD_ELEM_CELL:
+            reads[nr++] = in->a; reads[nr++] = in->b;
+            reads[nr++] = in->c;
+            break;
+        case MB_OSR_OP_ADD_FIELD2_CELL: case MB_OSR_OP_ADD_ELEM2_CELL:
+            reads[nr++] = in->a; reads[nr++] = in->b;
+            reads[nr++] = in->a2; reads[nr++] = in->b2;
+            reads[nr++] = in->c;
+            break;
+        case MB_OSR_OP_ADD_LOCFIELD_CELL:
+            reads[nr++] = in->a; reads[nr++] = in->c;
+            break;
+        case MB_OSR_OP_ADD_LOCFIELD2_CELL:
+            reads[nr++] = in->a; reads[nr++] = in->a2;
+            reads[nr++] = in->c;
+            break;
+        default:
+            break;
+        }
+        for (k = 0; k < nr; k++)
+            if (reads[k] >= 0 && reads[k] < n_cells &&
+                cells[reads[k]].undef_put)
+                return 0;
+    }
+
     for (i = 0; i < n; i++)
         bc_off[i] = offsets[i];
     *out_n_ir = n;
@@ -1648,10 +1739,11 @@ static int mb_osr_translate(MBJSFunctionBytecode *b, int head, int end,
 
 
 /* Scaled-accumulate constant at ir[q]: PUSH imm / PUSH_F bits
- * followed by DIV or MUL. Returns the add-form scale kind (1 div,
- * 2 mul; callers add 2 for a -= accumulator) and the constant's
- * double bits, or 0 when the pattern is absent. A PUSH imm converts
- * with (double)imm, exactly the JS number the interpreter pushes. */
+ * followed by DIV, MUL or MOD. Returns the add-form scale kind
+ * (1 div, 2 mul, 5 mod; mb_osr_scale_sub maps it to the -= form)
+ * and the constant's double bits, or 0 when the pattern is absent.
+ * A PUSH imm converts with (double)imm, exactly the JS number the
+ * interpreter pushes. */
 static int mb_osr_scale_at(MBOSRInstr *ir, int n, int q, int64_t *bits)
 {
     double k;
@@ -1663,10 +1755,16 @@ static int mb_osr_scale_at(MBOSRInstr *ir, int n, int q, int64_t *bits)
         memcpy(&k, &ir[q].imm, sizeof(k));
     else
         return 0;
-    if (ir[q + 1].op != MB_OSR_OP_DIV && ir[q + 1].op != MB_OSR_OP_MUL)
+    if (ir[q + 1].op != MB_OSR_OP_DIV && ir[q + 1].op != MB_OSR_OP_MUL &&
+        ir[q + 1].op != MB_OSR_OP_MOD)
         return 0;
     memcpy(bits, &k, sizeof(k));
-    return ir[q + 1].op == MB_OSR_OP_DIV ? 1 : 2;
+    return ir[q + 1].op == MB_OSR_OP_DIV ? 1
+           : ir[q + 1].op == MB_OSR_OP_MUL ? 2 : 5;
+}
+static int mb_osr_scale_sub(int kind)
+{
+    return kind == 5 ? 6 : kind + 2;
 }
 
 /* Peephole fusion over the translated IR. The patterns are the ones
@@ -1870,8 +1968,11 @@ static int mb_osr_peephole(MBOSRInstr *ir, int *offsets, int n)
                 g1 = &ir[j]; gat1 = ir[j + 1].atom;
                 rl = 2;
             }
-            /* Scaled single-read rhs: <read> <const> div|mul, then
-             * the accumulate add/sub (s += a[i] / 2 at top level). */
+            /* Scaled single-read rhs: <read> <const> div|mul|mod,
+             * then the accumulate add/sub (s += a[i] / 2, s +=
+             * a[i] % 7 at top level). A plain subtract of a
+             * single read (s -= a[i]) fuses as kind 7; without it
+             * the ref/permute ops keep the loop on the IR tier. */
             {
                 int sk = (rhs_op == MB_OSR_OP_ADD_FIELD_CELL ||
                           rhs_op == MB_OSR_OP_ADD_ELEM_CELL ||
@@ -1882,14 +1983,18 @@ static int mb_osr_peephole(MBOSRInstr *ir, int *offsets, int n)
                 if (sk && j + rl + 2 < n &&
                     (ir[j + rl + 2].op == MB_OSR_OP_ADD ||
                      ir[j + rl + 2].op == MB_OSR_OP_SUB)) {
-                    ref_scale = sk +
-                        (ir[j + rl + 2].op == MB_OSR_OP_SUB ? 2 : 0);
+                    ref_scale = ir[j + rl + 2].op == MB_OSR_OP_SUB
+                                    ? mb_osr_scale_sub(sk) : sk;
                     rl += 2;
                 }
             }
             if (rhs_op && j + rl + 1 < n &&
                 (ir[j + rl].op == MB_OSR_OP_ADD ||
-                 (ref_scale && ir[j + rl].op == MB_OSR_OP_SUB)) &&
+                 ((ref_scale ||
+                   rhs_op == MB_OSR_OP_ADD_FIELD_CELL ||
+                   rhs_op == MB_OSR_OP_ADD_ELEM_CELL ||
+                   rhs_op == MB_OSR_OP_ADD_LOCFIELD_CELL) &&
+                  ir[j + rl].op == MB_OSR_OP_SUB)) &&
                 ((j + rl + 3 < n &&
                   ir[j + rl + 1].op == MB_OSR_OP_PERM &&
                   ir[j + rl + 1].a == OP_insert3 &&
@@ -1920,6 +2025,8 @@ static int mb_osr_peephole(MBOSRInstr *ir, int *offsets, int n)
                     if (ref_scale) {
                         f.a2 = ref_scale;
                         f.imm2 = ref_sbits;
+                    } else if (ir[j + rl].op == MB_OSR_OP_SUB) {
+                        f.a2 = 7; /* plain subtract, single read */
                     }
                     fused = total;
                 }
@@ -2031,19 +2138,26 @@ static int mb_osr_peephole(MBOSRInstr *ir, int *offsets, int n)
                     else if (q < n && ir[q].op == MB_OSR_OP_ADD) {
                         fl2 = 0;
                         p = q;
+                    } else if (q < n && ir[q].op == MB_OSR_OP_SUB) {
+                        /* plain subtract, single read: s -= a[i] */
+                        fl2 = 0;
+                        loc_scale = 7;
+                        p = q;
                     } else {
                         /* scaled single read: <read> <const>
-                         * div|mul add|sub (s += a[i] / 2); a second
-                         * read at q is not a constant, so the
-                         * two-read form above keeps priority */
+                         * div|mul|mod add|sub (s += a[i] / 2,
+                         * s -= a[i] % 7); a second read at q is not
+                         * a constant, so the two-read form above
+                         * keeps priority */
                         int64_t sbits = 0;
                         int sk = mb_osr_scale_at(ir, n, q, &sbits);
                         if (sk && q + 2 < n &&
                             (ir[q + 2].op == MB_OSR_OP_ADD ||
                              ir[q + 2].op == MB_OSR_OP_SUB)) {
                             fl2 = 0;
-                            loc_scale = sk +
-                                (ir[q + 2].op == MB_OSR_OP_SUB ? 2 : 0);
+                            loc_scale = ir[q + 2].op == MB_OSR_OP_SUB
+                                            ? mb_osr_scale_sub(sk)
+                                            : sk;
                             loc_sbits = sbits;
                             p = q + 2;
                         }
@@ -2342,19 +2456,68 @@ typedef struct MBOSRCellState {
     MBJSValue *slot;    /* frame/global slot for commit + alias check */
     uint8_t is_obj;
     uint8_t is_float;
+    uint8_t is_undef;   /* completion cell currently undefined */
     uint8_t dirty;
 } MBOSRCellState;
 
-/* Scaled fused accumulate value: acc +/- (fx / k) or acc +/- (fx * k)
- * for a2 scale kinds 1..4 (see the opcode comment). Plain IEEE
- * double ops in JS order, so NaN/-0/Infinity/div-by-zero match the
- * interpreter exactly; fx is the read value's double mirror. */
+/* Fused-accumulate kind predicates (see the opcode comment). */
+static int mb_osr_acc_is_sub(int a2)
+{
+    return a2 == 3 || a2 == 4 || a2 == 6 || a2 == 7;
+}
+static int mb_osr_acc_is_scaled(int a2)
+{
+    return a2 >= 1 && a2 <= 6;
+}
+/* Scaled fused accumulate value: acc +/- (fx / k), acc +/- (fx * k)
+ * or acc +/- fmod(fx, k) for a2 kinds 1..6, acc - fx for kind 7.
+ * Plain IEEE double ops in JS order, so NaN/-0/Infinity/div-by-zero
+ * and mod-by-zero match the interpreter exactly; fx is the read
+ * value's double mirror. */
 static double mb_osr_acc_scaled(MBOSRInstr *in, double acc, double fx)
 {
     double k, scaled;
+    if (in->a2 == 7)
+        return acc - fx;
     memcpy(&k, &in->imm2, sizeof(k));
-    scaled = (in->a2 & 1) ? fx / k : fx * k;
-    return in->a2 >= 3 ? acc - scaled : acc + scaled;
+    scaled = (in->a2 == 5 || in->a2 == 6) ? fmod(fx, k)
+             : (in->a2 & 1) ? fx / k : fx * k;
+    return mb_osr_acc_is_sub(in->a2) ? acc - scaled : acc + scaled;
+}
+/* One single-read fused accumulate on already-guarded values.
+ * Returns 1 when the result is a float (*fr set), 0 when it is an
+ * exact int (*r set). Div/mul scaled kinds are float ops even on
+ * int inputs. A mod kind with int accumulator/read and an integral
+ * nonzero constant is exact int64 remainder: fmod of two integers
+ * within 2^53 is that remainder, and a -0 remainder (negative
+ * dividend, exact multiple) leaves an int accumulator unchanged,
+ * exactly as JS acc +/- -0 does. Plain add/sub stay int while the
+ * result is exact and within 2^53. Nothing is written here, so a
+ * float result in int mode transitions before any mutation. */
+static int mb_osr_is_int_double(double d);
+static int mb_osr_acc_apply(MBOSRInstr *in, int64_t acc_v, double acc_fv,
+                            int acc_isf, int64_t x, double fx, int isfx,
+                            int64_t *r, double *fr)
+{
+    if ((in->a2 == 5 || in->a2 == 6) && !acc_isf && !isfx) {
+        double k;
+        memcpy(&k, &in->imm2, sizeof(k));
+        if (k != 0 && mb_osr_is_int_double(k)) {
+            int64_t rem = x % (int64_t)k;
+            int64_t delta = in->a2 == 6 ? -rem : rem;
+            if (!__builtin_add_overflow(acc_v, delta, r) &&
+                *r <= MB_OSR_SAFE_MAX && *r >= -MB_OSR_SAFE_MAX)
+                return 0;
+        }
+    } else if (!mb_osr_acc_is_scaled(in->a2) && !acc_isf && !isfx) {
+        int ovf = in->a2 == 7
+                      ? __builtin_sub_overflow(acc_v, x, r)
+                      : __builtin_add_overflow(acc_v, x, r);
+        if (!ovf && *r <= MB_OSR_SAFE_MAX && *r >= -MB_OSR_SAFE_MAX)
+            return 0;
+    }
+    *fr = in->a2 ? mb_osr_acc_scaled(in, acc_fv, fx) : acc_fv + fx;
+    return 1;
 }
 
 /* Numeric slot helpers: a numeric value is int64 exact (|v|<=2^53)
@@ -2402,6 +2565,7 @@ static int mb_osr_snapshot_cell(MBJSContext *ctx, MBOSRCellDef *def,
     st->obj = NULL;
     st->slot = NULL;
     st->is_obj = 0;
+    st->is_undef = 0;
     st->dirty = 0;
     switch (def->kind) {
     case MB_OSR_CELL_LOC:
@@ -2455,6 +2619,11 @@ static int mb_osr_snapshot_cell(MBJSContext *ctx, MBOSRCellDef *def,
         }
         return 1;
     }
+    if (MBJS_VALUE_GET_TAG(v) == MBJS_TAG_UNDEFINED &&
+        def->undef_put) {
+        st->is_undef = 1;
+        return 1;
+    }
     if (MBJS_VALUE_GET_TAG(v) == MBJS_TAG_OBJECT && !def->written) {
         st->is_obj = 1;
         st->obj = MBJS_VALUE_GET_OBJ(v);
@@ -2482,7 +2651,9 @@ static int mb_osr_commit(MBJSContext *ctx, MBOSREntry *e,
         if (!cells[i].dirty || cells[i].is_obj)
             continue;
         {
-            MBJSValue nv = cells[i].is_float
+            MBJSValue nv = cells[i].is_undef
+                               ? MBJS_UNDEFINED
+                               : cells[i].is_float
                                ? __JS_NewFloat64(cells[i].fv)
                                : mb_osr_value_of(cells[i].v);
             if (e->cells[i].kind == MB_OSR_CELL_GLOBAL) {
@@ -3718,6 +3889,8 @@ typedef struct MBOSRNativeState {
     double fstack[MB_OSR_MAX_STACK];
     uint8_t cell_float[MB_OSR_MAX_CELLS];
     uint8_t save_float[MB_OSR_MAX_CELLS];
+    uint8_t cell_undef[MB_OSR_MAX_CELLS];
+    uint8_t save_undef[MB_OSR_MAX_CELLS];
     uint8_t stack_float[MB_OSR_MAX_STACK];
     MBJSObject *objs[MB_OSR_MAX_CELLS];
     uint8_t dirty[MB_OSR_MAX_CELLS];
@@ -3779,7 +3952,9 @@ static void mb_osr_nat_write_cell(MBOSRNativeState *st, int c,
         st->fsave[c] = st->cell_float[c] ? st->fvals[c]
                                          : (double)st->vals[c];
         st->save_float[c] = st->cell_float[c];
+        st->save_undef[c] = st->cell_undef[c];
     }
+    st->cell_undef[c] = 0;
     if (is_float && mb_osr_is_int_double(fv)) {
         v = (int64_t)fv;
         is_float = 0;
@@ -3819,22 +3994,32 @@ static int mb_osr_nat_add_cell(MBOSRNativeState *st, MBOSRInstr *in,
                                int64_t y, double fy, int isfy)
 {
     int64_t r;
-    /* a scaled single-read accumulate (a2 != 0, isfy < 0) is a
-     * float op even when the read and accumulator are int */
-    if ((in->a2 && isfy < 0) || st->cell_float[in->c] || isfx || isfy ||
+    if (isfy < 0) {
+        /* single-read accumulate (plain/scaled/mod/sub) */
+        double fr;
+        if (mb_osr_acc_apply(in, st->vals[in->c],
+                             mb_osr_nat_cell_f(st, in->c),
+                             st->cell_float[in->c], x, fx, isfx,
+                             &r, &fr)) {
+            if (st->int_mode)
+                return 2; /* float result: general variant owns it */
+            mb_osr_nat_write_cell(st, in->c, 0, fr, 1);
+            if (in->t >= 0)
+                mb_osr_nat_write_cell(st, in->t, 0, fr, 1);
+        } else {
+            mb_osr_nat_write_cell(st, in->c, r, (double)r, 0);
+            if (in->t >= 0)
+                mb_osr_nat_write_cell(st, in->t, r, (double)r, 0);
+        }
+        return 1;
+    }
+    if (st->cell_float[in->c] || isfx || isfy ||
         __builtin_add_overflow(st->vals[in->c], x + y, &r) ||
         r > MB_OSR_SAFE_MAX || r < -MB_OSR_SAFE_MAX) {
         double fr;
         if (st->int_mode)
             return 2;
-        /* isfy < 0: single addend; adding a literal +0 would turn
-         * (-0) + (-0) into +0, so it must not be added at all */
-        fr = (in->a2 && isfy < 0)
-                 ? mb_osr_acc_scaled(in, mb_osr_nat_cell_f(st, in->c),
-                                        fx)
-                    : mb_osr_nat_cell_f(st, in->c) + fx;
-        if (isfy >= 0)
-            fr += fy;
+        fr = mb_osr_nat_cell_f(st, in->c) + fx + fy;
         mb_osr_nat_write_cell(st, in->c, 0, fr, 1);
         if (in->t >= 0)
             mb_osr_nat_write_cell(st, in->t, 0, fr, 1);
@@ -4270,6 +4455,7 @@ static int mb_osr_native_float_op(MBOSRNativeState *st, int ip, int d)
 #define OSR_NAT_MAX_CODE 65536
 typedef struct MBOSREmit {
     int has_write;
+    uint32_t undef_mask; /* cells that may hold completion undefined */
     int int_mode; /* int-specialized variant: no float-flag checks */
     uint8_t buf[OSR_NAT_MAX_CODE];
     int pos;
@@ -4317,6 +4503,8 @@ enum { CC_O=0, CC_B=2, CC_AE=3, CC_E=4, CC_NE=5, CC_BE=6, CC_A=7,
 #define NAT_DIRTY(c) ((int)offsetof(MBOSRNativeState, dirty) + (c))
 #define NAT_CELL_FLOAT(c) ((int)offsetof(MBOSRNativeState, cell_float) + (c))
 #define NAT_SAVE_FLOAT(c) ((int)offsetof(MBOSRNativeState, save_float) + (c))
+#define NAT_CELL_UNDEF(c) ((int)offsetof(MBOSRNativeState, cell_undef) + (c))
+#define NAT_SAVE_UNDEF(c) ((int)offsetof(MBOSRNativeState, save_undef) + (c))
 #define NAT_FVALS(c) ((int)offsetof(MBOSRNativeState, fvals) + (c) * 8)
 #define NAT_FSAVE(c) ((int)offsetof(MBOSRNativeState, fsave) + (c) * 8)
 #define NAT_FSTK(d) ((int)offsetof(MBOSRNativeState, fstack) + (d) * 8)
@@ -4393,6 +4581,13 @@ static void osr_write_cell(MBOSREmit *em, int c)
         em->buf[skip_fsave] = (uint8_t)(em->pos - skip_fsave - 1);
     }
     } /* int mode: save_float/fsave stay 0 (cell is int by invariant) */
+    if (em->undef_mask & (1u << c)) {
+        osr_e(em,0x0F); osr_e(em,0xB6); osr_e(em,0x8B);
+        osr_e32(em,(uint32_t)NAT_CELL_UNDEF(c));
+        osr_e(em,0x88); osr_e(em,0x8B);
+        osr_e32(em,(uint32_t)NAT_SAVE_UNDEF(c));
+        /* save_undef[c] = cell_undef[c] */
+    }
     osr_e(em,0xC6); osr_e(em,0x83); osr_e32(em,(uint32_t)NAT_LOGGED(c));
     osr_e(em,1); /* mov byte logged, 1 */
     {
@@ -4413,6 +4608,16 @@ static void osr_write_cell(MBOSREmit *em, int c)
     }
     em->buf[skip] = (uint8_t)(em->pos - skip - 1);
     osr_st_rax(em, NAT_VALS(c));
+    if (em->undef_mask & (1u << c)) {
+        int skip_undef;
+        osr_e(em,0x80); osr_e(em,0xBB);
+        osr_e32(em,(uint32_t)NAT_CELL_UNDEF(c)); osr_e(em,0);
+        osr_e(em,0x74); skip_undef = em->pos; osr_e(em,0);
+        /* je skip: steady numeric writes store nothing */
+        osr_e(em,0xC6); osr_e(em,0x83);
+        osr_e32(em,(uint32_t)NAT_CELL_UNDEF(c)); osr_e(em,0);
+        em->buf[skip_undef] = (uint8_t)(em->pos - skip_undef - 1);
+    }
     if (!em->int_mode) {
         int skip_clear;
         osr_e(em,0x80); osr_e(em,0xBB);
@@ -4453,6 +4658,12 @@ static void osr_write_cell_f(MBOSREmit *em, int c)
         osr_e32(em,(uint32_t)NAT_FSAVE(c)); /* fsave = fvals */
         em->buf[skip_fsave] = (uint8_t)(em->pos - skip_fsave - 1);
     }
+    if (em->undef_mask & (1u << c)) {
+        osr_e(em,0x0F); osr_e(em,0xB6); osr_e(em,0x8B);
+        osr_e32(em,(uint32_t)NAT_CELL_UNDEF(c));
+        osr_e(em,0x88); osr_e(em,0x8B);
+        osr_e32(em,(uint32_t)NAT_SAVE_UNDEF(c));
+    }
     osr_e(em,0xC6); osr_e(em,0x83); osr_e32(em,(uint32_t)NAT_LOGGED(c));
     osr_e(em,1);
     {
@@ -4468,6 +4679,10 @@ static void osr_write_cell_f(MBOSREmit *em, int c)
         em->buf[skip_dirty] = (uint8_t)(em->pos - skip_dirty - 1);
     }
     em->buf[skip] = (uint8_t)(em->pos - skip - 1);
+    if (em->undef_mask & (1u << c)) {
+        osr_e(em,0xC6); osr_e(em,0x83);
+        osr_e32(em,(uint32_t)NAT_CELL_UNDEF(c)); osr_e(em,0);
+    }
     osr_e(em,0xF2); osr_e(em,0x0F); osr_e(em,0x11); osr_e(em,0x83);
     osr_e32(em,(uint32_t)NAT_FVALS(c)); /* movsd fvals[c], xmm0 */
     osr_e(em,0x48); osr_e(em,0xC7); osr_e(em,0x83);
@@ -5169,16 +5384,33 @@ static void osr_emit_fused_sse(MBOSREmit *em, MBOSRInstr *in, int ip,
         osr_jump(em, -1, stub_label);
         return;
     }
-    if (in->a2 && !two) {
-        /* scaled single read: xmm1 = xmm1 / k or xmm1 * k, one
-         * IEEE divsd/mulsd on the guarded value (div-by-zero,
-         * NaN and -0 propagate exactly as the interpreter's) */
-        osr_mov_rax_imm(em, in->imm2);
-        osr_e(em,0x66); osr_e(em,0x48); osr_e(em,0x0F); osr_e(em,0x6E);
-        osr_e(em,0xD0); /* movq xmm2, rax */
-        osr_e(em,0xF2); osr_e(em,0x0F);
-        osr_e(em,(uint8_t)((in->a2 & 1) ? 0x5E : 0x59));
-        osr_e(em,0xCA); /* divsd/mulsd xmm1, xmm2 */
+    if (mb_osr_acc_is_scaled(in->a2) && !two) {
+        /* scaled single read: xmm1 = xmm1 / k, xmm1 * k or
+         * fmod(xmm1, k) on the guarded value (div-by-zero,
+         * mod-by-zero, NaN and -0 propagate exactly as the
+         * interpreter's). The fmod call clobbers caller-saved
+         * registers only; rbx (state) is callee-saved, the guard
+         * registers are dead, and the accumulator is loaded
+         * after the call. rsp is 16-byte aligned at calls by
+         * the prologue, as for the generic MOD SSE stub. */
+        if (in->a2 == 5 || in->a2 == 6) {
+            osr_e(em,0xF2); osr_e(em,0x0F); osr_e(em,0x10);
+            osr_e(em,0xC1); /* movsd xmm0, xmm1 */
+            osr_mov_rax_imm(em, in->imm2);
+            osr_e(em,0x66); osr_e(em,0x48); osr_e(em,0x0F);
+            osr_e(em,0x6E); osr_e(em,0xC8); /* movq xmm1, rax */
+            osr_mov_rax_imm(em, (int64_t)(intptr_t)fmod);
+            osr_e(em,0xFF); osr_e(em,0xD0); /* call fmod */
+            osr_e(em,0xF2); osr_e(em,0x0F); osr_e(em,0x10);
+            osr_e(em,0xC8); /* movsd xmm1, xmm0 */
+        } else {
+            osr_mov_rax_imm(em, in->imm2);
+            osr_e(em,0x66); osr_e(em,0x48); osr_e(em,0x0F);
+            osr_e(em,0x6E); osr_e(em,0xD0); /* movq xmm2, rax */
+            osr_e(em,0xF2); osr_e(em,0x0F);
+            osr_e(em,(uint8_t)((in->a2 & 1) ? 0x5E : 0x59));
+            osr_e(em,0xCA); /* divsd/mulsd xmm1, xmm2 */
+        }
     }
     /* xmm0 = accumulator (float cell: fvals; int cell: exact cvtsi) */
     osr_e(em,0x80); osr_e(em,0xBB);
@@ -5193,9 +5425,10 @@ static void osr_emit_fused_sse(MBOSREmit *em, MBOSRInstr *in, int ip,
     osr_e(em,0xC0); /* cvtsi2sd xmm0, rax */
     osr_patch_local(em, acc_done);
     osr_e(em,0xF2); osr_e(em,0x0F);
-    osr_e(em,(uint8_t)(in->a2 >= 3 && !two ? 0x5C : 0x58));
+    osr_e(em,(uint8_t)(!two && mb_osr_acc_is_sub(in->a2) ? 0x5C
+                                                           : 0x58));
     osr_e(em,0xC1);
-    /* addsd/subsd xmm0, xmm1 (sub for a -= scaled accumulate) */
+    /* addsd/subsd xmm0, xmm1 (sub for a -= accumulate) */
     if (two) {
         osr_e(em,0xF2); osr_e(em,0x0F); osr_e(em,0x58); osr_e(em,0xC2);
         /* addsd xmm0, xmm2 */
@@ -5203,6 +5436,51 @@ static void osr_emit_fused_sse(MBOSREmit *em, MBOSRInstr *in, int ip,
     osr_write_cell_f(em, in->c);
     if (in->t >= 0)
         osr_write_cell_f(em, in->t);
+    osr_jump(em, -1, done_label);
+}
+/* Can this single-read accumulate run the native int path (int
+ * accumulator routed here, int read tag guarded by the fast read)?
+ * Plain add/sub always; mod only with an integral nonzero constant
+ * (exact idiv remainder, as in mb_osr_acc_apply); div/mul scaled
+ * kinds are float ops and take the SSE/helper path. */
+static int mb_osr_acc_int_native(MBOSRInstr *in)
+{
+    double k;
+    if (in->a2 == 0 || in->a2 == 7)
+        return 1;
+    if (in->a2 != 5 && in->a2 != 6)
+        return 0;
+    memcpy(&k, &in->imm2, sizeof(k));
+    return k != 0 && mb_osr_is_int_double(k);
+}
+/* rax = guarded int read value; combine into accumulator cell c
+ * (mod: idiv remainder, a -0 remainder adds 0 to the int
+ * accumulator, exact as JS; sub: neg then add, the read is
+ * int32/typed-array bounded so neg cannot overflow), safe-range
+ * check, transactional write. Overflow/unsafe deopts before any
+ * write, rolling back the iteration. */
+static void osr_emit_acc_int_tail(MBOSREmit *em, MBOSRInstr *in,
+                                  int deopt_label, int done_label)
+{
+    if (in->a2 == 5 || in->a2 == 6) {
+        double k;
+        memcpy(&k, &in->imm2, sizeof(k));
+        osr_e(em,0x48); osr_e(em,0xB9);
+        osr_e64(em,(uint64_t)(int64_t)k); /* mov rcx, k */
+        osr_e(em,0x48); osr_e(em,0x99); /* cqo */
+        osr_e(em,0x48); osr_e(em,0xF7); osr_e(em,0xF9); /* idiv rcx */
+        osr_e(em,0x48); osr_e(em,0x89); osr_e(em,0xD0);
+        /* mov rax, rdx (remainder, sign of dividend) */
+    }
+    if (mb_osr_acc_is_sub(in->a2)) {
+        osr_e(em,0x48); osr_e(em,0xF7); osr_e(em,0xD8); /* neg rax */
+    }
+    osr_op_rax_mem(em, 0x03, NAT_VALS(in->c)); /* add rax, vals[c] */
+    osr_jump(em, CC_O, deopt_label);
+    osr_safe_rax(em, deopt_label);
+    osr_write_cell(em, in->c);
+    if (in->t >= 0)
+        osr_write_cell(em, in->t);
     osr_jump(em, -1, done_label);
 }
 #else
@@ -6269,7 +6547,7 @@ static int mb_osr_native_compile(MBOSREntry *e, int int_mode)
             MBOSRInstr *in = &e->ir[idx];
             switch (in->op) {
             case MB_OSR_OP_PUSH: case MB_OSR_OP_PUSH_F:
-            case MB_OSR_OP_GET:
+            case MB_OSR_OP_GET: case MB_OSR_OP_PUSH_UNDEF:
             case MB_OSR_OP_ARRAY_FIELD: case MB_OSR_OP_LOC_FIELD:
             case MB_OSR_OP_GET_OBJ: case MB_OSR_OP_ARRAY_ELEM:
             case MB_OSR_OP_ARRAY_ELEM_INT:
@@ -6328,6 +6606,9 @@ static int mb_osr_native_compile(MBOSREntry *e, int int_mode)
     }
     memset(&em, 0, sizeof(em));
     em.int_mode = int_mode;
+    for (i = 0; i < e->n_cells; i++)
+        if (e->cells[i].undef_put)
+            em.undef_mask |= 1u << i;
     for (i = 0; i < (int)(sizeof(em.label_pos) / sizeof(em.label_pos[0]));
          i++)
         em.label_pos[i] = -1;
@@ -6487,6 +6768,13 @@ static int mb_osr_native_compile(MBOSREntry *e, int int_mode)
             osr_st_rax(&em, NAT_STK(d));
             osr_clear_flag(&em, NAT_STK_FLOAT(d));
             break;
+        case MB_OSR_OP_PUSH_UNDEF:
+            /* dummy completion slot: never read (translation
+             * validation only lets DROP/DUP/PERM consume it) */
+            osr_e(&em,0x31); osr_e(&em,0xC0); /* xor eax, eax */
+            osr_st_rax(&em, NAT_STK(d));
+            osr_clear_flag(&em, NAT_STK_FLOAT(d));
+            break;
         case MB_OSR_OP_PUSH_F: case MB_OSR_OP_DIV:
             break; /* routed to float-op stub above */
         case MB_OSR_OP_CALL_INLINE: {
@@ -6522,8 +6810,19 @@ static int mb_osr_native_compile(MBOSREntry *e, int int_mode)
             osr_clear_flag(&em, NAT_STK_FLOAT(d));
             break;
         case MB_OSR_OP_PUT: case MB_OSR_OP_SET:
-            osr_ld_rax(&em, NAT_STK(d - 1));
-            osr_write_cell(&em, in->a);
+            if (in->op == MB_OSR_OP_PUT && in->a2 == 1) {
+                /* completion undefined into the cell (never read
+                 * in the slice): transactional write of a dummy
+                 * 0, then the undef flag commit/rollback uses */
+                osr_e(&em,0x31); osr_e(&em,0xC0); /* xor eax, eax */
+                osr_write_cell(&em, in->a);
+                osr_e(&em,0xC6); osr_e(&em,0x83);
+                osr_e32(&em,(uint32_t)NAT_CELL_UNDEF(in->a));
+                osr_e(&em,1);
+            } else {
+                osr_ld_rax(&em, NAT_STK(d - 1));
+                osr_write_cell(&em, in->a);
+            }
             break;
         case MB_OSR_OP_DUP:
             osr_ld_rax(&em, NAT_STK(d - 1));
@@ -6776,38 +7075,28 @@ static int mb_osr_native_compile(MBOSREntry *e, int int_mode)
                 osr_clear_flag(&em, NAT_STK_FLOAT(d));
                 osr_jump(&em, -1, done_label);
             } else if (in->op == MB_OSR_OP_ADD_FIELD_CELL) {
-                if (in->a2) {
-                    /* scaled accumulate is a float op: SSE block
-                     * in the general variant, helper stub (int->
-                     * general transition) in the int variant */
+                if (!mb_osr_acc_int_native(in)) {
+                    /* div/mul scaled (or non-integral mod) is a
+                     * float op: SSE block in the general variant,
+                     * helper stub (int->general transition) in
+                     * the int variant */
                     osr_jump(&em, -1, miss_label);
                 } else {
                 osr_emit_array_field_fast(&em, in->a, in->b, in->imm, i,
                                           0, in->atom, miss_label);
-                osr_op_rax_mem(&em, 0x03, NAT_VALS(in->c));
-                osr_jump(&em, CC_O, deopt_label);
-                osr_safe_rax(&em, deopt_label);
-                osr_write_cell(&em, in->c);
-                if (in->t >= 0)
-                    osr_write_cell(&em, in->t);
-                osr_jump(&em, -1, done_label);
+                osr_emit_acc_int_tail(&em, in, deopt_label, done_label);
                 }
             } else if (in->op == MB_OSR_OP_ADD_LOCFIELD_CELL) {
-                if (in->a2) {
-                    /* scaled accumulate is a float op: SSE block
-                     * in the general variant, helper stub (int->
-                     * general transition) in the int variant */
+                if (!mb_osr_acc_int_native(in)) {
+                    /* div/mul scaled (or non-integral mod) is a
+                     * float op: SSE block in the general variant,
+                     * helper stub (int->general transition) in
+                     * the int variant */
                     osr_jump(&em, -1, miss_label);
                 } else {
                 osr_emit_loc_field_fast(&em, in->a, i, in->atom,
                                         miss_label);
-                osr_op_rax_mem(&em, 0x03, NAT_VALS(in->c));
-                osr_jump(&em, CC_O, deopt_label);
-                osr_safe_rax(&em, deopt_label);
-                osr_write_cell(&em, in->c);
-                if (in->t >= 0)
-                    osr_write_cell(&em, in->t);
-                osr_jump(&em, -1, done_label);
+                osr_emit_acc_int_tail(&em, in, deopt_label, done_label);
                 }
             } else if (in->op == MB_OSR_OP_ADD_LOCFIELD2_CELL) {
                 if (in->a == in->a2) {
@@ -6964,21 +7253,16 @@ static int mb_osr_native_compile(MBOSREntry *e, int int_mode)
                     osr_write_cell(&em, in->t);
                 osr_jump(&em, -1, done_label);
             } else if (in->op == MB_OSR_OP_ADD_ELEM_CELL) {
-                if (in->a2) {
-                    /* scaled accumulate is a float op: SSE block
-                     * in the general variant, helper stub (int->
-                     * general transition) in the int variant */
+                if (!mb_osr_acc_int_native(in)) {
+                    /* div/mul scaled (or non-integral mod) is a
+                     * float op: SSE block in the general variant,
+                     * helper stub (int->general transition) in
+                     * the int variant */
                     osr_jump(&em, -1, miss_label);
                 } else {
                 osr_emit_elem_int_cell_fast(&em, in->a, in->b, in->imm,
                                             miss_label, 0);
-                osr_op_rax_mem(&em, 0x03, NAT_VALS(in->c));
-                osr_jump(&em, CC_O, deopt_label);
-                osr_safe_rax(&em, deopt_label);
-                osr_write_cell(&em, in->c);
-                if (in->t >= 0)
-                    osr_write_cell(&em, in->t);
-                osr_jump(&em, -1, done_label);
+                osr_emit_acc_int_tail(&em, in, deopt_label, done_label);
                 }
             } else if (in->op == MB_OSR_OP_PUSH_ELEM_REF) {
                 osr_emit_loc_obj_fast(&em, in->a, stub_label);
@@ -7521,6 +7805,7 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
     int64_t save[MB_OSR_MAX_CELLS];
     double savef[MB_OSR_MAX_CELLS];
     uint8_t save_float[MB_OSR_MAX_CELLS];
+    uint8_t save_undef[MB_OSR_MAX_CELLS];
     MBJSObject *objst[MB_OSR_MAX_STACK];
     MBJSValue *log_slot[MB_OSR_MAX_WRITE_LOG];
     int64_t log_old[MB_OSR_MAX_WRITE_LOG];
@@ -7603,7 +7888,7 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
     {
         int want_int = 1;
         for (i = 0; i < e->n_cells; i++)
-            if (cells[i].is_float)
+            if (cells[i].is_float || cells[i].is_undef)
                 want_int = 0;
         if (want_int) {
             if (e->native_int_state == 0)
@@ -7674,6 +7959,7 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
                 nst.vals[i] = cells[i].v;
                 nst.fvals[i] = cells[i].fv;
                 nst.cell_float[i] = cells[i].is_float;
+                nst.cell_undef[i] = cells[i].is_undef;
                 nst.objs[i] = cells[i].obj;
             }
             nst.ctx = ctx; nst.entry = e; nst.cells = cells;
@@ -7719,6 +8005,7 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
                                            ? nst.fvals[i]
                                            : (double)nst.vals[i];
                         nst.save_float[i] = nst.cell_float[i];
+                        nst.save_undef[i] = nst.cell_undef[i];
                         nst.logged[i] = 0;
                         nst.dirty_head[i] = nst.dirty[i];
                     }
@@ -7748,12 +8035,14 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
                                               ? nst.fsave[i]
                                               : (double)nst.save[i];
                             cells[i].is_float = nst.save_float[i];
+                            cells[i].is_undef = nst.save_undef[i];
                         } else {
                             cells[i].v = nst.vals[i];
                             cells[i].fv = nst.cell_float[i]
                                               ? nst.fvals[i]
                                               : (double)nst.vals[i];
                             cells[i].is_float = nst.cell_float[i];
+                            cells[i].is_undef = nst.cell_undef[i];
                         }
                         cells[i].dirty = nst.dirty_head[i];
                     }
@@ -7771,12 +8060,14 @@ static int mb_osr_execute(MBJSContext *ctx, MBOSREntry *e,
                                       ? nst.fvals[i]
                                       : (double)nst.vals[i];
                     cells[i].is_float = nst.cell_float[i];
+                    cells[i].is_undef = nst.cell_undef[i];
                     cells[i].dirty = nst.dirty[i];
                     save[i] = nst.save[i];
                     savef[i] = nst.save_float[i]
                                    ? nst.fsave[i]
                                    : (double)nst.save[i];
                     save_float[i] = nst.save_float[i];
+                    save_undef[i] = nst.save_undef[i];
                     logged[i] = nst.logged[i];
                     dirty_at_head[i] = nst.dirty_head[i];
                 }
@@ -7807,6 +8098,7 @@ ir_tier:;
                 save[cid] = cells[cid].v;                              \
                 savef[cid] = cells[cid].fv;                            \
                 save_float[cid] = cells[cid].is_float;                 \
+                save_undef[cid] = cells[cid].is_undef;                 \
             }                                                          \
         } while (0)
 #define OSR_WRITE_CELL(cid_, val_)                                     \
@@ -7816,6 +8108,7 @@ ir_tier:;
             cells[cid].v = (val_);                                     \
             cells[cid].fv = (double)cells[cid].v;                      \
             cells[cid].is_float = 0;                                   \
+            cells[cid].is_undef = 0;                                   \
             cells[cid].dirty = 1;                                      \
         } while (0)
 #define OSR_WRITE_CELL_F(cid_, fval_)                                  \
@@ -7824,6 +8117,7 @@ ir_tier:;
             double fv_ = (fval_);                                      \
             OSR_LOG_CELL(cid);                                         \
             cells[cid].fv = fv_;                                       \
+            cells[cid].is_undef = 0;                                   \
             if (mb_osr_is_int_double(fv_)) {                           \
                 cells[cid].v = (int64_t)fv_;                           \
                 cells[cid].is_float = 0;                               \
@@ -7852,6 +8146,7 @@ ir_tier:;
                 save[i] = cells[i].v;
                 savef[i] = cells[i].fv;
                 save_float[i] = cells[i].is_float;
+                save_undef[i] = cells[i].is_undef;
                 dirty_at_head[i] = cells[i].dirty;
             }
         }
@@ -7864,6 +8159,15 @@ ir_tier:;
             fst[sp] = (double)in->imm;
             fflag[sp] = 0;
             ref_cell[sp] = -1;
+            sp++;
+            ip++;
+            break;
+        case MB_OSR_OP_PUSH_UNDEF:
+            st[sp] = 0;
+            fst[sp] = 0;
+            fflag[sp] = 0;
+            ref_cell[sp] = -4; /* undefined dummy slot */
+            objst[sp] = NULL;
             sp++;
             ip++;
             break;
@@ -7889,10 +8193,20 @@ ir_tier:;
             ip++;
             break;
         case MB_OSR_OP_PUT:
-            if (cells[in->a].is_obj || ref_cell[sp - 1] != -1)
+            if (cells[in->a].is_obj ||
+                (ref_cell[sp - 1] != -1 && ref_cell[sp - 1] != -4))
                 goto deopt;
             sp--;
-            OSR_WRITE_CELL_NUM(in->a, st[sp], fst[sp], fflag[sp]);
+            if (ref_cell[sp] == -4) {
+                OSR_LOG_CELL(in->a);
+                cells[in->a].v = 0;
+                cells[in->a].fv = 0;
+                cells[in->a].is_float = 0;
+                cells[in->a].is_undef = 1;
+                cells[in->a].dirty = 1;
+            } else {
+                OSR_WRITE_CELL_NUM(in->a, st[sp], fst[sp], fflag[sp]);
+            }
             ip++;
             break;
         case MB_OSR_OP_SET:
@@ -8244,17 +8558,18 @@ ir_tier:;
                                       cells[in->b].v + in->imm, &out,
                                       &fout, &isf))
                 goto deopt;
-            if (in->a2 || cells[in->c].is_float || isf ||
-                __builtin_add_overflow(cells[in->c].v, out, &r) ||
-                r > MB_OSR_SAFE_MAX || r < -MB_OSR_SAFE_MAX) {
-                double fr = in->a2
-                    ? mb_osr_acc_scaled(in, cells[in->c].fv, fout)
-                    : cells[in->c].fv + fout;
-                OSR_WRITE_CELL_F(in->c, fr);
-                if (in->t >= 0) OSR_WRITE_CELL_F(in->t, fr);
-            } else {
-                OSR_WRITE_CELL(in->c, r);
-                if (in->t >= 0) OSR_WRITE_CELL(in->t, r);
+            {
+                double fr;
+                if (mb_osr_acc_apply(in, cells[in->c].v,
+                                     cells[in->c].fv,
+                                     cells[in->c].is_float, out, fout,
+                                     isf, &r, &fr)) {
+                    OSR_WRITE_CELL_F(in->c, fr);
+                    if (in->t >= 0) OSR_WRITE_CELL_F(in->t, fr);
+                } else {
+                    OSR_WRITE_CELL(in->c, r);
+                    if (in->t >= 0) OSR_WRITE_CELL(in->t, r);
+                }
             }
             ip++;
             break;
@@ -8626,17 +8941,18 @@ ir_tier:;
                                              &guard_offset[ip], &x,
                                              &fx, &isfx))
                 goto deopt;
-            if (in->a2 || cells[in->c].is_float || isfx ||
-                __builtin_add_overflow(cells[in->c].v, x, &r) ||
-                r > MB_OSR_SAFE_MAX || r < -MB_OSR_SAFE_MAX) {
-                double fr = in->a2
-                    ? mb_osr_acc_scaled(in, cells[in->c].fv, fx)
-                    : cells[in->c].fv + fx;
-                OSR_WRITE_CELL_F(in->c, fr);
-                if (in->t >= 0) OSR_WRITE_CELL_F(in->t, fr);
-            } else {
-                OSR_WRITE_CELL(in->c, r);
-                if (in->t >= 0) OSR_WRITE_CELL(in->t, r);
+            {
+                double fr;
+                if (mb_osr_acc_apply(in, cells[in->c].v,
+                                     cells[in->c].fv,
+                                     cells[in->c].is_float, x, fx,
+                                     isfx, &r, &fr)) {
+                    OSR_WRITE_CELL_F(in->c, fr);
+                    if (in->t >= 0) OSR_WRITE_CELL_F(in->t, fr);
+                } else {
+                    OSR_WRITE_CELL(in->c, r);
+                    if (in->t >= 0) OSR_WRITE_CELL(in->t, r);
+                }
             }
             ip++;
             break;
@@ -8650,17 +8966,18 @@ ir_tier:;
                                        &guard_offset[ip], &x, &fx,
                                        &isfx))
                 goto deopt;
-            if (in->a2 || cells[in->c].is_float || isfx ||
-                __builtin_add_overflow(cells[in->c].v, x, &r) ||
-                r > MB_OSR_SAFE_MAX || r < -MB_OSR_SAFE_MAX) {
-                double fr = in->a2
-                    ? mb_osr_acc_scaled(in, cells[in->c].fv, fx)
-                    : cells[in->c].fv + fx;
-                OSR_WRITE_CELL_F(in->c, fr);
-                if (in->t >= 0) OSR_WRITE_CELL_F(in->t, fr);
-            } else {
-                OSR_WRITE_CELL(in->c, r);
-                if (in->t >= 0) OSR_WRITE_CELL(in->t, r);
+            {
+                double fr;
+                if (mb_osr_acc_apply(in, cells[in->c].v,
+                                     cells[in->c].fv,
+                                     cells[in->c].is_float, x, fx,
+                                     isfx, &r, &fr)) {
+                    OSR_WRITE_CELL_F(in->c, fr);
+                    if (in->t >= 0) OSR_WRITE_CELL_F(in->t, fr);
+                } else {
+                    OSR_WRITE_CELL(in->c, r);
+                    if (in->t >= 0) OSR_WRITE_CELL(in->t, r);
+                }
             }
             ip++;
             break;
@@ -8815,6 +9132,7 @@ ir_tier:;
                             cells[i].v = save[i];
                             cells[i].fv = savef[i];
                             cells[i].is_float = save_float[i];
+                            cells[i].is_undef = save_undef[i];
                         }
                         cells[i].dirty = dirty_at_head[i];
                     }
@@ -8892,6 +9210,7 @@ deopt:
             cells[i].v = save[i];
             cells[i].fv = savef[i];
             cells[i].is_float = save_float[i];
+            cells[i].is_undef = save_undef[i];
         }
         cells[i].dirty = dirty_at_head[i];
     }
