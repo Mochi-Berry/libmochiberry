@@ -1702,4 +1702,293 @@ for (var gr7 = 0; gr7 < 50; gr7 += 1)
         gMixS -= gMixO.y - gMixA[gi8].x;
 assertEq(gMixS, 24825000, "mixed global ref sub form");
 
+
+/* ---- plain-cell (kind 4) mixed two-read: a[i].x + i, i + j ---- */
+function mixCell() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += a[i].x + i;
+    return s;
+}
+assertEq(mixCell(), 49950000, "mixed field+cell");
+function cellMix() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += i + a[i].x;
+    return s;
+}
+assertEq(cellMix(), 49950000, "mixed cell+field");
+function cellCell() {
+    let s = 0, j = 3;
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += i + j;
+    return s;
+}
+assertEq(cellCell(), 25125000, "mixed cell+cell");
+function mixCellScaled() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += a[i].x / 2 + i / 2;
+    return s;
+}
+assertEq(mixCellScaled(), 24975000, "mixed field+cell each-scaled");
+function mixCellMod() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += i % 7 - a[i].x % 5;
+    return s;
+}
+assertEq(mixCellMod(), 49850, "mixed cell mod inner-sub");
+function mixCellSub() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1) s -= a[i].x - i;
+    return s;
+}
+assertEq(mixCellSub(), 0, "mixed field-cell outer/inner sub");
+function mixFloatCell() {
+    let a = [], s = 0, k = 0.5;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += a[i].x + k;
+    return s;
+}
+assertEq(mixFloatCell(), 25000000, "mixed field+float cell");
+function mixCellTransition() {
+    let a = [], s = 0, k = 8;
+    for (let i = 0; i < 1000; i += 1) a.push({ x: i });
+    for (let i = 0; i < 1000; i += 1) {
+        s += a[i].x + k;
+        if (i === 500) k = 0.25;
+    }
+    return s;
+}
+assertEq(mixCellTransition(), 503632.75, "mixed cell int->float");
+function mixObjCell() {
+    let a = [], s = 0, o = {};
+    for (let i = 0; i < 100; i += 1) a.push({ x: i });
+    for (let i = 0; i < 100; i += 1) s += a[i].x + o;
+    return typeof s + ":" + String(s).length;
+}
+assertEq(mixObjCell(), "string:1691", "mixed object cell deopt");
+function mixUndefCell() {
+    let a = [], s = 0, u;
+    for (let i = 0; i < 100; i += 1) a.push({ x: i });
+    for (let i = 0; i < 100; i += 1) s += a[i].x + u;
+    return s;
+}
+assertEq(String(mixUndefCell()), "NaN", "mixed undefined cell deopt");
+function mixCellNegZero() {
+    let a = [{ x: 0 }], s = -0, k = 0;
+    for (let i = 0; i < 100; i += 1) s += a[0].x / -2 + k / -2;
+    return 1 / s;
+}
+assertEq(mixCellNegZero(), -Infinity, "mixed cell -0");
+function mixCellDivModZero() {
+    let a = [], s = 0, t = 0, k = 5;
+    for (let i = 0; i < 10; i += 1) a.push({ x: i });
+    for (let i = 0; i < 10; i += 1) s += a[i].x / 0 + k;
+    for (let i = 0; i < 10; i += 1) t += a[i].x % 0 + k % 7;
+    return s + "," + t;
+}
+assertEq(mixCellDivModZero(), "NaN,NaN", "mixed cell div/mod zero");
+function mixCellRoundOrder() {
+    let a = [{ x: 1 }], s = 1e16, k = 1;
+    for (let i = 0; i < 1000; i += 1) s += a[0].x + k;
+    return s;
+}
+assertEq(mixCellRoundOrder(), 10000000000002000,
+         "mixed cell rounding order");
+
+/* ---- three-read fused accumulate: ((x +/- y) +/- z) ---- */
+function threeField() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1)
+        a.push({ x: i, y: i + 1, z: i + 2 });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1)
+            s += a[i].x + a[i].y + a[i].z;
+    return s;
+}
+assertEq(threeField(), 75075000, "three field dual-guard");
+function threeMix() {
+    let a = [], o = { y: 3 }, b = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) {
+        a.push({ x: i }); b.push(i);
+    }
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += a[i].x + o.y + b[i];
+    return s;
+}
+assertEq(threeMix(), 50100000, "three mixed field+loc+elem");
+function threeDual23() {
+    let a = [], b = [], s = 0;
+    for (let i = 0; i < 1000; i += 1) {
+        a.push({ x: i, y: i + 1 }); b.push(i);
+    }
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += b[i] + a[i].x + a[i].y;
+    return s;
+}
+assertEq(threeDual23(), 74975000, "three dual-guard reads 2+3");
+function threeLoc() {
+    let o = { x: 1, y: 2, z: 3 }, s = 0;
+    for (let i = 0; i < 50000; i += 1) s += o.x + o.y + o.z;
+    return s;
+}
+assertEq(threeLoc(), 300000, "three loc-field dual-guard");
+function threeLocDual23() {
+    let o = { x: 1, y: 2, z: 3 }, s = 0, k = 10;
+    for (let i = 0; i < 50000; i += 1) s += k + o.y + o.z;
+    return s;
+}
+assertEq(threeLocDual23(), 750000, "three cell+loc dual-guard 2+3");
+function threeCell() {
+    let s = 0, j = 2, k = 3;
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1) s += i + j + k;
+    return s;
+}
+assertEq(threeCell(), 25225000, "three plain cells");
+function threeScaled() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1)
+        a.push({ x: i, y: i + 1, z: i + 2 });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1)
+            s += a[i].x / 2 + a[i].y / 2 + a[i].z / 2;
+    return s;
+}
+assertEq(threeScaled(), 37537500, "three each-scaled div");
+function threeMod() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1)
+        a.push({ x: i, y: i + 1, z: i + 2 });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1)
+            s += a[i].x % 7 - a[i].y % 5 + a[i].z % 3;
+    return s;
+}
+assertEq(threeMod(), 99900, "three each-mod inner-sub");
+function threeSub() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1)
+        a.push({ x: i, y: i + 1, z: i + 2 });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1)
+            s -= a[i].x - a[i].y + a[i].z;
+    return s;
+}
+assertEq(threeSub(), -25025000, "three inner/outer sub");
+function threeMulDivCell() {
+    let a = [], s = 0, k = 2;
+    for (let i = 0; i < 100; i += 1) a.push({ x: i, y: i + 1 });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 100; i += 1)
+            s += a[i].x * 2 - a[i].y / 4 + k * 3;
+    return s;
+}
+assertEq(threeMulDivCell(), 461875, "three mul/div/cell scaled");
+function threeFloatField() {
+    let a = [], s = 0;
+    for (let i = 0; i < 1000; i += 1)
+        a.push({ x: i + 0.5, y: i, z: i });
+    for (let r = 0; r < 50; r += 1)
+        for (let i = 0; i < 1000; i += 1)
+            s += a[i].x + a[i].y + a[i].z;
+    return s;
+}
+assertEq(threeFloatField(), 74950000, "three float field SSE");
+function threeGetter() {
+    let a = [], s = 0, calls = 0;
+    for (let i = 0; i < 100; i += 1)
+        a.push({ x: i, y: i + 1, z: i + 2 });
+    Object.defineProperty(a[50], "y", {
+        get: function () { calls++; return 1000; }
+    });
+    for (let i = 0; i < 100; i += 1)
+        s += a[i].x + a[i].y + a[i].z;
+    return s * 10 + calls;
+}
+assertEq(threeGetter(), 160991, "three getter exactly once");
+function threeGetter3() {
+    let a = [], o = { z: 1 }, s = 0, calls = 0;
+    for (let i = 0; i < 100; i += 1) a.push({ x: i, y: i + 1 });
+    Object.defineProperty(o, "z", {
+        get: function () { calls++; return 1000; }
+    });
+    for (let i = 0; i < 100; i += 1) s += a[i].x + a[i].y + o.z;
+    return s * 10 + calls;
+}
+assertEq(threeGetter3(), 1100100, "three read3 getter once");
+function threeShapeChange() {
+    let a = [], s = 0;
+    for (let i = 0; i < 100; i += 1)
+        a.push({ x: i, y: i + 1, z: i + 2 });
+    for (let i = 0; i < 100; i += 1) {
+        if (i === 50) a[60] = { x: 1000, y: 2, z: 3, w: 4 };
+        s += a[i].x + a[i].y + a[i].z;
+    }
+    return s;
+}
+assertEq(threeShapeChange(), 15972, "three shape change deopt");
+function threeRoundOrder() {
+    let a = [{ x: 1, y: 1, z: 1 }], s = 1e16;
+    for (let i = 0; i < 1000; i += 1)
+        s += a[0].x + a[0].y + a[0].z;
+    return s;
+}
+assertEq(threeRoundOrder(), 10000000000004000,
+         "three rounding order");
+function threeNegZero() {
+    let a = [{ x: 0, y: 0, z: 0 }], s = -0;
+    for (let i = 0; i < 100; i += 1)
+        s += a[0].x / -2 + a[0].y / -2 + a[0].z / -2;
+    return 1 / s;
+}
+assertEq(threeNegZero(), -Infinity, "three -0");
+function threeDivModZero() {
+    let a = [], s = 0, t = 0;
+    for (let i = 0; i < 10; i += 1)
+        a.push({ x: i, y: i + 1, z: i + 2 });
+    for (let i = 0; i < 10; i += 1)
+        s += a[i].x / 0 + a[i].y + a[i].z;
+    for (let i = 0; i < 10; i += 1)
+        t += a[i].x % 7 + a[i].y % 0 + a[i].z;
+    return s + "," + t;
+}
+assertEq(threeDivModZero(), "NaN,NaN", "three div/mod zero");
+function threeLength() {
+    let a = [], s = 0;
+    for (let i = 0; i < 100; i += 1) a.push({ x: i, y: i + 1 });
+    for (let r = 0; r < 100; r += 1)
+        for (let i = 0; i < 100; i += 1)
+            s += a[i].x + a[i].y + a.length;
+    return s;
+}
+assertEq(threeLength(), 2000000, "three field+field+length");
+var gThreeA = [], gThreeO = { y: 3 }, gThreeS = 0;
+for (var gi9 = 0; gi9 < 1000; gi9 += 1)
+    gThreeA.push({ x: gi9, y: gi9 + 1, z: gi9 + 2 });
+for (var gr8 = 0; gr8 < 50; gr8 += 1)
+    for (var gi9 = 0; gi9 < 1000; gi9 += 1)
+        gThreeS += gThreeA[gi9].x + gi9;
+assertEq(gThreeS, 49950000, "mixed cell global ref form");
+gThreeS = 0;
+for (var gr8 = 0; gr8 < 50; gr8 += 1)
+    for (var gi9 = 0; gi9 < 1000; gi9 += 1)
+        gThreeS += gThreeA[gi9].x + gThreeA[gi9].y +
+                   gThreeA[gi9].z;
+assertEq(gThreeS, 75075000, "three global ref form");
+gThreeS = 0;
+for (var gr8 = 0; gr8 < 50; gr8 += 1)
+    for (var gi9 = 0; gi9 < 1000; gi9 += 1)
+        gThreeS -= gThreeA[gi9].x / 2 + gThreeO.y - gi9 % 7;
+assertEq(gThreeS, -12487650, "three scaled global ref sub");
+
 print("test_osr_loop OK");
