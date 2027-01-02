@@ -1991,4 +1991,124 @@ for (var gr8 = 0; gr8 < 50; gr8 += 1)
         gThreeS -= gThreeA[gi9].x / 2 + gThreeO.y - gi9 % 7;
 assertEq(gThreeS, -12487650, "three scaled global ref sub");
 
+/* ---- element compound assign with guarded-read rhs ---- */
+function elemOpI32() {
+    var ei = new Int32Array(1000), fi = new Int32Array(1000), i, r;
+    for (i = 0; i < 1000; i += 1) { ei[i] = i % 97; fi[i] = i % 89; }
+    for (r = 0; r < 50; r += 1)
+        for (i = 0; i < 1000; i += 1) ei[i] += fi[i];
+    for (r = 0; r < 20; r += 1)
+        for (i = 0; i < 1000; i += 1) ei[i] -= fi[i];
+    return ei[10] * 10000 + ei[999];
+}
+assertEq(elemOpI32(), 3100629, "elem op read i32 add/sub");
+function elemOpPlain() {
+    var p = [], q = [], i, r;
+    for (i = 0; i < 1000; i += 1) { p.push(i); q.push(2); }
+    for (r = 0; r < 100; r += 1)
+        for (i = 0; i < 1000; i += 1) p[i] += q[i];
+    return p[500];
+}
+assertEq(elemOpPlain(), 700, "elem op read plain");
+function elemOpF64Scaled() {
+    var out = new Float64Array(1000), e = new Float64Array(1000);
+    var i, r;
+    for (i = 0; i < 1000; i += 1) { out[i] = 1; e[i] = 4; }
+    for (r = 0; r < 10; r += 1)
+        for (i = 0; i < 1000; i += 1) out[i] += e[i] / 2;
+    for (r = 0; r < 5; r += 1)
+        for (i = 0; i < 1000; i += 1) out[i] -= e[i] % 3;
+    for (r = 0; r < 2; r += 1)
+        for (i = 0; i < 1000; i += 1) out[i] += e[i] * 0.5;
+    return out[7];
+}
+assertEq(elemOpF64Scaled(), 20, "elem op read f64 scaled div/mod/mul");
+function elemOpKinds() {
+    var d = [], a = [], o = { y: 4 }, k = 5, i, r;
+    for (i = 0; i < 1000; i += 1) { d.push(0); a.push({ x: 3 }); }
+    for (r = 0; r < 10; r += 1)
+        for (i = 0; i < 1000; i += 1) d[i] += a[i].x;
+    for (r = 0; r < 10; r += 1)
+        for (i = 0; i < 1000; i += 1) d[i] += o.y;
+    for (r = 0; r < 10; r += 1)
+        for (i = 0; i < 1000; i += 1) d[i] += k;
+    return d[42];
+}
+assertEq(elemOpKinds(), 120, "elem op read field/locfield/cell kinds");
+function elemOpGetter() {
+    var d = [], calls = 0, i;
+    var o = { get x() { calls += 1; return 2; } };
+    for (i = 0; i < 100; i += 1) d.push(0);
+    for (i = 0; i < 100; i += 1) d[i] += o.x;
+    return d[50] * 1000 + calls;
+}
+assertEq(elemOpGetter(), 2100, "elem op read getter exactly once");
+function elemOpWrap() {
+    var ei = new Int32Array(1000), fi = new Int32Array(1000), i, r;
+    for (i = 0; i < 1000; i += 1) { ei[i] = 2147483647; fi[i] = 1; }
+    for (r = 0; r < 50; r += 1)
+        for (i = 0; i < 1000; i += 1) ei[i] += fi[i];
+    return ei[3];
+}
+assertEq(elemOpWrap(), -2147483599, "elem op read i32 wrap");
+function elemOpPlainOverflow() {
+    var p = [], q = [], i, r;
+    for (i = 0; i < 1000; i += 1) { p.push(2147483647); q.push(1); }
+    for (r = 0; r < 3; r += 1)
+        for (i = 0; i < 1000; i += 1) p[i] += q[i];
+    return p[3];
+}
+assertEq(elemOpPlainOverflow(), 2147483650,
+         "elem op read plain int32 overflow to float");
+function elemOpClamp() {
+    var d = new Uint8ClampedArray(1000), q = new Int32Array(1000);
+    var i, r;
+    for (i = 0; i < 1000; i += 1) { d[i] = 250; q[i] = 10; }
+    for (r = 0; r < 3; r += 1)
+        for (i = 0; i < 1000; i += 1) d[i] += q[i];
+    return d[3];
+}
+assertEq(elemOpClamp(), 255, "elem op read uint8clamped conversion");
+function elemOpSelfOffset() {
+    var ei = new Int32Array(1001), q = new Int32Array(1000), i, r;
+    for (i = 0; i < 1001; i += 1) ei[i] = 1;
+    for (i = 0; i < 1000; i += 1) q[i] = 2;
+    for (r = 0; r < 10; r += 1)
+        for (i = 0; i < 1000; i += 1) ei[i] += ei[i];
+    for (i = 0; i < 1000; i += 1) ei[i + 1] += q[i];
+    return ei[500] * 10000 + ei[0];
+}
+assertEq(elemOpSelfOffset(), 10261024, "elem op read self + offset index");
+function elemOpSpecial() {
+    var d = [], q = [], i, r;
+    for (i = 0; i < 1000; i += 1) { d.push(5); q.push(-4); }
+    for (r = 0; r < 10; r += 1)
+        for (i = 0; i < 1000; i += 1) d[i] += q[i] % 2;
+    var a = d[3];
+    for (i = 0; i < 1000; i += 1) { d[i] = -0; q[i] = 0; }
+    for (i = 0; i < 1000; i += 1) d[i] += q[i];
+    var b = 1 / d[3];
+    for (i = 0; i < 1000; i += 1) { d[i] = 1; q[i] = i % 2; }
+    for (i = 0; i < 1000; i += 1) d[i] += q[i] / 0;
+    return a + "," + b + "," + d[2] + "," + d[3];
+}
+assertEq(elemOpSpecial(), "5,Infinity,NaN,Infinity",
+         "elem op read -0 remainder / -0+0 / div zero");
+function elemOpHole() {
+    var d = [], q = [], i;
+    for (i = 0; i < 1000; i += 1) { d.push(1); q.push(2); }
+    delete d[500];
+    for (i = 0; i < 1000; i += 1) d[i] += q[i];
+    return d[499] + "," + d[500] + "," + d[501];
+}
+assertEq(elemOpHole(), "3,NaN,3", "elem op read hole deopt exact");
+var gElemDst = [], gElemSrc = [];
+for (var gei = 0; gei < 1000; gei += 1) {
+    gElemDst.push(1); gElemSrc.push(2);
+}
+for (var ger = 0; ger < 50; ger += 1)
+    for (var gei = 0; gei < 1000; gei += 1)
+        gElemDst[gei] += gElemSrc[gei];
+assertEq(gElemDst[9], 101, "elem op read global ref form");
+
 print("test_osr_loop OK");
